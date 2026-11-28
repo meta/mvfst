@@ -28,10 +28,17 @@
 //! streams after them get what reaches them less the sum of their rooms, which bounds what they
 //! take. Their totals are counters, so a commit does not touch the split.
 //!
-//! The plug does not record what the only peer of a bucket's sequential or incremental streams
-//! holds, or where it stands among them. It marks that stream alone, so the stream's reindexes skip
-//! [`reshare`](Prioritizer::reshare) while it keeps its demand; the split reads both from the
-//! stream, and the plug records them once another stream joins it.
+//! The peers of the split among a bucket's sequential streams are its sequential group, and those
+//! among its incremental streams its incremental group. The plug does not record what the newest
+//! peer of a sequential group, or the only peer of an incremental group, holds, or where it stands
+//! among them. It marks that stream alone, so the stream's reindexes skip
+//! [`reshare`](Prioritizer::reshare) while it keeps its demand and its order; the split reads both
+//! from the stream, and the plug records them once another stream joins the group. A recorded
+//! sequential peer with room goes into the treap of rooms. One without room goes at the back of its
+//! group's idle list, which is kept in key order, if its key is above the list's last, and into the
+//! treap at weight 0 otherwise; it moves into the treap if its room returns. So a bucket whose
+//! streams join in key order and do not have room left once the next one joins, as HTTP/3 responses
+//! staged whole do, does not build the treap.
 
 use mvfstr_wire::StreamId;
 
@@ -61,8 +68,18 @@ const INCREMENTAL: u8 = 1;
 /// A node's links in its bucket's rotation, the first of its [`Node::links`].
 const ROTATION: usize = 0;
 
-/// A node's links among the incremental peers of its bucket, the second of its [`Node::links`].
+/// A node's links among the incremental peers of its bucket, or along its [`Bucket::line`], the
+/// second of its [`Node::links`].
 const PEERS: usize = 1;
+
+/// The [`Node::place`] of its sequential group's free peer, which the plug does not record.
+const FREE: u8 = 0;
+
+/// The [`Node::place`] of a recorded sequential peer on its group's idle list.
+const IDLE: u8 = 1;
+
+/// The [`Node::place`] of a recorded sequential peer in its group's treap of rooms.
+const TREAP: u8 = 2;
 
 /// The mvfst-order plug: sequential streams by order and stream ID, the head keeping the wire
 /// until it is empty, and incremental streams taking turns of one packet each in a rotation that a
@@ -80,8 +97,8 @@ pub struct MvfstOrder {
     len: usize,
     /// The scheduled sequential streams by `(order, stream ID)`, a treap per bucket.
     wire: Treaps<(u128, u64)>,
-    /// The sequential peers of the split by `(order, stream ID)`, weighing their rooms, a treap per
-    /// bucket.
+    /// The recorded sequential peers of the split that are not on an idle list, by `(order, stream
+    /// ID)`, weighing their rooms, a treap per bucket.
     rooms: Treaps<(u128, u64)>,
     /// The next ticket.
     tickets: u64,
@@ -134,6 +151,9 @@ const UNLINKED: Link = Link {
 };
 
 /// A slot's stream in the wire order and in the split.
+///
+/// The order the stream is scheduled at is kept field by field rather than as a [`SendOrder`],
+/// whose padding would not leave room in the node for `key`.
 #[derive(Clone, Copy)]
 struct Node {
     /// The bucket the stream is scheduled in, or [`NIL`].
@@ -143,16 +163,28 @@ struct Node {
     group: u32,
     /// Which of them: [`SEQUENTIAL`] or [`INCREMENTAL`].
     kind: u8,
-    /// The order the stream is scheduled at.
-    order: SendOrder,
+    /// Where a sequential peer is: [`FREE`], [`IDLE`] or [`TREAP`].
+    place: u8,
+    /// The class, urgency, incremental flag and order field the stream is scheduled at.
+    class: u8,
+    urgency: u8,
+    incremental: bool,
+    order: u128,
+    /// The stream ID, set when the stream is scheduled and when it is recorded as a sequential
+    /// peer.
     id: u64,
     /// When an incremental stream joined the back of its rotation: tickets rise from the head of
     /// a rotation to its back.
     ticket: u64,
-    /// Links in the bucket's rotation and among the incremental peers of the bucket.
+    /// Links in the bucket's rotation, and among the incremental peers of the bucket or along its
+    /// line.
     links: [Link; 2],
-    /// What a peer holds, as last recorded.
+    /// What a recorded peer holds, as last recorded.
     holding: Holding,
+    /// A recorded sequential peer's order field, as last recorded: with `id`, its key among its
+    /// peers. A reindex schedules the stream at a new order before it reshares it, so `order`
+    /// cannot tell whether the key changed.
+    key: u128,
 }
 
 impl Node {
@@ -160,18 +192,41 @@ impl Node {
         bucket: NIL,
         group: NIL,
         kind: SEQUENTIAL,
-        order: SendOrder {
-            class: 0,
-            urgency: 0,
-            incremental: false,
-            order: 0,
-        },
+        place: FREE,
+        class: 0,
+        urgency: 0,
+        incremental: false,
+        order: 0,
         id: 0,
         ticket: 0,
         links: [UNLINKED; 2],
         holding: Holding { room: 0, staged: 0 },
+        key: 0,
     };
+
+    /// Returns the order the stream is scheduled at, as last scheduled.
+    fn send_order(&self) -> SendOrder {
+        SendOrder {
+            class: self.class,
+            urgency: self.urgency,
+            incremental: self.incremental,
+            order: self.order,
+        }
+    }
+
+    fn set_send_order(&mut self, order: SendOrder) {
+        (self.class, self.urgency, self.incremental, self.order) =
+            (order.class, order.urgency, order.incremental, order.order);
+    }
+
+    /// Returns a recorded sequential peer's key among its peers.
+    fn key(&self) -> (u128, u64) {
+        (self.key, self.id)
+    }
 }
+
+// Every slot has a node, so a field that grows it costs every stream.
+const _: () = assert!(std::mem::size_of::<Node>() == 96);
 
 struct Bucket {
     key: u16,
@@ -179,13 +234,27 @@ struct Bucket {
     seq: u32,
     /// The first stream of the rotation, or [`NIL`]; the last is its predecessor.
     head: u32,
+    /// The sequential group's line: its idle list, in key order, then its free peer, in a circular
+    /// list through the peers' links whose first peer this is, or [`NIL`].
+    line: u32,
     /// The peers of the split among the sequential streams and among the incremental ones.
     groups: [Group; 2],
 }
 
-/// The peers of the split among a bucket's sequential or incremental streams, with their totals.
+// Each connection holds its buckets, so a field that grows one costs every connection.
+const _: () = assert!(std::mem::size_of::<Bucket>() == 64);
+
+/// The peers of the split among a bucket's sequential or incremental streams, with the totals of
+/// what the recorded ones hold.
+///
+/// Sequential peers stand by `(order, stream ID)`, their key. The newest is free: the plug does not
+/// record it. Of the others, those that had room when recorded are in a treap of rooms, and those
+/// that did not are on an idle list in key order or, if their keys came out of order, in the treap
+/// at weight 0. Both the idle list and the free peer are on the bucket's [`line`](Bucket::line). A
+/// group with one sequential peer has it free.
 #[derive(Clone, Copy)]
 struct Group {
+    /// The peers, the free one included.
     peers: u32,
     staged: u64,
     room: u64,
@@ -253,6 +322,22 @@ impl MvfstOrder {
             + self.rooms.capacity()
     }
 
+    /// Returns the capacity, in nodes, of the sequential peers' treaps of rooms.
+    #[cfg(test)]
+    pub(crate) fn rooms_capacity(&self) -> usize {
+        self.rooms.capacity()
+    }
+
+    /// Returns the slots in the treap of rooms of the sequential peers of `order`'s bucket, in key
+    /// order.
+    #[cfg(test)]
+    pub(crate) fn rooms_members(&self, order: SendOrder) -> Vec<u32> {
+        let Some(bucket) = self.find_bucket(bucket_key(order)) else {
+            return Vec::new();
+        };
+        self.rooms.check(self.group(bucket, SEQUENTIAL).first)
+    }
+
     fn next_ticket(&mut self) -> u64 {
         let ticket = self.tickets;
         self.tickets += 1;
@@ -274,6 +359,7 @@ impl MvfstOrder {
                     key,
                     seq: NIL,
                     head: NIL,
+                    line: NIL,
                     groups: [NO_PEERS; 2],
                 });
                 self.index.insert(at, (key, bucket));
@@ -311,7 +397,7 @@ impl MvfstOrder {
     fn rotation_after(&self, bucket: u32, slot: u32, ticket: u64) -> u32 {
         let head = self.buckets[bucket as usize].head;
         let node = &self.nodes[slot as usize];
-        if node.bucket == bucket && node.order.incremental && node.ticket == ticket {
+        if node.bucket == bucket && node.incremental && node.ticket == ticket {
             let next = node.links[ROTATION].next;
             return if next == head { NIL } else { next };
         }
@@ -369,47 +455,95 @@ impl MvfstOrder {
             .filter(|(_, _, group)| group.peers > 0)
     }
 
-    /// Returns what the peers of `group` hold, read from the stream for a lone peer, which the
-    /// plug does not follow.
-    fn held(&self, group: &Group, streams: &impl Peers) -> Holding {
-        if group.peers != 1 {
-            return Holding {
-                room: group.room,
-                staged: group.staged,
-            };
+    /// Returns the free peer of `bucket`'s sequential group, the last on its line if it is free,
+    /// or [`NIL`].
+    fn free_peer(&self, bucket: u32) -> u32 {
+        let first = self.buckets[bucket as usize].line;
+        if first == NIL {
+            return NIL;
         }
-        streams
-            .peer(group.first)
-            .map_or_else(Holding::default, |stream| holding(stream.figures))
+        let last = self.nodes[first as usize].links[PEERS].prev;
+        if self.nodes[last as usize].place == FREE {
+            last
+        } else {
+            NIL
+        }
+    }
+
+    /// Returns what the peers of `bucket`'s streams of `kind` hold: the totals the plug records,
+    /// and what its free peer or its only incremental peer, which the plug does not record, holds,
+    /// read from the stream.
+    fn held(&self, bucket: u32, kind: u8, streams: &impl Peers) -> Holding {
+        let group = self.group(bucket, kind);
+        let recorded = Holding {
+            room: group.room,
+            staged: group.staged,
+        };
+        let Some(slot) = self.unrecorded(bucket, kind) else {
+            return recorded;
+        };
+        let live = streams
+            .peer(slot)
+            .map_or_else(Holding::default, |stream| holding(stream.figures));
+        if kind == INCREMENTAL {
+            // The totals still count the only peer as it joined.
+            return live;
+        }
+        Holding {
+            room: recorded.room + live.room,
+            staged: recorded.staged + live.staged,
+        }
     }
 
     /// Returns the sum of the rooms of the sequential peers of `bucket` ahead of a stream at
-    /// `order` with ID `id`.
+    /// `order` with ID `id`: those the treap of rooms records, and the free peer's, read from the
+    /// stream. Idle peers do not have room.
     fn room_before(&self, bucket: u32, order: u128, id: u64, streams: &impl Peers) -> u64 {
-        let group = self.group(bucket, SEQUENTIAL);
-        if group.peers != 1 {
-            return self.rooms.below(group.first, (order, id)).1;
+        let recorded = self
+            .rooms
+            .below(self.group(bucket, SEQUENTIAL).first, (order, id))
+            .1;
+        let free = self.free_peer(bucket);
+        if free == NIL {
+            return recorded;
         }
-        match streams.peer(group.first) {
-            Some(lone) if (lone.order.order, lone.id.into_inner()) < (order, id) => {
-                lone.figures.room
+        match streams.peer(free) {
+            Some(free) if (free.order.order, free.id.into_inner()) < (order, id) => {
+                recorded + free.figures.room
             }
-            _ => 0,
+            _ => recorded,
         }
     }
 
-    /// Returns whether the stream in `slot` is the only peer among its bucket's sequential or
-    /// incremental streams.
+    /// Returns whether the plug leaves the stream in `slot` unrecorded and marks it alone: it is
+    /// the free peer of its sequential group, or the only peer of its incremental group.
     fn alone(&self, slot: u32) -> bool {
         self.nodes
             .get(slot as usize)
-            .is_some_and(|n| n.group != NIL && self.group(n.group, n.kind).peers == 1)
+            .is_some_and(|n| n.group != NIL && self.unrecorded(n.group, n.kind) == Some(slot))
     }
 
-    /// Returns the only peer of `bucket`'s streams of `kind`, if it has exactly one.
-    fn lone(&self, bucket: u32, kind: u8) -> Option<u32> {
+    /// Returns the peer among `bucket`'s streams of `kind` that the plug does not record: the free
+    /// one of its sequential streams, or the only one of its incremental streams.
+    fn unrecorded(&self, bucket: u32, kind: u8) -> Option<u32> {
         let group = self.group(bucket, kind);
-        (group.peers == 1).then_some(group.first)
+        let slot = if kind == SEQUENTIAL {
+            self.free_peer(bucket)
+        } else if group.peers == 1 {
+            group.first
+        } else {
+            NIL
+        };
+        (slot != NIL).then_some(slot)
+    }
+
+    /// Returns the only peer of `bucket`'s streams of `kind`, if it has exactly one, which the
+    /// plug does not record.
+    fn lone(&self, bucket: u32, kind: u8) -> Option<u32> {
+        if self.group(bucket, kind).peers != 1 {
+            return None;
+        }
+        self.unrecorded(bucket, kind)
     }
 
     /// Records that the stream in `slot` is the peer `stream` of the split, or with `None` that it
@@ -436,68 +570,234 @@ impl MvfstOrder {
         };
         if !stays {
             let bucket = self.bucket(key);
-            regrouped.joined = self.lone(bucket, kind);
+            regrouped.joined = self.unrecorded(bucket, kind);
             self.join(slot, bucket, kind, stream);
             return regrouped;
         }
-        let place = (stream.order.order, stream.id.into_inner());
-        if kind == SEQUENTIAL && self.rooms.key(slot) != place {
-            #[cfg(test)]
-            super::guard::census::count(|c| c.share_rekeys += 1);
-            let root = &mut self.buckets[node.group as usize].groups[usize::from(kind)].first;
-            self.rooms.rekey(root, slot, place, node.holding.room);
+        if kind == SEQUENTIAL {
+            if node.place == FREE {
+                // Its group's free peer until the stream that just joined took its place.
+                self.record(slot, stream);
+                return regrouped;
+            }
+            if node.key != stream.order.order {
+                self.rekey(slot, stream.order.order);
+            }
         }
         self.hold(slot, holding(stream.figures));
         regrouped
     }
 
-    /// Adds the stream in `slot`, which is not a peer, to `bucket`'s peers of `kind` as `stream`.
+    /// Adds the stream in `slot`, which is not a peer, to `bucket`'s peers of `kind` as `stream`. A
+    /// sequential stream becomes its group's free peer, at the back of the line, in place of the
+    /// one that was.
     fn join(&mut self, slot: u32, bucket: u32, kind: u8, stream: Peer) {
-        let h = holding(stream.figures);
         let node = &mut self.nodes[slot as usize];
-        (node.group, node.kind, node.holding) = (bucket, kind, h);
-        let group = &mut self.buckets[bucket as usize].groups[usize::from(kind)];
+        let b = &mut self.buckets[bucket as usize];
+        let group = &mut b.groups[usize::from(kind)];
         group.peers += 1;
+        if kind == SEQUENTIAL {
+            (node.group, node.kind, node.place, node.holding) =
+                (bucket, kind, FREE, Holding::default());
+            push_back(&mut self.nodes, PEERS, &mut b.line, slot);
+            return;
+        }
+        let h = holding(stream.figures);
+        (node.group, node.kind, node.holding) = (bucket, kind, h);
         group.staged += h.staged;
         group.room += h.room;
-        if kind == SEQUENTIAL {
-            let place = (stream.order.order, stream.id.into_inner());
-            self.rooms.insert(&mut group.first, slot, place, h.room);
-        } else {
-            push_back(&mut self.nodes, PEERS, &mut group.first, slot);
-        }
+        push_back(&mut self.nodes, PEERS, &mut group.first, slot);
     }
 
-    /// Takes the stream in `slot` out of the peers it is among.
+    /// Records the stream in `slot`, which was its sequential group's free peer until the stream
+    /// after it on the line joined, as the peer `stream`: into the treap of rooms if it has room,
+    /// and otherwise as the last idle peer if its key is above the one before it, or into the treap
+    /// at weight 0 if not.
+    fn record(&mut self, slot: u32, stream: Peer) {
+        let h = holding(stream.figures);
+        let key = (stream.order.order, stream.id.into_inner());
+        let node = &mut self.nodes[slot as usize];
+        (node.holding, node.key, node.id) = (h, key.0, key.1);
+        let (bucket, prev) = (node.group, node.links[PEERS].prev);
+        debug_assert_ne!(self.free_peer(bucket), slot, "recording the free peer");
+        let b = &mut self.buckets[bucket as usize];
+        let group = &mut b.groups[usize::from(SEQUENTIAL)];
+        group.staged += h.staged;
+        group.room += h.room;
+        if h.room == 0 && (slot == b.line || self.nodes[prev as usize].key() < key) {
+            self.nodes[slot as usize].place = IDLE;
+            return;
+        }
+        unlink(&mut self.nodes, PEERS, &mut b.line, slot);
+        self.nodes[slot as usize].place = TREAP;
+        #[cfg(test)]
+        super::guard::census::count(|c| c.rooms_ops += 1);
+        self.rooms.insert(&mut group.first, slot, key, h.room);
+    }
+
+    /// Gives the recorded sequential peer in `slot` the key its new order field `order` makes: it
+    /// moves within the treap of rooms, or stays an idle peer while its new key keeps the idle list
+    /// in key order, and moves from the idle list into the treap if not.
+    fn rekey(&mut self, slot: u32, order: u128) {
+        #[cfg(test)]
+        super::guard::census::count(|c| c.share_rekeys += 1);
+        let node = &mut self.nodes[slot as usize];
+        node.key = order;
+        let (key, place, room, Link { prev, next }) =
+            (node.key(), node.place, node.holding.room, node.links[PEERS]);
+        let b = &mut self.buckets[node.group as usize];
+        let group = &mut b.groups[usize::from(SEQUENTIAL)];
+        if place == IDLE {
+            // The first idle peer has no idle peer before it, and the last none after it.
+            let after = slot == b.line || self.nodes[prev as usize].key() < key;
+            let n = &self.nodes[next as usize];
+            let before = next == b.line || n.place != IDLE || key < n.key();
+            if after && before {
+                return;
+            }
+            unlink(&mut self.nodes, PEERS, &mut b.line, slot);
+            self.nodes[slot as usize].place = TREAP;
+            #[cfg(test)]
+            super::guard::census::count(|c| c.rooms_ops += 1);
+            self.rooms.insert(&mut group.first, slot, key, room);
+            return;
+        }
+        #[cfg(test)]
+        super::guard::census::count(|c| c.rooms_ops += 1);
+        self.rooms.rekey(&mut group.first, slot, key, room);
+    }
+
+    /// Takes the stream in `slot` out of the peers it is among. A sequential group left with one
+    /// recorded peer frees it.
     fn leave(&mut self, slot: u32) {
         let node = &mut self.nodes[slot as usize];
-        let (bucket, kind, h) = (node.group, node.kind, node.holding);
+        let (bucket, kind, place, h) = (node.group, node.kind, node.place, node.holding);
         (node.group, node.holding) = (NIL, Holding::default());
-        let group = &mut self.buckets[bucket as usize].groups[usize::from(kind)];
+        let b = &mut self.buckets[bucket as usize];
+        let group = &mut b.groups[usize::from(kind)];
         group.peers -= 1;
         group.staged -= h.staged;
         group.room -= h.room;
-        if kind == SEQUENTIAL {
+        if kind == INCREMENTAL {
+            unlink(&mut self.nodes, PEERS, &mut group.first, slot);
+            return;
+        }
+        if place == TREAP {
+            #[cfg(test)]
+            super::guard::census::count(|c| c.rooms_ops += 1);
             self.rooms.remove(&mut group.first, slot);
         } else {
-            unlink(&mut self.nodes, PEERS, &mut group.first, slot);
+            unlink(&mut self.nodes, PEERS, &mut b.line, slot);
+        }
+        if group.peers == 1 && self.free_peer(bucket) == NIL {
+            // The last peer is the treap's only one or the line's.
+            let group = self.group(bucket, SEQUENTIAL);
+            let last = if group.first != NIL {
+                group.first
+            } else {
+                self.buckets[bucket as usize].line
+            };
+            self.free(bucket, last);
         }
     }
 
-    /// Records that the peer in `slot` holds `holding` now.
+    /// Stops recording the last sequential peer of `bucket`, in `slot`, which becomes its group's
+    /// free peer: it goes from the treap of rooms to the line, or stays there as its only peer.
+    fn free(&mut self, bucket: u32, slot: u32) {
+        let node = &mut self.nodes[slot as usize];
+        let (place, h) = (node.place, std::mem::take(&mut node.holding));
+        node.place = FREE;
+        let b = &mut self.buckets[bucket as usize];
+        let group = &mut b.groups[usize::from(SEQUENTIAL)];
+        group.staged -= h.staged;
+        group.room -= h.room;
+        if place == TREAP {
+            #[cfg(test)]
+            super::guard::census::count(|c| c.rooms_ops += 1);
+            self.rooms.remove(&mut group.first, slot);
+            push_back(&mut self.nodes, PEERS, &mut b.line, slot);
+        }
+    }
+
+    /// Records that the recorded peer in `slot` holds `holding` now. An idle sequential peer, which
+    /// does not have room, moves into the treap of rooms once it has some.
     fn hold(&mut self, slot: u32, holding: Holding) {
         let node = &mut self.nodes[slot as usize];
         if node.holding == holding {
             return;
         }
         let old = std::mem::replace(&mut node.holding, holding);
-        let kind = node.kind;
-        let group = &mut self.buckets[node.group as usize].groups[usize::from(kind)];
+        let (kind, place, key) = (node.kind, node.place, node.key());
+        let b = &mut self.buckets[node.group as usize];
+        let group = &mut b.groups[usize::from(kind)];
         group.staged = group.staged - old.staged + holding.staged;
         group.room = group.room - old.room + holding.room;
-        if kind == SEQUENTIAL && old.room != holding.room {
-            self.rooms.reweigh(slot, holding.room);
+        if kind != SEQUENTIAL || old.room == holding.room {
+            return;
         }
+        #[cfg(test)]
+        super::guard::census::count(|c| c.rooms_ops += 1);
+        if place == IDLE {
+            unlink(&mut self.nodes, PEERS, &mut b.line, slot);
+            self.nodes[slot as usize].place = TREAP;
+            self.rooms.insert(&mut group.first, slot, key, holding.room);
+            return;
+        }
+        self.rooms.reweigh(slot, holding.room);
+    }
+
+    /// Calls `f` with each sequential peer of `bucket` that `left` free bytes reach, in wire
+    /// order, each taking its room from what is left, and returns what is left. The treap of rooms,
+    /// the idle list and the free peer each hold some of the peers in key order, so the walk merges
+    /// the three.
+    fn split_sequential(
+        &self,
+        bucket: u32,
+        mut left: u64,
+        streams: &impl Peers,
+        f: &mut impl FnMut(u32, Peer, u64, u64),
+    ) -> u64 {
+        let first = self.buckets[bucket as usize].line;
+        let idle_at = |at: u32| {
+            if at != NIL && self.nodes[at as usize].place == IDLE {
+                at
+            } else {
+                NIL
+            }
+        };
+        let (mut tree, mut idle) = (
+            self.rooms.leftmost(self.group(bucket, SEQUENTIAL).first),
+            idle_at(first),
+        );
+        let free = self.free_peer(bucket);
+        let mut free = (free != NIL)
+            .then(|| streams.peer(free))
+            .flatten()
+            .map(|stream| ((stream.order.order, stream.id.into_inner()), free));
+        while left > 0 {
+            let next = [
+                (tree != NIL).then(|| (self.rooms.key(tree), tree)),
+                (idle != NIL).then(|| (self.nodes[idle as usize].key(), idle)),
+                free,
+            ];
+            let Some((_, slot)) = next.into_iter().flatten().min() else {
+                break;
+            };
+            if slot == tree {
+                tree = self.rooms.successor(tree);
+            } else if slot == idle {
+                let next = self.nodes[idle as usize].links[PEERS].next;
+                idle = if next == first { NIL } else { idle_at(next) };
+            } else {
+                free = None;
+            }
+            if let Some(stream) = streams.peer(slot) {
+                let allowance = stream.figures.room.min(left);
+                f(slot, stream, allowance, left);
+                left -= allowance;
+            }
+        }
+        left
     }
 
     /// Calls `f` with each incremental peer of `bucket` in wire order: those in the rotation in
@@ -519,7 +819,7 @@ impl MvfstOrder {
         let mut at = first;
         while at != NIL {
             let node = &self.nodes[at as usize];
-            if node.bucket != bucket || !node.order.incremental {
+            if node.bucket != bucket || !node.incremental {
                 f(at);
             }
             at = node.links[PEERS].next;
@@ -562,10 +862,10 @@ impl Prioritizer for MvfstOrder {
         let node = &mut self.nodes[at];
         if node.bucket != NIL {
             let same_place = node.id == id
-                && group_of(node.order) == group_of(order)
-                && (order.incremental || node.order.order == order.order);
+                && group_of(node.send_order()) == group_of(order)
+                && (order.incremental || node.order == order.order);
             if same_place {
-                node.order = order;
+                node.set_send_order(order);
                 return false;
             }
             self.remove(slot);
@@ -578,7 +878,8 @@ impl Prioritizer for MvfstOrder {
             0
         };
         let node = &mut self.nodes[at];
-        (node.bucket, node.order, node.id, node.ticket) = (bucket, order, id, ticket);
+        node.set_send_order(order);
+        (node.bucket, node.id, node.ticket) = (bucket, id, ticket);
         let b = &mut self.buckets[bucket as usize];
         if order.incremental {
             push_back(&mut self.nodes, ROTATION, &mut b.head, slot);
@@ -598,7 +899,7 @@ impl Prioritizer for MvfstOrder {
         if bucket == NIL {
             return false;
         }
-        let incremental = node.order.incremental;
+        let incremental = node.incremental;
         let b = &mut self.buckets[bucket as usize];
         if incremental {
             unlink(&mut self.nodes, ROTATION, &mut b.head, slot);
@@ -625,7 +926,7 @@ impl Prioritizer for MvfstOrder {
 
     fn order(&self, slot: u32) -> Option<SendOrder> {
         let node = self.nodes.get(slot as usize)?;
-        (node.bucket != NIL).then_some(node.order)
+        (node.bucket != NIL).then(|| node.send_order())
     }
 
     fn next(&self, cursor: &mut Cursor) -> Option<u32> {
@@ -636,14 +937,12 @@ impl Prioritizer for MvfstOrder {
             }
             Pos::Sequential { bucket, slot, key } => {
                 let node = &self.nodes[slot as usize];
-                let next = if node.bucket == bucket
-                    && !node.order.incremental
-                    && self.wire.key(slot) == key
-                {
-                    self.wire.successor(slot)
-                } else {
-                    self.wire.after(self.buckets[bucket as usize].seq, key)
-                };
+                let next =
+                    if node.bucket == bucket && !node.incremental && self.wire.key(slot) == key {
+                        self.wire.successor(slot)
+                    } else {
+                        self.wire.after(self.buckets[bucket as usize].seq, key)
+                    };
                 if next != NIL {
                     return Some(self.at_sequential(cursor, bucket, next));
                 }
@@ -669,7 +968,7 @@ impl Prioritizer for MvfstOrder {
         let Some(node) = self.nodes.get(slot as usize) else {
             return;
         };
-        if node.bucket == NIL || !node.order.incremental || node.id != id.into_inner() {
+        if node.bucket == NIL || !node.incremental || node.id != id.into_inner() {
             return;
         }
         let (bucket, next) = (node.bucket, node.links[ROTATION].next);
@@ -684,10 +983,11 @@ impl Prioritizer for MvfstOrder {
         self.nodes[slot as usize].ticket = ticket;
     }
 
-    /// Records the stream in the split as it stands, unless it is alone among its bucket's
-    /// sequential or incremental streams: a lone peer's record is brought up to date only when
-    /// another stream joins it, and its guard skips this while it stays alone with demand. An
-    /// incremental peer that stays one updates only its bucket's counters.
+    /// Records the stream in the split as it stands, unless the plug leaves it unrecorded as the
+    /// newest peer of its sequential group or the only peer of its incremental group: such a peer
+    /// is recorded only when another stream joins its group, and its guard skips this while it
+    /// keeps its demand and its order. An incremental peer that stays one updates only its
+    /// bucket's counters.
     #[inline(never)]
     fn reshare(&mut self, slot: u32, _moved: bool, streams: &mut impl PeersMut) {
         #[cfg(test)]
@@ -698,7 +998,7 @@ impl Prioritizer for MvfstOrder {
             && group != NIL
             && (self.buckets[group as usize].key, kind) == group_of(stream.order)
         {
-            if self.group(group, kind).peers == 1 {
+            if self.unrecorded(group, kind) == Some(slot) {
                 streams.set_alone(slot, true);
                 return;
             }
@@ -729,18 +1029,18 @@ impl Prioritizer for MvfstOrder {
     fn allowance(&self, asker: Peer, left: u64, streams: &impl Peers) -> u64 {
         let (key, kind) = group_of(asker.order);
         let mut left = left;
-        for (bucket, ahead, group) in self.groups() {
+        for (bucket, ahead, _) in self.groups() {
             if (self.buckets[bucket as usize].key, ahead) >= (key, kind) || left == 0 {
                 break;
             }
-            left -= self.held(group, streams).room.min(left);
+            left -= self.held(bucket, ahead, streams).room.min(left);
         }
         let bucket = self.find_bucket(key);
         let figures = asker.figures;
         if kind == INCREMENTAL {
             let (peers, held) = bucket.map_or((0, 0), |b| {
-                let group = self.group(b, INCREMENTAL);
-                (u64::from(group.peers), self.held(group, streams).staged)
+                let peers = self.group(b, INCREMENTAL).peers;
+                (u64::from(peers), self.held(b, INCREMENTAL, streams).staged)
             });
             let (peers, held) = if asker.demand {
                 (peers, held)
@@ -767,18 +1067,10 @@ impl Prioritizer for MvfstOrder {
                 break;
             }
             if kind == SEQUENTIAL {
-                let mut slot = self.rooms.leftmost(group.first);
-                while slot != NIL && left > 0 {
-                    if let Some(stream) = streams.peer(slot) {
-                        let allowance = stream.figures.room.min(left);
-                        f(slot, stream, allowance, left);
-                        left -= allowance;
-                    }
-                    slot = self.rooms.successor(slot);
-                }
+                left = self.split_sequential(bucket, left, streams, &mut f);
                 continue;
             }
-            let held = self.held(group, streams);
+            let held = self.held(bucket, kind, streams);
             let entitled = entitlement(left, held.staged, u64::from(group.peers));
             self.incremental_peers(bucket, |slot| {
                 if let Some(stream) = streams.peer(slot) {
@@ -793,7 +1085,7 @@ impl Prioritizer for MvfstOrder {
     #[cfg(debug_assertions)]
     fn digest(&self, slot: u32) -> Option<impl std::fmt::Debug> {
         let node = self.nodes.get(slot as usize)?;
-        Some((node.bucket, node.order, node.id, node.ticket))
+        Some((node.bucket, node.send_order(), node.id, node.ticket))
     }
 
     #[cfg(test)]
@@ -805,18 +1097,23 @@ impl Prioritizer for MvfstOrder {
             .get(slot as usize)
             .filter(|n| n.group != NIL)
             .map(|n| {
-                // What a lone peer holds and where it stands are not recorded.
-                let lone = self.group(n.group, n.kind).peers == 1;
-                let holding = if lone {
+                // What a free peer, or an only incremental one, holds and where it stands are not
+                // recorded.
+                let unrecorded = self.unrecorded(n.group, n.kind) == Some(slot);
+                let holding = if unrecorded {
                     holding(stream.figures)
                 } else {
                     n.holding
                 };
-                let place = (n.kind == SEQUENTIAL).then(|| {
-                    if lone {
+                let place = (n.kind == SEQUENTIAL).then(|| match n.place {
+                    TREAP => {
+                        assert_eq!(self.rooms.key(slot), n.key(), "stream {id} in the treap");
+                        n.key()
+                    }
+                    IDLE => n.key(),
+                    _ => {
+                        assert!(unrecorded, "stream {id} is free in its group");
                         (stream.order.order, id.into_inner())
-                    } else {
-                        self.rooms.key(slot)
                     }
                 });
                 (self.buckets[n.group as usize].key, n.kind, place, holding)
@@ -842,13 +1139,13 @@ impl Prioritizer for MvfstOrder {
             let sequential = self.wire.check(b.seq);
             for &slot in &sequential {
                 let n = &self.nodes[slot as usize];
-                assert!(n.bucket == at && !n.order.incremental, "slot {slot}");
-                assert_eq!(self.wire.key(slot), (n.order.order, n.id), "slot {slot}");
+                assert!(n.bucket == at && !n.incremental, "slot {slot}");
+                assert_eq!(self.wire.key(slot), (n.order, n.id), "slot {slot}");
             }
             let rotation = self.circle(ROTATION, b.head);
             for &slot in &rotation {
                 let n = &self.nodes[slot as usize];
-                assert!(n.bucket == at && n.order.incremental, "slot {slot}");
+                assert!(n.bucket == at && n.incremental, "slot {slot}");
             }
             assert!(
                 rotation
@@ -867,28 +1164,40 @@ impl Prioritizer for MvfstOrder {
             scheduled += sequential.len() + rotation.len();
             for kind in [SEQUENTIAL, INCREMENTAL] {
                 let group = self.group(at, kind);
-                let members = if kind == SEQUENTIAL {
-                    self.rooms.check(group.first)
+                let (recorded, free) = if kind == SEQUENTIAL {
+                    (self.assert_recorded(at), self.free_peer(at))
                 } else {
-                    self.circle(PEERS, group.first)
+                    (self.circle(PEERS, group.first), NIL)
                 };
                 let (mut staged, mut room) = (0, 0);
-                for &slot in &members {
+                for &slot in &recorded {
                     let n = &self.nodes[slot as usize];
                     assert_eq!((n.group, n.kind), (at, kind), "peer in slot {slot}");
                     staged += n.holding.staged;
                     room += n.holding.room;
-                    if kind == SEQUENTIAL {
-                        assert_eq!(self.rooms.weight(slot), n.holding.room, "slot {slot}");
-                    }
                 }
+                if free != NIL {
+                    let n = &self.nodes[free as usize];
+                    assert_eq!(
+                        (n.group, n.kind, n.holding),
+                        (at, kind, Holding::default()),
+                        "the free peer in slot {free} of {} is not recorded",
+                        b.key
+                    );
+                }
+                let free = usize::from(free != NIL);
                 assert_eq!(
                     (group.peers as usize, group.staged, group.room),
-                    (members.len(), staged, room),
+                    (recorded.len() + free, staged, room),
                     "totals of kind {kind} in {}",
                     b.key
                 );
-                peers += members.len();
+                assert!(
+                    kind == INCREMENTAL || group.peers != 1 || free == 1,
+                    "a sequential group of {} with one peer has it free",
+                    b.key
+                );
+                peers += recorded.len() + free;
             }
         }
         assert_eq!(self.len, scheduled, "scheduled streams");
@@ -909,6 +1218,43 @@ impl Prioritizer for MvfstOrder {
 
 #[cfg(test)]
 impl MvfstOrder {
+    /// Checks the recorded sequential peers of `bucket`, those in its treap of rooms and its idle
+    /// peers, and returns their slots: the treap weighs each peer's room, and the line holds the
+    /// idle peers, without room and in rising key order, then the free peer if there is one.
+    fn assert_recorded(&self, bucket: u32) -> Vec<u32> {
+        let group = self.group(bucket, SEQUENTIAL);
+        let mut recorded = self.rooms.check(group.first);
+        for &slot in &recorded {
+            let n = &self.nodes[slot as usize];
+            assert_eq!(n.place, TREAP, "slot {slot} is in the treap");
+            assert_eq!(self.rooms.key(slot), n.key(), "key of slot {slot}");
+            assert_eq!(
+                self.rooms.weight(slot),
+                n.holding.room,
+                "weight of slot {slot}"
+            );
+        }
+        let line = self.circle(PEERS, self.buckets[bucket as usize].line);
+        let idle = match line.split_last() {
+            Some((&last, idle)) if last == self.free_peer(bucket) => idle,
+            _ => &line[..],
+        };
+        for (i, &slot) in idle.iter().enumerate() {
+            let n = &self.nodes[slot as usize];
+            assert_eq!(
+                n.place, IDLE,
+                "slot {slot} on the line is idle, or free and last"
+            );
+            assert_eq!(n.holding.room, 0, "idle slot {slot} does not have room");
+            assert!(
+                i == 0 || self.nodes[idle[i - 1] as usize].key() < n.key(),
+                "the idle peers rise in key order at {slot}"
+            );
+        }
+        recorded.extend_from_slice(idle);
+        recorded
+    }
+
     /// Returns the slots of the circular list through the `list` links whose first slot is `head`,
     /// checking its links.
     fn circle(&self, list: usize, head: u32) -> Vec<u32> {

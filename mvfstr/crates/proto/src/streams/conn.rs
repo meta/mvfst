@@ -1800,22 +1800,25 @@ mod tests {
             "by plug and edge: reindexes, reshares and edges taken without a guard; then whether \
              the Closed edge reaped the stream"
         );
-        // Through the guard, each edge reindexes, and the stream with demand among others is
-        // reshared at its `Finished` edge.
-        let guarded = vec![
-            (StreamReady::Opened, 1, 0, 0),
-            (StreamReady::Readable, 1, 0, 0),
-            (StreamReady::Finished, 1, 1, 0),
-            (StreamReady::Closed, 1, 0, 0),
-        ];
+        // Through the guard, each edge reindexes. At its `Finished` edge the stream has demand
+        // among others: the byte-fair plug reshares it, and the default plug does not, as it
+        // leaves the newest peer of a sequential group unrecorded.
+        let guarded = |reshares| {
+            vec![
+                (StreamReady::Opened, 1, 0, 0),
+                (StreamReady::Readable, 1, 0, 0),
+                (StreamReady::Finished, 1, reshares, 0),
+                (StreamReady::Closed, 1, 0, 0),
+            ]
+        };
         assert_eq!(
             [
                 ("FairShare", request_edge_counts::<FairShare>(false)),
                 ("MvfstOrder", request_edge_counts::<MvfstOrder>(false)),
             ],
             [
-                ("FairShare", (guarded.clone(), true)),
-                ("MvfstOrder", (guarded, true)),
+                ("FairShare", (guarded(1), true)),
+                ("MvfstOrder", (guarded(0), true)),
             ],
             "with list edges off"
         );

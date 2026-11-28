@@ -16,6 +16,9 @@
 //! - The split of the staging budget hands out more than the budget has left only by the bytes
 //!   that peers of an incremental bucket hold beyond an equal part, and streams that stage their
 //!   allowances do not take the connection past its budget.
+//! - The split and every allowance equal a reference computed from the open streams alone: each
+//!   sequential stream takes its room in turn by order and stream ID, each incremental one up to
+//!   an equal part of what reaches its bucket and what its peers hold.
 //! - An `Opened`, `Readable` or `Finished` edge taken without a guard leaves nothing for a full
 //!   reindex to change, and a connection delivers the same edges in the same order whether it
 //!   takes them without a guard or through one.
@@ -50,6 +53,9 @@ use super::prioritizer::Prioritizer;
 use super::recv_buf::PagePool;
 use super::scheduler::SendOrder;
 use super::send_buf::Pending;
+use super::share::entitlement;
+use super::share::holding;
+use super::share::incremental_allowance;
 use super::state::RecvState;
 use super::state::SendState;
 use crate::AppCode;
@@ -396,6 +402,29 @@ impl<P: Prioritizer> Harness<P> {
             .collect();
         out.sort_by_key(|&(id, _)| id.into_inner());
         out
+    }
+
+    /// Gives a random sequential stream with demand a random order field, perhaps its own, which
+    /// keeps it in its bucket of the split. Returns whether there was such a stream.
+    fn reorder_within(&mut self) -> bool {
+        let sequential: Vec<Peer> = self
+            .live
+            .iter()
+            .map(|&id| self.streams.get(id).expect("a live stream").peer())
+            .filter(|peer| peer.demand && !peer.order.incremental)
+            .collect();
+        let Some(peer) = self.pick(&sequential) else {
+            return false;
+        };
+        let order = SendOrder {
+            order: u128::from(self.below(3)),
+            ..peer.order
+        };
+        self.streams
+            .stream(peer.id)
+            .expect("a live stream")
+            .set_order(order);
+        true
     }
 
     /// Stages bytes for the wire on about half the open streams that do not have any.
@@ -824,6 +853,259 @@ fn the_split_stays_within_the_staging_budget<P: Prioritizer>() {
     }
     assert!(
         seen.handed >= 8000 && seen.shared >= 3000 && seen.held_over >= 800 && seen.tight >= 5000,
+        "too little reached: {seen:?}"
+    );
+}
+
+/// What an incremental bucket of a plug's split takes of the bytes that reach it, the part of the
+/// split that each plug defines: the streams after the bucket get what reaches it less this.
+trait IncrementalTake {
+    /// Returns what a bucket whose peers' rooms add up to `rooms`, and whose allowances add up to
+    /// `allowances`, takes of the `reach` bytes that reach it.
+    fn incremental_take(rooms: u64, allowances: u64, reach: u64) -> u64;
+}
+
+impl IncrementalTake for FairShare {
+    /// What its peers' allowances add up to.
+    fn incremental_take(_rooms: u64, allowances: u64, reach: u64) -> u64 {
+        allowances.min(reach)
+    }
+}
+
+impl IncrementalTake for MvfstOrder {
+    /// The sum of its peers' rooms, which bounds what they take.
+    fn incremental_take(rooms: u64, _allowances: u64, reach: u64) -> u64 {
+        rooms.min(reach)
+    }
+}
+
+/// A bucket of the split and its calls as `(slot, allowance, share)`.
+type BucketCalls = ((u8, u8, bool), Vec<(u32, u64, u64)>);
+
+/// Returns the open streams of `h` that have demand, with their slots, by bucket of the split in
+/// wire order and within a bucket by `(order, stream ID)`, read from the streams alone.
+fn reference_peers<P: Prioritizer>(h: &Harness<P>) -> Vec<(u32, Peer)> {
+    let mut peers: Vec<(u32, Peer)> = h
+        .live
+        .iter()
+        .map(|&id| {
+            let stream = h.streams.get(id).expect("a live stream");
+            (stream.slot(), stream.peer())
+        })
+        .filter(|(_, peer)| peer.demand)
+        .collect();
+    peers.sort_by_key(|(_, peer)| (bucket(peer.order), peer.order.order, peer.id.into_inner()));
+    peers
+}
+
+/// Returns the calls of the split for `group`, the peers of one bucket in `(order, stream ID)`
+/// order, which `reach` free bytes reach, and what the bucket takes of them. Sequential peers take
+/// their rooms in turn while bytes are left. Each incremental peer is entitled to an equal part of
+/// what reaches the bucket and what its peers hold; the order among incremental peers is the
+/// plug's, so their calls are sorted by slot.
+fn reference_bucket<P: IncrementalTake>(
+    group: &[(u32, Peer)],
+    reach: u64,
+) -> (Vec<(u32, u64, u64)>, u64) {
+    if !group[0].1.order.incremental {
+        let mut left = reach;
+        let calls = group
+            .iter()
+            .map_while(|&(slot, peer)| {
+                (left > 0).then(|| {
+                    let allowance = peer.figures.room.min(left);
+                    let call = (slot, allowance, left);
+                    left -= allowance;
+                    call
+                })
+            })
+            .collect();
+        return (calls, reach - left);
+    }
+    let staged = group.iter().map(|(_, peer)| peer.figures.staged).sum();
+    let entitled = entitlement(reach, staged, group.len() as u64);
+    let mut calls: Vec<_> = group
+        .iter()
+        .map(|&(slot, peer)| {
+            let allowance = incremental_allowance(holding(peer.figures), entitled, reach);
+            (slot, allowance, entitled)
+        })
+        .collect();
+    calls.sort_unstable();
+    let rooms = group.iter().map(|(_, peer)| peer.figures.room).sum();
+    let allowances = calls.iter().map(|call| call.1).sum();
+    (calls, P::incremental_take(rooms, allowances, reach))
+}
+
+/// Returns the split of `left` free bytes among `peers` (see [`reference_peers`]), by bucket in
+/// wire order, until no bytes are left.
+fn reference_split<P: IncrementalTake>(peers: &[(u32, Peer)], left: u64) -> Vec<BucketCalls> {
+    let mut left = left;
+    let mut buckets = Vec::new();
+    for group in peers.chunk_by(|a, b| bucket(a.1.order) == bucket(b.1.order)) {
+        if left == 0 {
+            break;
+        }
+        let (calls, taken) = reference_bucket::<P>(group, left);
+        left -= taken;
+        buckets.push((bucket(group[0].1.order), calls));
+    }
+    buckets
+}
+
+/// Returns the allowance of `asker` of `left` free bytes shared among `peers` (see
+/// [`reference_peers`]), counting the asker among its bucket's peers whether or not it has demand.
+/// A sequential asker gets its room, up to what reaches its bucket less the rooms of the peers
+/// ahead of it there; an incremental one is entitled to an equal part, as in the split.
+fn reference_allowance<P: IncrementalTake>(peers: &[(u32, Peer)], asker: Peer, left: u64) -> u64 {
+    let key = bucket(asker.order);
+    let mut left = left;
+    for group in peers.chunk_by(|a, b| bucket(a.1.order) == bucket(b.1.order)) {
+        if bucket(group[0].1.order) >= key || left == 0 {
+            break;
+        }
+        left -= reference_bucket::<P>(group, left).1;
+    }
+    let group: Vec<Peer> = peers
+        .iter()
+        .filter(|(_, peer)| bucket(peer.order) == key)
+        .map(|&(_, peer)| peer)
+        .collect();
+    let figures = asker.figures;
+    if key.2 {
+        let (mut count, mut held) = (
+            group.len() as u64,
+            group.iter().map(|peer| peer.figures.staged).sum::<u64>(),
+        );
+        if !asker.demand {
+            (count, held) = (count + 1, held.saturating_add(figures.staged));
+        }
+        return incremental_allowance(holding(figures), entitlement(left, held, count), left);
+    }
+    let place = (asker.order.order, asker.id.into_inner());
+    let ahead: u64 = group
+        .iter()
+        .filter(|peer| (peer.order.order, peer.id.into_inner()) < place)
+        .map(|peer| peer.figures.room)
+        .sum();
+    figures.room.min(left.saturating_sub(ahead))
+}
+
+/// What [`the_split_and_allowances_match_a_reference`] reached.
+#[derive(Debug, Default)]
+struct ReferenceSeen {
+    /// Splits that handed out an allowance.
+    handed: usize,
+    /// Sequential buckets with several peers in a split.
+    sequential: usize,
+    /// Incremental buckets with several peers in a split.
+    incremental: usize,
+    /// Allowances of sequential streams below their rooms and what is left: the streams ahead
+    /// bound them.
+    behind: usize,
+    /// New order fields for sequential streams with demand, which keep them in their buckets.
+    within: usize,
+    /// New orders from the harness, mostly to another bucket.
+    reordered: usize,
+    /// Streams opened in a slot that a reaped stream held.
+    reused: usize,
+}
+
+/// Checks the split of `left` free bytes and every open stream's allowance of them against the
+/// reference computed from the streams alone: the same buckets in wire order, each sequential
+/// bucket's calls in `(order, stream ID)` order, and the same allowance and share in every call.
+fn check_reference<P: Prioritizer + IncrementalTake>(
+    h: &mut Harness<P>,
+    left: u64,
+    seen: &mut ReferenceSeen,
+    at: &str,
+) {
+    let peers = reference_peers(h);
+    let calls = h.split(left);
+    for &(slot, peer, _, _) in &calls {
+        let stream = h
+            .streams
+            .get_slot(slot)
+            .expect("the split names live streams");
+        assert_eq!(
+            peer,
+            stream.peer(),
+            "{at}: the peer the split passes for slot {slot}"
+        );
+    }
+    let split: Vec<BucketCalls> = calls
+        .chunk_by(|a, b| bucket(a.1.order) == bucket(b.1.order))
+        .map(|run| {
+            let key = bucket(run[0].1.order);
+            let mut calls: Vec<_> = run.iter().map(|&(slot, _, a, s)| (slot, a, s)).collect();
+            if key.2 {
+                calls.sort_unstable();
+            }
+            (key, calls)
+        })
+        .collect();
+    let want = reference_split::<P>(&peers, left);
+    assert_eq!(split, want, "{at}: the split against the reference");
+    for (id, allowance) in h.allowances(left) {
+        let asker = h.streams.get(id).expect("a live stream").peer();
+        let expected = reference_allowance::<P>(&peers, asker, left);
+        assert_eq!(
+            allowance, expected,
+            "{at}: the allowance of {id} against the reference: {asker:?}"
+        );
+        seen.behind +=
+            usize::from(!asker.order.incremental && expected < asker.figures.room.min(left));
+    }
+    seen.handed += usize::from(want.iter().any(|(_, calls)| calls.iter().any(|c| c.1 > 0)));
+    for (key, calls) in &want {
+        let several = usize::from(calls.len() > 1);
+        if key.2 {
+            seen.incremental += several;
+        } else {
+            seen.sequential += several;
+        }
+    }
+}
+
+/// Checks every split and allowance against the reference over random histories: room 0 about one
+/// time in 4, order fields 0 to 2, urgencies 0 to 9, reaped slots taken again, and new orders
+/// within and across buckets.
+fn the_split_and_allowances_match_a_reference<P: Prioritizer + IncrementalTake>() {
+    let mut seen = ReferenceSeen::default();
+    for seed in 121..=128 {
+        let mut h = Harness::<P>::new(seed);
+        for step in 0..300 {
+            let opened = h.live.len();
+            let op = if h.below(6) == 0 {
+                seen.within += usize::from(h.reorder_within());
+                "reorder_within"
+            } else {
+                h.step()
+            };
+            seen.reordered += usize::from(op == "set_order");
+            if op == "open"
+                && h.live.len() > opened
+                && let Some(&id) = h.live.last()
+            {
+                let slot = h.slot(id);
+                seen.reused += usize::from(h.reaped.iter().any(|&(s, _)| s == slot));
+            }
+            h.streams.assert_indexed();
+            let rooms = h.rooms();
+            for left in LEFTS.into_iter().chain([rooms / 3, rooms / 2, rooms]) {
+                let at = format!("seed {seed} step {step} {op}, {left} left");
+                check_reference(&mut h, left, &mut seen, &at);
+            }
+        }
+    }
+    assert!(
+        seen.handed >= 16_000
+            && seen.sequential >= 5_500
+            && seen.incremental >= 4_400
+            && seen.behind >= 18_000
+            && seen.within >= 340
+            && seen.reordered >= 170
+            && seen.reused >= 120,
         "too little reached: {seen:?}"
     );
 }
@@ -1416,6 +1698,7 @@ on_every_plug!(
     a_commit_after_a_leave_does_not_bring_the_stream_back,
     a_commit_for_a_reaped_stream_does_not_change_the_order_or_the_split,
     the_split_stays_within_the_staging_budget,
+    the_split_and_allowances_match_a_reference,
     staging_by_allowance_does_not_take_the_connection_past_its_budget,
     a_full_reindex_after_a_list_edge_changes_nothing,
     edges_arrive_in_the_same_order_with_and_without_list_edges,

@@ -191,8 +191,9 @@ struct Entry<D> {
     /// One bit per [`List`] the stream is on, and [`LOST_DATA`] or [`FIN_ONLY`] while it is counted
     /// in [`Streams::lost`] or [`Streams::fin_only`].
     member: u8,
-    /// Whether the prioritizer marked the stream alone (see [`PeersMut::set_alone`]); cleared when
-    /// the order changes, until the next reshare marks it again.
+    /// Whether the prioritizer marked the stream alone (see [`PeersMut::set_alone`]), as the
+    /// default plug marks the newest peer of a sequential group, or the only peer of an
+    /// incremental group; cleared when the order changes, until the next reshare marks it again.
     alone: bool,
 }
 
@@ -770,7 +771,9 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
                 "stream {id} without demand is marked alone or is in the shares"
             );
         } else if !alone || want.lists & demand == 0 {
-            // The prioritizer does not follow a stream marked alone that keeps its demand.
+            // The prioritizer does not follow a stream marked alone that keeps its demand: for the
+            // default plug, the newest peer of a sequential group, or the only peer of an
+            // incremental group.
             self.plug
                 .reshare(slot, moved, &mut ViewMut(&mut self.table));
         }
@@ -1225,6 +1228,9 @@ pub(crate) mod census {
         /// Moves of a peer to a new place in its bucket of the shares, by a reshare or a commit,
         /// while it stays a peer of that bucket.
         pub(crate) share_rekeys: u64,
+        /// Inserts, removes, reweighs and rekeys in the treaps that sum the rooms of the default
+        /// plug's sequential peers.
+        pub(crate) rooms_ops: u64,
         /// Writes to the links of another stream's list entry while a stream joins or leaves a
         /// list.
         pub(crate) neighbour_link_writes: u64,
@@ -1243,6 +1249,7 @@ pub(crate) mod census {
                 ranks: 0,
                 scheduler_visits: 0,
                 share_rekeys: 0,
+                rooms_ops: 0,
                 neighbour_link_writes: 0,
                 allowances: 0,
                 list_edges: 0,
@@ -2279,6 +2286,378 @@ mod tests {
             census::read().reshares,
             3,
             "a lone peer that keeps its demand is not reshared"
+        );
+    }
+
+    /// A request stream's data parts as an HTTP/3 response stages them: the bytes it has staged,
+    /// the room it has left, whether its FIN is staged, and whether all of it went out. Its producer
+    /// stays pending, so only staged bytes give it demand.
+    #[derive(Debug, Default)]
+    struct Response {
+        staged: u64,
+        room: u64,
+        fin: bool,
+        sent: bool,
+    }
+
+    impl StreamData for Response {
+        fn wire_data(&self) -> Option<Pending> {
+            match (self.sent, self.staged, self.fin) {
+                (true, _, _) | (false, 0, false) => None,
+                (false, 0, true) => Some(Pending::Fin),
+                (false, bytes, _) => Some(Pending::New { bytes }),
+            }
+        }
+
+        fn has_pull_room(&self) -> bool {
+            self.room > 0
+        }
+
+        fn has_demand(&self) -> bool {
+            self.staged > 0
+        }
+
+        fn figures(&self) -> Figures {
+            Figures {
+                room: self.room,
+                credit: self.room,
+                staged: self.staged,
+            }
+        }
+    }
+
+    /// A request stream's room before it stages anything.
+    const CREDIT: u64 = 1 << 20;
+
+    /// The bytes of a response's headers.
+    const HEADERS: u64 = 300;
+
+    /// The bytes of a response's body.
+    const BODY: u64 = 1_000;
+
+    /// Returns a server's streams, ordered by the default plug, with room for 64 streams of each
+    /// type both ways.
+    fn request_streams() -> Streams<Response> {
+        let mut s = Streams::new(Side::Server, 64, 64, 1200);
+        s.on_peer_max_streams(Dir::Bi, 64).unwrap();
+        s.on_peer_max_streams(Dir::Uni, 64).unwrap();
+        s
+    }
+
+    /// Opens a local unidirectional stream at `order` with `room` and nothing staged, its producer
+    /// pending, so that it does not have demand, as a request stream before its response.
+    fn open_request(s: &mut Streams<Response>, order: SendOrder, room: u64) -> (u32, StreamId) {
+        let data = Response {
+            room,
+            ..Response::default()
+        };
+        let id = s.open_local(Dir::Uni, order, data).unwrap().id();
+        (s.table.map().key(id).unwrap().slot(), id)
+    }
+
+    /// Leaves `staged` bytes staged on stream `id` with `room` left, as a push does, or a
+    /// MAX_STREAM_DATA that gives the stream room again.
+    fn stage(s: &mut Streams<Response>, id: StreamId, staged: u64, room: u64) {
+        let mut stream = s.stream(id).unwrap();
+        let data = stream.data_mut();
+        (data.staged, data.room) = (staged, room);
+    }
+
+    /// Stages the FIN of stream `id`, which leaves it no room.
+    fn finish(s: &mut Streams<Response>, id: StreamId) {
+        let mut stream = s.stream(id).unwrap();
+        stream.on_fin_staged();
+        let data = stream.data_mut();
+        (data.fin, data.room) = (true, 0);
+    }
+
+    /// Sends every staged byte of stream `id` with its FIN: it leaves the demand list and the wire
+    /// order.
+    fn transmit(s: &mut Streams<Response>, id: StreamId) {
+        let mut stream = s.stream(id).unwrap();
+        stream.on_sent(true).unwrap();
+        let data = stream.data_mut();
+        (data.staged, data.sent) = (0, true);
+    }
+
+    #[test]
+    fn a_default_round_keeps_the_rooms_treap_empty() {
+        // 64 request streams in the default bucket each stage a response's headers, then its body,
+        // then its FIN, and then each sends it all and leaves, in stream order, as at H3-base. Only
+        // a stream's join and its leave reshare it, as it is the newest peer through its stages,
+        // and each older peer has no room left when it is recorded, so none goes into the treap.
+        let mut s = request_streams();
+        let ids: Vec<StreamId> = (0..64)
+            .map(|_| open_request(&mut s, ORDER, CREDIT).1)
+            .collect();
+        census::reset();
+        for &id in &ids {
+            stage(&mut s, id, HEADERS, CREDIT - HEADERS);
+            stage(&mut s, id, HEADERS + BODY, CREDIT - HEADERS - BODY);
+            finish(&mut s, id);
+            s.assert_indexed();
+        }
+        let staging = census::read().reshares;
+        for &id in &ids {
+            transmit(&mut s, id);
+            s.assert_indexed();
+        }
+        let counted = census::read();
+        assert_eq!(
+            (
+                staging,
+                counted.reshares - staging,
+                counted.rooms_ops,
+                s.prioritizer().rooms_capacity()
+            ),
+            (64, 64, 0, 0),
+            "reshares while staging and while sending, rooms treap operations, and the rooms \
+             treap's capacity"
+        );
+    }
+
+    #[test]
+    fn the_newest_sequential_peer_is_not_reshared_while_it_keeps_its_demand() {
+        let mut s = request_streams();
+        let (older, older_id) = open_request(&mut s, ORDER, CREDIT);
+        let (newer, newer_id) = open_request(&mut s, ORDER, CREDIT);
+        stage(&mut s, older_id, HEADERS, CREDIT - HEADERS);
+        stage(&mut s, newer_id, HEADERS, CREDIT - HEADERS);
+        census::reset();
+        stage(&mut s, newer_id, HEADERS + BODY, CREDIT - HEADERS - BODY);
+        finish(&mut s, newer_id);
+        let alone = |s: &Streams<Response>, slot| s.marks(slot).unwrap().1;
+        assert_eq!(
+            (census::read().reshares, alone(&s, newer), alone(&s, older)),
+            (0, true, false),
+            "reshares of the newer peer after its join, and the alone marks of the newer and the \
+             older peer"
+        );
+        s.assert_indexed();
+        stage(&mut s, older_id, HEADERS + BODY, CREDIT - HEADERS - BODY);
+        finish(&mut s, older_id);
+        assert_eq!(
+            census::read().reshares,
+            2,
+            "the older peer is reshared on each of its own changes"
+        );
+        s.assert_indexed();
+    }
+
+    #[test]
+    fn a_free_peer_with_room_goes_into_the_treap_when_the_next_peer_joins() {
+        let mut s = request_streams();
+        let (free, free_id) = open_request(&mut s, ORDER, CREDIT);
+        let (_, newcomer) = open_request(&mut s, ORDER, CREDIT);
+        stage(&mut s, free_id, 100, 1_000);
+        census::reset();
+        stage(&mut s, newcomer, 100, 50_000);
+        let asker = s.get(newcomer).unwrap().peer();
+        assert_eq!(
+            (
+                s.prioritizer().rooms_members(ORDER),
+                census::read().rooms_ops,
+                s.allowance(asker, 4_000)
+            ),
+            (vec![free], 1, 3_000),
+            "the rooms treap holds only the previous free peer, inserted once, and its room of \
+             1,000 comes off the newcomer's allowance of 4,000"
+        );
+        s.assert_indexed();
+    }
+
+    #[test]
+    fn an_idle_peer_whose_room_returns_moves_into_the_treap() {
+        // The stream opened between the idle peer and the newest asks without demand.
+        let mut s = request_streams();
+        let (idle, idle_id) = open_request(&mut s, ORDER, CREDIT);
+        let (_, asker) = open_request(&mut s, ORDER, 50_000);
+        let (_, newest) = open_request(&mut s, ORDER, CREDIT);
+        stage(&mut s, idle_id, 100, 0);
+        stage(&mut s, newest, 100, 50_000);
+        let allowances = |s: &Streams<Response>| {
+            [asker, newest].map(|id| s.allowance(s.get(id).unwrap().peer(), 10_000))
+        };
+        let plug = s.prioritizer();
+        let before = (
+            plug.is_peer(idle),
+            plug.rooms_members(ORDER).contains(&idle),
+            allowances(&s),
+        );
+        s.assert_indexed();
+        stage(&mut s, idle_id, 100, 2_000);
+        let after = (s.prioritizer().rooms_members(ORDER), allowances(&s));
+        assert_eq!(
+            (before, after),
+            ((true, false, [10_000; 2]), (vec![idle], [8_000; 2])),
+            "the idle peer is recorded out of the rooms treap until its room of 2,000 returns, \
+             which comes off the allowances of 10,000 behind it"
+        );
+        s.assert_indexed();
+    }
+
+    #[test]
+    fn idle_peers_out_of_key_order_go_to_the_treap_and_the_split_stays_in_wire_order() {
+        // Each peer joins at a lower order than the one before, as a relay's keys may, and has no
+        // room left when the next joins; the newest has room.
+        let mut s = request_streams();
+        let slots: Vec<u32> = (0..5u128)
+            .map(|k| {
+                let order = SendOrder {
+                    order: 4 - k,
+                    ..ORDER
+                };
+                let (slot, id) = open_request(&mut s, order, CREDIT);
+                stage(&mut s, id, 1200, if k == 4 { 1_000 } else { 0 });
+                slot
+            })
+            .collect();
+        let wire: Vec<u32> = slots.iter().rev().copied().collect();
+        assert_eq!(
+            s.prioritizer().iter().collect::<Vec<_>>(),
+            wire,
+            "the wire order goes by order"
+        );
+        let mut calls = Vec::new();
+        s.split(1 << 40, |slot, _, allowance, _| {
+            calls.push((slot, allowance))
+        });
+        let want: Vec<(u32, u64)> = wire
+            .iter()
+            .map(|&slot| (slot, if slot == slots[4] { 1_000 } else { 0 }))
+            .collect();
+        assert_eq!(calls, want, "the split calls back in wire order");
+        let plug = s.prioritizer();
+        assert_eq!(
+            (plug.is_peer(slots[0]), plug.rooms_members(ORDER)),
+            (true, vec![slots[3], slots[2], slots[1]]),
+            "the first recorded peer starts the idle list, and each later one, below it, goes \
+             into the rooms treap"
+        );
+        s.assert_indexed();
+    }
+
+    /// Checks that the stream `id` in `slot`, the last peer of the default bucket, is the bucket's
+    /// free peer: marked alone, out of the rooms treap, and not reshared when it stages its body
+    /// and its FIN.
+    fn check_freed(s: &mut Streams<Response>, slot: u32, id: StreamId, at: &str) {
+        let alone = s.marks(slot).unwrap().1;
+        census::reset();
+        stage(s, id, HEADERS + BODY, 500);
+        finish(s, id);
+        assert_eq!(
+            (alone, census::read().reshares),
+            (true, 0),
+            "{at}: the last peer is alone, and its holds are not reshared"
+        );
+        assert_eq!(
+            s.prioritizer().rooms_members(ORDER),
+            Vec::<u32>::new(),
+            "{at}: the last peer is out of the rooms treap"
+        );
+        s.assert_indexed();
+    }
+
+    #[test]
+    fn the_last_recorded_peer_is_freed_when_its_group_drops_to_one() {
+        // The free peer leaves one recorded peer behind, in the rooms treap or on the idle list.
+        for room in [1_000, 0] {
+            let mut s = request_streams();
+            let (last, last_id) = open_request(&mut s, ORDER, CREDIT);
+            let (_, free) = open_request(&mut s, ORDER, CREDIT);
+            stage(&mut s, last_id, HEADERS, room);
+            stage(&mut s, free, HEADERS, 50_000);
+            transmit(&mut s, free);
+            check_freed(&mut s, last, last_id, &format!("recorded with room {room}"));
+        }
+        // The free peer leaves two recorded peers behind, and then one of them leaves.
+        let mut s = request_streams();
+        let (last, last_id) = open_request(&mut s, ORDER, CREDIT);
+        let (_, other) = open_request(&mut s, ORDER, CREDIT);
+        let (_, free) = open_request(&mut s, ORDER, CREDIT);
+        stage(&mut s, last_id, HEADERS, 1_000);
+        stage(&mut s, other, HEADERS, 0);
+        stage(&mut s, free, HEADERS, 50_000);
+        transmit(&mut s, free);
+        census::reset();
+        stage(&mut s, last_id, HEADERS, 2_000);
+        assert_eq!(
+            (census::read().reshares, s.marks(last).unwrap().1),
+            (1, false),
+            "with another recorded peer left, a change reshares the peer, which is not alone"
+        );
+        s.assert_indexed();
+        transmit(&mut s, other);
+        check_freed(&mut s, last, last_id, "after the other recorded peer left");
+    }
+
+    #[test]
+    fn a_new_key_keeps_an_idle_peer_on_the_list_only_while_the_list_stays_in_key_order() {
+        // Four streams without room join in stream order: the first three are recorded on the idle
+        // list, and the fourth is free until the fifth joins.
+        let mut s = request_streams();
+        let [p0, p1, p2, p3, p4]: [(u32, StreamId); 5] =
+            std::array::from_fn(|_| open_request(&mut s, ORDER, CREDIT));
+        for (_, id) in [p0, p1, p2, p3] {
+            stage(&mut s, id, HEADERS, 0);
+        }
+        let reorder = |s: &mut Streams<Response>, id, order| {
+            s.stream(id)
+                .unwrap()
+                .set_order(SendOrder { order, ..ORDER });
+        };
+        let counted = |s: &Streams<Response>| {
+            let census = census::read();
+            let members = s.prioritizer().rooms_members(ORDER);
+            (census.share_rekeys, census.rooms_ops, members)
+        };
+        census::reset();
+        reorder(&mut s, p2.1, 5);
+        stage(&mut s, p4.1, HEADERS, 0);
+        assert_eq!(
+            counted(&s),
+            (1, 1, vec![p3.0]),
+            "the last idle peer stays last at its new key, so the free peer, below that key, goes \
+             into the treap when the next stream joins"
+        );
+        s.assert_indexed();
+        reorder(&mut s, p0.1, 3);
+        assert_eq!(
+            counted(&s),
+            (2, 2, vec![p3.0, p0.0]),
+            "the first idle peer, moved above the second, goes into the treap at weight 0"
+        );
+        s.assert_indexed();
+        let split_and_wire = |s: &mut Streams<Response>| {
+            let mut calls = Vec::new();
+            s.split(1 << 40, |slot, _, _, _| calls.push(slot));
+            (calls, s.prioritizer().iter().collect::<Vec<_>>())
+        };
+        let wire = vec![p1.0, p3.0, p4.0, p0.0, p2.0];
+        assert_eq!(
+            split_and_wire(&mut s),
+            (wire.clone(), wire),
+            "the split and the wire order go by order and stream ID"
+        );
+        reorder(&mut s, p1.1, 4);
+        assert_eq!(
+            counted(&s),
+            (3, 2, vec![p3.0, p0.0]),
+            "the first idle peer, at a new key still below the second's, stays on the list"
+        );
+        s.assert_indexed();
+        reorder(&mut s, p2.1, 3);
+        assert_eq!(
+            counted(&s),
+            (4, 3, vec![p3.0, p0.0, p2.0]),
+            "the second idle peer, moved below the first, goes into the treap at weight 0"
+        );
+        s.assert_indexed();
+        let wire = vec![p3.0, p4.0, p0.0, p2.0, p1.0];
+        assert_eq!(
+            split_and_wire(&mut s),
+            (wire.clone(), wire),
+            "after the moves, the split and the wire order go by order and stream ID"
         );
     }
 
