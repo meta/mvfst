@@ -2861,6 +2861,34 @@ fn wake_writable_reindexes_only_refused_senders() {
 }
 
 #[test]
+fn a_wake_over_1024_push_senders_compares_keys_a_constant_number_of_times() {
+    // Each sender keeps room when the next one joins, so it is recorded in the treap, and the
+    // refused sender, the newest, is free and last. The wake's split walks the treap, comparing
+    // the free peer's key with the treap's first, second and last keys only, then the free peer.
+    let (mut pair, refused) = many_senders_and_a_refused_one();
+    let streams = &pair.client.conn().sources.streams.streams;
+    let (treap, idle, free) = streams.prioritizer().sequential_places(ORDER);
+    assert_eq!(
+        (treap.len(), idle.len(), free),
+        (1024, 0, Some(streams.get(refused).unwrap().slot())),
+        "the senders are in the treap, none is idle, and the refused sender is free"
+    );
+    census::reset();
+    to_client_numbered(&mut pair, 10, &[Frame::Ping]);
+    let counted = census::read();
+    assert_eq!(
+        (
+            counted.ranks,
+            counted.split_compares,
+            edges(pair.client.conn_mut())
+        ),
+        (1, 3, Vec::new()),
+        "a packet ranks once to wake refused senders, its split compares keys three times, and \
+         the refused sender stays refused"
+    );
+}
+
+#[test]
 fn pull_ready_without_pull_ready_streams_does_not_rank() {
     let (_, mut pair) = handshake(Setup::default().pair());
     let conn = pair.client.conn_mut();

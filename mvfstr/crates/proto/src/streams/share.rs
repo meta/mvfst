@@ -322,7 +322,19 @@ impl<K: Copy + Default + Ord> Treaps<K> {
         slot
     }
 
+    /// Returns the last node of the subtree at `slot`, or [`NIL`].
+    pub(super) fn rightmost(&self, mut slot: u32) -> u32 {
+        if slot == NIL {
+            return NIL;
+        }
+        while self.nodes[slot as usize].right != NIL {
+            slot = self.nodes[slot as usize].right;
+        }
+        slot
+    }
+
     /// Returns the in-order successor of `slot` in its treap, or [`NIL`].
+    #[inline]
     pub(super) fn successor(&self, mut slot: u32) -> u32 {
         let right = self.nodes[slot as usize].right;
         if right != NIL {
@@ -1118,6 +1130,37 @@ mod tests {
             [6, 3, 2, 0, 4, 1],
             "after a leave and a move"
         );
+    }
+
+    #[test]
+    fn a_treap_s_leftmost_and_rightmost_are_its_lowest_and_highest_keys() {
+        let mut t: Treaps<(u128, u64)> = Treaps::new();
+        let mut root = NIL;
+        assert_eq!((t.leftmost(root), t.rightmost(root)), (NIL, NIL), "empty");
+        let mut rng = TestRng::new(7);
+        let ends = |t: &Treaps<(u128, u64)>, root| {
+            let slots = t.check(root);
+            (slots.first().copied(), slots.last().copied())
+        };
+        for slot in 0..200u32 {
+            let key = (u128::from(rng.next_u64() % 16), u64::from(slot));
+            t.insert(&mut root, slot, key, 0);
+            let (first, last) = ends(&t, root);
+            assert_eq!(
+                (Some(t.leftmost(root)), Some(t.rightmost(root))),
+                (first, last),
+                "after inserting slot {slot}"
+            );
+        }
+        for slot in (0..200u32).filter(|_| !rng.next_u64().is_multiple_of(3)) {
+            t.remove(&mut root, slot);
+            let (first, last) = ends(&t, root);
+            assert_eq!(
+                (t.leftmost(root), t.rightmost(root)),
+                (first.unwrap_or(NIL), last.unwrap_or(NIL)),
+                "after removing slot {slot}"
+            );
+        }
     }
 
     fn placed(turn: u64, ticket: u64) -> Place {

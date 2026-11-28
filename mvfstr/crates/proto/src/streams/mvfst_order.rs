@@ -379,6 +379,64 @@ fn lane_unlink(nodes: &mut [Node], first: &mut u32, slot: u32) {
     nodes[back as usize].links[ROTATION].prev = prev;
 }
 
+/// The next peer of one of the sources of a sequential split, and its key, or a [`NIL`] slot once
+/// the source is spent. A source is named by the place of its peers: [`TREAP`] for the treap of
+/// rooms, [`IDLE`] for the idle list and [`FREE`] for the free peer.
+#[derive(Clone, Copy)]
+struct Head {
+    place: u8,
+    slot: u32,
+    key: (u128, u64),
+}
+
+/// The head of a source without a peer left to visit.
+const SPENT: Head = Head {
+    place: FREE,
+    slot: NIL,
+    key: (0, 0),
+};
+
+/// Compares the keys of a sequential split's peers, and counts the comparisons in tests.
+#[derive(Default)]
+struct Compares(#[cfg(test)] u64);
+
+impl Compares {
+    /// Returns whether `a` comes below `b`.
+    fn below(&mut self, a: (u128, u64), b: (u128, u64)) -> bool {
+        #[cfg(test)]
+        {
+            self.0 += 1;
+        }
+        a < b
+    }
+
+    /// Returns `a` and `b`, the lower head first and a spent one last, comparing their keys only
+    /// when neither is spent.
+    fn lower_first(&mut self, a: Head, b: Head) -> (Head, Head) {
+        if a.slot == NIL || (b.slot != NIL && self.below(b.key, a.key)) {
+            (b, a)
+        } else {
+            (a, b)
+        }
+    }
+}
+
+/// Calls `f` with the sequential peer in `slot`, if it has a stream, taking its room from `left`,
+/// and returns what is left.
+fn take_room(
+    slot: u32,
+    stream: Option<Peer>,
+    left: u64,
+    f: &mut impl FnMut(u32, Peer, u64, u64),
+) -> u64 {
+    let Some(stream) = stream else {
+        return left;
+    };
+    let allowance = stream.figures.room.min(left);
+    f(slot, stream, allowance, left);
+    left - allowance
+}
+
 impl MvfstOrder {
     /// Returns the total capacity, in elements, of the plug's growable storage.
     #[cfg(test)]
@@ -410,6 +468,26 @@ impl MvfstOrder {
             return Vec::new();
         };
         self.rooms.check(self.group(bucket, SEQUENTIAL).first)
+    }
+
+    /// Returns where the sequential peers of `order`'s bucket are: the slots in its treap of rooms
+    /// and on its idle list, each in key order, and its free peer.
+    #[cfg(test)]
+    pub(crate) fn sequential_places(&self, order: SendOrder) -> (Vec<u32>, Vec<u32>, Option<u32>) {
+        let Some(bucket) = self.find_bucket(bucket_key(order)) else {
+            return (Vec::new(), Vec::new(), None);
+        };
+        let idle = self
+            .circle(PEERS, self.buckets[bucket as usize].line)
+            .into_iter()
+            .filter(|&slot| self.nodes[slot as usize].place == IDLE)
+            .collect();
+        let free = self.free_peer(bucket);
+        (
+            self.rooms_members(order),
+            idle,
+            (free != NIL).then_some(free),
+        )
     }
 
     fn next_ticket(&mut self) -> u64 {
@@ -876,8 +954,10 @@ impl MvfstOrder {
 
     /// Calls `f` with each sequential peer of `bucket` that `left` free bytes reach, in wire
     /// order, each taking its room from what is left, and returns what is left. The treap of rooms,
-    /// the idle list and the free peer each hold some of the peers in key order, so the walk merges
-    /// the three.
+    /// the idle list and the free peer each hold some of the peers in key order. The walk takes
+    /// each of these sources in turn up to the lowest head of the others, so it compares keys only
+    /// where two sources meet, and it walks a source whose remaining keys all come before the
+    /// others' heads without comparing them.
     fn split_sequential(
         &self,
         bucket: u32,
@@ -885,47 +965,144 @@ impl MvfstOrder {
         streams: &impl Peers,
         f: &mut impl FnMut(u32, Peer, u64, u64),
     ) -> u64 {
-        let first = self.buckets[bucket as usize].line;
-        let idle_at = |at: u32| {
-            if at != NIL && self.nodes[at as usize].place == IDLE {
-                at
-            } else {
-                NIL
+        let root = self.group(bucket, SEQUENTIAL).first;
+        let tree = self.rooms.leftmost(root);
+        let treap = if tree == NIL {
+            SPENT
+        } else {
+            Head {
+                place: TREAP,
+                slot: tree,
+                key: self.rooms.key(tree),
             }
         };
-        let (mut tree, mut idle) = (
-            self.rooms.leftmost(self.group(bucket, SEQUENTIAL).first),
-            idle_at(first),
-        );
-        let free = self.free_peer(bucket);
-        let mut free = (free != NIL)
-            .then(|| streams.peer(free))
-            .flatten()
-            .map(|stream| ((stream.order.order, stream.id.into_inner()), free));
-        while left > 0 {
-            let next = [
-                (tree != NIL).then(|| (self.rooms.key(tree), tree)),
-                (idle != NIL).then(|| (self.nodes[idle as usize].key(), idle)),
-                free,
-            ];
-            let Some((_, slot)) = next.into_iter().flatten().min() else {
-                break;
-            };
-            if slot == tree {
-                tree = self.rooms.successor(tree);
-            } else if slot == idle {
-                let next = self.nodes[idle as usize].links[PEERS].next;
-                idle = if next == first { NIL } else { idle_at(next) };
+        let line = self.buckets[bucket as usize].line;
+        let free_slot = self.free_peer(bucket);
+        let (idle, idle_last) = if line != NIL && self.nodes[line as usize].place == IDLE {
+            let last = self.nodes[line as usize].links[PEERS].prev;
+            let last = if last == free_slot {
+                self.nodes[last as usize].links[PEERS].prev
             } else {
-                free = None;
+                last
+            };
+            let head = Head {
+                place: IDLE,
+                slot: line,
+                key: self.nodes[line as usize].key(),
+            };
+            (head, last)
+        } else {
+            (SPENT, NIL)
+        };
+        let free_stream = (free_slot != NIL)
+            .then(|| streams.peer(free_slot))
+            .flatten();
+        let free = free_stream.map_or(SPENT, |stream| Head {
+            place: FREE,
+            slot: free_slot,
+            key: (stream.order.order, stream.id.into_inner()),
+        });
+
+        let mut compares = Compares::default();
+        let (low, high) = compares.lower_first(treap, idle);
+        let (mut cur, mut bound, mut third) =
+            if free.slot != NIL && (low.slot == NIL || compares.below(free.key, low.key)) {
+                (free, low, high)
+            } else {
+                let (bound, third) = compares.lower_first(high, free);
+                (low, bound, third)
+            };
+        // The treap's last peer, read the first time a treap run needs it: the treap does not
+        // change during the split.
+        let mut treap_last = SPENT;
+        while cur.slot != NIL && left > 0 {
+            // Whether the rest of `cur` comes before `bound`, so that it is walked without
+            // comparing keys.
+            let mut rest = bound.slot == NIL;
+            let mut last_compared = false;
+            while !rest {
+                let stream = if cur.place == FREE {
+                    free_stream
+                } else {
+                    streams.peer(cur.slot)
+                };
+                left = take_room(cur.slot, stream, left, f);
+                if left == 0 {
+                    break;
+                }
+                cur = self.next_head(cur, idle_last);
+                if cur.slot == NIL || !compares.below(cur.key, bound.key) {
+                    break;
+                }
+                if last_compared {
+                    continue;
+                }
+                last_compared = true;
+                if cur.place == TREAP && treap_last.slot == NIL {
+                    let last = self.rooms.rightmost(root);
+                    treap_last = Head {
+                        place: TREAP,
+                        slot: last,
+                        key: self.rooms.key(last),
+                    };
+                }
+                let last = if cur.place == TREAP {
+                    treap_last.key
+                } else {
+                    self.nodes[idle_last as usize].key()
+                };
+                rest = compares.below(last, bound.key);
             }
-            if let Some(stream) = streams.peer(slot) {
-                let allowance = stream.figures.room.min(left);
-                f(slot, stream, allowance, left);
-                left -= allowance;
+            if rest {
+                let mut slot = cur.slot;
+                match cur.place {
+                    TREAP => {
+                        while slot != NIL && left > 0 {
+                            left = take_room(slot, streams.peer(slot), left, f);
+                            slot = self.rooms.successor(slot);
+                        }
+                    }
+                    IDLE => loop {
+                        left = take_room(slot, streams.peer(slot), left, f);
+                        if slot == idle_last || left == 0 {
+                            break;
+                        }
+                        slot = self.nodes[slot as usize].links[PEERS].next;
+                    },
+                    _ => left = take_room(slot, free_stream, left, f),
+                }
+                cur = SPENT;
             }
+            if left == 0 || bound.slot == NIL {
+                break;
+            }
+            let (next, after) = compares.lower_first(cur, third);
+            (cur, bound, third) = (bound, next, after);
+        }
+        #[cfg(test)]
+        if compares.0 != 0 {
+            super::guard::census::count(|c| c.split_compares += compares.0);
         }
         left
+    }
+
+    /// Returns the head after `head` in its source of a sequential split whose idle list ends at
+    /// `idle_last`, reading its key.
+    fn next_head(&self, head: Head, idle_last: u32) -> Head {
+        let slot = match head.place {
+            TREAP => self.rooms.successor(head.slot),
+            IDLE if head.slot != idle_last => self.nodes[head.slot as usize].links[PEERS].next,
+            _ => NIL,
+        };
+        if slot == NIL {
+            return SPENT;
+        }
+        let key = if head.place == TREAP {
+            self.rooms.key(slot)
+        } else {
+            self.nodes[slot as usize].key()
+        };
+        Head { slot, key, ..head }
     }
 
     /// Calls `f` with each incremental peer of `bucket` in wire order: those in the rotation in

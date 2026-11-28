@@ -1315,6 +1315,8 @@ pub(crate) mod census {
         pub(crate) plug_inserts: u64,
         /// Calls of the prioritizer's `remove` by a reindex.
         pub(crate) plug_removes: u64,
+        /// Comparisons of two sequential peers' keys by the default plug's split.
+        pub(crate) split_compares: u64,
     }
 
     thread_local! {
@@ -1333,6 +1335,7 @@ pub(crate) mod census {
                 list_edges: 0,
                 plug_inserts: 0,
                 plug_removes: 0,
+                split_compares: 0,
             })
         };
     }
@@ -1456,6 +1459,7 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
 mod tests {
     use super::*;
     use crate::streams::share::share_key;
+    use crate::testing::TestRng;
 
     #[derive(Debug, Default)]
     struct Data {
@@ -2630,6 +2634,383 @@ mod tests {
              into the rooms treap"
         );
         s.assert_indexed();
+    }
+
+    /// Opens 64 request streams at `ORDER` and stages each, in stream order, with the room `room`
+    /// gives its index, so that the newest is free. Returns the streams and their slots in stream
+    /// order.
+    fn sixty_four_staged(
+        room: impl Fn(usize) -> u64,
+    ) -> (Streams<Response>, Vec<StreamId>, Vec<u32>) {
+        let mut s = request_streams();
+        let (slots, ids): (Vec<u32>, Vec<StreamId>) =
+            (0..64).map(|_| open_request(&mut s, ORDER, CREDIT)).unzip();
+        for (index, &id) in ids.iter().enumerate() {
+            stage(&mut s, id, HEADERS, room(index));
+        }
+        (s, ids, slots)
+    }
+
+    /// Splits 2^40 bytes among the streams of `s`, and returns the slots it called back in order
+    /// and the key comparisons it counted.
+    fn split_counting_compares(s: &mut Streams<Response>) -> (Vec<u32>, u64) {
+        census::reset();
+        let mut calls = Vec::new();
+        s.split(1 << 40, |slot, _, _, _| calls.push(slot));
+        (calls, census::read().split_compares)
+    }
+
+    #[test]
+    fn the_sequential_split_compares_keys_where_its_sources_meet_not_at_each_peer() {
+        // 64 request streams in the default bucket stage in stream order, so each source's keys
+        // rise with the stream ID and the newest stream is free and last. Choosing the first
+        // source takes a comparison per other source, and one more for the bound with three. A
+        // source whose keys all come before the next source's head is walked without comparing
+        // once its second key and its last key have each been compared with that head.
+        let (mut s, _, slots) = sixty_four_staged(|_| 1_000);
+        assert_eq!(
+            s.prioritizer().sequential_places(ORDER),
+            (slots[..63].to_vec(), Vec::new(), Some(slots[63])),
+            "with room, every peer but the newest is in the treap"
+        );
+        let (calls, treap_then_free) = split_counting_compares(&mut s);
+        assert_eq!(
+            calls, slots,
+            "the treap, then the free peer, in stream order"
+        );
+        s.assert_indexed();
+
+        let (mut s, _, slots) = sixty_four_staged(|_| 0);
+        assert_eq!(
+            s.prioritizer().sequential_places(ORDER),
+            (Vec::new(), slots[..63].to_vec(), Some(slots[63])),
+            "without room, every peer but the newest is on the idle list"
+        );
+        let (calls, idle_then_free) = split_counting_compares(&mut s);
+        assert_eq!(
+            calls, slots,
+            "the idle list, then the free peer, in stream order"
+        );
+        s.assert_indexed();
+
+        let (mut s, ids, slots) = sixty_four_staged(|_| 1_000);
+        finish(&mut s, ids[63]);
+        transmit(&mut s, ids[63]);
+        assert_eq!(
+            s.prioritizer().sequential_places(ORDER),
+            (slots[..63].to_vec(), Vec::new(), None),
+            "once the free peer leaves, the treap holds every peer and none is free"
+        );
+        let (calls, treap_alone) = split_counting_compares(&mut s);
+        assert_eq!(calls, slots[..63], "the treap alone, in stream order");
+        s.assert_indexed();
+
+        let (mut s, _, slots) = sixty_four_staged(|index| if index % 2 == 0 { 0 } else { 1_000 });
+        let every_other = |from: usize| -> Vec<u32> {
+            slots[..63].iter().skip(from).step_by(2).copied().collect()
+        };
+        assert_eq!(
+            s.prioritizer().sequential_places(ORDER),
+            (every_other(1), every_other(0), Some(slots[63])),
+            "with rooms alternating, the even streams are idle and the odd ones in the treap"
+        );
+        let (calls, interleaved) = split_counting_compares(&mut s);
+        assert_eq!(
+            calls, slots,
+            "the treap and the idle list interleaved, then the free peer"
+        );
+        s.assert_indexed();
+
+        assert_eq!(
+            [treap_then_free, idle_then_free, treap_alone],
+            [3, 3, 0],
+            "key comparisons with the free peer after the treap, after the idle list, and with \
+             the treap alone (interleaved: {interleaved})"
+        );
+        assert!(
+            interleaved <= 2 * 64 + 3,
+            "at most two key comparisons per peer, and three to choose the first source, with the \
+             treap and the idle list interleaved: {interleaved}"
+        );
+    }
+
+    /// A request stream with demand in a history of
+    /// [`the_sequential_split_merges_the_treap_the_idle_list_and_the_free_peer_in_key_order`]:
+    /// its slot, its ID, its order field and its room.
+    #[derive(Clone, Copy, Debug)]
+    struct Joined {
+        slot: u32,
+        id: StreamId,
+        order: u128,
+        room: u64,
+    }
+
+    impl Joined {
+        /// Returns the stream's key among the sequential peers of its bucket.
+        fn key(&self) -> (u128, u64) {
+            (self.order, self.id.into_inner())
+        }
+    }
+
+    /// Where the default plug keeps a sequential peer of the split.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Source {
+        Treap,
+        Idle,
+        Free,
+    }
+
+    /// The splits that reached each case in the histories of
+    /// [`the_sequential_split_merges_the_treap_the_idle_list_and_the_free_peer_in_key_order`].
+    #[derive(Debug, Default)]
+    struct Reached {
+        /// Splits with peers in the treap and on the idle list, and a free peer.
+        three_sources: u32,
+        /// Splits that called the free peer first, between two recorded peers, and last.
+        free_first: u32,
+        free_between: u32,
+        free_last: u32,
+        /// Splits whose calls changed source at least four times.
+        four_changes: u32,
+        /// Splits that left nothing at a peer before the last of its run.
+        spent_inside_a_run: u32,
+        /// Splits that left nothing at the last peer of a run that other peers follow.
+        spent_at_a_run_end: u32,
+    }
+
+    /// The streams a history may open.
+    const OPENS: u64 = 400;
+
+    /// The peers with demand a history keeps at most.
+    const MAX_PEERS: usize = 40;
+
+    fn below(rng: &mut TestRng, n: u64) -> u64 {
+        rng.next_u64() % n
+    }
+
+    /// Returns a room for a peer of a history: none one time in two, and 1 to 5,000 bytes
+    /// otherwise.
+    fn any_room(rng: &mut TestRng) -> u64 {
+        if below(rng, 2) == 0 {
+            0
+        } else {
+            1 + below(rng, 5_000)
+        }
+    }
+
+    /// Takes a random step of a history over `peers`, the streams of `s` with demand: a stream
+    /// joins at an order field from 0 to 3, a peer gets a new room or a new order field, or a
+    /// peer, the free one one time in four, sends everything and leaves.
+    fn history_step(s: &mut Streams<Response>, peers: &mut Vec<Joined>, rng: &mut TestRng) {
+        let can_join = peers.len() < MAX_PEERS && s.local_limit(Dir::Uni).1 < OPENS;
+        let op = if peers.is_empty() { 0 } else { below(rng, 10) };
+        if op < 4 && !can_join {
+            return;
+        }
+        if op < 4 {
+            let (order, room) = (u128::from(below(rng, 4)), any_room(rng));
+            let (slot, id) = open_request(s, SendOrder { order, ..ORDER }, CREDIT);
+            stage(s, id, HEADERS, room);
+            peers.push(Joined {
+                slot,
+                id,
+                order,
+                room,
+            });
+            return;
+        }
+        let free = s.prioritizer().sequential_places(ORDER).2;
+        let at = match free {
+            Some(free) if op >= 8 && below(rng, 4) == 0 => peers
+                .iter()
+                .position(|p| p.slot == free)
+                .expect("the free peer has demand"),
+            _ => below(rng, peers.len() as u64) as usize,
+        };
+        match op {
+            4 | 5 => {
+                peers[at].room = any_room(rng);
+                stage(s, peers[at].id, HEADERS, peers[at].room);
+            }
+            6 | 7 => {
+                peers[at].order = u128::from(below(rng, 4));
+                let order = SendOrder {
+                    order: peers[at].order,
+                    ..ORDER
+                };
+                s.stream(peers[at].id).unwrap().set_order(order);
+            }
+            _ => {
+                let gone = peers.swap_remove(at);
+                finish(s, gone.id);
+                transmit(s, gone.id);
+            }
+        }
+    }
+
+    /// The peers of a history after a step, sorted by key, with where the default plug keeps each.
+    struct Sorted<'a> {
+        peers: &'a [Joined],
+        sources: Vec<Source>,
+        /// The index after the last peer of each run of peers from one source.
+        ends: Vec<usize>,
+        /// The rooms of the peers before each index.
+        through: Vec<u64>,
+        at: String,
+    }
+
+    impl<'a> Sorted<'a> {
+        /// Reads where the plug of `s` keeps each of `peers`, its streams with demand in key order.
+        fn new(s: &Streams<Response>, peers: &'a [Joined], at: String) -> Self {
+            let (treap, idle, free) = s.prioritizer().sequential_places(ORDER);
+            assert_eq!(
+                treap.len() + idle.len() + usize::from(free.is_some()),
+                peers.len(),
+                "{at}: each peer with demand has one place"
+            );
+            let sources: Vec<Source> = peers
+                .iter()
+                .map(|p| match p.slot {
+                    slot if free == Some(slot) => Source::Free,
+                    slot if idle.contains(&slot) => Source::Idle,
+                    slot if treap.contains(&slot) => Source::Treap,
+                    slot => panic!("{at}: slot {slot} has demand and no place"),
+                })
+                .collect();
+            let ends = (1..=peers.len())
+                .filter(|&i| i == peers.len() || sources[i] != sources[i - 1])
+                .collect();
+            let through = std::iter::once(0)
+                .chain(peers.iter().scan(0, |sum, p| {
+                    *sum += p.room;
+                    Some(*sum)
+                }))
+                .collect();
+            Sorted {
+                peers,
+                sources,
+                ends,
+                through,
+                at,
+            }
+        }
+
+        /// Returns the points to split at: 1 byte, 1,200 and 2^40, and for each run the rooms
+        /// through its last peer, one byte either side of that, and a point inside the run.
+        fn points(&self, rng: &mut TestRng) -> Vec<u64> {
+            let mut points = vec![1, 1_200, 1 << 40];
+            let mut start = 0;
+            for &end in &self.ends {
+                let (before, sum) = (self.through[start], self.through[end]);
+                points.extend([sum.saturating_sub(1), sum, sum + 1]);
+                if sum - before >= 2 {
+                    points.push(before + 1 + below(rng, sum - before - 1));
+                }
+                start = end;
+            }
+            points
+        }
+
+        /// Splits `left` among the streams of `s` and checks each call against the peers, each of
+        /// which takes its room from what is left while anything is left, and tallies what the
+        /// split reached in `reached`.
+        fn check(&self, s: &mut Streams<Response>, left: u64, reached: &mut Reached) {
+            let (peers, sources, at) = (self.peers, &self.sources, &self.at);
+            let mut calls = Vec::new();
+            s.split(left, |slot, peer, allowance, share| {
+                calls.push((slot, peer.id, allowance, share))
+            });
+            let want: Vec<(u32, StreamId, u64, u64)> = peers
+                .iter()
+                .scan(left, |left, p| {
+                    (*left > 0).then(|| {
+                        let allowance = p.room.min(*left);
+                        let call = (p.slot, p.id, allowance, *left);
+                        *left -= allowance;
+                        call
+                    })
+                })
+                .collect();
+            assert_eq!(calls, want, "{at}: the split of {left}");
+
+            let three = [Source::Treap, Source::Idle, Source::Free];
+            reached.three_sources += u32::from(three.iter().all(|source| sources.contains(source)));
+            if let Some(free) = sources.iter().position(|&source| source == Source::Free)
+                && free < calls.len()
+                && peers.len() > 1
+            {
+                if free == 0 {
+                    reached.free_first += 1;
+                } else if free == peers.len() - 1 {
+                    reached.free_last += 1;
+                } else {
+                    reached.free_between += 1;
+                }
+            }
+            let changes = (1..calls.len())
+                .filter(|&i| sources[i] != sources[i - 1])
+                .count();
+            reached.four_changes += u32::from(changes >= 4);
+            if let Some(&(_, _, allowance, share)) = want.last()
+                && allowance == share
+            {
+                let last = want.len() - 1;
+                let end = self
+                    .ends
+                    .iter()
+                    .copied()
+                    .find(|&end| end > last)
+                    .expect("every peer is in a run");
+                if end > last + 1 {
+                    reached.spent_inside_a_run += 1;
+                } else if end < peers.len() {
+                    reached.spent_at_a_run_end += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_sequential_split_merges_the_treap_the_idle_list_and_the_free_peer_in_key_order() {
+        // Random histories in the default bucket. Streams join in stream order at order fields 0
+        // to 3, so their keys often come out of order, and half of them have no room. Peers with
+        // demand get new rooms and new order fields, and some send everything and leave, the free
+        // peer among them. After each step, the split of 1 byte, of 1,200 and of 2^40, and of the
+        // rooms through the last peer of each run of peers from one source, one byte either side
+        // of that, and a point inside the run, calls back as a sorted reference does.
+        let mut reached = Reached::default();
+        for seed in 1..=6 {
+            let mut rng = TestRng::new(seed);
+            let mut s = request_streams();
+            s.on_peer_max_streams(Dir::Uni, OPENS).unwrap();
+            let mut peers: Vec<Joined> = Vec::new();
+            for step in 0..400 {
+                history_step(&mut s, &mut peers, &mut rng);
+                s.assert_indexed();
+                peers.sort_by_key(Joined::key);
+                let sorted = Sorted::new(&s, &peers, format!("seed {seed} step {step}"));
+                for left in sorted.points(&mut rng) {
+                    sorted.check(&mut s, left, &mut reached);
+                }
+            }
+        }
+        println!("{reached:?}");
+        // Floors at about four fifths of what the seeds reach, so that a change to the histories
+        // that stops reaching a case fails here.
+        let r = &reached;
+        let floors = [
+            (r.three_sources, 42_000),
+            (r.free_first, 290),
+            (r.free_between, 21_000),
+            (r.free_last, 2_300),
+            (r.four_changes, 18_000),
+            (r.spent_inside_a_run, 16_800),
+            (r.spent_at_a_run_end, 20_700),
+        ];
+        assert!(
+            floors.iter().all(|&(n, floor)| n >= floor),
+            "the histories reached too little: {reached:?}"
+        );
     }
 
     /// Checks that the stream `id` in `slot`, the last peer of the default bucket, is the bucket's
