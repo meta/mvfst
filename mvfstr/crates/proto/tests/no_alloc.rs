@@ -12,11 +12,11 @@
 //! consume, DATAGRAM receive, and a loss and retransmit cycle, plus a forged Initial through route
 //! and accept. Stream censuses count what a receive buffer allocates for in-order read cycles and
 //! for a short request, whose bytes the application either drops or holds, and what a send buffer
-//! allocates for in-order ACKs. Key censuses count what one level's key set and one key update
-//! built from raw traffic secrets allocate. The census of a path that is already clean asserts 0,
-//! the short-request censuses pin their count, and the other censuses assert their count as an
-//! upper bound. A global allocator counts every allocation on each test's thread, and the binary
-//! holds only these tests.
+//! allocates for in-order ACKs and for a first push after a reaped stream. Key censuses count what
+//! one level's key set and one key update built from raw traffic secrets allocate. The census of a
+//! path that is already clean asserts 0, the short-request and first-push censuses pin their
+//! count, and the other censuses assert their count as an upper bound. A global allocator counts
+//! every allocation on each test's thread, and the binary holds only these tests.
 
 use std::alloc::GlobalAlloc;
 use std::alloc::Layout;
@@ -825,21 +825,20 @@ fn census_a_short_request_with_its_fin_is_copied_without_a_page() {
     );
 }
 
-#[test]
-fn census_a_short_request_whose_bytes_the_app_holds_allocates_its_copy_and_one_share() {
-    let request = &PAYLOAD[..200];
-    let pool = PagePool::new();
-    // The application keeps slices of the readable segments past the consume, as an HTTP/3
-    // session keeps the frames it parsed until its next read. Its list has room beforehand.
+/// Receives a short request as [`short_request`] does, while the application keeps slices of the
+/// readable segments past the consume, as an HTTP/3 session keeps the frames it parsed until its
+/// next read. Returns what that allocated.
+fn held_short_request(request: &[u8], pool: &PagePool) -> usize {
+    // The application's list has room beforehand.
     let mut held: Vec<Bytes> = Vec::with_capacity(4);
     let before = ALLOCATIONS.with(Cell::get);
     let mut buf = RecvBuffer::new();
     let got = buf
-        .insert(0, request, true, &pool)
+        .insert(0, request, true, pool)
         .expect("a frame with the FIN");
     assert!(got.complete);
     held.extend(buf.readable().segments().map(|segment| segment.slice(0..)));
-    buf.consume(request.len(), &pool)
+    buf.consume(request.len(), pool)
         .expect("the request is consumed");
     assert!(buf.is_finished());
     drop(buf);
@@ -848,12 +847,31 @@ fn census_a_short_request_whose_bytes_the_app_holds_allocates_its_copy_and_one_s
         "the held slices keep the request"
     );
     held.clear();
-    let allocations = ALLOCATIONS.with(Cell::get) - before;
+    ALLOCATIONS.with(Cell::get) - before
+}
+
+#[test]
+fn census_a_short_request_whose_bytes_the_app_holds_allocates_only_its_copy() {
+    let pool = PagePool::new();
+    let allocations = held_short_request(&PAYLOAD[..200], &pool);
     assert_eq!(
         (allocations, pool.pages_allocated()),
-        (2, 0),
-        "(allocations, pages allocated): a short request whose slices the application holds \
-         allocates its copy and the shared header of the copy's first slice"
+        (1, 0),
+        "(allocations, pages allocated): the copy of a short request is shared from birth, so the \
+         application's slice of it does not allocate"
+    );
+}
+
+#[test]
+fn census_a_held_short_request_allocates_only_its_copy_at_each_size_class_edge() {
+    let pool = PagePool::new();
+    let lengths = [1, 33, 513, 1024];
+    let allocations = lengths.map(|len| held_short_request(&PAYLOAD[..len], &pool));
+    assert_eq!(
+        (allocations, pool.pages_allocated()),
+        ([1; 4], 0),
+        "(allocations of each request, pages allocated) for requests of {lengths:?} bytes: each \
+         copy is shared from birth, so the application's slice of it does not allocate"
     );
 }
 
@@ -907,6 +925,71 @@ fn census_a_send_buffer_acknowledged_in_order_allocates_nothing() {
     let allocations = ALLOCATIONS.with(Cell::get) - before;
     assert!(buf.is_acked());
     assert_eq!(allocations, 0, "three chunks acknowledged in order");
+}
+
+/// Pushes `pairs` of a header and a body and the FIN into `buf`, sends them in one frame and
+/// acknowledges it, as a request stream's response is before the stream is reaped.
+fn respond_and_acknowledge(buf: &mut SendBuffer, pairs: usize) {
+    let id = StreamId::try_from(0).expect("a stream ID");
+    for _ in 0..pairs {
+        buf.push_parts(
+            Bytes::from_static(&PAYLOAD[..2]),
+            Bytes::from_static(&PAYLOAD[..100]),
+        )
+        .expect("the buffer takes a header and a body");
+    }
+    buf.finish().expect("the stream ends");
+    let mut w = FixedWriter {
+        buf: [0; 1500],
+        len: 0,
+    };
+    let frame = buf
+        .emit(FrameKind::Stream(id), &mut w, usize::MAX, u64::MAX)
+        .expect("one frame carries the response");
+    assert!(frame.fin, "the frame carries the whole response");
+    buf.on_ack(frame.offset, frame.len, frame.fin);
+    assert!(buf.is_acked());
+}
+
+/// Returns what a first push of a header and a body into `buf` allocates.
+fn first_push(buf: &mut SendBuffer) -> usize {
+    let before = ALLOCATIONS.with(Cell::get);
+    buf.push_parts(
+        Bytes::from_static(&PAYLOAD[..2]),
+        Bytes::from_static(&PAYLOAD[..100]),
+    )
+    .expect("the buffer takes a header and a body");
+    ALLOCATIONS.with(Cell::get) - before
+}
+
+#[test]
+fn census_a_first_push_after_a_reaped_stream_allocates_nothing() {
+    // On a new thread, whose kept send containers start empty.
+    let (after_reaped, after_grown) = std::thread::spawn(|| {
+        let mut reaped = SendBuffer::new();
+        respond_and_acknowledge(&mut reaped, 1);
+        drop(reaped);
+        let mut next = SendBuffer::new();
+        let after_reaped = first_push(&mut next);
+        // While `next` holds the reaped stream's container, three pairs grow this buffer's own
+        // container past its first growth size.
+        let mut grown = SendBuffer::new();
+        respond_and_acknowledge(&mut grown, 3);
+        drop(grown);
+        let mut after = SendBuffer::new();
+        let after_grown = first_push(&mut after);
+        assert_eq!((next.staged(), after.staged()), (102, 102));
+        (after_reaped, after_grown)
+    })
+    .join()
+    .expect("the census thread completes");
+    assert_eq!(
+        (after_reaped, after_grown),
+        (0, 1),
+        "(allocations of a first push after a reaped stream, after a stream whose container grew): \
+         an emptied container of the first growth size is kept on the thread for the next first \
+         push, and a grown one is freed"
+    );
 }
 
 /// The application of a DATAGRAM transfer from the server to the client: the server queues

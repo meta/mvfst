@@ -16,9 +16,15 @@
 //! [`FrameWriter`] under a byte limit, lost bytes before new ones, reading retransmitted bytes by
 //! offset so that the records of sent packets do not hold frame data. A STREAM frame whose data
 //! fills the writer leaves out its Length field. The loss callback takes a sent-frame record's
-//! `(offset, len, fin)`, and the ACK callback a run of acknowledged frames in the same form.
+//! `(offset, len, fin)`, and the ACK callback a run of acknowledged frames in the same form. A
+//! dropped buffer leaves its emptied container of entries on the thread for a later buffer's first
+//! push, unless the container grew past its first allocation or the thread keeps 64 already.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::fmt;
+use std::ops::Deref;
+use std::ops::DerefMut;
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -85,11 +91,119 @@ struct Entry {
     data: Bytes,
 }
 
+/// The capacity of a container of entries after its first push: std's `VecDeque` starts with room
+/// for 4 elements of an entry's size.
+const FIRST_GROWTH: usize = 4;
+
+/// The most containers of [`FIRST_GROWTH`] that a thread keeps, bounding them at 10 KiB.
+const KEPT_SENDS: usize = 64;
+
+/// A buffer's entries. Dropping a container of [`FIRST_GROWTH`] drops its entries and keeps the
+/// empty container on this thread, and the thread's next first push takes a kept one, so a stream
+/// that starts after another was reaped does not allocate its container. A container that grew
+/// past [`FIRST_GROWTH`] is freed, so a buffer does not start large.
+#[derive(Default)]
+struct Entries(VecDeque<Entry>);
+
+/// Empty containers of [`FIRST_GROWTH`] that this thread keeps: the first `count` slots, the most
+/// recently kept last.
+struct KeptSends {
+    count: Cell<usize>,
+    slots: [Cell<Option<VecDeque<Entry>>>; KEPT_SENDS],
+    /// How many first pushes took a kept container.
+    #[cfg(test)]
+    takes: Cell<u64>,
+    /// How many dropped buffers kept their container.
+    #[cfg(test)]
+    keeps: Cell<u64>,
+}
+
+std::thread_local! {
+    static KEPT: KeptSends = const {
+        KeptSends {
+            count: Cell::new(0),
+            slots: [const { Cell::new(None) }; KEPT_SENDS],
+            #[cfg(test)]
+            takes: Cell::new(0),
+            #[cfg(test)]
+            keeps: Cell::new(0),
+        }
+    };
+}
+
+impl KeptSends {
+    fn take(&self) -> Option<VecDeque<Entry>> {
+        let count = self.count.get().checked_sub(1)?;
+        self.count.set(count);
+        #[cfg(test)]
+        self.takes.set(self.takes.get() + 1);
+        self.slots[count].take()
+    }
+
+    /// Moves `entries`, an empty container, here and returns `true`, unless this thread already
+    /// keeps [`KEPT_SENDS`] containers.
+    fn keep(&self, entries: &mut VecDeque<Entry>) -> bool {
+        let count = self.count.get();
+        let Some(slot) = self.slots.get(count) else {
+            return false;
+        };
+        slot.set(Some(std::mem::take(entries)));
+        self.count.set(count + 1);
+        #[cfg(test)]
+        self.keeps.set(self.keeps.get() + 1);
+        true
+    }
+}
+
+impl Entries {
+    /// Appends `entry`, into a kept container if the buffer has not allocated one.
+    fn push(&mut self, entry: Entry) {
+        if self.0.capacity() == 0
+            && let Ok(Some(kept)) = KEPT.try_with(KeptSends::take)
+        {
+            self.0 = kept;
+        }
+        self.0.push_back(entry);
+    }
+}
+
+impl Drop for Entries {
+    fn drop(&mut self) {
+        if self.0.capacity() != FIRST_GROWTH {
+            return;
+        }
+        self.0.clear();
+        // While this thread exits, its kept containers may already be gone, and the container is
+        // then freed.
+        let _ = KEPT.try_with(|kept| kept.keep(&mut self.0));
+    }
+}
+
+impl Deref for Entries {
+    type Target = VecDeque<Entry>;
+
+    fn deref(&self) -> &VecDeque<Entry> {
+        &self.0
+    }
+}
+
+impl DerefMut for Entries {
+    fn deref_mut(&mut self) -> &mut VecDeque<Entry> {
+        &mut self.0
+    }
+}
+
+impl fmt::Debug for Entries {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, formatter)
+    }
+}
+
 /// One stream's outgoing bytes from the first unacknowledged entry to the last staged byte.
 #[derive(Debug, Default)]
 pub struct SendBuffer {
     /// Entries as the application gave them, in offset order.
-    entries: VecDeque<Entry>,
+    entries: Entries,
     /// The stream offset of the first retained entry.
     base: u64,
     /// The offset after the last staged byte.
@@ -144,6 +258,12 @@ impl SendBuffer {
         )
     }
 
+    /// Returns the capacity of the entries' container.
+    #[cfg(test)]
+    pub(crate) fn container_capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
     /// Creates an empty buffer at offset 0.
     pub fn new() -> Self {
         Self::default()
@@ -157,7 +277,7 @@ impl SendBuffer {
         }
         let offset = self.end;
         self.end += data.len() as u64;
-        self.entries.push_back(Entry { offset, data });
+        self.entries.push(Entry { offset, data });
         Ok(())
     }
 
@@ -437,6 +557,30 @@ impl SendBuffer {
             i += 1;
         }
     }
+}
+
+/// Returns how many emptied containers this thread keeps for the next first pushes.
+#[cfg(test)]
+pub(crate) fn kept_containers() -> usize {
+    KEPT.with(|kept| kept.count.get())
+}
+
+/// Returns how many first pushes on this thread took a kept container, and how many dropped
+/// buffers on this thread kept theirs.
+#[cfg(test)]
+pub(crate) fn kept_takes_and_keeps() -> (u64, u64) {
+    KEPT.with(|kept| (kept.takes.get(), kept.keeps.get()))
+}
+
+/// Frees the containers this thread keeps and zeroes its take and keep counts.
+#[cfg(test)]
+pub(crate) fn clear_kept_containers() {
+    KEPT.with(|kept| {
+        kept.slots.iter().for_each(|slot| slot.set(None));
+        kept.count.set(0);
+        kept.takes.set(0);
+        kept.keeps.set(0);
+    });
 }
 
 /// The fields of a STREAM or CRYPTO frame header before its length is chosen.
@@ -1723,5 +1867,97 @@ mod tests {
         buf.on_ack(0, 5, false);
         assert!(buf.take_progress());
         assert!(!buf.take_progress(), "reported once");
+    }
+
+    /// Returns a buffer holding one entry, whose container has the first growth size.
+    fn one_entry_buffer() -> SendBuffer {
+        let mut buf = SendBuffer::new();
+        buf.push(Bytes::from_static(b"entry")).unwrap();
+        buf
+    }
+
+    #[test]
+    fn a_dropped_buffer_keeps_its_first_growth_container_for_the_next_push() {
+        clear_kept_containers();
+        // The dropped buffer still holds an entry that the application shares.
+        let shared = Bytes::from(vec![3u8; 100]);
+        let mut dropped = SendBuffer::new();
+        dropped.push(shared.clone()).unwrap();
+        assert_eq!(dropped.container_capacity(), 4);
+        drop(dropped);
+        assert!(
+            shared.is_unique(),
+            "the dropped buffer's entries drop with it, not with its kept container"
+        );
+        assert_eq!(
+            (kept_containers(), kept_takes_and_keeps()),
+            (1, (0, 1)),
+            "(kept, (takes, keeps)) after the drop"
+        );
+
+        let next = one_entry_buffer();
+        assert_eq!(
+            (kept_containers(), kept_takes_and_keeps()),
+            (0, (1, 1)),
+            "(kept, (takes, keeps)) after the next buffer's first push"
+        );
+        assert_eq!(
+            (next.container_capacity(), next.entries().count()),
+            (4, 1),
+            "(capacity, entries): the kept container was empty, of the first growth size"
+        );
+    }
+
+    #[test]
+    fn a_grown_container_is_not_kept() {
+        clear_kept_containers();
+        let mut grown = SendBuffer::new();
+        for _ in 0..5 {
+            grown.push(Bytes::from_static(b"entry")).unwrap();
+        }
+        let first_growth = one_entry_buffer();
+        assert!(
+            grown.container_capacity() > 4,
+            "five entries grow the container"
+        );
+        assert_eq!(first_growth.container_capacity(), 4);
+        drop(grown);
+        assert_eq!(
+            (kept_containers(), kept_takes_and_keeps()),
+            (0, (0, 0)),
+            "(kept, (takes, keeps)): a container grown past the first growth size is freed"
+        );
+        drop(first_growth);
+        assert_eq!(
+            (kept_containers(), kept_takes_and_keeps()),
+            (1, (0, 1)),
+            "(kept, (takes, keeps)): a container of the first growth size is kept"
+        );
+        let next = one_entry_buffer();
+        assert_eq!(
+            (kept_containers(), next.container_capacity()),
+            (0, 4),
+            "(kept, capacity): the next buffer starts at the first growth size"
+        );
+    }
+
+    #[test]
+    fn a_thread_keeps_at_most_64_containers() {
+        clear_kept_containers();
+        let buffers: Vec<SendBuffer> = (0..70).map(|_| one_entry_buffer()).collect();
+        assert!(buffers.iter().all(|buf| buf.container_capacity() == 4));
+        drop(buffers);
+        assert_eq!(
+            (kept_containers(), kept_takes_and_keeps()),
+            (64, (0, 64)),
+            "(kept, (takes, keeps)): 70 dropped buffers keep 64 containers and free the rest"
+        );
+        let buffers: Vec<SendBuffer> = (0..70).map(|_| one_entry_buffer()).collect();
+        assert_eq!(
+            (kept_containers(), kept_takes_and_keeps()),
+            (0, (64, 64)),
+            "(kept, (takes, keeps)): 70 first pushes take the 64 kept containers"
+        );
+        assert!(buffers.iter().all(|buf| buf.container_capacity() == 4));
     }
 }

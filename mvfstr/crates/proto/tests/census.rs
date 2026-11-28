@@ -19,7 +19,9 @@
 //! A global allocator counts the bytes that each thread has allocated and not freed, and each
 //! thread's allocations of exactly 16 KiB, the size of a receive page. The counts are the sizes
 //! requested from the allocator. Only Rust allocations count; memory that a crypto library
-//! allocates in C does not. The binary holds only these tests.
+//! allocates in C does not. When a connection drops, the thread keeps its send buffers' smallest
+//! containers of entries, emptied, for later streams, so the census does not count them either.
+//! The binary holds only these tests.
 
 use std::alloc::GlobalAlloc;
 use std::alloc::Layout;

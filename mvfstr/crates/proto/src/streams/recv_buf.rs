@@ -10,13 +10,14 @@
 //! A [`RecvBuffer`] reassembles one stream's STREAM data, or one encryption level's CRYPTO data.
 //! Payloads are copied into the stream's own 16 KiB pages, each covering a fixed, page-aligned span
 //! of stream offsets, so every byte is written at its offset's place in whatever order it arrives.
-//! A short frame that completes the stream of an empty buffer is copied to a buffer of its own
-//! instead. In-order bytes are readable as slices of those pages in a `roxygen_bufqueue::BufQueue`
-//! until consumed; out-of-order bytes are held in at most [`MAX_RANGES`] disjoint ranges, each byte
-//! once whatever the duplicates and overlaps. Pages are never shared between streams, so unread
-//! bytes keep only their own stream's pages alive. A page goes back to the endpoint's [`PagePool`]
-//! once consumed, or once the buffer is empty and every slice of it has been dropped. Final sizes
-//! are checked as RFC 9000 requires; flow control is counted separately by
+//! A short frame that completes the stream of an empty buffer is copied instead to a buffer of its
+//! own, which is shared from birth so that slicing it does not allocate. In-order bytes are
+//! readable as slices of those pages in a `roxygen_bufqueue::BufQueue` until consumed; out-of-order
+//! bytes are held in at most [`MAX_RANGES`] disjoint ranges, each byte once whatever the duplicates
+//! and overlaps. Pages are never shared between streams, so unread bytes keep only their own
+//! stream's pages alive. A page goes back to the endpoint's [`PagePool`] once consumed, or once the
+//! buffer is empty and every slice of it has been dropped. Final sizes are checked as RFC 9000
+//! requires; flow control is counted separately by
 //! [`StreamRecvFlow`](crate::flow_control::StreamRecvFlow).
 
 use std::collections::VecDeque;
@@ -45,10 +46,19 @@ const PAGE: u64 = PAGE_SIZE as u64;
 /// The most free pages a pool keeps, which the connections of an endpoint share.
 const POOL_PAGES: usize = 64;
 
-/// The most new bytes that [`RecvBuffer::insert`] copies to a buffer of their exact size, instead
-/// of a page, when they complete the stream of an empty buffer. Up to this size the copy costs
-/// less than the pool's lock and a 16 KiB page.
+/// The most new bytes that [`RecvBuffer::insert`] copies to a buffer of their own, instead of a
+/// page, when they complete the stream of an empty buffer. Up to this size the copy costs less
+/// than the pool's lock and a 16 KiB page.
 const COPY_LIMIT: usize = 1024;
+
+/// The largest size class of a copy's buffer. A copy takes the smallest of 32, 64, 128, 256, 512
+/// and this many bytes that holds it.
+const LARGEST_COPY_CLASS: usize = 1024;
+
+const _: () = assert!(
+    LARGEST_COPY_CLASS == COPY_LIMIT,
+    "the largest copy class holds every copy"
+);
 
 /// The room for ranges that a buffer keeps once they empty: a container's first allocation, so a
 /// stream that fills and drains every read cycle does not allocate again.
@@ -197,6 +207,44 @@ struct Page {
     buf: BytesMut,
 }
 
+/// A copied frame of at most `N` bytes: the owner of the frame's [`Bytes`].
+struct InlineFrame<const N: usize> {
+    len: u16,
+    bytes: [u8; N],
+}
+
+impl<const N: usize> InlineFrame<N> {
+    fn new(data: &[u8]) -> Self {
+        let mut bytes = [0; N];
+        bytes[..data.len()].copy_from_slice(data);
+        Self {
+            len: data.len() as u16,
+            bytes,
+        }
+    }
+}
+
+impl<const N: usize> AsRef<[u8]> for InlineFrame<N> {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
+/// Copies `data`, at most [`COPY_LIMIT`] bytes, to a buffer of the smallest size class that holds
+/// it. The copy is shared from birth: its count lives in the same allocation as its bytes, so a
+/// slice of it costs an atomic increment instead of a second allocation. A handle to it is
+/// therefore never unique: `try_into_mut` returns `Err`, and `BytesMut::from` copies.
+fn shared_copy(data: &[u8]) -> Bytes {
+    match data.len() {
+        0..=32 => Bytes::from_owner(InlineFrame::<32>::new(data)),
+        33..=64 => Bytes::from_owner(InlineFrame::<64>::new(data)),
+        65..=128 => Bytes::from_owner(InlineFrame::<128>::new(data)),
+        129..=256 => Bytes::from_owner(InlineFrame::<256>::new(data)),
+        257..=512 => Bytes::from_owner(InlineFrame::<512>::new(data)),
+        _ => Bytes::from_owner(InlineFrame::<LARGEST_COPY_CLASS>::new(data)),
+    }
+}
+
 impl Default for RecvBuffer {
     fn default() -> Self {
         Self::new()
@@ -229,8 +277,8 @@ impl RecvBuffer {
     /// Takes the data of a STREAM or CRYPTO frame at `offset` (with the FIN if `fin`; CRYPTO
     /// frames never carry one). Bytes already held or consumed are dropped and the rest copied.
     /// A short frame that completes the stream of an empty buffer is copied to a buffer of its
-    /// exact size instead of a page. On error the buffer is unchanged and the connection closes
-    /// with [`RecvError::code`].
+    /// size class instead of a page, shared from birth (see [`readable`](Self::readable)). On
+    /// error the buffer is unchanged and the connection closes with [`RecvError::code`].
     pub fn insert(
         &mut self,
         offset: u64,
@@ -289,7 +337,7 @@ impl RecvBuffer {
             let new = &data[(at - offset) as usize..];
             if fin && self.pages.is_empty() && new.len() <= self.copy_limit() {
                 self.readable
-                    .push_bytes(Bytes::copy_from_slice(new))
+                    .push_bytes(shared_copy(new))
                     .expect("the readable queue has no limit");
                 self.oversized |= self.readable.segment_count() > KEPT_SEGMENTS;
                 #[cfg(test)]
@@ -364,7 +412,9 @@ impl RecvBuffer {
         self.tracking = true;
     }
 
-    /// Returns the in-order bytes not yet consumed.
+    /// Returns the in-order bytes not yet consumed. A segment copied from a short frame is shared
+    /// from birth, so a handle to it is never unique: `try_into_mut` on it returns `Err`, and
+    /// `BytesMut::from` copies it.
     pub fn readable(&self) -> &BufQueue {
         &self.readable
     }
@@ -435,6 +485,10 @@ impl RecvBuffer {
     /// Sets the copy limit; 0 sends every frame through the pages.
     #[cfg(test)]
     pub(crate) fn set_copy_limit(&mut self, limit: usize) {
+        debug_assert!(
+            limit <= COPY_LIMIT,
+            "every copy fits the largest copy class"
+        );
         self.copy_limit = limit;
     }
 
@@ -1430,6 +1484,52 @@ mod tests {
             [at_limit, past].map(|buf| (buf.held_pages(), buf.copied_inserts, buf.direct_inserts)),
             [(0, 1, 0), (1, 0, 1)],
             "(held pages, copied inserts, direct inserts): 1,024 bytes are copied, 1,025 take a page"
+        );
+        assert_eq!(pool.pages_allocated(), 1);
+    }
+
+    #[test]
+    fn a_short_frame_with_the_fin_is_copied_shared_from_birth_at_each_size_class_edge() {
+        let frame: Vec<u8> = (0..1025u32).map(|i| (i * 7 % 251) as u8).collect();
+        let pool = PagePool::new();
+        for len in [1, 32, 33, 64, 65, 512, 513, COPY_LIMIT] {
+            let mut buf = RecvBuffer::new();
+            let got = buf.insert(0, &frame[..len], true, &pool).unwrap();
+            assert_eq!(
+                got,
+                Inserted {
+                    readable: len,
+                    complete: true
+                },
+                "{len} bytes"
+            );
+            assert_eq!(readable(&buf), frame[..len], "{len} bytes");
+            assert_eq!(
+                (
+                    buf.held_pages(),
+                    buf.copied_inserts,
+                    buf.direct_inserts,
+                    buf.readable().segment_count()
+                ),
+                (0, 1, 0, 1),
+                "(held pages, copied inserts, direct inserts, segments) of {len} bytes"
+            );
+            assert!(
+                buf.readable()
+                    .segments()
+                    .all(|segment| !segment.is_unique()),
+                "the copy of {len} bytes is shared from birth, so a slice of it does not allocate"
+            );
+            buf.consume(len, &pool).unwrap();
+            assert!(buf.is_finished(), "{len} bytes");
+        }
+        let mut past = RecvBuffer::new();
+        past.insert(0, &frame, true, &pool).unwrap();
+        assert_eq!(readable(&past), frame);
+        assert_eq!(
+            (past.held_pages(), past.copied_inserts, past.direct_inserts),
+            (1, 0, 1),
+            "(held pages, copied inserts, direct inserts): 1,025 bytes take a page"
         );
         assert_eq!(pool.pages_allocated(), 1);
     }
