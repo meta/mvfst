@@ -33,6 +33,10 @@
 //!   data parts have bytes or a FIN for the wire. Connection credit is not considered; it is
 //!   checked when frames are written.
 //!
+//! The reindex schedules, moves or unschedules a stream in the prioritizer only where that can
+//! change something: each stream keeps whether the prioritizer schedules it, and whether at its
+//! order.
+//!
 //! The same reindex lets the [`Prioritizer`] record each stream that is on the demand list or
 //! leaves it, for the staging split, except while the prioritizer has marked the stream alone and
 //! it keeps its demand and its order.
@@ -214,6 +218,14 @@ struct Entry<D> {
     /// default plug marks the newest peer of a sequential group, or the only peer of an
     /// incremental group; cleared when the order changes, until the next reshare marks it again.
     alone: bool,
+    /// Whether the prioritizer schedules the stream, at any order: set by the reindex that
+    /// schedules it and cleared by the one that unschedules it.
+    scheduled: bool,
+    /// Whether the prioritizer schedules the stream at its order: set and cleared with
+    /// `scheduled`, and cleared by an order change too. It is separate from `scheduled` because a
+    /// stream that changes its order and stops sending before one reindex is still scheduled, and
+    /// that reindex has to unschedule it.
+    placed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -754,6 +766,16 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         };
         let want = entry.stream.membership();
         let (have, alone) = (entry.member, entry.alone);
+        let (scheduled, placed) = (entry.scheduled, entry.placed);
+        debug_assert_eq!(
+            scheduled,
+            self.plug.order(slot).is_some(),
+            "the scheduled bit of stream {id} says whether the prioritizer schedules it"
+        );
+        debug_assert!(
+            !placed || self.plug.order(slot) == Some(entry.stream.order),
+            "the placed bit of stream {id} means that the prioritizer schedules it at its order"
+        );
         let changed = want.lists ^ have;
         if changed != 0 {
             for list in List::ALL {
@@ -782,8 +804,24 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
             }
         }
         let moved = match want.scheduled {
-            Some(order) => self.plug.insert(slot, id, order),
-            None => self.plug.remove(slot),
+            // Scheduled at its order already: an insert would change nothing.
+            Some(_) if placed => false,
+            Some(order) => {
+                #[cfg(test)]
+                census::count(|c| c.plug_inserts += 1);
+                let moved = self.plug.insert(slot, id, order);
+                self.set_place(slot, true);
+                moved
+            }
+            // Not scheduled: a remove would change nothing.
+            None if !scheduled => false,
+            None => {
+                #[cfg(test)]
+                census::count(|c| c.plug_removes += 1);
+                let moved = self.plug.remove(slot);
+                self.set_place(slot, false);
+                moved
+            }
         };
         let demand = List::Demand.bit();
         if (have | want.lists) & demand == 0 {
@@ -805,6 +843,13 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
             self.plug.forget(slot);
             self.table.reap(id);
         }
+    }
+
+    /// Records that the prioritizer schedules the stream in `slot` at its order, or that it does
+    /// not schedule it.
+    fn set_place(&mut self, slot: u32, scheduled: bool) {
+        let entry = self.entry_mut(slot);
+        (entry.scheduled, entry.placed) = (scheduled, scheduled);
     }
 
     fn link(&mut self, list: List, slot: u32) {
@@ -885,6 +930,8 @@ impl<D> Entry<D> {
             links: [UNLINKED; LISTS],
             member: 0,
             alone: false,
+            scheduled: false,
+            placed: false,
         }
     }
 }
@@ -913,6 +960,7 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
         let entry = self.streams.entry_mut(self.slot);
         entry.stream.order = order;
         entry.alone = false;
+        entry.placed = false;
     }
 
     /// Records whether the stream's producer is pending: it returned `Pending`, or it has not
@@ -1155,7 +1203,6 @@ impl<'a, D> StreamRef<'a, D> {
     }
 
     /// Returns the stream's place in the wire order.
-    #[cfg(test)]
     pub(crate) fn order(&self) -> SendOrder {
         self.stream.order
     }
@@ -1264,6 +1311,10 @@ pub(crate) mod census {
         /// Readiness edges taken without a guard (see
         /// [`Streams::take_list_edge`](super::Streams::take_list_edge)).
         pub(crate) list_edges: u64,
+        /// Calls of the prioritizer's `insert` by a reindex.
+        pub(crate) plug_inserts: u64,
+        /// Calls of the prioritizer's `remove` by a reindex.
+        pub(crate) plug_removes: u64,
     }
 
     thread_local! {
@@ -1280,6 +1331,8 @@ pub(crate) mod census {
                 neighbour_link_writes: 0,
                 allowances: 0,
                 list_edges: 0,
+                plug_inserts: 0,
+                plug_removes: 0,
             })
         };
     }
@@ -1336,10 +1389,16 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         for (key, id, entry) in self.table.map().iter() {
             let want = entry.stream.membership();
             assert_eq!(entry.member, want.lists, "lists of stream {id}");
+            let order = self.plug.order(key.slot());
+            assert_eq!(order, want.scheduled, "scheduling of stream {id}");
             assert_eq!(
-                self.plug.order(key.slot()),
-                want.scheduled,
-                "scheduling of stream {id}"
+                entry.scheduled,
+                order.is_some(),
+                "the scheduled bit of stream {id} says whether the prioritizer schedules it"
+            );
+            assert!(
+                !entry.placed || order == Some(entry.stream.order),
+                "the placed bit of stream {id} means that the prioritizer schedules it at its order"
             );
             assert!(!want.reap, "stream {id} should have been reaped");
             self.plug.assert_stream(
@@ -2365,6 +2424,11 @@ mod tests {
     /// Returns a server's streams, ordered by the default plug, with room for 64 streams of each
     /// type both ways.
     fn request_streams() -> Streams<Response> {
+        request_streams_with()
+    }
+
+    /// Returns a server's streams, ordered by `P`, with room for 64 streams of each type both ways.
+    fn request_streams_with<P: Prioritizer>() -> Streams<Response, P> {
         let mut s = Streams::new(Side::Server, 64, 64, 1200);
         s.on_peer_max_streams(Dir::Bi, 64).unwrap();
         s.on_peer_max_streams(Dir::Uni, 64).unwrap();
@@ -2373,7 +2437,11 @@ mod tests {
 
     /// Opens a local unidirectional stream at `order` with `room` and nothing staged, its producer
     /// pending, so that it does not have demand, as a request stream before its response.
-    fn open_request(s: &mut Streams<Response>, order: SendOrder, room: u64) -> (u32, StreamId) {
+    fn open_request<P: Prioritizer>(
+        s: &mut Streams<Response, P>,
+        order: SendOrder,
+        room: u64,
+    ) -> (u32, StreamId) {
         let data = Response {
             room,
             ..Response::default()
@@ -2384,14 +2452,14 @@ mod tests {
 
     /// Leaves `staged` bytes staged on stream `id` with `room` left, as a push does, or a
     /// MAX_STREAM_DATA that gives the stream room again.
-    fn stage(s: &mut Streams<Response>, id: StreamId, staged: u64, room: u64) {
+    fn stage<P: Prioritizer>(s: &mut Streams<Response, P>, id: StreamId, staged: u64, room: u64) {
         let mut stream = s.stream(id).unwrap();
         let data = stream.data_mut();
         (data.staged, data.room) = (staged, room);
     }
 
     /// Stages the FIN of stream `id`, which leaves it no room.
-    fn finish(s: &mut Streams<Response>, id: StreamId) {
+    fn finish<P: Prioritizer>(s: &mut Streams<Response, P>, id: StreamId) {
         let mut stream = s.stream(id).unwrap();
         stream.on_fin_staged();
         let data = stream.data_mut();
@@ -2400,7 +2468,7 @@ mod tests {
 
     /// Sends every staged byte of stream `id` with its FIN: it leaves the demand list and the wire
     /// order.
-    fn transmit(s: &mut Streams<Response>, id: StreamId) {
+    fn transmit<P: Prioritizer>(s: &mut Streams<Response, P>, id: StreamId) {
         let mut stream = s.stream(id).unwrap();
         stream.on_sent(true).unwrap();
         let data = stream.data_mut();
@@ -2772,6 +2840,196 @@ mod tests {
         s.assert_indexed();
     }
 
+    /// A plug for tests: `P`, counting the calls of its `insert` and `remove`.
+    struct Counting<P> {
+        plug: P,
+        inserts: u64,
+        removes: u64,
+    }
+
+    impl<P> Counting<P> {
+        /// Returns how many times `insert` and `remove` were called.
+        fn calls(&self) -> (u64, u64) {
+            (self.inserts, self.removes)
+        }
+    }
+
+    impl<P: Prioritizer> Prioritizer for Counting<P> {
+        type Cursor = P::Cursor;
+
+        fn new(quantum: u64) -> Self {
+            Counting {
+                plug: P::new(quantum),
+                inserts: 0,
+                removes: 0,
+            }
+        }
+
+        fn len(&self) -> usize {
+            self.plug.len()
+        }
+
+        fn insert(&mut self, slot: u32, id: StreamId, order: SendOrder) -> bool {
+            self.inserts += 1;
+            self.plug.insert(slot, id, order)
+        }
+
+        fn remove(&mut self, slot: u32) -> bool {
+            self.removes += 1;
+            self.plug.remove(slot)
+        }
+
+        fn forget(&mut self, slot: u32) {
+            self.plug.forget(slot);
+        }
+
+        fn order(&self, slot: u32) -> Option<SendOrder> {
+            self.plug.order(slot)
+        }
+
+        fn next(&self, cursor: &mut P::Cursor) -> Option<u32> {
+            self.plug.next(cursor)
+        }
+
+        fn commit(&mut self, slot: u32, id: StreamId, bytes: u64, streams: &impl Peers) {
+            self.plug.commit(slot, id, bytes, streams);
+        }
+
+        fn reshare(&mut self, slot: u32, moved: bool, streams: &mut impl PeersMut) {
+            self.plug.reshare(slot, moved, streams);
+        }
+
+        fn is_peer(&self, slot: u32) -> bool {
+            self.plug.is_peer(slot)
+        }
+
+        fn allowance(&self, asker: Peer, left: u64, streams: &impl Peers) -> u64 {
+            self.plug.allowance(asker, left, streams)
+        }
+
+        fn split(&mut self, left: u64, streams: &impl Peers, f: impl FnMut(u32, Peer, u64, u64)) {
+            self.plug.split(left, streams, f);
+        }
+
+        fn digest(&self, slot: u32) -> Option<impl std::fmt::Debug> {
+            self.plug.digest(slot)
+        }
+
+        fn assert_stream(&self, slot: u32, alone: bool, stream: Peer) {
+            self.plug.assert_stream(slot, alone, stream);
+        }
+
+        fn assert_consistent(&self) -> usize {
+            self.plug.assert_consistent()
+        }
+    }
+
+    /// Returns the calls of `insert` and `remove` that `s`'s plug got since it had made `before`.
+    fn calls_since<D: StreamData, P: Prioritizer>(
+        s: &Streams<D, Counting<P>>,
+        before: (u64, u64),
+    ) -> (u64, u64) {
+        let (inserts, removes) = s.prioritizer().calls();
+        (inserts - before.0, removes - before.1)
+    }
+
+    /// Returns the plug calls of five reindexes of a stream, ordered by `P`, that does not have
+    /// demand or bytes for the wire.
+    fn calls_of_unscheduled_reindexes<P: Prioritizer>() -> (u64, u64) {
+        let mut s = streams_with::<Counting<P>>();
+        let id = open(&mut s, Dir::Uni, Data::default());
+        let before = s.prioritizer().calls();
+        for _ in 0..5 {
+            drop(s.stream(id).unwrap());
+        }
+        assert_eq!(on(&s, id), NOWHERE);
+        calls_since(&s, before)
+    }
+
+    #[test]
+    fn a_reindex_of_an_unscheduled_stream_does_not_call_the_prioritizer() {
+        // Removing a stream that the plug does not schedule changes nothing.
+        assert_eq!(
+            [
+                calls_of_unscheduled_reindexes::<MvfstOrder>(),
+                calls_of_unscheduled_reindexes::<FairShare>(),
+            ],
+            [(0, 0); 2],
+            "insert and remove calls of five reindexes, with the default plug and with FairShare"
+        );
+    }
+
+    /// Returns the plug calls while a response stream, ordered by `P`, stages its headers, then its
+    /// body, then its FIN, all at the order it opened with.
+    fn calls_of_a_staged_response<P: Prioritizer>() -> (u64, u64) {
+        let mut s = request_streams_with::<Counting<P>>();
+        let (slot, id) = open_request(&mut s, ORDER, CREDIT);
+        let before = s.prioritizer().calls();
+        stage(&mut s, id, HEADERS, CREDIT - HEADERS);
+        stage(&mut s, id, HEADERS + BODY, CREDIT - HEADERS - BODY);
+        finish(&mut s, id);
+        assert_eq!(s.prioritizer().order(slot), Some(ORDER));
+        s.assert_indexed();
+        calls_since(&s, before)
+    }
+
+    #[test]
+    fn a_reindex_at_an_unchanged_order_does_not_insert() {
+        // Only the first stage schedules the stream; the body and the FIN leave it where it is.
+        assert_eq!(
+            [
+                calls_of_a_staged_response::<MvfstOrder>(),
+                calls_of_a_staged_response::<FairShare>(),
+            ],
+            [(1, 0); 2],
+            "insert and remove calls while the headers, the body and the FIN are staged, with the \
+             default plug and with FairShare"
+        );
+    }
+
+    /// Stages a response's headers on a stream ordered by `P`, then, in one guard, moves the stream
+    /// to another bucket and sends all it staged with its FIN, so that it loses its demand and its
+    /// bytes for the wire. Checks that the guard's reindex unschedules it.
+    fn unschedule_at_a_new_order<P: Prioritizer>(plug: &str) {
+        let mut s = request_streams_with::<Counting<P>>();
+        let (slot, id) = open_request(&mut s, ORDER, CREDIT);
+        stage(&mut s, id, HEADERS, CREDIT - HEADERS);
+        assert_eq!(s.prioritizer().order(slot), Some(ORDER), "{plug}");
+        let before = s.prioritizer().calls();
+        let mut stream = s.stream(id).unwrap();
+        stream.set_order(SendOrder {
+            urgency: 0,
+            ..ORDER
+        });
+        stream.on_sent(true).unwrap();
+        let data = stream.data_mut();
+        (data.staged, data.sent) = (0, true);
+        drop(stream);
+        assert_eq!(
+            (calls_since(&s, before), s.prioritizer().order(slot)),
+            ((0, 1), None),
+            "{plug}: the reindex removes the stream, which the plug then does not schedule"
+        );
+        s.assert_indexed();
+    }
+
+    #[test]
+    fn a_new_order_and_lost_demand_in_one_reindex_unschedule_the_stream() {
+        // The new order means the stream is not scheduled at its order, but it is scheduled, so
+        // the reindex has to remove it.
+        unschedule_at_a_new_order::<MvfstOrder>("MvfstOrder");
+        unschedule_at_a_new_order::<FairShare>("FairShare");
+    }
+
+    #[test]
+    fn a_connections_stream_entry_keeps_its_size() {
+        assert_eq!(
+            size_of::<Entry<crate::streams::conn::StreamParts>>(),
+            672,
+            "bytes of a stream's entry in a connection's stream table"
+        );
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "without demand is marked alone or is in the shares")]
@@ -2842,5 +3100,83 @@ mod tests {
         let slot = s.table.map().key(id).unwrap().slot();
         s.entry_mut(slot).stream.closed_delivered = true;
         s.take_list_edge(slot);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "scheduled bit")]
+    fn a_reindex_asserts_that_the_scheduled_bit_matches_the_prioritizer() {
+        let mut s = streams();
+        let id = open(
+            &mut s,
+            Dir::Uni,
+            Data {
+                wire: true,
+                room: false,
+            },
+        );
+        let slot = s.table.map().key(id).unwrap().slot();
+        // A new order leaves the stream scheduled, but not at its order; unscheduling it without
+        // a reindex leaves only its scheduled bit wrong.
+        let mut stream = s.stream(id).unwrap();
+        stream.set_order(SendOrder {
+            urgency: 0,
+            ..ORDER
+        });
+        stream.streams.plug.remove(slot);
+        drop(stream);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "placed bit")]
+    fn a_reindex_asserts_that_the_placed_bit_matches_the_prioritizer() {
+        let mut s = streams();
+        let id = open(
+            &mut s,
+            Dir::Uni,
+            Data {
+                wire: true,
+                room: false,
+            },
+        );
+        let slot = s.table.map().key(id).unwrap().slot();
+        // Moving the stream without a reindex leaves it scheduled, but not at its order.
+        let urgent = SendOrder {
+            urgency: 0,
+            ..ORDER
+        };
+        s.plug.insert(slot, id, urgent);
+        drop(s.stream(id).unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "scheduled bit")]
+    fn the_index_check_asserts_that_the_scheduled_bit_matches_the_prioritizer() {
+        let mut s = streams();
+        let id = open(
+            &mut s,
+            Dir::Uni,
+            Data {
+                wire: true,
+                room: false,
+            },
+        );
+        let slot = s.table.map().key(id).unwrap().slot();
+        // The stream is scheduled at its order; its bits say that it is not scheduled at all.
+        let entry = s.entry_mut(slot);
+        (entry.scheduled, entry.placed) = (false, false);
+        s.assert_indexed();
+    }
+
+    #[test]
+    #[should_panic(expected = "placed bit")]
+    fn the_index_check_asserts_that_the_placed_bit_matches_the_prioritizer() {
+        let mut s = streams();
+        let id = open(&mut s, Dir::Uni, Data::default());
+        let slot = s.table.map().key(id).unwrap().slot();
+        // The stream is not scheduled; its placed bit says that it is scheduled at its order.
+        s.entry_mut(slot).placed = true;
+        s.assert_indexed();
     }
 }

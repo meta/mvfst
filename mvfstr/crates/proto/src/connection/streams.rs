@@ -85,7 +85,17 @@ impl<P: Prioritizer> Connection<P> {
 
     /// Moves stream `id` to `order` in the wire order.
     pub(crate) fn stream_set_order(&mut self, id: StreamId, order: SendOrder) {
-        if let Some(mut stream) = self.sources.streams.streams.stream(id) {
+        let streams = &mut self.sources.streams.streams;
+        let Some(stream) = streams.get(id) else {
+            return;
+        };
+        // At the order it has, the stream is where its last reindex left it, alone mark included,
+        // and another reindex would change nothing.
+        if stream.order() == order {
+            return;
+        }
+        let slot = stream.slot();
+        if let Some(mut stream) = streams.by_slot(slot) {
             stream.set_order(order);
         }
     }

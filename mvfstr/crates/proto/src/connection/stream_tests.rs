@@ -8,6 +8,7 @@
 //! Stream and flow control tests over the pair harness of [`crate::testing`].
 
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -1436,6 +1437,19 @@ impl ToServer {
     fn send(&mut self, pair: &mut Pair, frames: &[Frame<'_>]) {
         let client = pair.client.conn();
         let packet = Forge::of(client, Space::Data, self.pn, frames).seal(client);
+        self.deliver(pair, packet);
+    }
+
+    /// Acknowledges the server's 1-RTT packets numbered `acked`.
+    fn ack(&mut self, pair: &mut Pair, acked: RangeInclusive<u64>) {
+        let client = pair.client.conn();
+        let mut forge = Forge::of(client, Space::Data, self.pn, &[]);
+        forge.ack = Some(acked);
+        let packet = forge.seal(client);
+        self.deliver(pair, packet);
+    }
+
+    fn deliver(&mut self, pair: &mut Pair, packet: Vec<u8>) {
         self.pn += 1;
         let now = pair.now;
         let summary = deliver(pair.server.conn_mut(), now, client_addr(), packet);
@@ -2879,6 +2893,167 @@ fn pull_ready_without_pull_ready_streams_does_not_rank() {
         census::read().ranks,
         0,
         "no ranking without a pull-ready stream"
+    );
+}
+
+/// Opens three push senders at `ORDER` on `conn`, each staging bytes, and returns them in the
+/// order they opened: the older two are peers among others in the default bucket, and the newest
+/// is marked alone.
+fn three_push_senders(conn: &mut Connection) -> [StreamId; 3] {
+    let ids = [(); 3].map(|()| conn.open_stream(Dir::Uni, ORDER).unwrap());
+    for id in ids {
+        let mut data = Bytes::from_static(&ZEROS[..1_000]);
+        assert_eq!(conn.stream(id).unwrap().send(&mut data), Ok(1_000));
+    }
+    ids
+}
+
+/// Returns stream `id`'s alone mark.
+fn alone(conn: &Connection, id: StreamId) -> bool {
+    let streams = &conn.sources.streams.streams;
+    let slot = streams.get(id).unwrap().slot();
+    streams.marks(slot).unwrap().1
+}
+
+#[test]
+fn setting_the_same_order_takes_no_guard() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let [among, _, newest] = three_push_senders(conn);
+    assert_eq!(
+        (alone(conn, among), alone(conn, newest)),
+        (false, true),
+        "the oldest sender is a peer among others, and the newest is marked alone"
+    );
+    let counted = |conn: &mut Connection, id: StreamId, order: SendOrder| {
+        census::reset();
+        conn.stream(id).unwrap().set_order(order);
+        let counted = census::read();
+        (counted.reindexes, counted.reshares)
+    };
+    assert_eq!(
+        [counted(conn, among, ORDER), counted(conn, newest, ORDER)],
+        [(0, 0); 2],
+        "reindexes and reshares of the peer among others and of the one marked alone, each set to \
+         the order it has"
+    );
+    let moved = SendOrder { order: 1, ..ORDER };
+    assert_eq!(
+        counted(conn, among, moved).0,
+        1,
+        "a new order reindexes the stream"
+    );
+    conn.sources.streams.streams.assert_indexed();
+}
+
+/// Returns what the plug keeps about stream `id`, the stream's alone mark, and the wire order.
+fn plug_view(conn: &Connection, id: StreamId) -> (String, bool, Vec<StreamId>) {
+    let streams = &conn.sources.streams.streams;
+    let slot = streams.get(id).unwrap().slot();
+    let digest = format!("{:?}", streams.prioritizer().digest(slot));
+    (digest, alone(conn, id), wire_order(conn))
+}
+
+#[test]
+fn the_same_order_leaves_the_plug_as_it_was() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let [among, _, newest] = three_push_senders(conn);
+    for id in [among, newest] {
+        let before = plug_view(conn, id);
+        conn.stream(id).unwrap().set_order(ORDER);
+        conn.sources.streams.streams.assert_indexed();
+        assert_eq!(
+            plug_view(conn, id),
+            before,
+            "{id:?} at the order it has: what the plug keeps, the alone mark and the wire order"
+        );
+    }
+    let moved = SendOrder { order: 1, ..ORDER };
+    conn.stream(among).unwrap().set_order(moved);
+    conn.sources.streams.streams.assert_indexed();
+    let streams = &conn.sources.streams.streams;
+    let slot = streams.get(among).unwrap().slot();
+    assert_eq!(
+        streams.prioritizer().order(slot),
+        Some(moved),
+        "a new order moves the stream"
+    );
+}
+
+#[test]
+fn the_census_counts_plug_calls_per_default_round() {
+    // 64 requests arrive whole in the default bucket. The server reads each, sets it to the order
+    // it has, and stages a response's headers, its body and its FIN within one allowance. It sends
+    // every response, the acknowledgment arrives, and each stream's `Closed` edge reaps it. Only
+    // the first stage schedules a stream, and only its send unschedules it.
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let mut forge = ToServer::new(&pair);
+    let ids: Vec<StreamId> = (0..64)
+        .map(|index| id(Side::Client, Dir::Bi, index))
+        .collect();
+    census::reset();
+    for chunk in ids.chunks(16) {
+        let frames: Vec<Frame<'_>> = chunk
+            .iter()
+            .map(|&id| stream_frame(id, 0, 20, true))
+            .collect();
+        forge.send(&mut pair, &frames);
+    }
+    let conn = pair.server.conn_mut();
+    assert_eq!(
+        edges(conn).len(),
+        3 * 64,
+        "Opened, Readable and Finished for each request"
+    );
+    for &id in &ids {
+        let mut stream = conn.stream(id).unwrap();
+        assert_eq!(stream.consume(20).map(|_| ()), Ok(()));
+        stream.set_order(ORDER);
+        let mut allowance = stream.send_capacity();
+        let head = Bytes::from_static(&ZEROS[..15]);
+        stream
+            .send_parts_within(&mut allowance, head, Bytes::new())
+            .unwrap();
+        let (frame, body) = (&ZEROS[..2], &ZEROS[..20]);
+        stream
+            .send_parts_within(
+                &mut allowance,
+                Bytes::from_static(frame),
+                Bytes::from_static(body),
+            )
+            .unwrap();
+        stream.finish().unwrap();
+    }
+    let limits = pair.limits();
+    let conn = pair.server.conn_mut();
+    let first = conn.recovery.space(Space::Data).next_pn();
+    let mut sink = VecSink::new(1500);
+    while conn
+        .poll_transmit(&limits, &mut sink, &mut InlineSealer)
+        .stop
+        == Stop::BatchFull
+    {}
+    let last = conn.recovery.space(Space::Data).next_pn() - 1;
+    assert_eq!(wire_order(conn), [], "every response went out");
+    pair.now += Duration::from_millis(20);
+    forge.ack(&mut pair, first..=last);
+    let conn = pair.server.conn_mut();
+    let closed = edges(conn);
+    assert!(
+        closed.len() == 64 && closed.iter().all(|(_, edge)| *edge == StreamReady::Closed),
+        "a Closed edge for each stream: {closed:?}"
+    );
+    assert!(ids.iter().all(|&id| conn.stream(id).is_err()), "reaped");
+    let counted = census::read();
+    assert_eq!(
+        (
+            counted.plug_inserts,
+            counted.plug_removes,
+            counted.reindexes
+        ),
+        (64, 64, 514),
+        "the prioritizer's inserts and removes, and the reindexes, over the round"
     );
 }
 

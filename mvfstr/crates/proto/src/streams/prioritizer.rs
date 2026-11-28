@@ -51,10 +51,12 @@ pub trait Prioritizer: Sized {
 
     /// Schedules the stream in `slot`, whose ID is `id`, at `order`, or moves it there if it is
     /// scheduled. Returns whether it scheduled or moved the stream: false for a stream already
-    /// scheduled at `order`, or one whose place the plug keeps for `order`.
+    /// scheduled at `order`, or one whose place the plug keeps for `order`. Inserting a stream
+    /// already scheduled at `order` changes nothing, so the stream guard may skip it.
     fn insert(&mut self, slot: u32, id: StreamId, order: SendOrder) -> bool;
 
-    /// Unschedules the stream in `slot` and returns whether it was scheduled.
+    /// Unschedules the stream in `slot` and returns whether it was scheduled. Removing a stream
+    /// that is not scheduled changes nothing, so the stream guard may skip it.
     fn remove(&mut self, slot: u32) -> bool;
 
     /// Drops what the plug keeps about the stream in `slot` once it is gone for good; the stream
