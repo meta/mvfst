@@ -1231,6 +1231,12 @@ pub(crate) mod census {
         /// Inserts, removes, reweighs and rekeys in the treaps that sum the rooms of the default
         /// plug's sequential peers.
         pub(crate) rooms_ops: u64,
+        /// Inserts and removes in the treaps that order the default plug's scheduled sequential
+        /// streams.
+        pub(crate) wire_ops: u64,
+        /// Moves of a bucket's scheduled sequential streams from the default plug's lane into its
+        /// wire treap, at an insert below the lane's last stream.
+        pub(crate) lane_conversions: u64,
         /// Writes to the links of another stream's list entry while a stream joins or leaves a
         /// list.
         pub(crate) neighbour_link_writes: u64,
@@ -1250,6 +1256,8 @@ pub(crate) mod census {
                 scheduler_visits: 0,
                 share_rekeys: 0,
                 rooms_ops: 0,
+                wire_ops: 0,
+                lane_conversions: 0,
                 neighbour_link_writes: 0,
                 allowances: 0,
                 list_edges: 0,

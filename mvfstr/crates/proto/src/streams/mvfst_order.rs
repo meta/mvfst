@@ -18,8 +18,13 @@
 //!
 //! Every per-stream link lives in a node array indexed by slab slot, so scheduling does not
 //! allocate once the array and the buckets in use exist. A bucket's rotation is a circular list
-//! through the nodes, its sequential streams sit in a treap keyed by `(order, stream ID)`, and a
-//! two-level bitmask over bucket keys finds the first bucket with a scheduled stream.
+//! through the nodes, and a two-level bitmask over bucket keys finds the first bucket with a
+//! scheduled stream. A bucket's sequential streams stand by `(order, stream ID)`, their key. While
+//! each comes above the last, as the streams of a connection that schedules them in stream order
+//! do, they sit in a lane, a list through the nodes' rotation links, which a stream joins at the
+//! back and leaves from anywhere in constant time. The first that comes below the last moves the
+//! lane into a treap keyed the same way, and the bucket keeps its sequential streams there until it
+//! has none; each stream moves at most once while it is scheduled.
 //!
 //! The split goes in wire order, a bucket's sequential streams before its incremental ones, each
 //! taking from what the budget has left. The sequential streams take their rooms in turn, from a
@@ -65,7 +70,8 @@ const SEQUENTIAL: u8 = 0;
 /// A bucket's incremental streams, the second of its [`Bucket::groups`].
 const INCREMENTAL: u8 = 1;
 
-/// A node's links in its bucket's rotation, the first of its [`Node::links`].
+/// A node's links in its bucket's rotation, or along its bucket's lane (see [`Bucket`]), the first
+/// of its [`Node::links`].
 const ROTATION: usize = 0;
 
 /// A node's links among the incremental peers of its bucket, or along its [`Bucket::line`], the
@@ -95,7 +101,7 @@ pub struct MvfstOrder {
     nonempty: KeyMask,
     /// The number of scheduled streams.
     len: usize,
-    /// The scheduled sequential streams by `(order, stream ID)`, a treap per bucket.
+    /// The scheduled sequential streams by `(order, stream ID)`, a treap per bucket in treap mode.
     wire: Treaps<(u128, u64)>,
     /// The recorded sequential peers of the split that are not on an idle list, by `(order, stream
     /// ID)`, weighing their rooms, a treap per bucket.
@@ -122,7 +128,8 @@ enum Pos {
     #[default]
     Start,
     /// At the sequential stream in `slot` of `bucket`, whose key was `key`. Once that stream has
-    /// left, its successor is looked up by the key.
+    /// left, its successor is looked up by the key, in the lane or the treap, whichever holds the
+    /// bucket's sequential streams by then.
     Sequential {
         bucket: u32,
         slot: u32,
@@ -176,8 +183,8 @@ struct Node {
     /// When an incremental stream joined the back of its rotation: tickets rise from the head of
     /// a rotation to its back.
     ticket: u64,
-    /// Links in the bucket's rotation, and among the incremental peers of the bucket or along its
-    /// line.
+    /// Links in the bucket's rotation or along its lane, and among the incremental peers of the
+    /// bucket or along its line.
     links: [Link; 2],
     /// What a recorded peer holds, as last recorded.
     holding: Holding,
@@ -223,14 +230,29 @@ impl Node {
     fn key(&self) -> (u128, u64) {
         (self.key, self.id)
     }
+
+    /// Returns a scheduled sequential stream's key in the wire order of its bucket.
+    fn wire_key(&self) -> (u128, u64) {
+        (self.order, self.id)
+    }
 }
 
 // Every slot has a node, so a field that grows it costs every stream.
 const _: () = assert!(std::mem::size_of::<Node>() == 96);
 
+/// A bucket of the wire order and of the split.
+///
+/// Its scheduled sequential streams are in its lane in lane mode, and in its treap in treap mode,
+/// which lasts from the first of them that comes below the last until it has none. The lane is a
+/// list in rising key order through the streams' rotation links: its last stream's next link is
+/// [`NIL`], and its first stream's previous link is its last stream, so the lane's ends fit in the
+/// field that holds the treap's root in treap mode.
 struct Bucket {
     key: u16,
-    /// The root of the scheduled sequential streams' treap.
+    /// Whether the bucket is in treap mode.
+    treap: bool,
+    /// The first stream of the lane in lane mode, or the root of the treap in treap mode, or
+    /// [`NIL`] when the bucket does not schedule a sequential stream.
     seq: u32,
     /// The first stream of the rotation, or [`NIL`]; the last is its predecessor.
     head: u32,
@@ -311,6 +333,52 @@ fn unlink(nodes: &mut [Node], list: usize, head: &mut u32, slot: u32) {
     }
 }
 
+/// Returns whether a stream with `key` comes above the last stream of the lane through `nodes`
+/// whose first stream is `first`, or the lane is empty.
+fn above_lane(nodes: &[Node], first: u32, key: (u128, u64)) -> bool {
+    if first == NIL {
+        return true;
+    }
+    let last = nodes[first as usize].links[ROTATION].prev;
+    nodes[last as usize].wire_key() < key
+}
+
+/// Puts `slot` at the back of the lane through `nodes` whose first stream is `first`.
+fn lane_push(nodes: &mut [Node], first: &mut u32, slot: u32) {
+    if *first == NIL {
+        nodes[slot as usize].links[ROTATION] = Link {
+            prev: slot,
+            next: NIL,
+        };
+        *first = slot;
+        return;
+    }
+    let last = nodes[*first as usize].links[ROTATION].prev;
+    nodes[slot as usize].links[ROTATION] = Link {
+        prev: last,
+        next: NIL,
+    };
+    nodes[last as usize].links[ROTATION].next = slot;
+    nodes[*first as usize].links[ROTATION].prev = slot;
+}
+
+/// Takes `slot` out of the lane through `nodes` whose first stream is `first`.
+fn lane_unlink(nodes: &mut [Node], first: &mut u32, slot: u32) {
+    let Link { prev, next } =
+        std::mem::replace(&mut nodes[slot as usize].links[ROTATION], UNLINKED);
+    if *first == slot {
+        // `prev` is the last stream, which the new first stream links back to.
+        *first = next;
+        if next != NIL {
+            nodes[next as usize].links[ROTATION].prev = prev;
+        }
+        return;
+    }
+    nodes[prev as usize].links[ROTATION].next = next;
+    let back = if next == NIL { *first } else { next };
+    nodes[back as usize].links[ROTATION].prev = prev;
+}
+
 impl MvfstOrder {
     /// Returns the total capacity, in elements, of the plug's growable storage.
     #[cfg(test)]
@@ -326,6 +394,12 @@ impl MvfstOrder {
     #[cfg(test)]
     pub(crate) fn rooms_capacity(&self) -> usize {
         self.rooms.capacity()
+    }
+
+    /// Returns the capacity, in nodes, of the scheduled sequential streams' wire treaps.
+    #[cfg(test)]
+    pub(crate) fn wire_capacity(&self) -> usize {
+        self.wire.capacity()
     }
 
     /// Returns the slots in the treap of rooms of the sequential peers of `order`'s bucket, in key
@@ -357,6 +431,7 @@ impl MvfstOrder {
                 let bucket = self.buckets.len() as u32;
                 self.buckets.push(Bucket {
                     key,
+                    treap: false,
                     seq: NIL,
                     head: NIL,
                     line: NIL,
@@ -373,7 +448,11 @@ impl MvfstOrder {
         while let Some(found) = self.nonempty.next_set(key) {
             let bucket = self.find_bucket(found)?;
             let b = &self.buckets[bucket as usize];
-            let first = self.wire.leftmost(b.seq);
+            let first = if b.treap {
+                self.wire.leftmost(b.seq)
+            } else {
+                b.seq
+            };
             if first != NIL {
                 return Some(self.at_sequential(cursor, bucket, first));
             }
@@ -416,6 +495,37 @@ impl MvfstOrder {
         NIL
     }
 
+    /// Returns the sequential stream behind the one that had `key`, in `slot`, in `bucket`, or
+    /// [`NIL`]: the first of the bucket's scheduled sequential streams whose key is above `key`.
+    fn sequential_after(&self, bucket: u32, slot: u32, key: (u128, u64)) -> u32 {
+        let b = &self.buckets[bucket as usize];
+        let node = &self.nodes[slot as usize];
+        // A stream at its key is where the bucket's mode puts it now, whatever the mode was when
+        // the walk reached it, and the stream after it there is the first with a later key.
+        let stays = node.bucket == bucket && !node.incremental && node.wire_key() == key;
+        if b.treap {
+            return if stays {
+                self.wire.successor(slot)
+            } else {
+                self.wire.after(b.seq, key)
+            };
+        }
+        if stays {
+            return node.links[ROTATION].next;
+        }
+        // The stream has left. The lane is in key order, so the first later key follows it; after
+        // a build drains the first stream, that is the lane's new first.
+        let mut at = b.seq;
+        while at != NIL {
+            let node = &self.nodes[at as usize];
+            if node.wire_key() > key {
+                return at;
+            }
+            at = node.links[ROTATION].next;
+        }
+        NIL
+    }
+
     /// Moves the cursor to the sequential stream in `slot` of `bucket` and returns `slot`.
     fn at_sequential(&self, cursor: &mut Cursor, bucket: u32, slot: u32) -> u32 {
         #[cfg(test)]
@@ -423,9 +533,27 @@ impl MvfstOrder {
         cursor.pos = Pos::Sequential {
             bucket,
             slot,
-            key: self.wire.key(slot),
+            key: self.nodes[slot as usize].wire_key(),
         };
         slot
+    }
+
+    /// Moves the lane of `bucket` into its treap, in key order, which puts the bucket in treap
+    /// mode.
+    fn convert(&mut self, bucket: u32) {
+        #[cfg(test)]
+        super::guard::census::count(|c| c.lane_conversions += 1);
+        let b = &mut self.buckets[bucket as usize];
+        let mut at = std::mem::replace(&mut b.seq, NIL);
+        b.treap = true;
+        while at != NIL {
+            let node = &mut self.nodes[at as usize];
+            let next = std::mem::replace(&mut node.links[ROTATION], UNLINKED).next;
+            #[cfg(test)]
+            super::guard::census::count(|c| c.wire_ops += 1);
+            self.wire.insert(&mut b.seq, at, node.wire_key(), 0);
+            at = next;
+        }
     }
 
     /// Moves the cursor to the incremental stream in `slot` of `bucket` and returns `slot`.
@@ -881,10 +1009,19 @@ impl Prioritizer for MvfstOrder {
         node.set_send_order(order);
         (node.bucket, node.id, node.ticket) = (bucket, id, ticket);
         let b = &mut self.buckets[bucket as usize];
+        let wire_key = (order.order, id);
         if order.incremental {
             push_back(&mut self.nodes, ROTATION, &mut b.head, slot);
+        } else if !b.treap && above_lane(&self.nodes, b.seq, wire_key) {
+            lane_push(&mut self.nodes, &mut b.seq, slot);
         } else {
-            self.wire.insert(&mut b.seq, slot, (order.order, id), 0);
+            if !b.treap {
+                self.convert(bucket);
+            }
+            let b = &mut self.buckets[bucket as usize];
+            #[cfg(test)]
+            super::guard::census::count(|c| c.wire_ops += 1);
+            self.wire.insert(&mut b.seq, slot, wire_key, 0);
         }
         self.nonempty.set(key);
         self.len += 1;
@@ -903,8 +1040,14 @@ impl Prioritizer for MvfstOrder {
         let b = &mut self.buckets[bucket as usize];
         if incremental {
             unlink(&mut self.nodes, ROTATION, &mut b.head, slot);
+        } else if !b.treap {
+            lane_unlink(&mut self.nodes, &mut b.seq, slot);
         } else {
+            #[cfg(test)]
+            super::guard::census::count(|c| c.wire_ops += 1);
             self.wire.remove(&mut b.seq, slot);
+            // The last stream to leave the treap puts the bucket back in lane mode.
+            b.treap = b.seq != NIL;
         }
         if b.seq == NIL && b.head == NIL {
             self.nonempty.clear(b.key);
@@ -936,13 +1079,7 @@ impl Prioritizer for MvfstOrder {
                 return self.enter_from(cursor, 0);
             }
             Pos::Sequential { bucket, slot, key } => {
-                let node = &self.nodes[slot as usize];
-                let next =
-                    if node.bucket == bucket && !node.incremental && self.wire.key(slot) == key {
-                        self.wire.successor(slot)
-                    } else {
-                        self.wire.after(self.buckets[bucket as usize].seq, key)
-                    };
+                let next = self.sequential_after(bucket, slot, key);
                 if next != NIL {
                     return Some(self.at_sequential(cursor, bucket, next));
                 }
@@ -1136,12 +1273,41 @@ impl Prioritizer for MvfstOrder {
         for (at, b) in self.buckets.iter().enumerate() {
             let at = at as u32;
             assert!(self.index.contains(&(b.key, at)), "{} is indexed", b.key);
-            let sequential = self.wire.check(b.seq);
+            // One field holds the lane in lane mode and the treap in treap mode, so the other is
+            // empty; treap mode lasts only while the treap has a stream.
+            let sequential = if b.treap {
+                assert_ne!(
+                    b.seq, NIL,
+                    "the treap of {} in treap mode has a stream",
+                    b.key
+                );
+                let treap = self.wire.check(b.seq);
+                for &slot in &treap {
+                    let n = &self.nodes[slot as usize];
+                    assert_eq!(self.wire.key(slot), n.wire_key(), "slot {slot}");
+                    assert_eq!(
+                        (n.links[ROTATION].prev, n.links[ROTATION].next),
+                        (NIL, NIL),
+                        "slot {slot} in the treap is not in a lane"
+                    );
+                }
+                treap
+            } else {
+                self.assert_lane(at)
+            };
             for &slot in &sequential {
                 let n = &self.nodes[slot as usize];
                 assert!(n.bucket == at && !n.incremental, "slot {slot}");
-                assert_eq!(self.wire.key(slot), (n.order, n.id), "slot {slot}");
             }
+            assert_eq!(
+                self.nodes
+                    .iter()
+                    .filter(|n| n.bucket == at && !n.incremental)
+                    .count(),
+                sequential.len(),
+                "every scheduled sequential stream of {} is in its lane or its treap",
+                b.key
+            );
             let rotation = self.circle(ROTATION, b.head);
             for &slot in &rotation {
                 let n = &self.nodes[slot as usize];
@@ -1255,6 +1421,40 @@ impl MvfstOrder {
         recorded
     }
 
+    /// Checks the lane of `bucket`, in lane mode, whose streams are linked in strictly rising key
+    /// order from its first to its last, which its first links back to, and returns its slots.
+    fn assert_lane(&self, bucket: u32) -> Vec<u32> {
+        let b = &self.buckets[bucket as usize];
+        let mut slots: Vec<u32> = Vec::new();
+        let mut at = b.seq;
+        while at != NIL {
+            let n = &self.nodes[at as usize];
+            if let Some(&prev) = slots.last() {
+                assert_eq!(n.links[ROTATION].prev, prev, "lane link of {at}");
+                assert!(
+                    self.nodes[prev as usize].wire_key() < n.wire_key(),
+                    "the lane of {} rises in key order at {at}",
+                    b.key
+                );
+            }
+            slots.push(at);
+            assert!(
+                slots.len() <= self.nodes.len(),
+                "the lane of {} ends",
+                b.key
+            );
+            at = n.links[ROTATION].next;
+        }
+        if let (Some(&first), Some(&last)) = (slots.first(), slots.last()) {
+            assert_eq!(
+                self.nodes[first as usize].links[ROTATION].prev, last,
+                "the first stream of the lane of {} links back to its last",
+                b.key
+            );
+        }
+        slots
+    }
+
     /// Returns the slots of the circular list through the `list` links whose first slot is `head`,
     /// checking its links.
     fn circle(&self, list: usize, head: u32) -> Vec<u32> {
@@ -1282,10 +1482,14 @@ impl MvfstOrder {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use mvfstr_wire::Dir;
     use mvfstr_wire::Side;
 
     use super::*;
+    use crate::streams::guard::census;
+    use crate::testing::TestRng;
 
     fn id(slot: u32) -> StreamId {
         StreamId::new(Side::Server, Dir::Uni, u64::from(slot)).unwrap()
@@ -1578,15 +1782,608 @@ mod tests {
             p.insert(slot, id(slot), orders[slot as usize % 4]);
         }
         assert_eq!(p.len(), 64);
-        let warm = p.capacity();
-        for round in 0..1000u32 {
+        let step = |p: &mut MvfstOrder, round: u32| {
             let slot = round % 64;
             let first = p.iter().next().unwrap();
-            commit(&mut p, first, 1000);
+            commit(p, first, 1000);
             p.remove(slot);
             p.insert(slot, id(slot), orders[(round as usize + 1) % 4]);
-        }
+        };
+        // The first pass of moves brings streams below the last of a lane, which moves the lane
+        // into its bucket's wire treap, so the warm-up takes that pass too.
+        (0..64).for_each(|round| step(&mut p, round));
+        let warm = p.capacity();
+        (64..1064).for_each(|round| step(&mut p, round));
         assert_eq!(p.len(), 64);
         assert_eq!(p.capacity(), warm);
+    }
+
+    /// Walks the plug from the start and unschedules each stream the walk reaches, as a build that
+    /// drains every stream it writes does, and returns the streams in the order it reached them.
+    fn drain_walk(p: &mut MvfstOrder) -> Vec<u32> {
+        let mut cursor = Cursor::default();
+        let mut reached = Vec::new();
+        while let Some(slot) = p.next(&mut cursor) {
+            reached.push(slot);
+            assert!(p.remove(slot), "slot {slot} was scheduled");
+        }
+        reached
+    }
+
+    #[test]
+    fn a_bucket_fed_in_key_order_never_builds_the_wire_treap() {
+        // 64 responses in the default bucket are scheduled in stream order, two per packet until
+        // all are. Each packet drains the stream at the head and steps onto the one behind it, as
+        // an HTTP/3 server's responses go: every insert comes above the last scheduled stream, and
+        // every remove takes the first.
+        let mut p = plug();
+        let (mut unscheduled, mut drained) = (0..64, Vec::new());
+        census::reset();
+        while drained.len() < 64 {
+            schedule(&mut p, unscheduled.by_ref().take(2), seq(1, 3, 0));
+            let mut cursor = Cursor::default();
+            let head = p.next(&mut cursor).expect("a scheduled stream");
+            assert!(p.remove(head));
+            drained.push(head);
+            let behind = (head < 63).then_some(head + 1);
+            assert_eq!(p.next(&mut cursor), behind, "the stream behind {head}");
+            p.assert_consistent();
+        }
+        assert_eq!(
+            drained,
+            (0..64).collect::<Vec<_>>(),
+            "drained in stream order"
+        );
+        let counted = census::read();
+        assert_eq!(
+            (
+                counted.wire_ops,
+                counted.lane_conversions,
+                p.wire_capacity()
+            ),
+            (0, 0, 0),
+            "wire treap operations, lane conversions and the wire treap's capacity"
+        );
+    }
+
+    #[test]
+    fn an_out_of_order_insert_moves_the_lane_into_the_treap_in_order() {
+        let mut p = plug();
+        census::reset();
+        // Ten streams at rising order fields, then one between the third and the fourth.
+        for slot in 0..10 {
+            schedule(&mut p, [slot], seq(1, 3, 2 * u128::from(slot)));
+        }
+        p.assert_consistent();
+        schedule(&mut p, [10], seq(1, 3, 5));
+        p.assert_consistent();
+        let counted = census::read();
+        assert_eq!(
+            (counted.lane_conversions, counted.wire_ops),
+            (1, 11),
+            "lane conversions and wire treap operations: the ten streams of the lane and the new \
+             one go into the treap"
+        );
+        assert_eq!(walk(&p), [0, 1, 2, 10, 3, 4, 5, 6, 7, 8, 9]);
+        // Until its sequential streams are gone, the bucket keeps them in the treap, even one
+        // that comes above the last.
+        schedule(&mut p, [11], seq(1, 3, 100));
+        p.assert_consistent();
+        let counted = census::read();
+        assert_eq!(
+            (counted.lane_conversions, counted.wire_ops),
+            (1, 12),
+            "an insert above the last stream of the treap"
+        );
+        assert_eq!(drain_walk(&mut p), [0, 1, 2, 10, 3, 4, 5, 6, 7, 8, 9, 11]);
+        assert!(p.is_empty());
+        p.assert_consistent();
+    }
+
+    #[test]
+    fn an_emptied_bucket_starts_a_lane_again() {
+        // An incremental stream keeps the bucket scheduled while its sequential streams come and
+        // go. Ten sequential streams in key order, then one below them, which moves the lane into
+        // the treap; then all eleven leave, and ten more come in key order.
+        let mut p = plug();
+        schedule(&mut p, [30], inc(1, 3));
+        census::reset();
+        schedule(&mut p, 0..10, seq(1, 3, 1));
+        schedule(&mut p, [10], seq(1, 3, 0));
+        let converted = census::read().lane_conversions;
+        for slot in [3, 10, 0, 9, 1, 8, 2, 7, 4, 6, 5] {
+            assert!(p.remove(slot));
+        }
+        p.assert_consistent();
+        census::reset();
+        schedule(&mut p, 0..10, seq(1, 3, 0));
+        p.assert_consistent();
+        let mut cursor = Cursor::default();
+        let mut reached = Vec::new();
+        while let Some(slot) = p.next(&mut cursor) {
+            reached.push(slot);
+            if slot != 30 {
+                assert!(p.remove(slot));
+            }
+        }
+        assert_eq!(reached, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 30]);
+        let counted = census::read();
+        assert_eq!(
+            (converted, counted.wire_ops, counted.lane_conversions),
+            (1, 0, 0),
+            "the conversion of the first eleven, then the wire treap operations and lane \
+             conversions of the next ten, scheduled and drained"
+        );
+        assert_eq!(walk(&p), [30]);
+        p.assert_consistent();
+    }
+
+    #[test]
+    fn a_walk_that_drains_each_stream_visits_each_once() {
+        const N: u32 = 16;
+        // In key order the bucket keeps its lane. In the treap case the last stream comes below
+        // all the others, which moves the lane into the treap.
+        let lane: Vec<u32> = (0..N).collect();
+        let treap: Vec<u32> = std::iter::once(N - 1).chain(0..N - 1).collect();
+        for (mode, last_order, want) in [("lane", 1, lane), ("treap", 0, treap)] {
+            let mut p = plug();
+            schedule(&mut p, 0..N - 1, seq(1, 3, 1));
+            schedule(&mut p, [N - 1], seq(1, 3, last_order));
+            census::reset();
+            let reached = drain_walk(&mut p);
+            assert_eq!(
+                (census::read().scheduler_visits, reached),
+                (u64::from(N), want),
+                "{mode}: the streams the walk visits, in order"
+            );
+            assert!(p.is_empty(), "{mode}: the walk drained every stream");
+            p.assert_consistent();
+        }
+    }
+
+    fn below(rng: &mut TestRng, n: u64) -> u64 {
+        rng.next_u64() % n
+    }
+
+    /// Returns a random order: the default bucket's sequential streams at one of three order
+    /// fields, its incremental streams, or one of three other buckets.
+    fn any_order(rng: &mut TestRng) -> SendOrder {
+        let orders = [
+            seq(1, 3, 0),
+            seq(1, 3, 1),
+            seq(1, 3, 2),
+            inc(1, 3),
+            seq(0, 0, 0),
+            seq(1, 5, 0),
+            inc(1, 5),
+        ];
+        orders[below(rng, orders.len() as u64) as usize]
+    }
+
+    /// A stream of a [`Reference`]: its ID, the order it was last scheduled at, its ticket if that
+    /// order is incremental, and whether it is scheduled.
+    #[derive(Clone, Copy, Debug)]
+    struct Modelled {
+        id: StreamId,
+        order: SendOrder,
+        ticket: u64,
+        scheduled: bool,
+    }
+
+    /// Where a scheduled stream stands in the wire order: by bucket key, then the sequential
+    /// streams by order field and stream ID ahead of the incremental ones by ticket.
+    type Place = (u16, bool, u128, u64);
+
+    /// What the histories of a [`Reference`] went through.
+    #[derive(Debug, Default)]
+    struct Coverage {
+        /// Steps of a walk taken after the stream it was at had left its place.
+        left_steps: u32,
+        /// Those of them from a sequential stream whose bucket took its sequential streams in key
+        /// order.
+        left_steps_in_order: u32,
+        /// The most sequential streams such a bucket held ahead of the place of the stream that
+        /// left: those a search for its successor from the first one passes.
+        longest_scan: usize,
+        /// Streams other than the walk's own that left during a walk.
+        others_left: u32,
+        /// Sequential inserts below the last sequential stream of a bucket that took its
+        /// sequential streams in key order until then.
+        out_of_order: u32,
+        /// Those of them during a walk.
+        out_of_order_walking: u32,
+        /// Sequential inserts into a bucket whose sequential streams had all left.
+        restarts: u32,
+        /// Those of them during a walk.
+        restarts_walking: u32,
+        /// Streams that rejoined at the order they left, below the last of their bucket, as lost
+        /// bytes do.
+        rejoined_below: u32,
+        /// New orders within a bucket.
+        within: u32,
+        /// New orders in another bucket.
+        across: u32,
+        /// New streams in a slot that held another.
+        reused: u32,
+        /// The most sequential streams a bucket held while it took them in key order.
+        longest_run: usize,
+    }
+
+    /// The streams a plug should hold, by slot, and their wire order, kept by brute force.
+    struct Reference {
+        streams: Vec<Option<Modelled>>,
+        /// Whether each slot has held a stream.
+        held: Vec<bool>,
+        /// The next ticket, as the plug hands them out.
+        tickets: u64,
+        /// The index of the next new stream.
+        next_index: u64,
+        /// Whether the sequential streams of each bucket key came in key order since the bucket
+        /// last had none.
+        in_order: BTreeMap<u16, bool>,
+        coverage: Coverage,
+    }
+
+    impl Reference {
+        fn new(slots: usize, coverage: Coverage) -> Self {
+            Reference {
+                streams: vec![None; slots],
+                held: vec![false; slots],
+                tickets: 0,
+                next_index: 0,
+                in_order: BTreeMap::new(),
+                coverage,
+            }
+        }
+
+        fn place(&self, slot: u32) -> Option<Place> {
+            let s = self.streams[slot as usize].filter(|s| s.scheduled)?;
+            let key = bucket_key(s.order);
+            Some(if s.order.incremental {
+                (key, true, 0, s.ticket)
+            } else {
+                (key, false, s.order.order, s.id.into_inner())
+            })
+        }
+
+        fn places(&self) -> impl Iterator<Item = (Place, u32)> + '_ {
+            (0..self.streams.len() as u32).filter_map(|slot| Some((self.place(slot)?, slot)))
+        }
+
+        /// Returns the scheduled streams in wire order.
+        fn sorted(&self) -> Vec<u32> {
+            let mut places: Vec<_> = self.places().collect();
+            places.sort_unstable();
+            places.into_iter().map(|(_, slot)| slot).collect()
+        }
+
+        /// Returns the stream that a walk, which started when `limit` tickets had been handed out,
+        /// visits after the place `at`: the first scheduled stream behind it, leaving out the
+        /// incremental streams that joined their rotations since the walk started.
+        fn after(&self, at: Option<Place>, limit: u64) -> Option<u32> {
+            self.places()
+                .filter(|&(place, _)| {
+                    at.is_none_or(|at| place > at) && (!place.1 || place.3 < limit)
+                })
+                .min()
+                .map(|(_, slot)| slot)
+        }
+
+        /// Returns the key of the last scheduled sequential stream of bucket `key`.
+        fn last(&self, key: u16) -> Option<(u128, u64)> {
+            self.places()
+                .filter(|&((k, incremental, _, _), _)| k == key && !incremental)
+                .map(|((_, _, order, id), _)| (order, id))
+                .max()
+        }
+
+        /// Returns whether the sequential streams of bucket `key` came in key order since it last
+        /// had none.
+        fn in_order(&self, key: u16) -> bool {
+            self.last(key).is_none() || self.in_order.get(&key) != Some(&false)
+        }
+
+        /// Schedules the stream `id` in `slot` at `order`, or moves it there, as the plug does, and
+        /// checks what the plug's insert returns. `walking` is true during a walk.
+        fn insert(
+            &mut self,
+            p: &mut MvfstOrder,
+            slot: u32,
+            id: StreamId,
+            order: SendOrder,
+            walking: bool,
+        ) {
+            let old = self.streams[slot as usize];
+            if let Some(old) = old
+                && old.scheduled
+                && old.id == id
+                && group_of(old.order) == group_of(order)
+                && (order.incremental || old.order.order == order.order)
+            {
+                assert!(!p.insert(slot, id, order), "slot {slot} keeps its place");
+                self.streams[slot as usize] = Some(Modelled { order, ..old });
+                return;
+            }
+            if let Some(old) = self.streams[slot as usize].as_mut() {
+                old.scheduled = false;
+            }
+            let key = bucket_key(order);
+            let ticket = if order.incremental {
+                self.tickets += 1;
+                self.tickets - 1
+            } else {
+                0
+            };
+            if !order.incremental {
+                let last = self.last(key);
+                let c = &mut self.coverage;
+                match last {
+                    None => {
+                        if self.in_order.insert(key, true).is_some() {
+                            c.restarts += 1;
+                            c.restarts_walking += u32::from(walking);
+                        }
+                    }
+                    Some(last) if (order.order, id.into_inner()) < last => {
+                        if self.in_order.insert(key, false) != Some(false) {
+                            c.out_of_order += 1;
+                            c.out_of_order_walking += u32::from(walking);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            assert!(p.insert(slot, id, order), "slot {slot} is scheduled");
+            self.streams[slot as usize] = Some(Modelled {
+                id,
+                order,
+                ticket,
+                scheduled: true,
+            });
+            self.held[slot as usize] = true;
+            if !order.incremental && self.in_order(key) {
+                let run = self
+                    .places()
+                    .filter(|&((k, incremental, _, _), _)| k == key && !incremental)
+                    .count();
+                self.coverage.longest_run = self.coverage.longest_run.max(run);
+            }
+        }
+
+        /// Unschedules the stream in `slot`, which leaves the wire.
+        fn remove(&mut self, p: &mut MvfstOrder, slot: u32) {
+            let s = self.streams[slot as usize]
+                .as_mut()
+                .filter(|s| s.scheduled)
+                .expect("a scheduled stream");
+            s.scheduled = false;
+            assert!(p.remove(slot), "slot {slot} was scheduled");
+        }
+
+        /// Ends the unscheduled stream in `slot`, which frees the slot.
+        fn end(&mut self, p: &mut MvfstOrder, slot: u32) {
+            assert!(
+                self.streams[slot as usize].is_some_and(|s| !s.scheduled),
+                "slot {slot} holds an unscheduled stream"
+            );
+            self.streams[slot as usize] = None;
+            p.forget(slot);
+        }
+
+        /// Picks a slot whose stream `filter` accepts: the slot `own` of the stream a walk is at
+        /// one time in three if it qualifies, and otherwise any.
+        fn pick(
+            &self,
+            rng: &mut TestRng,
+            own: Option<u32>,
+            filter: impl Fn(Option<Modelled>) -> bool,
+        ) -> Option<u32> {
+            if let Some(own) = own
+                && filter(self.streams[own as usize])
+                && below(rng, 3) == 0
+            {
+                return Some(own);
+            }
+            let slots: Vec<u32> = (0..self.streams.len() as u32)
+                .filter(|&slot| filter(self.streams[slot as usize]))
+                .collect();
+            (!slots.is_empty()).then(|| slots[below(rng, slots.len() as u64) as usize])
+        }
+
+        /// Schedules a new stream at `order` in a free slot, the slot `own` of the stream a walk is
+        /// at one time in three if it is free.
+        fn open(
+            &mut self,
+            p: &mut MvfstOrder,
+            rng: &mut TestRng,
+            own: Option<u32>,
+            order: SendOrder,
+        ) {
+            let Some(slot) = self.pick(rng, own, |s| s.is_none()) else {
+                return;
+            };
+            self.coverage.reused += u32::from(self.held[slot as usize]);
+            let id = StreamId::new(Side::Server, Dir::Uni, self.next_index).unwrap();
+            self.next_index += 1;
+            self.insert(p, slot, id, order, own.is_some());
+        }
+
+        /// Makes a random change: a new stream, mostly in the default bucket in key order; a stream
+        /// that leaves the wire; one that rejoins at the order it left; a new order; or the end of
+        /// a stream. `own` is the slot of the stream a walk is at.
+        fn change(&mut self, p: &mut MvfstOrder, rng: &mut TestRng, own: Option<u32>) {
+            let walking = own.is_some();
+            let scheduled = |s: Option<Modelled>| s.is_some_and(|s| s.scheduled);
+            let unscheduled = |s: Option<Modelled>| s.is_some_and(|s| !s.scheduled);
+            match below(rng, 20) {
+                0..=9 => {
+                    let order = if below(rng, 5) == 0 {
+                        any_order(rng)
+                    } else {
+                        seq(1, 3, 0)
+                    };
+                    self.open(p, rng, own, order);
+                }
+                10..=11 => {
+                    let Some(slot) = self.pick(rng, own, scheduled) else {
+                        return;
+                    };
+                    self.coverage.others_left += u32::from(walking && own != Some(slot));
+                    self.remove(p, slot);
+                }
+                12..=13 => {
+                    let Some(slot) = self.pick(rng, own, unscheduled) else {
+                        return;
+                    };
+                    let s = self.streams[slot as usize].expect("a stream");
+                    let below_last = self
+                        .last(bucket_key(s.order))
+                        .is_some_and(|last| (s.order.order, s.id.into_inner()) < last);
+                    self.coverage.rejoined_below += u32::from(!s.order.incremental && below_last);
+                    self.insert(p, slot, s.id, s.order, walking);
+                }
+                14..=15 => {
+                    let Some(slot) = self.pick(rng, own, scheduled) else {
+                        return;
+                    };
+                    let s = self.streams[slot as usize].expect("a stream");
+                    let order = any_order(rng);
+                    if order != s.order {
+                        if bucket_key(order) == bucket_key(s.order) {
+                            self.coverage.within += 1;
+                        } else {
+                            self.coverage.across += 1;
+                        }
+                    }
+                    self.insert(p, slot, s.id, order, walking);
+                }
+                _ => {
+                    if let Some(slot) = self.pick(rng, own, unscheduled) {
+                        self.end(p, slot);
+                    }
+                }
+            }
+        }
+
+        /// Checks that the plug schedules the streams the reference does, at their orders.
+        fn check(&self, p: &MvfstOrder, at: &str) {
+            p.assert_consistent();
+            for (slot, s) in self.streams.iter().enumerate() {
+                let want = s.filter(|s| s.scheduled).map(|s| s.order);
+                assert_eq!(p.order(slot as u32), want, "{at}: the order of slot {slot}");
+            }
+            assert_eq!(
+                p.len(),
+                self.places().count(),
+                "{at}: the scheduled streams"
+            );
+        }
+
+        /// Walks the plug and checks each stream the walk visits against the reference. The walk
+        /// drains `drain` in eight of the streams it visits, and one step in three makes a random
+        /// change besides.
+        fn walk(&mut self, p: &mut MvfstOrder, rng: &mut TestRng, drain: u64, at: &str) {
+            let limit = self.tickets;
+            let mut cursor = Cursor::default();
+            let mut last: Option<(u32, Place)> = None;
+            loop {
+                if let Some((slot, place)) = last
+                    && self.place(slot) != Some(place)
+                {
+                    self.coverage.left_steps += 1;
+                    if !place.1 && self.in_order(place.0) {
+                        self.coverage.left_steps_in_order += 1;
+                        let ahead = self
+                            .places()
+                            .filter(|&(other, _)| {
+                                (other.0, other.1) == (place.0, false) && other < place
+                            })
+                            .count();
+                        self.coverage.longest_scan = self.coverage.longest_scan.max(ahead);
+                    }
+                }
+                let want = self.after(last.map(|(_, place)| place), limit);
+                assert_eq!(p.next(&mut cursor), want, "{at}: the stream after {last:?}");
+                let Some(slot) = want else {
+                    break;
+                };
+                last = Some((slot, self.place(slot).expect("a scheduled stream")));
+                if below(rng, 8) < drain {
+                    self.remove(p, slot);
+                    if below(rng, 2) == 0 {
+                        self.end(p, slot);
+                    }
+                }
+                if below(rng, 3) == 0 {
+                    self.change(p, rng, Some(slot));
+                }
+                self.check(p, at);
+            }
+            assert_eq!(
+                p.next(&mut cursor),
+                None,
+                "{at}: a finished walk stays finished"
+            );
+        }
+    }
+
+    #[test]
+    fn the_walk_matches_a_sorted_reference() {
+        // Random histories over 48 slots: new streams, mostly in the default bucket in stream
+        // order; streams that leave, rejoin at their old order below the last, change order
+        // within or across buckets, or end and free their slot for a new stream. A round in four
+        // is a burst of new streams in the default bucket instead. Between changes the whole order
+        // is checked, and each round ends in a walk, while other changes happen to the stream it
+        // is at and to others. Two walks in three drain most of what they visit, and the others
+        // nothing, so that streams pile up.
+        let mut coverage = Coverage::default();
+        for seed in 1..=6 {
+            let mut rng = TestRng::new(seed);
+            let mut p = plug();
+            let mut r = Reference::new(48, coverage);
+            for round in 0..200 {
+                let burst = below(&mut rng, 4) == 0;
+                for change in 0..=below(&mut rng, if burst { 16 } else { 6 }) {
+                    let at = format!("seed {seed} round {round} change {change}");
+                    if burst {
+                        r.open(&mut p, &mut rng, None, seq(1, 3, 0));
+                    } else {
+                        r.change(&mut p, &mut rng, None);
+                    }
+                    r.check(&p, &at);
+                    assert_eq!(walk(&p), r.sorted(), "{at}: the wire order");
+                }
+                let drain = if below(&mut rng, 3) == 0 { 0 } else { 6 };
+                r.walk(
+                    &mut p,
+                    &mut rng,
+                    drain,
+                    &format!("seed {seed} round {round}"),
+                );
+            }
+            coverage = r.coverage;
+        }
+        // Floors at about half of what the seeds reach, so that a change to the generator that
+        // stops reaching a case fails here.
+        let c = &coverage;
+        let floors = [
+            (c.left_steps, 1_000),
+            (c.left_steps_in_order, 400),
+            (c.others_left, 50),
+            (c.out_of_order, 80),
+            (c.out_of_order_walking, 20),
+            (c.restarts, 300),
+            (c.restarts_walking, 80),
+            (c.rejoined_below, 150),
+            (c.within, 80),
+            (c.across, 100),
+            (c.reused, 1_000),
+        ];
+        assert!(
+            floors.iter().all(|&(n, floor)| n >= floor)
+                && c.longest_run >= 12
+                && c.longest_scan >= 4,
+            "the histories reached too little: {coverage:?}"
+        );
     }
 }
