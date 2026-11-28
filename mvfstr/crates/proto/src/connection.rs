@@ -908,6 +908,21 @@ impl<P: Prioritizer> Connection<P> {
         Readiness { conn: self }
     }
 
+    /// Turns on or off the coalescing of each stream's data edges, [`StreamReady::Opened`],
+    /// [`StreamReady::Readable`] and [`StreamReady::Finished`]. It is off by default, and a change
+    /// applies from the next edge that [`readiness`](Self::readiness) takes.
+    ///
+    /// While it is on, taking a stream's next edge takes all of its pending data edges at once and
+    /// reports the first of them in that order. Any of the three then means that the stream may
+    /// have just opened, may have new readable bytes and may have its FIN, so the session reads
+    /// [`StreamMut::readable`] and [`StreamMut::peer_finished`] instead of inferring them from the
+    /// edge's kind. A data edge marked after the take is delivered as usual, and the other edges
+    /// do not change. Edges already taken stay as they were delivered: turning it off does not
+    /// report again the data edges that an earlier take took together.
+    pub fn coalesce_data_edges(&mut self, on: bool) {
+        self.sources.streams.streams.set_coalesce(on);
+    }
+
     /// Returns the streams whose producer should be polled for data, in wire order, each with its
     /// allowance. A stream with room is listed from [`StreamMut::wake_producer`] until
     /// [`StreamMut::park_producer`].

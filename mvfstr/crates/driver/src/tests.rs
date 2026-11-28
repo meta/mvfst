@@ -10,6 +10,7 @@
 
 use std::any::Any;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -9597,6 +9598,141 @@ fn a_connection_served_while_it_waits_in_the_phase_queue_makes_one_attempt_for_b
         [0, 2, 1],
         "the slots attempted in the phase of {wake:?}"
     );
+}
+
+/// Each stream's edges, with the stream's readable bytes and whether the peer finished it, read at
+/// the edge (0 and false once it is reaped).
+type DataEdgesSeen = Rc<RefCell<BTreeMap<StreamId, Vec<(StreamReady, usize, bool)>>>>;
+
+/// A server session that turns coalescing of data edges on at its first callback if `coalesce`,
+/// records each stream edge in `seen`, and consumes the readable bytes.
+struct DataEdges {
+    coalesce: bool,
+    started: bool,
+    seen: DataEdgesSeen,
+}
+
+impl QuicSession for DataEdges {
+    fn on_event(&mut self, conn: &mut Conn<'_>, _: ConnEvent) {
+        if !mem::replace(&mut self.started, true) && self.coalesce {
+            conn.coalesce_data_edges(true);
+        }
+    }
+
+    fn on_stream(&mut self, conn: &mut Conn<'_>, id: StreamId, ready: StreamReady) {
+        assert!(self.started, "the first callback is an event");
+        let (len, finished) = conn.stream(id).map_or((0, false), |stream| {
+            (stream.readable().chain_length(), stream.peer_finished())
+        });
+        if let Ok(mut stream) = conn.stream(id) {
+            stream.consume(len).expect("the bytes are readable");
+        }
+        let mut seen = self.seen.borrow_mut();
+        seen.entry(id).or_default().push((ready, len, finished));
+    }
+
+    fn poll_send(&mut self, _: &mut Context<'_>, _: StreamId, _: &mut SendSink<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+
+    fn poll_session(&mut self, _: &mut Context<'_>, _: &mut Conn<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+}
+
+/// The application of a server whose sessions are [`DataEdges`].
+struct DataEdgesApp {
+    coalesce: bool,
+    seen: DataEdgesSeen,
+}
+
+impl QuicApplication for DataEdgesApp {
+    type Session = DataEdges;
+
+    fn accept(&mut self, _: &ConnInfo, options: &mut ConnOptions) -> Result<DataEdges, Refusal> {
+        options.transport = Some(lab_transport(false));
+        Ok(DataEdges {
+            coalesce: self.coalesce,
+            started: false,
+            seen: Rc::clone(&self.seen),
+        })
+    }
+}
+
+/// Has a lab [`LabBulk`] client open 8 unidirectional streams and send 100 bytes and the FIN on
+/// each, which fit one datagram, to a [`DataEdges`] server that coalesces if `coalesce`, and runs
+/// until every stream is closed at the server. Returns the server session's edges by stream.
+fn lab_data_edges(coalesce: bool) -> BTreeMap<StreamId, Vec<(StreamReady, usize, bool)>> {
+    let lab = Lab::new();
+    let (client_config, server_config, endpoint) = lab_configs();
+    let sockets = MemOptions {
+        net: Some(lab.net.clone()),
+        ..MemOptions::default()
+    };
+    let seen = DataEdgesSeen::default();
+    let app = DataEdgesApp {
+        coalesce,
+        seen: Rc::clone(&seen),
+    };
+    let socket = MemBackend::bind(SERVER, &sockets).expect("the lab binds");
+    let _server = EndpointDriver::builder(Arc::clone(&endpoint), app)
+        .serve(socket, server_config)
+        .backend_options(sockets.clone())
+        .host_timers(Lab::timers())
+        .spawn(lab.ctx())
+        .expect("the server starts");
+    let client: EndpointHandle<LabApp, MemBackend> =
+        EndpointDriver::builder(endpoint, LabApp::client(&lab.net))
+            .backend_options(sockets)
+            .host_timers(Lab::timers())
+            .spawn(lab.ctx())
+            .expect("the client starts");
+    let (session, _probe) = LabBulk::new(&lab.net, 8, Some(100));
+    let options = ConnOptions {
+        transport: Some(lab_transport(false)),
+    };
+    let name = ServerName::try_from("localhost").expect("a name");
+    client
+        .connect(SERVER, name, client_config, options, session)
+        .expect("the client connects");
+    let closed = |edges: &Vec<(StreamReady, usize, bool)>| {
+        edges
+            .last()
+            .is_some_and(|&(ready, _, _)| ready == StreamReady::Closed)
+    };
+    lab.run_until(|| {
+        let seen = seen.borrow();
+        seen.len() == 8 && seen.values().all(closed)
+    });
+    seen.borrow().clone()
+}
+
+#[test]
+fn a_session_that_coalesces_gets_one_data_edge_per_stream_with_bytes_and_fin() {
+    use StreamReady::*;
+    let coalesced = lab_data_edges(true);
+    assert_eq!(coalesced.len(), 8);
+    for (id, edges) in &coalesced {
+        assert_eq!(
+            edges,
+            &[(Opened, 100, true), (Closed, 0, false)],
+            "{id}: (edge, readable bytes, peer finished)"
+        );
+    }
+    let separate = lab_data_edges(false);
+    assert_eq!(separate.len(), 8);
+    for (id, edges) in &separate {
+        assert_eq!(
+            edges,
+            &[
+                (Opened, 100, true),
+                (Readable, 0, true),
+                (Finished, 0, true),
+                (Closed, 0, false)
+            ],
+            "{id} without coalescing: the bytes are consumed at the Opened edge"
+        );
+    }
 }
 
 /// Has a [`Bulk`] client connection for each of `transports` send 9,000 bytes, within the

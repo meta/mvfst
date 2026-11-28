@@ -1985,6 +1985,314 @@ fn readiness_reports_each_edge_once_and_nothing_without_new_ingress() {
     assert_eq!(readable(&server.stream(a).unwrap()), b"bcdef");
 }
 
+/// Returns every readiness edge the connection reports now, each with the stream's readable byte
+/// count and whether the peer finished it, read at that edge (0 and false once it is reaped).
+fn edges_with_state(conn: &mut Connection) -> Vec<(StreamId, StreamReady, usize, bool)> {
+    let mut edges = Vec::new();
+    while let Some((id, edge)) = conn.readiness().next() {
+        let (len, finished) = conn.stream(id).map_or((0, false), |stream| {
+            (stream.readable().chain_length(), stream.peer_finished())
+        });
+        edges.push((id, edge, len, finished));
+    }
+    edges
+}
+
+#[test]
+fn a_stream_opened_with_its_bytes_and_fin_reports_one_edge_with_coalescing_on() {
+    use StreamReady::*;
+    for coalesce in [false, true] {
+        let (_, mut pair) = handshake(Setup::default().pair());
+        pair.server.conn_mut().coalesce_data_edges(coalesce);
+        let client = pair.client.conn_mut();
+        let a = client.open_stream(Dir::Bi, ORDER).unwrap();
+        let mut stream = client.stream(a).unwrap();
+        assert_eq!(stream.send(&mut Bytes::from(pattern(58))), Ok(58));
+        assert_eq!(stream.finish(), Ok(()));
+        pair.run(pair.now + RTT);
+        let server = pair.server.conn_mut();
+        let want = if coalesce {
+            vec![(a, Opened, 58, true)]
+        } else {
+            vec![
+                (a, Opened, 58, true),
+                (a, Readable, 58, true),
+                (a, Finished, 58, true),
+            ]
+        };
+        assert_eq!(
+            edges_with_state(server),
+            want,
+            "coalescing {coalesce}: (stream, edge, readable bytes, peer finished)"
+        );
+        let mut stream = server.stream(a).unwrap();
+        assert_eq!(readable(&stream), pattern(58));
+        assert_eq!(stream.consume(58), Ok(CreditDue::NotDue));
+        assert_eq!(stream.finish(), Ok(()));
+        pair.run(pair.now + 3 * RTT);
+        assert_eq!(
+            edges(pair.server.conn_mut()),
+            [(a, Closed)],
+            "coalescing {coalesce}: both halves ended"
+        );
+    }
+}
+
+#[test]
+fn bytes_after_a_coalesced_edge_report_a_new_edge() {
+    use StreamReady::*;
+    let (_, mut pair) = handshake(Setup::default().pair());
+    pair.server.conn_mut().coalesce_data_edges(true);
+    let conn = pair.client.conn_mut();
+    let [a, b, c] = [(); 3].map(|()| conn.open_stream(Dir::Bi, ORDER).unwrap());
+    // The client sends `len` bytes on `id`, then the FIN if `fin`, and the pair carries them; the
+    // server's edges follow.
+    let send = |pair: &mut Pair, id, len: usize, fin: bool| {
+        let mut stream = pair.client.conn_mut().stream(id).unwrap();
+        if len > 0 {
+            assert_eq!(stream.send(&mut Bytes::from(pattern(len))), Ok(len));
+        }
+        if fin {
+            assert_eq!(stream.finish(), Ok(()));
+        }
+        pair.run(pair.now + RTT);
+        edges_with_state(pair.server.conn_mut())
+    };
+    assert_eq!(send(&mut pair, a, 20, false), [(a, Opened, 20, false)]);
+    assert_eq!(
+        send(&mut pair, a, 20, true),
+        [(a, Readable, 40, true)],
+        "the bytes and the FIN after the coalesced edge are one new edge"
+    );
+    assert_eq!(send(&mut pair, b, 20, false), [(b, Opened, 20, false)]);
+    assert_eq!(send(&mut pair, b, 20, false), [(b, Readable, 40, false)]);
+    assert_eq!(
+        send(&mut pair, b, 0, true),
+        [(b, Finished, 40, true)],
+        "a bare FIN"
+    );
+    assert_eq!(send(&mut pair, c, 20, false), [(c, Opened, 20, false)]);
+    pair.server.conn_mut().coalesce_data_edges(false);
+    assert_eq!(
+        send(&mut pair, c, 20, true),
+        [(c, Readable, 40, true), (c, Finished, 40, true)],
+        "separate edges from the next take once coalescing is off"
+    );
+}
+
+#[test]
+fn a_change_to_coalescing_applies_from_the_next_take_and_leaves_taken_edges_as_delivered() {
+    use StreamReady::*;
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let [a, b] = [(); 2].map(|()| conn.open_stream(Dir::Bi, ORDER).unwrap());
+    // The client sends 20 bytes and the FIN on `id`, and the pair carries them; the server takes
+    // the stream's first edge with coalescing `first`, then drains the rest with `rest`.
+    let send = |pair: &mut Pair, id, first: bool, rest: bool| {
+        let mut stream = pair.client.conn_mut().stream(id).unwrap();
+        assert_eq!(stream.send(&mut Bytes::from(pattern(20))), Ok(20));
+        assert_eq!(stream.finish(), Ok(()));
+        pair.run(pair.now + RTT);
+        let server = pair.server.conn_mut();
+        server.coalesce_data_edges(first);
+        let taken = server.readiness().next();
+        server.coalesce_data_edges(rest);
+        (taken, edges_with_state(server))
+    };
+    assert_eq!(
+        send(&mut pair, a, false, true),
+        (Some((a, Opened)), vec![(a, Readable, 20, true)]),
+        "turned on after a separate Opened edge, the next take takes Finished with Readable"
+    );
+    assert_eq!(
+        send(&mut pair, b, true, false),
+        (Some((b, Opened)), vec![]),
+        "turned off after a coalesced Opened edge, the Readable and Finished edges it took stay \
+         taken"
+    );
+}
+
+#[test]
+fn a_reset_in_the_same_packet_reports_opened_then_reset() {
+    let a = id(Side::Client, Dir::Bi, 0);
+    for coalesce in [false, true] {
+        let (_, mut pair) = handshake(Setup::default().pair());
+        pair.server.conn_mut().coalesce_data_edges(coalesce);
+        let mut forge = ToServer::new(&pair);
+        forge.send(
+            &mut pair,
+            &[
+                stream_frame(a, 0, 20, false),
+                Frame::ResetStream {
+                    id: a,
+                    error_code: varint(3),
+                    final_size: varint(20),
+                },
+            ],
+        );
+        let reset = StreamReady::Reset {
+            code: AppCode::from_u32(3),
+            final_size: 20,
+        };
+        assert_eq!(
+            edges(pair.server.conn_mut()),
+            [(a, StreamReady::Opened), (a, reset)],
+            "coalescing {coalesce}: the RESET_STREAM drops the Readable edge, and its edge is not \
+             taken with the Opened edge"
+        );
+    }
+}
+
+#[test]
+fn stop_sending_at_the_opened_edge_leaves_no_data_edge() {
+    let a = id(Side::Client, Dir::Uni, 0);
+    for coalesce in [false, true] {
+        let (_, mut pair) = handshake(Setup::default().pair());
+        pair.server.conn_mut().coalesce_data_edges(coalesce);
+        let mut forge = ToServer::new(&pair);
+        // Recv: bytes without the FIN.
+        forge.send(&mut pair, &[stream_frame(a, 0, 10, false)]);
+        let server = pair.server.conn_mut();
+        let mut seen = Vec::new();
+        while let Some((id, edge)) = server.readiness().next() {
+            seen.push((id, edge));
+            if edge == StreamReady::Opened {
+                let stopped = server
+                    .stream(id)
+                    .unwrap()
+                    .stop_sending(AppCode::from_u32(2));
+                assert_eq!(stopped, Ok(()), "coalescing {coalesce}: in Recv");
+            }
+        }
+        assert_eq!(
+            seen,
+            [(a, StreamReady::Opened)],
+            "coalescing {coalesce}: no data edge after the Opened edge"
+        );
+        forge.send(&mut pair, &[stream_frame(a, 10, 10, true)]);
+        assert_eq!(
+            edges(pair.server.conn_mut()),
+            [(a, StreamReady::Closed)],
+            "coalescing {coalesce}: the rest of the bytes and the FIN end the stopped half without a \
+             data edge"
+        );
+    }
+}
+
+#[test]
+fn implicitly_opened_streams_each_report_opened() {
+    use StreamReady::*;
+    let bidi = |index| id(Side::Client, Dir::Bi, index);
+    for coalesce in [false, true] {
+        let (_, mut pair) = handshake(Setup::default().pair());
+        pair.server.conn_mut().coalesce_data_edges(coalesce);
+        let mut forge = ToServer::new(&pair);
+        forge.send(&mut pair, &[stream_frame(bidi(2), 0, 20, false)]);
+        let want: &[_] = if coalesce {
+            &[(bidi(2), Opened)]
+        } else {
+            &[(bidi(2), Opened), (bidi(2), Readable)]
+        };
+        assert_eq!(
+            edges(pair.server.conn_mut()),
+            want,
+            "coalescing {coalesce}: no frame named the lower streams"
+        );
+        forge.send(
+            &mut pair,
+            &[
+                stream_frame(bidi(1), 0, 20, true),
+                stream_frame(bidi(0), 0, 20, false),
+            ],
+        );
+        let want = if coalesce {
+            vec![(bidi(1), Opened, 20, true), (bidi(0), Opened, 20, false)]
+        } else {
+            vec![
+                (bidi(1), Opened, 20, true),
+                (bidi(1), Readable, 20, true),
+                (bidi(1), Finished, 20, true),
+                (bidi(0), Opened, 20, false),
+                (bidi(0), Readable, 20, false),
+            ]
+        };
+        assert_eq!(
+            edges_with_state(pair.server.conn_mut()),
+            want,
+            "coalescing {coalesce}: (stream, edge, readable bytes, peer finished)"
+        );
+    }
+}
+
+/// Returns the edges a server reports for 64 client bidirectional streams whose frames all arrive
+/// before it drains its readiness, with coalescing on if `coalesce`. The streams are named out of
+/// index order, and by index each gets its bytes and the FIN in one frame, its bytes alone, its
+/// bytes and then a RESET_STREAM in a later packet, or a RESET_STREAM alone.
+fn edges_of_sixty_four_streams(coalesce: bool) -> Vec<(StreamId, StreamReady)> {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    pair.server.conn_mut().coalesce_data_edges(coalesce);
+    let mut forge = ToServer::new(&pair);
+    let bidi = |index| id(Side::Client, Dir::Bi, index);
+    let reset = |index, final_size| Frame::ResetStream {
+        id: bidi(index),
+        error_code: varint(4),
+        final_size: varint(final_size),
+    };
+    // 23 is coprime with 64, so this names every index once.
+    let order: Vec<u64> = (0..64).map(|k| k * 23 % 64).collect();
+    for indexes in order.chunks(16) {
+        let frames: Vec<Frame<'_>> = indexes
+            .iter()
+            .map(|&index| match index % 4 {
+                0 => stream_frame(bidi(index), 0, 20, true),
+                1 | 2 => stream_frame(bidi(index), 0, 20, false),
+                _ => reset(index, 0),
+            })
+            .collect();
+        forge.send(&mut pair, &frames);
+    }
+    let resets: Vec<Frame<'_>> = order
+        .iter()
+        .filter(|&&index| index % 4 == 2)
+        .map(|&index| reset(index, 20))
+        .collect();
+    forge.send(&mut pair, &resets);
+    edges(pair.server.conn_mut())
+}
+
+#[test]
+fn coalesced_edges_keep_the_order_across_sixty_four_streams() {
+    let separate = edges_of_sixty_four_streams(false);
+    let coalesced = edges_of_sixty_four_streams(true);
+    let is_data = |edge: &StreamReady| {
+        matches!(
+            edge,
+            StreamReady::Opened | StreamReady::Readable | StreamReady::Finished
+        )
+    };
+    // A data edge that directly follows a data edge of its stream is one that a coalesced take
+    // takes with the earlier one.
+    let mapped: Vec<_> = separate
+        .iter()
+        .enumerate()
+        .filter(|&(at, (id, edge))| {
+            let follows = at > 0 && separate[at - 1].0 == *id && is_data(&separate[at - 1].1);
+            !(follows && is_data(edge))
+        })
+        .map(|(_, edge)| *edge)
+        .collect();
+    assert_eq!(
+        (separate.len(), mapped.len()),
+        (144, 96),
+        "16 streams of each kind, with Opened, Readable and Finished; Opened and Readable; and \
+         Opened and Reset twice, less the Readable and Finished edges"
+    );
+    assert_eq!(
+        coalesced, mapped,
+        "the coalesced edges are the separate ones less the data edges taken with an earlier one"
+    );
+}
+
 #[test]
 fn a_push_sender_refused_bytes_hears_writable_once_its_allowance_returns() {
     let setup = Setup {

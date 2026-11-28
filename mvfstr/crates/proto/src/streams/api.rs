@@ -152,7 +152,9 @@ impl<P: Prioritizer> StreamMut<'_, P> {
     /// Returns whether the peer's FIN has arrived with every byte before it, readable or already
     /// consumed. It turns true before the `Finished` edge, which is delivered after the stream's
     /// `Opened` and `Readable` edges, so a reader of the last bytes can treat them as the last.
-    /// False for a stream the peer reset first, and after [`stop_sending`](Self::stop_sending).
+    /// While [`Connection::coalesce_data_edges`] is on, the `Finished` edge can be taken with an
+    /// earlier edge of the stream and not delivered on its own. False for a stream the peer reset
+    /// first, and after [`stop_sending`](Self::stop_sending).
     pub fn peer_finished(&self) -> bool {
         self.conn.stream_peer_finished(self.id)
     }

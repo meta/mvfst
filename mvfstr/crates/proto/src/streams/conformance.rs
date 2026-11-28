@@ -21,7 +21,8 @@
 //!   an equal part of what reaches its bucket and what its peers hold.
 //! - An `Opened`, `Readable` or `Finished` edge taken without a guard leaves nothing for a full
 //!   reindex to change, and a connection delivers the same edges in the same order whether it
-//!   takes them without a guard or through one.
+//!   takes them without a guard or through one, also while it takes each stream's pending data
+//!   edges as one.
 //!
 //! Tests at the end pin what holds only for the default plug: a commit for a stream that left
 //! does not change anything a connection could observe later, a stream's allowance falls by
@@ -1445,9 +1446,10 @@ type EdgeStep = (
 );
 
 /// Runs seeded random stream events on a server whose streams `P` orders, taking edges without a
-/// guard if `list_edges`, and delivers a random number of edges after each, as a connection's
-/// readiness does. Returns the steps and the edges taken without a guard.
-fn edge_run<P: Prioritizer>(seed: u64, list_edges: bool) -> (Vec<EdgeStep>, u64) {
+/// guard if `list_edges` and each stream's pending data edges as one if `coalesce`, and delivers a
+/// random number of edges after each, as a connection's readiness does. Returns the steps and the
+/// edges taken without a guard.
+fn edge_run<P: Prioritizer>(seed: u64, list_edges: bool, coalesce: bool) -> (Vec<EdgeStep>, u64) {
     const BUDGET: u64 = 1 << 20;
     let (now, srtt) = (test_epoch(), Duration::from_millis(20));
     let config = TransportConfig::builder()
@@ -1463,6 +1465,7 @@ fn edge_run<P: Prioritizer>(seed: u64, list_edges: bool) -> (Vec<EdgeStep>, u64)
     })
     .unwrap();
     s.streams.set_list_edges(list_edges);
+    s.streams.set_coalesce(coalesce);
     let mut rng = TestRng::new(seed);
     // The peer's streams with what it sent on them, and the streams with a send half here.
     let (mut peers, mut senders): (Vec<(StreamId, PeerSent)>, Vec<StreamId>) = Default::default();
@@ -1632,25 +1635,15 @@ fn edges_arrive_in_the_same_order_with_and_without_list_edges<P: Prioritizer>() 
     // `Closed` edges right after a data edge of their stream.
     let (mut kinds, mut closed_after_data, mut taken) = ([0; 9], 0, 0);
     for seed in 111..=116 {
-        let (with, list_edges) = edge_run::<P>(seed, true);
-        let (without, none) = edge_run::<P>(seed, false);
+        let (with, list_edges) = edge_run::<P>(seed, true, false);
+        let (without, none) = edge_run::<P>(seed, false, false);
         assert_eq!(none, 0, "seed {seed}: list edges while they are off");
         for (step, (a, b)) in with.iter().zip(&without).enumerate() {
             assert_eq!(a, b, "seed {seed} step {step}: with and without list edges");
         }
         let mut last = HashMap::new();
         for (id, edge) in with.iter().flat_map(|step| &step.1) {
-            let kind = match edge {
-                StreamReady::Opened => 0,
-                StreamReady::Readable => 1,
-                StreamReady::Finished => 2,
-                StreamReady::Reset { .. } => 3,
-                StreamReady::Stopped { .. } => 4,
-                StreamReady::Writable => 5,
-                StreamReady::CreditRaised => 6,
-                StreamReady::Progress => 7,
-                StreamReady::Closed => 8,
-            };
+            let kind = edge_kind(edge);
             kinds[kind] += 1;
             closed_after_data += usize::from(kind == 8 && last.get(id).is_some_and(|&k| k < 3));
             last.insert(*id, kind);
@@ -1664,6 +1657,68 @@ fn edges_arrive_in_the_same_order_with_and_without_list_edges<P: Prioritizer>() 
             .all(|(&n, least)| n >= least)
             && closed_after_data >= 50
             && taken >= 380,
+        "too little reached: {kinds:?} by kind, {closed_after_data} Closed after a data edge, \
+         {taken} list edges"
+    );
+}
+
+/// Returns the place of `edge`'s kind in the order a stream's edges go: `Opened`, `Readable`,
+/// `Finished`, `Reset`, `Stopped`, `Writable`, `CreditRaised`, `Progress`, `Closed`.
+fn edge_kind(edge: &StreamReady) -> usize {
+    match edge {
+        StreamReady::Opened => 0,
+        StreamReady::Readable => 1,
+        StreamReady::Finished => 2,
+        StreamReady::Reset { .. } => 3,
+        StreamReady::Stopped { .. } => 4,
+        StreamReady::Writable => 5,
+        StreamReady::CreditRaised => 6,
+        StreamReady::Progress => 7,
+        StreamReady::Closed => 8,
+    }
+}
+
+/// Checks that with each stream's pending data edges taken as one, a connection still delivers
+/// the same edges in the same order whether it takes the `Opened`, `Readable` and `Finished` edges
+/// without a guard or through one, and that a stream does not get two of them after one
+/// operation, as one take leaves none of them pending until new ingress.
+fn coalesced_edges_arrive_in_the_same_order_with_and_without_list_edges<P: Prioritizer>() {
+    // Edges delivered with list edges on, by kind, and the `Closed` edges right after a data edge
+    // of their stream.
+    let (mut kinds, mut closed_after_data, mut taken) = ([0; 9], 0, 0);
+    for seed in 111..=116 {
+        let (with, list_edges) = edge_run::<P>(seed, true, true);
+        let (without, none) = edge_run::<P>(seed, false, true);
+        assert_eq!(none, 0, "seed {seed}: list edges while they are off");
+        for (step, (a, b)) in with.iter().zip(&without).enumerate() {
+            assert_eq!(a, b, "seed {seed} step {step}: with and without list edges");
+        }
+        let mut last = HashMap::new();
+        for (step, (op, edges, _, _)) in with.iter().enumerate() {
+            let mut data = Vec::new();
+            for (id, edge) in edges {
+                let kind = edge_kind(edge);
+                if kind < 3 {
+                    assert!(
+                        !data.contains(id),
+                        "seed {seed} step {step}: a second data edge of {id} after {op}: {edges:?}"
+                    );
+                    data.push(*id);
+                }
+                kinds[kind] += 1;
+                closed_after_data += usize::from(kind == 8 && last.get(id).is_some_and(|&k| k < 3));
+                last.insert(*id, kind);
+            }
+        }
+        taken += list_edges;
+    }
+    assert!(
+        kinds
+            .iter()
+            .zip([120, 50, 43, 23, 40, 38, 0, 48, 88])
+            .all(|(&n, least)| n >= least)
+            && closed_after_data >= 50
+            && taken >= 215,
         "too little reached: {kinds:?} by kind, {closed_after_data} Closed after a data edge, \
          {taken} list edges"
     );
@@ -1702,6 +1757,7 @@ on_every_plug!(
     staging_by_allowance_does_not_take_the_connection_past_its_budget,
     a_full_reindex_after_a_list_edge_changes_nothing,
     edges_arrive_in_the_same_order_with_and_without_list_edges,
+    coalesced_edges_arrive_in_the_same_order_with_and_without_list_edges,
 );
 
 /// What [`an_allowance_falls_by_exactly_what_its_stream_stages`] reached.

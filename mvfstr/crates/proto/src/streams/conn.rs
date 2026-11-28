@@ -1716,10 +1716,14 @@ mod tests {
     /// Delivers the edges of the eighth request stream of a client on a server whose streams `P`
     /// orders, taking edges without a guard if `list_edges`. The seven before it have staged
     /// responses. Its request arrives in one frame with the FIN, and its response is staged after
-    /// its `Readable` edge, before its `Finished` edge. Then its request is read and its send half
-    /// is reset and acknowledged, which closes it. Returns what the census counted around each
-    /// edge's delivery alone, and whether the stream was reaped.
-    fn request_edge_counts<P: Prioritizer>(list_edges: bool) -> (Vec<EdgeCounts>, bool) {
+    /// its `Readable` edge, before its `Finished` edge; with `coalesce`, its data edges are taken
+    /// as one `Opened` edge, and the response is staged after that. Then its request is read and
+    /// its send half is reset and acknowledged, which closes it. Returns what the census counted
+    /// around each edge's delivery alone, and whether the stream was reaped.
+    fn request_edge_counts<P: Prioritizer>(
+        list_edges: bool,
+        coalesce: bool,
+    ) -> (Vec<EdgeCounts>, bool) {
         const BUDGET: u64 = 1 << 20;
         let (now, srtt) = (test_epoch(), Duration::from_millis(20));
         let config = TransportConfig::builder()
@@ -1727,6 +1731,7 @@ mod tests {
             .expect("a valid transport config");
         let mut s = StreamState::<P>::new(Side::Server, &config, PagePool::new());
         s.streams.set_list_edges(list_edges);
+        s.streams.set_coalesce(coalesce);
         s.on_peer_params(&TransportParameters {
             initial_max_data: VarInt::from_u32(1 << 20),
             initial_max_stream_data_bidi_local: VarInt::from_u32(1 << 16),
@@ -1762,10 +1767,14 @@ mod tests {
             ));
         };
         deliver(&mut s);
-        deliver(&mut s);
+        if !coalesce {
+            deliver(&mut s);
+        }
         respond(&mut s, id);
         s.finish(id).unwrap();
-        deliver(&mut s);
+        if !coalesce {
+            deliver(&mut s);
+        }
         assert_eq!(
             s.streams.len(List::Demand),
             8,
@@ -1790,8 +1799,8 @@ mod tests {
         ];
         assert_eq!(
             [
-                ("FairShare", request_edge_counts::<FairShare>(true)),
-                ("MvfstOrder", request_edge_counts::<MvfstOrder>(true)),
+                ("FairShare", request_edge_counts::<FairShare>(true, false)),
+                ("MvfstOrder", request_edge_counts::<MvfstOrder>(true, false)),
             ],
             [
                 ("FairShare", (want.clone(), true)),
@@ -1813,14 +1822,48 @@ mod tests {
         };
         assert_eq!(
             [
-                ("FairShare", request_edge_counts::<FairShare>(false)),
-                ("MvfstOrder", request_edge_counts::<MvfstOrder>(false)),
+                ("FairShare", request_edge_counts::<FairShare>(false, false)),
+                (
+                    "MvfstOrder",
+                    request_edge_counts::<MvfstOrder>(false, false)
+                ),
             ],
             [
                 ("FairShare", (guarded(1), true)),
                 ("MvfstOrder", (guarded(0), true)),
             ],
             "with list edges off"
+        );
+        // With coalescing on, the request's data edges arrive as one `Opened` edge, taken as one
+        // list edge, and the response is staged after it, so its reindex through the guard does
+        // not reshare. The `Closed` edge counts the same as without coalescing.
+        let coalesced = |reindexes, list_edges| {
+            vec![
+                (StreamReady::Opened, reindexes, 0, list_edges),
+                (StreamReady::Closed, 1, 0, 0),
+            ]
+        };
+        assert_eq!(
+            [
+                ("FairShare", request_edge_counts::<FairShare>(true, true)),
+                ("MvfstOrder", request_edge_counts::<MvfstOrder>(true, true)),
+            ],
+            [
+                ("FairShare", (coalesced(0, 1), true)),
+                ("MvfstOrder", (coalesced(0, 1), true)),
+            ],
+            "with coalescing on"
+        );
+        assert_eq!(
+            [
+                ("FairShare", request_edge_counts::<FairShare>(false, true)),
+                ("MvfstOrder", request_edge_counts::<MvfstOrder>(false, true)),
+            ],
+            [
+                ("FairShare", (coalesced(1, 0), true)),
+                ("MvfstOrder", (coalesced(1, 0), true)),
+            ],
+            "with coalescing on and list edges off"
         );
     }
 

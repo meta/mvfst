@@ -11,8 +11,9 @@
 //! `reindex()`, which recomputes membership of every per-stream intrusive list (readable,
 //! writable and pull-ready, control-pending, demand, scheduler) from state.
 //! [`StreamMut`](crate::StreamMut) is its public face. Taking an `Opened`, `Readable` or
-//! `Finished` edge is the one mutation without a guard, as it changes only the readiness list
-//! (see [`Streams::take_list_edge`]).
+//! `Finished` edge, or all of a stream's pending ones at once while coalescing is on, is the one
+//! mutation without a guard, as it changes only the readiness list (see
+//! [`Streams::take_list_edge`]).
 //!
 //! [`Streams`] owns the stream table, the lists and the prioritizer, and hands out a stream only
 //! as a [`StreamGuard`], so a mutation cannot skip the reindex. A stream's state is its two half
@@ -114,12 +115,30 @@ impl Edges {
     const WRITABLE: u8 = 1 << 5;
     const PROGRESS: u8 = 1 << 6;
     const CREDIT: u8 = 1 << 7;
+    /// The data edges, which a coalescing take takes together.
+    const DATA: u8 = Self::OPENED | Self::READABLE | Self::FINISHED;
 
     /// Clears `bit`, returning whether it was set.
     fn take(&mut self, bit: u8) -> bool {
         let had = self.0 & bit != 0;
         self.0 &= !bit;
         had
+    }
+
+    /// Takes the first pending data edge in the order `Opened`, `Readable`, `Finished`, and with
+    /// `coalesce` the other pending data edges with it.
+    fn take_data(&mut self, coalesce: bool) -> Option<StreamReady> {
+        let (bit, edge) = if self.0 & Self::OPENED != 0 {
+            (Self::OPENED, StreamReady::Opened)
+        } else if self.0 & Self::READABLE != 0 {
+            (Self::READABLE, StreamReady::Readable)
+        } else if self.0 & Self::FINISHED != 0 {
+            (Self::FINISHED, StreamReady::Finished)
+        } else {
+            return None;
+        };
+        self.0 &= !if coalesce { Self::DATA } else { bit };
+        Some(edge)
     }
 }
 
@@ -333,6 +352,10 @@ pub(crate) struct Streams<D, P = MvfstOrder> {
     lost: u32,
     /// How many streams have only an unsent FIN to send, kept by the same reindex.
     fin_only: u32,
+    /// Whether taking a stream's `Opened`, `Readable` or `Finished` edge takes all of its pending
+    /// data edges at once (see
+    /// [`Connection::coalesce_data_edges`](crate::Connection::coalesce_data_edges)).
+    coalesce: bool,
     /// The reindexes run so far, one per dropped guard.
     #[cfg(test)]
     reindexes: u64,
@@ -416,6 +439,7 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
             plug: P::new(quantum),
             lost: 0,
             fin_only: 0,
+            coalesce: false,
             #[cfg(test)]
             reindexes: 0,
             #[cfg(test)]
@@ -445,6 +469,12 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
     #[cfg(test)]
     pub(crate) fn set_list_edges(&mut self, on: bool) {
         self.list_edges = on;
+    }
+
+    /// Turns coalescing of each stream's pending `Opened`, `Readable` and `Finished` edges on or
+    /// off, from the next take.
+    pub(crate) fn set_coalesce(&mut self, on: bool) {
+        self.coalesce = on;
     }
 
     /// Opens a local stream at `order` with data parts `data`.
@@ -545,10 +575,11 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
 
     /// Takes the next readiness edge of the stream in `slot` without a guard if it is `Opened`,
     /// `Readable` or `Finished`, the first three in [`StreamGuard::take_edge`]'s order, and returns
-    /// it with the stream's ID. For any other edge, or a stream without one, it returns `None` and
-    /// changes nothing, and the edge goes through the guard.
+    /// it with the stream's ID. While [coalescing](Self::set_coalesce) is on, it takes the stream's
+    /// other pending data edges with it. For any other edge, or a stream without one, it returns
+    /// `None` and changes nothing, and the edge goes through the guard.
     ///
-    /// Taking one of these edges clears its bit and changes no other input of list membership,
+    /// Taking these edges clears their bits and changes no other input of list membership,
     /// scheduling or the shares: the halves, the `Closed` delivery, the order, the producer, the
     /// data parts, the owed frames and the `Writable` bit stay as the last reindex left them. So
     /// only the edge bits, the readiness bit and the readiness links change, and the stream leaves
@@ -562,15 +593,7 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         }
         let (_, id, entry) = self.table.get_slot_mut(slot)?;
         let stream = &mut entry.stream;
-        let edge = if stream.edges.take(Edges::OPENED) {
-            StreamReady::Opened
-        } else if stream.edges.take(Edges::READABLE) {
-            StreamReady::Readable
-        } else if stream.edges.take(Edges::FINISHED) {
-            StreamReady::Finished
-        } else {
-            return None;
-        };
+        let edge = stream.edges.take_data(self.coalesce)?;
         #[cfg(test)]
         census::count(|c| c.list_edges += 1);
         if !stream.ready() {
@@ -1074,20 +1097,16 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
     }
 
     /// Delivers the stream's next readiness edge, in the order opened, readable, finished,
-    /// reset, stopped, writable, credit raised, progress, and last closed. Delivering a reset
-    /// moves the receive half to Reset Read.
+    /// reset, stopped, writable, credit raised, progress, and last closed. While coalescing is on,
+    /// delivering opened, readable or finished takes the stream's other pending ones of the three
+    /// with it. Delivering a reset moves the receive half to Reset Read.
     pub(crate) fn take_edge(&mut self) -> Option<StreamReady> {
+        let coalesce = self.streams.coalesce;
         let stream = self.stream_mut();
+        if let Some(edge) = stream.edges.take_data(coalesce) {
+            return Some(edge);
+        }
         let edges = &mut stream.edges;
-        if edges.take(Edges::OPENED) {
-            return Some(StreamReady::Opened);
-        }
-        if edges.take(Edges::READABLE) {
-            return Some(StreamReady::Readable);
-        }
-        if edges.take(Edges::FINISHED) {
-            return Some(StreamReady::Finished);
-        }
         // Only a move to Reset Recvd marks the reset edge, and only its delivery leaves it.
         if edges.take(Edges::RESET)
             && let Some(recv) = stream.halves.recv.as_mut()

@@ -153,6 +153,10 @@ pub enum Initiator {
 
 /// A readiness edge of one stream, from [`Connection::readiness`](crate::Connection::readiness).
 ///
+/// While [`Connection::coalesce_data_edges`](crate::Connection::coalesce_data_edges) is on, one
+/// `Opened`, `Readable` or `Finished` edge can stand for all three, and the session reads the
+/// stream's state to tell them apart.
+///
 /// Readiness does not report stream deadlines, and RESET_STREAM_AT is not supported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamReady {
