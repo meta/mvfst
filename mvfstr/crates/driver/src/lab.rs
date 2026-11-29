@@ -39,6 +39,7 @@ use mvfstr_io::ReleaseSupport;
 use mvfstr_io::RxBackend;
 use mvfstr_io::TxBackend;
 use mvfstr_io::TxCaps;
+use mvfstr_proto::AppCode;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::ClockEpoch;
 use mvfstr_proto::ConnEvent;
@@ -292,6 +293,15 @@ impl Net {
     /// Keeps the datagrams sent to `dst` from now on instead of delivering them.
     pub(crate) fn hold(&self, dst: SocketAddr) {
         *self.0.held.borrow_mut() = Some((dst, Vec::new()));
+    }
+
+    /// Returns how many datagrams are held.
+    pub(crate) fn held(&self) -> usize {
+        self.0
+            .held
+            .borrow()
+            .as_ref()
+            .map_or(0, |(_, held)| held.len())
     }
 
     /// Stops holding and returns the datagrams held.
@@ -1224,7 +1234,8 @@ impl Probe {
 static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
 
 /// A session that, once connected, opens `streams` unidirectional streams and sends `len` bytes
-/// and the FIN on each (or sends without end if `len` is `None`), and reads all it receives. Each
+/// and the FIN on each (or sends without end if `len` is `None`), and reads all it receives. It
+/// ends its half of a bidirectional stream the peer opened once it has read the peer's FIN. Each
 /// `poll_session` charges the visit cost.
 pub(crate) struct Bulk {
     net: Net,
@@ -1232,6 +1243,10 @@ pub(crate) struct Bulk {
     streams: usize,
     len: Option<usize>,
     sent: HashMap<StreamId, usize>,
+    /// The direction of the streams it opens.
+    dir: Dir,
+    /// Whether it resets each stream it opens at once instead of sending on it.
+    resets: bool,
 }
 
 impl Bulk {
@@ -1243,13 +1258,38 @@ impl Bulk {
             streams,
             len,
             sent: HashMap::new(),
+            dir: Dir::Uni,
+            resets: false,
         };
         (session, probe)
     }
 
+    /// Opens bidirectional streams instead.
+    pub(crate) fn bidi(self) -> Self {
+        Self {
+            dir: Dir::Bi,
+            ..self
+        }
+    }
+
+    /// Resets each stream it opens at once, instead of sending on it.
+    pub(crate) fn resetting(self) -> Self {
+        Self {
+            resets: true,
+            ..self
+        }
+    }
+
     fn open(&mut self, conn: &mut Conn<'_>, streams: usize) {
         for _ in 0..streams {
-            let id = conn.open_stream(Dir::Uni, ORDER).expect("a stream opens");
+            let id = conn.open_stream(self.dir, ORDER).expect("a stream opens");
+            if self.resets {
+                let mut stream = conn.stream(id).expect("the stream is open");
+                stream
+                    .reset(AppCode::from_u32(1))
+                    .expect("the stream resets");
+                continue;
+            }
             self.sent.insert(id, 0);
             conn.stream_waker(id).wake();
         }
@@ -1271,6 +1311,7 @@ impl QuicSession for Bulk {
     }
 
     fn on_stream(&mut self, conn: &mut Conn<'_>, id: StreamId, ready: StreamReady) {
+        let peers_bidi = id.dir() == Dir::Bi && id.initiator() != conn.side();
         if matches!(ready, StreamReady::Readable | StreamReady::Finished)
             && let Ok(mut stream) = conn.stream(id)
         {
@@ -1281,6 +1322,9 @@ impl QuicSession for Bulk {
                 .set(self.probe.received.get() + len as u64);
             if ready == StreamReady::Finished {
                 self.probe.finished.set(self.probe.finished.get() + 1);
+                if peers_bidi {
+                    stream.finish().expect("our half is open");
+                }
             }
         }
         self.probe.stats.set(conn.stats());

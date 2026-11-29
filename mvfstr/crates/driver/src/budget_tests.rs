@@ -23,9 +23,11 @@ use std::time::Instant;
 
 use mvfstr_io::Backend;
 use mvfstr_io::TxBackend;
+use mvfstr_proto::AckPolicy;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::ConnKey;
 use mvfstr_proto::ConnOptions;
+use mvfstr_proto::Dir;
 use mvfstr_proto::EndpointConfig;
 use mvfstr_proto::PathId;
 use mvfstr_proto::Release;
@@ -103,6 +105,9 @@ struct ServerPlan {
     /// The builder's bound on the bytes of the Initials the server keeps for a later turn, if
     /// not the default.
     waiting_initial_bytes: Option<usize>,
+    /// The transport settings of the connections the server accepts, if not the lab's; they
+    /// take the place of `paced` and `window`.
+    transport: Option<fn() -> Arc<TransportConfig>>,
 }
 
 impl Default for ServerPlan {
@@ -123,6 +128,7 @@ impl Default for ServerPlan {
             build_horizon: Duration::ZERO,
             window: None,
             waiting_initial_bytes: None,
+            transport: None,
         }
     }
 }
@@ -166,6 +172,7 @@ impl Scene {
             build_horizon,
             window,
             waiting_initial_bytes,
+            transport: accepted_transport,
         } = plan;
         let endpoint = if build_horizon.is_zero() {
             endpoint
@@ -177,9 +184,10 @@ impl Scene {
                 .expect("an endpoint config")
         };
         let mut app = LabApp::new(&lab.net, move |n, options| {
-            options.transport = Some(match window {
-                Some(window) => windowed(paced(n), window),
-                None => transport(paced(n)),
+            options.transport = Some(match (accepted_transport, window) {
+                (Some(accepted), _) => accepted(),
+                (None, Some(window)) => windowed(paced(n), window),
+                (None, None) => transport(paced(n)),
             });
             let (session, probe) = Bulk::new(&net, streams, len);
             probes.borrow_mut().push(probe);
@@ -270,6 +278,19 @@ impl Scene {
         streams: usize,
         len: Option<usize>,
     ) -> Rc<Probe> {
+        self.connect_shaped(remote, transport(pacing), streams, len, |bulk| bulk)
+    }
+
+    /// Opens a client connection to `remote` with `transport`, whose session opens `streams`
+    /// streams of `len` bytes each as `shape` changes it.
+    fn connect_shaped(
+        &mut self,
+        remote: SocketAddr,
+        transport: Arc<TransportConfig>,
+        streams: usize,
+        len: Option<usize>,
+        shape: impl FnOnce(Bulk) -> Bulk,
+    ) -> Rc<Probe> {
         let (session, probe) = Bulk::new(&self.lab.net, streams, len);
         self.client
             .connect(
@@ -277,9 +298,9 @@ impl Scene {
                 ServerName::try_from("localhost").expect("a name"),
                 Arc::clone(&self.client_config),
                 ConnOptions {
-                    transport: Some(transport(pacing)),
+                    transport: Some(transport),
                 },
-                session,
+                shape(session),
             )
             .expect("the client connects");
         self.clients.push(Rc::clone(&probe));
@@ -425,6 +446,21 @@ fn windowed(pacing: bool, window: u32) -> Arc<TransportConfig> {
         .max_stream_data_uni(1 << 26)
         .max_streams_uni(1 << 20)
         .pacing(pacing)
+        .build()
+        .expect("a transport config")
+}
+
+/// Returns the lab's transport settings, without pacing, with a limit of `streams` streams of each
+/// direction that the peer may have open, and acknowledging as `acks` says.
+fn limited(streams: u64, acks: AckPolicy) -> Arc<TransportConfig> {
+    TransportConfig::builder()
+        .initial_window(1_000)
+        .initial_rtt(Duration::from_millis(1))
+        .max_data(1 << 30)
+        .max_stream_data_uni(1 << 26)
+        .max_streams_bidi(streams)
+        .max_streams_uni(streams)
+        .ack_policy(acks)
         .build()
         .expect("a transport config")
 }
@@ -2027,6 +2063,139 @@ fn a_turn_split_by_a_stop_counts_once_and_keeps_its_poll_cap_across_the_split() 
         sends(&scene),
         [1, 1, 1, 1],
         "the next turn polls the fourth"
+    );
+}
+
+/// Hands the server `closing`, datagrams from the client that close a stream at the server, in one
+/// receive that overruns the slice, so that the poll stops before its second application phase
+/// visits the connection. Then polls the server until it waits, with the clock still and nothing
+/// more from the client, and hands the client what the server sent meanwhile. Returns the server's
+/// polls.
+fn close_across_a_stop(scene: &Scene, closing: Vec<Arrival>) -> Vec<Vec<Mark>> {
+    assert!(
+        !closing.is_empty(),
+        "the client sent what closes the stream"
+    );
+    let client = nth_socket(0);
+    scene.lab.net.set_costs(Costs {
+        chunk: SLICE * 2,
+        ..Costs::default()
+    });
+    scene.lab.net.hold(client);
+    for arrival in closing {
+        scene.lab.net.inject(SERVER, arrival);
+    }
+    let mut polls = vec![scene.poll_server()];
+    polls.extend(polls_while_woken(scene));
+    scene.lab.net.set_costs(Costs::default());
+    for arrival in scene.lab.net.take_held() {
+        scene.lab.net.inject(client, arrival);
+    }
+    scene.lab.settle();
+    polls
+}
+
+/// Asserts that the first of the polls of [`close_across_a_stop`] stopped before the visit, and
+/// that the next resumed at the transmit phase after it.
+fn assert_stopped_before_the_visit(polls: &[Vec<Mark>]) {
+    assert_eq!(stop(&polls[0]), Some(Phase::SecondApp), "{polls:?}");
+    assert_eq!(
+        polls[1][..2],
+        [Mark::Poll, Mark::Phase(Phase::SecondTransmit)],
+        "the resumed poll begins with its transmit phase: {polls:?}"
+    );
+}
+
+/// Opens a client connection whose session opens a bidirectional stream with 100 bytes and the
+/// FIN, which the server reads before it ends its own half; returns the client's acknowledgment of
+/// that FIN, held from the server, which closes the stream there.
+fn bidi_closing(scene: &mut Scene) -> Vec<Arrival> {
+    let client = scene.connect_shaped(SERVER, transport(false), 0, Some(100), Bulk::bidi);
+    scene.settle_connected();
+    let server = Rc::clone(&scene.servers()[0]);
+    client.open_streams(1);
+    scene.lab.run_until(|| server.finished.get() == 1);
+    scene.lab.net.hold(SERVER);
+    scene.lab.run_until(|| scene.lab.net.held() > 0);
+    scene.lab.net.take_held()
+}
+
+#[test]
+fn a_bidi_stream_reaped_in_a_visit_a_stop_put_behind_the_transmit_phase_still_raises_the_limit() {
+    let mut scene = Scene::new(ServerPlan {
+        budget: Some(WorkBudget::per_poll(SLICE)),
+        transport: Some(|| limited(2, AckPolicy::default())),
+        ..ServerPlan::default()
+    });
+    let closing = bidi_closing(&mut scene);
+    let polls = close_across_a_stop(&scene, closing);
+    assert_stopped_before_the_visit(&polls);
+    // The reap frees one of the two streams the client may have open, half the limit, so the
+    // server raises the limit to three.
+    assert_eq!(
+        scene
+            .client_core()
+            .read_conns(|conn| conn.peer_max_streams(Dir::Bi)),
+        [3],
+        "{polls:?}"
+    );
+}
+
+#[test]
+fn a_uni_stream_reaped_in_a_visit_a_stop_put_behind_the_transmit_phase_still_raises_the_limit() {
+    let mut scene = Scene::new(ServerPlan {
+        budget: Some(WorkBudget::per_poll(SLICE)),
+        // The server acknowledges each packet at once, so no delayed acknowledgment of the
+        // RESET_STREAM is left to carry what the reap owes.
+        transport: Some(|| {
+            limited(
+                2,
+                AckPolicy {
+                    before_init: 1,
+                    after_init: 1,
+                    ..AckPolicy::default()
+                },
+            )
+        }),
+        ..ServerPlan::default()
+    });
+    let client = scene.connect_shaped(SERVER, transport(false), 0, Some(0), Bulk::resetting);
+    scene.settle_connected();
+    // The client opens a unidirectional stream and resets it at once. The RESET_STREAM closes the
+    // stream at the server once the server delivers its `Reset` edge, which the server's session
+    // ignores.
+    scene.lab.net.hold(SERVER);
+    client.open_streams(1);
+    scene.lab.settle_except(Some(scene.server_task));
+    let polls = close_across_a_stop(&scene, scene.lab.net.take_held());
+    assert_stopped_before_the_visit(&polls);
+    assert_eq!(
+        scene
+            .client_core()
+            .read_conns(|conn| conn.peer_max_streams(Dir::Uni)),
+        [3],
+        "{polls:?}"
+    );
+}
+
+#[test]
+fn a_reap_that_leaves_the_limit_where_it_was_adds_no_transmit_attempt() {
+    let mut scene = Scene::new(ServerPlan {
+        budget: Some(WorkBudget::per_poll(SLICE)),
+        transport: Some(|| limited(4, AckPolicy::default())),
+        ..ServerPlan::default()
+    });
+    let closing = bidi_closing(&mut scene);
+    let polls = close_across_a_stop(&scene, closing);
+    assert_stopped_before_the_visit(&polls);
+    // One free stream of four is less than half the limit, so the reap leaves the limit where it
+    // was, and the only attempt after the stop is the resumed transmit phase's, before the reap.
+    assert_eq!(attempted(&polls[1..].concat()), [0], "{polls:?}");
+    assert_eq!(
+        scene
+            .client_core()
+            .read_conns(|conn| conn.peer_max_streams(Dir::Bi)),
+        [4]
     );
 }
 

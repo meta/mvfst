@@ -338,6 +338,9 @@ pub(crate) struct StreamState<P: Prioritizer = MvfstOrder> {
     /// Whether a `Writable` edge was delivered since the last wake: its stream's demand may have
     /// ended, which raises the shares of the streams after it.
     rewake: bool,
+    /// Whether a reap made MAX_STREAMS due since the last
+    /// [`take_frames_due`](Self::take_frames_due).
+    frames_due: bool,
     /// The endpoint's pages for received STREAM and CRYPTO data.
     pool: PagePool,
     /// The out-of-order ranges the streams' receive buffers hold.
@@ -432,6 +435,7 @@ impl<P: Prioritizer> StreamState<P> {
             staged: 0,
             push_blocked: 0,
             rewake: false,
+            frames_due: false,
             pool,
             ranges: 0,
             empty: BufQueue::new(0),
@@ -1032,6 +1036,11 @@ impl<P: Prioritizer> StreamState<P> {
         std::mem::take(&mut self.rewake)
     }
 
+    /// Returns whether a reap made MAX_STREAMS due since the last call, and clears it.
+    pub(crate) fn take_frames_due(&mut self) -> bool {
+        std::mem::take(&mut self.frames_due)
+    }
+
     /// Takes the next readiness edge of any stream.
     pub(crate) fn next_edge(&mut self) -> Option<(StreamId, StreamReady)> {
         while let Some(slot) = self.streams.first(List::Readiness) {
@@ -1068,7 +1077,8 @@ impl<P: Prioritizer> StreamState<P> {
     /// final size.
     fn on_reaped(&mut self, id: StreamId, final_size: Option<u64>) {
         for dir in [Dir::Bi, Dir::Uni] {
-            self.max_streams[dir_index(dir)].raise(self.streams.max_streams(dir));
+            self.frames_due |=
+                self.max_streams[dir_index(dir)].raise(self.streams.max_streams(dir));
         }
         if let Some(size) = final_size {
             if self.reaped_sizes.len() == REAPED_SIZES {
@@ -1687,6 +1697,34 @@ mod tests {
             None,
             "the peer has DATA_BLOCKED(0)"
         );
+    }
+
+    #[test]
+    fn a_reap_reports_frames_due_only_when_it_raises_a_stream_limit() {
+        fn close(s: &mut StreamState, index: u64) {
+            let id = StreamId::new(Side::Client, Dir::Uni, index).unwrap();
+            s.on_stream_frame(id, 0, &[], true, test_epoch(), Duration::from_millis(20))
+                .unwrap();
+            let edges: Vec<_> = std::iter::from_fn(|| s.next_edge()).collect();
+            assert_eq!(edges.last(), Some(&(id, StreamReady::Closed)), "{edges:?}");
+        }
+        let config = TransportConfig::builder()
+            .max_streams_uni(4)
+            .build()
+            .expect("a valid transport config");
+        let mut s = StreamState::new(Side::Server, &config, PagePool::new());
+        close(&mut s, 0);
+        assert!(
+            !s.take_frames_due(),
+            "one free stream of four leaves the limit where it was"
+        );
+        close(&mut s, 1);
+        assert_eq!(s.max_streams[1].pending(), Some(6));
+        assert!(
+            s.take_frames_due(),
+            "two free streams of four raise the limit to six"
+        );
+        assert!(!s.take_frames_due(), "taking it clears it");
     }
 
     #[test]

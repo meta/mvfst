@@ -908,6 +908,15 @@ impl<P: Prioritizer> Connection<P> {
         Readiness { conn: self }
     }
 
+    /// Returns whether taking readiness edges made a frame due since the last call, and clears
+    /// it: MAX_STREAMS, once a [`StreamReady::Closed`] edge from [`readiness`](Self::readiness)
+    /// reaps a peer's stream and so frees enough of the stream limit. A driver that makes transmit
+    /// attempts only after the calls that give the connection something to send checks it after
+    /// taking edges.
+    pub fn take_frames_due(&mut self) -> bool {
+        self.sources.streams.take_frames_due()
+    }
+
     /// Turns on or off the coalescing of each stream's data edges, [`StreamReady::Opened`],
     /// [`StreamReady::Readable`] and [`StreamReady::Finished`]. It is off by default, and a change
     /// applies from the next edge that [`readiness`](Self::readiness) takes.

@@ -1195,13 +1195,19 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// Returns every connection's counters, in slot order.
     #[cfg(test)]
     pub(crate) fn conn_stats(&self) -> Vec<mvfstr_proto::ConnStats> {
+        self.read_conns(Connection::stats)
+    }
+
+    /// Returns what `read` reads of every connection, in slot order.
+    #[cfg(test)]
+    pub(crate) fn read_conns<R>(&self, mut read: impl FnMut(&Connection) -> R) -> Vec<R> {
         let slab = self.slab.borrow();
         (0..slab.end())
             .filter_map(|index| {
                 let key = slab.key_at(index)?;
                 let slot = slab.slot(index)?;
                 let mut slot = slot.borrow_mut();
-                slot.get(key).map(|entry| entry.conn.stats())
+                slot.get(key).map(|entry| read(&entry.conn))
             })
             .collect()
     }
@@ -2307,6 +2313,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         if deliver(conn, session, wake, stream_wakers, now, &mut dirty) {
             return true;
         }
+        // A `Closed` edge that reaps a stream can make MAX_STREAMS due without a mutable access
+        // through `Conn`.
+        dirty |= conn.take_frames_due();
         if dirty {
             self.mark_dirty(key, entry);
         }
