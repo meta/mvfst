@@ -451,6 +451,7 @@ pub struct TransportConfig {
     datagram_send_queue: usize,
     datagram_recv_queue: usize,
     stream_ack_progress: bool,
+    peer_stream_priority: (u8, bool),
 }
 
 /// The largest transport parameter id RFC 9000 defines, retry_source_connection_id.
@@ -498,6 +499,7 @@ impl Default for TransportConfig {
             datagram_send_queue: 1024,
             datagram_recv_queue: 1024,
             stream_ack_progress: false,
+            peer_stream_priority: (3, false),
         }
     }
 }
@@ -691,6 +693,12 @@ impl TransportConfig {
     /// prefixes for [`Connection::poll_stream_acked`](crate::Connection::poll_stream_acked).
     pub fn stream_ack_progress(&self) -> bool {
         self.stream_ack_progress
+    }
+
+    /// Returns the priority (RFC 9218) that streams the peer opens start at: their urgency, 0 to
+    /// 7, and whether they are incremental.
+    pub fn peer_stream_priority(&self) -> (u8, bool) {
+        self.peer_stream_priority
     }
 }
 
@@ -931,6 +939,18 @@ impl TransportConfigBuilder {
         self
     }
 
+    /// Sets the priority (RFC 9218) that streams the peer opens start at, until the application
+    /// gives them another: their `urgency`, from 0, the most urgent, to 7, and whether they are
+    /// `incremental`. Streams are sent in order of urgency; at one urgency, streams that are not
+    /// incremental are sent one after another and incremental ones share the connection. For an
+    /// HTTP/3 server this is the priority of a request that carries no priority signal, which RFC
+    /// 9218 asks a server to treat as urgency 3, not incremental. Default urgency 3, not
+    /// incremental.
+    pub fn peer_stream_priority(mut self, urgency: u8, incremental: bool) -> Self {
+        self.config.peer_stream_priority = (urgency, incremental);
+        self
+    }
+
     /// Validates the settings.
     pub fn build(self) -> Result<Arc<TransportConfig>, ConfigError> {
         let c = &self.config;
@@ -1037,6 +1057,7 @@ impl TransportConfigBuilder {
         varint_field(c.max_datagram_frame_size, "max_datagram_frame_size")?;
         check(c.datagram_send_queue >= 1, "datagram_send_queue")?;
         check(c.datagram_recv_queue >= 1, "datagram_recv_queue")?;
+        check(c.peer_stream_priority.0 <= 7, "peer_stream_priority")?;
         Ok(Arc::new(self.config))
     }
 }
@@ -1544,6 +1565,8 @@ mod tests {
         assert_eq!(config.active_connection_id_limit(), 2);
         assert_eq!(config.key_update(), KeyUpdatePolicy::AtLimit);
         assert_eq!(config.datagram_size(), DatagramSize::Fixed(1200));
+        // RFC 9218's default urgency, 3, and not incremental.
+        assert_eq!(config.peer_stream_priority(), (3, false));
     }
 
     #[test]
@@ -1583,6 +1606,7 @@ mod tests {
                 initial: 1232,
                 cap: 1452,
             })
+            .peer_stream_priority(5, true)
             .build()
             .unwrap();
         assert_eq!(config.max_data(), 3 << 20);
@@ -1614,6 +1638,7 @@ mod tests {
                 cap: 1452
             }
         );
+        assert_eq!(config.peer_stream_priority(), (5, true));
     }
 
     #[test]
@@ -1644,6 +1669,8 @@ mod tests {
             TransportConfig::builder().keep_alive(Some(KeepAlive::Interval(
                 Duration::from_millis((1 << 62) - 1),
             ))),
+            TransportConfig::builder().peer_stream_priority(0, false),
+            TransportConfig::builder().peer_stream_priority(7, true),
         ];
         for builder in limits {
             assert!(builder.clone().build().is_ok(), "{builder:?}");
@@ -1773,6 +1800,11 @@ mod tests {
                     ..ack
                 }),
                 "ack_policy",
+            ),
+            // RFC 9218 urgencies run from 0 to 7.
+            (
+                TransportConfig::builder().peer_stream_priority(8, false),
+                "peer_stream_priority",
             ),
         ];
         for (builder, field) in cases {

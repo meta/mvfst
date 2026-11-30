@@ -1514,9 +1514,18 @@ mod tests {
     #[test]
     fn scheduling_allocates_nothing_once_warm() {
         let mut s = Scheduler::new(QUANTUM);
-        let orders = [seq(0, 0, 1), seq(1, 3, 2), inc(1, 3), inc(1, 5)];
+        // Incremental streams at several urgencies, as HTTP/3 requests without a priority signal
+        // and those that ask for one.
+        let orders = [
+            seq(0, 0, 1),
+            seq(1, 3, 2),
+            inc(1, 0),
+            inc(1, 3),
+            inc(1, 5),
+            inc(1, 7),
+        ];
         for slot in 0..64 {
-            s.insert(slot, id(slot), orders[slot as usize % 4]);
+            s.insert(slot, id(slot), orders[slot as usize % orders.len()]);
         }
         let capacity =
             |s: &Scheduler| (s.nodes.capacity(), s.buckets.capacity(), s.index.capacity());
@@ -1526,7 +1535,7 @@ mod tests {
             let first = s.iter().next().unwrap();
             s.commit(first, id(first), 1000);
             s.remove(slot);
-            s.insert(slot, id(slot), orders[(round as usize + 1) % 4]);
+            s.insert(slot, id(slot), orders[(round as usize + 1) % orders.len()]);
         }
         assert_eq!(capacity(&s), warm);
     }

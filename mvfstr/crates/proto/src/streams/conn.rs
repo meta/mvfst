@@ -70,15 +70,6 @@ use crate::sources::delivery::IncrementalValue;
 /// The bytes an incremental stream is served per turn: about one packet's payload.
 const QUANTUM: u64 = 1200;
 
-/// The place of a stream the peer opens until the application moves it: RFC 9218's default
-/// urgency 3, not incremental, in the class after the control streams'.
-const PEER_ORDER: SendOrder = SendOrder {
-    class: 1,
-    urgency: 3,
-    incremental: false,
-    order: 0,
-};
-
 /// The per-stream cap: the most bytes one stream stages.
 pub(crate) const STREAM_CAP: u64 = 64 * 1024;
 
@@ -247,9 +238,28 @@ struct PartsConfig {
     autotune: Option<u64>,
     /// The peer's receive windows: our send credit.
     peer: Windows,
+    /// The urgency of the streams the peer opens.
+    peer_urgency: u8,
+    /// Whether the streams the peer opens are incremental.
+    peer_incremental: bool,
 }
 
+// Each received frame copies the parts config; the peer streams' priority sits in the padding
+// after `side`, so the copy does not grow.
+const _: () = assert!(size_of::<PartsConfig>() == 72);
+
 impl PartsConfig {
+    /// Returns the place of a stream the peer opens until the application moves it: the
+    /// configured urgency and incremental flag, in the class after the control streams'.
+    fn peer_order(&self) -> SendOrder {
+        SendOrder {
+            class: 1,
+            urgency: self.peer_urgency,
+            incremental: self.peer_incremental,
+            order: 0,
+        }
+    }
+
     /// Returns the data parts of a stream opened by `initiator` in direction `dir`: the halves
     /// it has here, with their initial windows.
     fn parts(&self, initiator: Side, dir: Dir) -> StreamParts {
@@ -422,6 +432,8 @@ impl<P: Prioritizer> StreamState<P> {
                 },
                 autotune: config.max_stream_data_autotune(),
                 peer: Windows::default(),
+                peer_urgency: config.peer_stream_priority().0,
+                peer_incremental: config.peer_stream_priority().1,
             },
             conn_send: SendCredit::new(0),
             conn_recv: RecvWindow::new(config.max_data(), config.max_data_autotune()),
@@ -584,7 +596,7 @@ impl<P: Prioritizer> StreamState<P> {
         let config = self.config;
         self.streams.get(id).is_some()
             || self.streams.materialize(id, |id| {
-                (PEER_ORDER, config.parts(id.initiator(), id.dir()))
+                (config.peer_order(), config.parts(id.initiator(), id.dir()))
             })
     }
 
@@ -1137,7 +1149,7 @@ impl<P: Prioritizer> StreamState<P> {
         let Some(mut stream) = self
             .streams
             .peer_frame(id, Half::Recv, |id| {
-                (PEER_ORDER, config.parts(id.initiator(), id.dir()))
+                (config.peer_order(), config.parts(id.initiator(), id.dir()))
             })
             .map_err(|code| ConnError::new(code, "STREAM frame for a stream not open here"))?
         else {
@@ -1212,7 +1224,7 @@ impl<P: Prioritizer> StreamState<P> {
         let Some(mut stream) = self
             .streams
             .peer_frame(id, Half::Recv, |id| {
-                (PEER_ORDER, config.parts(id.initiator(), id.dir()))
+                (config.peer_order(), config.parts(id.initiator(), id.dir()))
             })
             .map_err(|code| ConnError::new(code, "RESET_STREAM for a stream not open here"))?
         else {
@@ -1258,7 +1270,7 @@ impl<P: Prioritizer> StreamState<P> {
         let Some(mut stream) = self
             .streams
             .peer_frame(id, Half::Send, |id| {
-                (PEER_ORDER, config.parts(id.initiator(), id.dir()))
+                (config.peer_order(), config.parts(id.initiator(), id.dir()))
             })
             .map_err(|code| ConnError::new(code, "STOP_SENDING for a stream not open here"))?
         else {
@@ -1312,7 +1324,7 @@ impl<P: Prioritizer> StreamState<P> {
         let Some(mut stream) = self
             .streams
             .peer_frame(id, Half::Send, |id| {
-                (PEER_ORDER, config.parts(id.initiator(), id.dir()))
+                (config.peer_order(), config.parts(id.initiator(), id.dir()))
             })
             .map_err(|code| ConnError::new(code, "MAX_STREAM_DATA for a stream not open here"))?
         else {
@@ -1328,7 +1340,7 @@ impl<P: Prioritizer> StreamState<P> {
         let Some(mut stream) = self
             .streams
             .peer_frame(id, Half::Recv, |id| {
-                (PEER_ORDER, config.parts(id.initiator(), id.dir()))
+                (config.peer_order(), config.parts(id.initiator(), id.dir()))
             })
             .map_err(|code| {
                 ConnError::new(code, "STREAM_DATA_BLOCKED for a stream not open here")
@@ -1592,6 +1604,15 @@ mod tests {
     use crate::streams::prioritizer::MirroredUrgency;
     use crate::streams::prioritizer::MvfstOrder;
 
+    /// The place of a peer stream under the default config: RFC 9218's default urgency 3, not
+    /// incremental.
+    const PEER_ORDER: SendOrder = SendOrder {
+        class: 1,
+        urgency: 3,
+        incremental: false,
+        order: 0,
+    };
+
     fn state() -> StreamState {
         let config = TransportConfig::builder()
             .build()
@@ -1628,6 +1649,67 @@ mod tests {
         let finished = digest(&s);
         s.on_max_stream_data(a, 100).unwrap();
         assert_ne!(digest(&s), finished, "the stream's send credit");
+    }
+
+    #[test]
+    fn a_peer_stream_opens_at_the_configured_priority_on_each_path() {
+        let now = test_epoch();
+        let srtt = Duration::from_millis(20);
+        let config = TransportConfig::builder()
+            .peer_stream_priority(5, true)
+            .build()
+            .expect("a valid transport config");
+        let configured = SendOrder {
+            class: 1,
+            urgency: 5,
+            incremental: true,
+            order: 0,
+        };
+        let bidi = |index| StreamId::new(Side::Client, Dir::Bi, index).unwrap();
+        let uni = StreamId::new(Side::Client, Dir::Uni, 0).unwrap();
+        let code = AppCode::from_u32(1);
+        type Path<'a> = &'a dyn Fn(&mut StreamState, StreamId);
+        let stream: Path<'_> = &|s, id| {
+            s.on_stream_frame(id, 0, &[0; 10], false, now, srtt)
+                .unwrap()
+        };
+        // Each path names `target`, after a STREAM frame for `opener`, if any, opened the streams
+        // below it implicitly.
+        let paths: [(&str, Option<StreamId>, StreamId, Path<'_>); 7] = [
+            ("STREAM", None, bidi(0), stream),
+            ("STREAM on a unidirectional stream", None, uni, stream),
+            ("RESET_STREAM", None, bidi(0), &|s, id| {
+                s.on_reset_stream(id, code, 0, now, srtt).unwrap();
+            }),
+            ("STOP_SENDING", None, bidi(0), &|s, id| {
+                s.on_stop_sending(id, code).unwrap();
+            }),
+            ("MAX_STREAM_DATA", None, bidi(0), &|s, id| {
+                s.on_max_stream_data(id, 100).unwrap();
+            }),
+            (
+                "STREAM_DATA_BLOCKED for a stream opened implicitly",
+                Some(bidi(2)),
+                bidi(1),
+                &|s, id| s.on_stream_data_blocked(id).unwrap(),
+            ),
+            (
+                "is_open of a stream opened implicitly",
+                Some(bidi(2)),
+                bidi(1),
+                &|s, id| assert!(s.is_open(id)),
+            ),
+        ];
+        for (name, opener, target, path) in paths {
+            let mut s = StreamState::new(Side::Server, &config, PagePool::new());
+            if let Some(opener) = opener {
+                stream(&mut s, opener);
+                assert!(s.streams.get(target).is_none(), "{name}: opened lazily");
+            }
+            path(&mut s, target);
+            let order = s.streams.get(target).map(|stream| stream.order());
+            assert_eq!(order, Some(configured), "{name}");
+        }
     }
 
     #[test]
