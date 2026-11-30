@@ -19,6 +19,7 @@ use roxygen_bufqueue::BufQueue;
 use super::prioritizer::MvfstOrder;
 use super::prioritizer::Prioritizer;
 use super::send_buf::SendBuffer;
+use super::state::SendState;
 use crate::AppCode;
 use crate::Connection;
 use crate::SendOrder;
@@ -83,6 +84,11 @@ impl<P: Prioritizer> StreamMut<'_, P> {
         self.conn
             .stream_send_buf(self.id)
             .map_or(0, SendBuffer::acked_end)
+    }
+
+    /// Returns the state of the stream's send half, `None` without one.
+    pub fn send_state(&self) -> Option<SendState> {
+        self.conn.stream_send_state(self.id)
     }
 
     /// Returns the offset after the highest byte sent on the stream, its flow-control usage, or

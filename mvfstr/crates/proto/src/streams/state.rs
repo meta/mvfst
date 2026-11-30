@@ -268,6 +268,17 @@ impl RecvState {
         Transition::Moved
     }
 
+    /// Records that a RESET_STREAM carrying `code` and `final_size` arrived after every byte, for
+    /// an application that takes such a reset: Data Recvd moves to Reset Recvd, which drops the
+    /// unread bytes. Other states are unchanged.
+    pub fn on_reset_after_end(&mut self, code: AppCode, final_size: u64) -> Transition {
+        match self {
+            RecvState::DataRecvd => *self = RecvState::ResetRecvd { code, final_size },
+            _ => return Transition::Unchanged,
+        }
+        Transition::Moved
+    }
+
     /// Records that the application has been notified of the reset.
     pub fn on_reset_read(&mut self) -> Result<Transition, InvalidTransition> {
         match *self {

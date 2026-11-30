@@ -341,6 +341,9 @@ pub(crate) struct StreamState<P: Prioritizer = MvfstOrder> {
     /// Whether an open failed at the peer's stream limit, by direction: `StreamsAvailable`
     /// follows a rise.
     open_refused: [bool; 2],
+    /// Whether every rise of the peer's stream limit makes `StreamsAvailable` due
+    /// ([`TransportConfig::streams_available_on_every_rise`]).
+    every_rise: bool,
     /// Bytes staged on every stream and not yet sent.
     pub(crate) staged: u64,
     /// The number of streams whose push sender was refused bytes and waits for `Writable`.
@@ -368,6 +371,9 @@ pub(crate) struct StreamState<P: Prioritizer = MvfstOrder> {
     /// Whether the RESET_STREAM that answers a peer's STOP_SENDING waits for the application's
     /// reset ([`TransportConfig::hold_stop_sending_reset`]).
     hold_stop_sending_reset: bool,
+    /// Whether a peer's RESET_STREAM after every byte arrived gives a reset edge
+    /// ([`TransportConfig::reset_after_end`]).
+    reset_after_end: bool,
 }
 
 /// Growths of acknowledged prefixes in the order they happened, one entry per stream with the
@@ -447,6 +453,7 @@ impl<P: Prioritizer> StreamState<P> {
             ],
             streams_blocked: [IncrementalValue::idle(); 2],
             open_refused: [false; 2],
+            every_rise: config.streams_available_on_every_rise(),
             staged: 0,
             push_blocked: 0,
             rewake: false,
@@ -459,6 +466,7 @@ impl<P: Prioritizer> StreamState<P> {
             acked: (side == Side::Client && config.stream_ack_progress())
                 .then(AckedProgress::default),
             hold_stop_sending_reset: config.hold_stop_sending_reset(),
+            reset_after_end: config.reset_after_end(),
         }
     }
 
@@ -1127,20 +1135,23 @@ impl<P: Prioritizer> StreamState<P> {
     }
 
     /// Takes the peer's MAX_STREAMS for `dir`; returns whether `StreamsAvailable` is due: the
-    /// limit rose after an open failed at it.
+    /// limit rose after an open failed at it, or at all with
+    /// [`TransportConfig::streams_available_on_every_rise`].
     pub(crate) fn on_max_streams(&mut self, dir: Dir, max: u64) -> Result<bool, ConnError> {
         self.raise_stream_limit(dir, max)
             .map_err(|code| ConnError::new(code, "MAX_STREAMS above 2^60"))
     }
 
     /// Applies the peer's stream limit for `dir`. A rise unblocks the next open, so a pending
-    /// STREAMS_BLOCKED is no longer current; returns whether `StreamsAvailable` is due.
+    /// STREAMS_BLOCKED is no longer current; returns whether `StreamsAvailable` is due: after an
+    /// open failed at the limit, or on every rise if configured, as mvfst reports them.
     fn raise_stream_limit(&mut self, dir: Dir, max: u64) -> Result<bool, TransportErrorCode> {
         if !self.streams.on_peer_max_streams(dir, max)? {
             return Ok(false);
         }
         self.streams_blocked[dir_index(dir)].cancel();
-        Ok(std::mem::take(&mut self.open_refused[dir_index(dir)]))
+        let refused = std::mem::take(&mut self.open_refused[dir_index(dir)]);
+        Ok(refused || self.every_rise)
     }
 
     /// Takes a STREAM frame for stream `id`: `data` at `offset`, with the FIN if `fin`.
@@ -1219,7 +1230,9 @@ impl<P: Prioritizer> StreamState<P> {
 
     /// Takes a RESET_STREAM for stream `id` with the peer's `code` and `final_size`. Unless the
     /// receive half already ended, delivery stops and the unread bytes return to the connection
-    /// window; either way the final size must agree with what arrived.
+    /// window; either way the final size must agree with what arrived. With
+    /// [`TransportConfig::reset_after_end`] a reset after every byte arrived also stops delivery,
+    /// and one after every byte was read still gives the reset edge, once.
     pub(crate) fn on_reset_stream(
         &mut self,
         id: StreamId,
@@ -1238,10 +1251,9 @@ impl<P: Prioritizer> StreamState<P> {
         else {
             return self.check_reaped(id, final_size, true);
         };
-        let receiving = matches!(
-            stream.view().recv_state(),
-            Some(RecvState::Recv | RecvState::SizeKnown)
-        );
+        let state = stream.view().recv_state();
+        let receiving = matches!(state, Some(RecvState::Recv | RecvState::SizeKnown));
+        let after_end = self.reset_after_end;
         let Some(recv) = stream.data_mut().recv.as_mut() else {
             return Ok(());
         };
@@ -1251,21 +1263,26 @@ impl<P: Prioritizer> StreamState<P> {
                 "RESET_STREAM against the final size",
             )
         };
-        if !receiving {
-            return match recv.buf.final_size() {
-                Some(size) if size == final_size => Ok(()),
-                _ => Err(final_size_error()),
-            };
+        if !receiving && recv.buf.final_size() != Some(final_size) {
+            return Err(final_size_error());
         }
-        let held = recv.buf.ranges();
-        recv.buf
-            .on_reset(final_size, &self.pool)
-            .map_err(|_| final_size_error())?;
-        self.ranges -= held;
-        recv.flow
-            .on_reset(&mut self.conn_recv, final_size, now, srtt)
-            .map_err(|e| ConnError::new(e.code(), "RESET_STREAM past the flow control limit"))?;
-        stream.on_reset_received(code, final_size);
+        if receiving || (after_end && state == Some(RecvState::DataRecvd)) {
+            let held = recv.buf.ranges();
+            recv.buf
+                .on_reset(final_size, &self.pool)
+                .map_err(|_| final_size_error())?;
+            self.ranges -= held;
+            recv.flow
+                .on_reset(&mut self.conn_recv, final_size, now, srtt)
+                .map_err(|e| {
+                    ConnError::new(e.code(), "RESET_STREAM past the flow control limit")
+                })?;
+        }
+        if receiving {
+            stream.on_reset_received(code, final_size);
+        } else if after_end {
+            stream.on_reset_after_end(code, final_size);
+        }
         Ok(())
     }
 

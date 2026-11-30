@@ -200,6 +200,9 @@ struct Stream<D> {
     stop_code: Option<AppCode>,
     /// The code of the peer's STOP_SENDING, once it arrived.
     peer_stop: Option<AppCode>,
+    /// The code and final size of the peer's RESET_STREAM that arrived after every byte was read,
+    /// set by [`StreamGuard::on_reset_after_end`].
+    read_reset: Option<(AppCode, u64)>,
     /// Whether the RESET_STREAM of a send half the peer's STOP_SENDING reset waits for the
     /// application's reset, set by [`StreamGuard::hold_reset`].
     reset_held: bool,
@@ -926,6 +929,7 @@ impl<D> Entry<D> {
                 owed: Owed::default(),
                 stop_code: None,
                 peer_stop: None,
+                read_reset: None,
                 reset_held: false,
                 producer_pending: true,
                 closed_delivered: false,
@@ -1125,6 +1129,28 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
         transition
     }
 
+    /// Records a RESET_STREAM that arrived after every byte, its final size checked, for an
+    /// application that takes such a reset ([`TransportConfig::reset_after_end`]). In Data Recvd
+    /// delivery is interrupted as by [`on_reset_received`](Self::on_reset_received). In Data Read
+    /// the half stays read: the first such frame marks a reset edge, which carries its code and
+    /// final size.
+    ///
+    /// [`TransportConfig::reset_after_end`]: crate::TransportConfig::reset_after_end
+    pub(crate) fn on_reset_after_end(&mut self, code: AppCode, final_size: u64) {
+        let stream = self.stream_mut();
+        match stream.halves.recv.as_mut() {
+            Some(recv @ RecvState::DataRecvd) => {
+                recv.on_reset_after_end(code, final_size);
+                stream.edges.0 &= !(Edges::READABLE | Edges::FINISHED);
+            }
+            Some(RecvState::DataRead) if stream.read_reset.is_none() => {
+                stream.read_reset = Some((code, final_size));
+            }
+            _ => return,
+        }
+        stream.edges.0 |= Edges::RESET;
+    }
+
     /// Records that a STOP_SENDING arrived (the table has checked the stream has a send half).
     /// The first one marks a stopped edge in place of pending writable and credit edges, and the
     /// send half resets with the peer's code and `final_size` (the bytes sent so far) unless it
@@ -1183,13 +1209,18 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
             return Some(edge);
         }
         let edges = &mut stream.edges;
-        // Only a move to Reset Recvd marks the reset edge, and only its delivery leaves it.
-        if edges.take(Edges::RESET)
-            && let Some(recv) = stream.halves.recv.as_mut()
-            && let RecvState::ResetRecvd { code, final_size } = *recv
-        {
-            let _ = recv.on_reset_read();
-            return Some(StreamReady::Reset { code, final_size });
+        // A move to Reset Recvd marks the reset edge, and only its delivery leaves it; a reset
+        // after every byte was read marks it with the half left in Data Read.
+        if edges.take(Edges::RESET) {
+            if let Some(recv) = stream.halves.recv.as_mut()
+                && let RecvState::ResetRecvd { code, final_size } = *recv
+            {
+                let _ = recv.on_reset_read();
+                return Some(StreamReady::Reset { code, final_size });
+            }
+            if let Some((code, final_size)) = stream.read_reset {
+                return Some(StreamReady::Reset { code, final_size });
+            }
         }
         if edges.take(Edges::STOPPED)
             && let Some(code) = stream.peer_stop
@@ -1290,6 +1321,7 @@ impl<'a, D> StreamRef<'a, D> {
             s.owed,
             s.stop_code,
             s.peer_stop,
+            s.read_reset,
             s.reset_held,
             s.producer_pending,
             s.closed_delivered,
@@ -3435,7 +3467,7 @@ mod tests {
     fn a_connections_stream_entry_keeps_its_size() {
         assert_eq!(
             size_of::<Entry<crate::streams::conn::StreamParts>>(),
-            672,
+            704,
             "bytes of a stream's entry in a connection's stream table"
         );
     }

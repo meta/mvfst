@@ -158,6 +158,80 @@ fn an_open_refused_before_the_peers_limits_arrive_hears_of_them_and_sends_no_blo
     assert!(pair.client.conn_mut().open_stream(Dir::Bi, ORDER).is_ok());
 }
 
+/// The `StreamsAvailable` events, bidirectional then unidirectional, that `conn` has not
+/// delivered yet.
+fn streams_available(conn: &mut Connection) -> (usize, usize) {
+    std::iter::from_fn(|| conn.poll_event()).fold((0, 0), |(bi, uni), event| match event {
+        ConnEvent::StreamsAvailable { dir: Dir::Bi } => (bi + 1, uni),
+        ConnEvent::StreamsAvailable { dir: Dir::Uni } => (bi, uni + 1),
+        _ => (bi, uni),
+    })
+}
+
+#[test]
+fn every_rise_of_the_peers_stream_limit_gives_one_streams_available() {
+    let setup = Setup {
+        client_transport: config(|c| c.streams_available_on_every_rise(true)),
+        server_transport: config(|c| c.max_streams_bidi(2).max_streams_uni(0)),
+        ..Setup::default()
+    };
+    let (_, mut pair) = handshake(setup.pair());
+    let count = |pair: &Pair, dir| {
+        pair.client
+            .events
+            .iter()
+            .filter(|event| **event == ConnEvent::StreamsAvailable { dir })
+            .count()
+    };
+    assert_eq!(
+        (count(&pair, Dir::Bi), count(&pair, Dir::Uni)),
+        (1, 0),
+        "the transport parameters open bidirectional streams only, and no open was refused"
+    );
+
+    let now = pair.now;
+    let server = pair.server.conn();
+    let pn = server.recovery.space(Space::Data).next_pn() + 10;
+    let raise = [
+        Frame::MaxStreams {
+            dir: Dir::Bi,
+            max: varint(4),
+        },
+        Frame::MaxStreams {
+            dir: Dir::Uni,
+            max: varint(1),
+        },
+    ];
+    let packet = Forge::of(server, Space::Data, pn, &raise).seal(server);
+    let client = pair.client.conn_mut();
+    deliver(client, now, server_addr(), packet);
+    assert_eq!(
+        streams_available(client),
+        (1, 1),
+        "a rise of each limit without a refused open"
+    );
+
+    let server = pair.server.conn();
+    let same = [
+        Frame::MaxStreams {
+            dir: Dir::Bi,
+            max: varint(3),
+        },
+        Frame::MaxStreams {
+            dir: Dir::Bi,
+            max: varint(4),
+        },
+    ];
+    let packet = Forge::of(server, Space::Data, pn + 1, &same).seal(server);
+    let client = pair.client.conn_mut();
+    deliver(client, now, server_addr(), packet);
+    assert_eq!(
+        streams_available(client),
+        (0, 0),
+        "MAX_STREAMS at or below the limit raises nothing"
+    );
+}
+
 #[test]
 fn stream_hands_out_open_streams_only() {
     let (_, mut pair) = handshake(Setup::default().pair());
@@ -1854,6 +1928,142 @@ fn a_reset_ends_a_receive_half_once_in_each_state_and_releases_its_bytes() {
         ],
         "one reset edge each, and no data edge after it"
     );
+}
+
+/// A pair after the handshake whose server takes a peer's reset after the end if `after_end`
+/// ([`TransportConfig::reset_after_end`]), with the client's first bidirectional stream carrying
+/// 10 bytes and the FIN to the server, its edges delivered, and `read` of them consumed.
+fn ended_request(after_end: bool, read: usize) -> (Pair, ToServer) {
+    let setup = Setup {
+        server_transport: config(|c| c.reset_after_end(after_end)),
+        ..Setup::default()
+    };
+    let (_, mut pair) = handshake(setup.pair());
+    let mut forge = ToServer::new(&pair);
+    let request = id(Side::Client, Dir::Bi, 0);
+    forge.send(&mut pair, &[stream_frame(request, 0, 10, true)]);
+    let server = pair.server.conn_mut();
+    assert_eq!(
+        edges(server),
+        [
+            (request, StreamReady::Opened),
+            (request, StreamReady::Readable),
+            (request, StreamReady::Finished)
+        ]
+    );
+    server.stream(request).unwrap().consume(read).unwrap();
+    (pair, forge)
+}
+
+fn request_reset(final_size: u64) -> Frame<'static> {
+    Frame::ResetStream {
+        id: id(Side::Client, Dir::Bi, 0),
+        error_code: varint(0x10c),
+        final_size: varint(final_size),
+    }
+}
+
+#[test]
+fn a_reset_in_data_recvd_drops_the_unread_bytes_and_gives_reset_once() {
+    let request = id(Side::Client, Dir::Bi, 0);
+    let released = |pair: &Pair| pair.server.conn().sources.streams.conn_recv.consumed();
+    let (mut pair, mut forge) = ended_request(true, 4);
+    assert_eq!(
+        recv_state(&pair.server, request),
+        Some(RecvState::DataRecvd)
+    );
+    assert_eq!(released(&pair), 4);
+    forge.send(&mut pair, &[request_reset(10)]);
+    assert_eq!(
+        released(&pair),
+        10,
+        "the 6 unread bytes return to the connection window"
+    );
+    let server = pair.server.conn_mut();
+    assert_eq!(
+        edges(server),
+        [(
+            request,
+            StreamReady::Reset {
+                code: AppCode::from_u32(0x10c),
+                final_size: 10
+            }
+        )]
+    );
+    let mut stream = server.stream(request).unwrap();
+    assert!(stream.readable().is_empty());
+    assert_eq!(stream.consume(6), Err(StreamError::BeyondReadable));
+    forge.send(&mut pair, &[request_reset(10)]);
+    let server = pair.server.conn_mut();
+    assert_eq!(
+        edges(server),
+        [],
+        "a retransmitted RESET_STREAM marks nothing"
+    );
+    assert_eq!(local_close(server), None);
+}
+
+#[test]
+fn a_reset_in_data_read_gives_reset_once_and_the_half_stays_read() {
+    let request = id(Side::Client, Dir::Bi, 0);
+    let (mut pair, mut forge) = ended_request(true, 10);
+    assert_eq!(recv_state(&pair.server, request), Some(RecvState::DataRead));
+    forge.send(&mut pair, &[request_reset(10), request_reset(10)]);
+    let server = pair.server.conn_mut();
+    assert_eq!(
+        edges(server),
+        [(
+            request,
+            StreamReady::Reset {
+                code: AppCode::from_u32(0x10c),
+                final_size: 10
+            }
+        )],
+        "one reset edge for both frames"
+    );
+    assert_eq!(recv_state(&pair.server, request), Some(RecvState::DataRead));
+    forge.send(&mut pair, &[request_reset(10)]);
+    let server = pair.server.conn_mut();
+    assert_eq!(
+        edges(server),
+        [],
+        "a retransmitted RESET_STREAM marks nothing"
+    );
+    assert_eq!(local_close(server), None);
+}
+
+#[test]
+fn a_reset_after_the_end_against_the_final_size_closes_the_connection() {
+    for read in [4, 10] {
+        for final_size in [9, 11] {
+            let (mut pair, mut forge) = ended_request(true, read);
+            forge.send(&mut pair, &[request_reset(final_size)]);
+            assert_eq!(
+                local_close(pair.server.conn_mut()),
+                Some((
+                    TransportErrorCode::FINAL_SIZE_ERROR,
+                    Some(VarInt::from_u32(RESET_STREAM_TYPE))
+                )),
+                "{read} bytes read, final size {final_size}"
+            );
+        }
+    }
+}
+
+#[test]
+fn without_the_switch_a_reset_after_the_end_is_dropped() {
+    let request = id(Side::Client, Dir::Bi, 0);
+    for read in [4, 10] {
+        let (mut pair, mut forge) = ended_request(false, read);
+        forge.send(&mut pair, &[request_reset(10)]);
+        let server = pair.server.conn_mut();
+        assert_eq!(edges(server), [], "{read} bytes read");
+        assert_eq!(
+            server.stream(request).unwrap().readable().chain_length(),
+            10 - read
+        );
+        assert_eq!(local_close(server), None);
+    }
 }
 
 /// Returns the receive state of stream `id` at `peer`, if the stream is open there.

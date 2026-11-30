@@ -453,6 +453,8 @@ pub struct TransportConfig {
     stream_ack_progress: bool,
     peer_stream_priority: (u8, bool),
     hold_stop_sending_reset: bool,
+    streams_available_on_every_rise: bool,
+    reset_after_end: bool,
 }
 
 /// The largest transport parameter id RFC 9000 defines, retry_source_connection_id.
@@ -502,6 +504,8 @@ impl Default for TransportConfig {
             stream_ack_progress: false,
             peer_stream_priority: (3, false),
             hold_stop_sending_reset: false,
+            streams_available_on_every_rise: false,
+            reset_after_end: false,
         }
     }
 }
@@ -707,6 +711,18 @@ impl TransportConfig {
     /// application's reset, which gives it its code.
     pub fn hold_stop_sending_reset(&self) -> bool {
         self.hold_stop_sending_reset
+    }
+
+    /// Returns whether every rise of the peer's stream limit gives `StreamsAvailable`, not only
+    /// a rise after an open failed at the limit.
+    pub fn streams_available_on_every_rise(&self) -> bool {
+        self.streams_available_on_every_rise
+    }
+
+    /// Returns whether a peer's RESET_STREAM after every byte and the FIN arrived ends the
+    /// receive half's delivery with a reset.
+    pub fn reset_after_end(&self) -> bool {
+        self.reset_after_end
     }
 }
 
@@ -967,6 +983,26 @@ impl TransportConfigBuilder {
     /// stream, or the stream never ends. Default off: the frame goes at once with the peer's code.
     pub fn hold_stop_sending_reset(mut self, hold: bool) -> Self {
         self.config.hold_stop_sending_reset = hold;
+        self
+    }
+
+    /// Sets whether every rise of the peer's stream limit, by MAX_STREAMS or its transport
+    /// parameters, gives [`ConnEvent::StreamsAvailable`](crate::ConnEvent::StreamsAvailable), as
+    /// mvfst reports every rise. An application that refuses opens itself, from the count of
+    /// `openable_streams` it last read, needs every rise. Default off: the event follows only a
+    /// rise after an open failed at the limit.
+    pub fn streams_available_on_every_rise(mut self, every: bool) -> Self {
+        self.config.streams_available_on_every_rise = every;
+        self
+    }
+
+    /// Sets whether a peer's RESET_STREAM that arrives once every byte and the FIN arrived, read
+    /// or not, gives [`StreamReady::Reset`](crate::StreamReady::Reset), as mvfst delivers it. The
+    /// unread bytes are dropped and their credit returns to the connection window; with every byte
+    /// read, the receive half stays read and only the edge is given, once. Default off: such a
+    /// frame is checked against the final size and dropped, as RFC 9000 allows.
+    pub fn reset_after_end(mut self, after_end: bool) -> Self {
+        self.config.reset_after_end = after_end;
         self
     }
 
@@ -1587,6 +1623,8 @@ mod tests {
         // RFC 9218's default urgency, 3, and not incremental.
         assert_eq!(config.peer_stream_priority(), (3, false));
         assert!(!config.hold_stop_sending_reset());
+        assert!(!config.streams_available_on_every_rise());
+        assert!(!config.reset_after_end());
     }
 
     #[test]
@@ -1628,6 +1666,8 @@ mod tests {
             })
             .peer_stream_priority(5, true)
             .hold_stop_sending_reset(true)
+            .streams_available_on_every_rise(true)
+            .reset_after_end(true)
             .build()
             .unwrap();
         assert_eq!(config.max_data(), 3 << 20);
@@ -1661,6 +1701,8 @@ mod tests {
         );
         assert_eq!(config.peer_stream_priority(), (5, true));
         assert!(config.hold_stop_sending_reset());
+        assert!(config.streams_available_on_every_rise());
+        assert!(config.reset_after_end());
     }
 
     #[test]
