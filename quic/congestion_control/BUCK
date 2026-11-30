@@ -72,10 +72,12 @@ mvfst_cpp_library(
         ],
         "ovr_config//os/constraints:android": [
             ":copa",
+            ":cuback",
             ":cubic",
         ],
         "ovr_config//os/constraints:iphoneos": [
             ":copa",
+            ":cuback",
             ":cubic",
         ],
     })

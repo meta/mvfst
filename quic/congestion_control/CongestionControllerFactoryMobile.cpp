@@ -9,6 +9,7 @@
 #include <quic/congestion_control/CongestionControllerFactory.h>
 
 #include <quic/congestion_control/Copa.h>
+#include <quic/congestion_control/QuicCuback.h>
 #include <quic/congestion_control/QuicCubic.h>
 
 #include <memory>
@@ -26,10 +27,13 @@ DefaultCongestionControllerFactory::makeCongestionController(
     case CongestionControlType::Copa:
       congestionController = std::make_unique<Copa>(conn);
       break;
+    case CongestionControlType::Cuback:
+      congestionController = std::make_unique<Cuback>(conn);
+      break;
     case CongestionControlType::None:
       break;
     default:
-      // Mobile builds only support Cubic and Copa
+      // Mobile builds only support Cubic, Copa and Cuback
       MVLOG_ERROR << "Unsupported congestion controller for mobile: "
                   << congestionControlTypeToString(type)
                   << ". Falling back to Cubic.";
