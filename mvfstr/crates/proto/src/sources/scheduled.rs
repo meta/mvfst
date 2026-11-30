@@ -31,6 +31,7 @@ use crate::datagram::wire_key;
 use crate::recovery::Space;
 use crate::recovery::sent::SentFrame;
 use crate::streams::conn::StreamState;
+use crate::streams::guard::Edge;
 use crate::streams::guard::Owed;
 use crate::streams::prioritizer::Prioritizer;
 use crate::streams::send_buf::FrameKind;
@@ -223,6 +224,11 @@ impl<P: Prioritizer> FrameSource for ScheduledSource<'_, P> {
         // The stream credit is spent while the stream may still take bytes, so STREAM_DATA_BLOCKED
         // is due, as RFC 9000 advises.
         let blocked = send.buf.final_size().is_none() && send.credit.note_blocked().is_some();
+        // Checked after the last use of `send`, so that its result is not held across the calls
+        // below.
+        if send.buf.take_sent() {
+            stream.mark(Edge::Sent);
+        }
         if blocked {
             stream.owe(Owed::STREAM_DATA_BLOCKED);
         }

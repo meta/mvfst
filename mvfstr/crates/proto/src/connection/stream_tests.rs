@@ -4724,3 +4724,311 @@ fn a_stop_sending_after_the_fin_is_acknowledged_keeps_an_undelivered_progress_ed
         "a send half that ended does not reset, so its progress stands"
     );
 }
+
+#[test]
+fn sent_is_reported_when_the_frame_carrying_the_tracked_byte_is_built_before_any_ack() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let a = conn.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut stream = conn.stream(a).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    assert_eq!(stream.track_sent(8), Ok(()));
+    pair.step();
+    let conn = pair.client.conn_mut();
+    assert_eq!(conn.stream(a).unwrap().sent_end(), 5);
+    assert_eq!(edges(conn), [], "the bytes sent stop short of 8");
+    let mut stream = conn.stream(a).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"world")), Ok(5));
+    pair.step();
+    let conn = pair.client.conn_mut();
+    assert_eq!(
+        conn.stream(a).unwrap().acked_end(),
+        0,
+        "the ACK is a round trip away"
+    );
+    assert_eq!(edges(conn), [(a, StreamReady::Sent)]);
+    pair.run(pair.now + RTT);
+    let conn = pair.client.conn_mut();
+    assert_eq!(conn.stream(a).unwrap().acked_end(), 10);
+    assert_eq!(edges(conn), [], "the ACK reports nothing");
+}
+
+#[test]
+fn a_range_lost_and_sent_again_gives_no_second_sent_edge() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let from = pair.client.sent.len();
+    pair.to_server.set_loss(Loss::Drop(vec![from]));
+    let conn = pair.client.conn_mut();
+    let a = conn.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut stream = conn.stream(a).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    assert_eq!(stream.track_sent(5), Ok(()));
+    pair.step();
+    assert_eq!(edges(pair.client.conn_mut()), [(a, StreamReady::Sent)]);
+    pair.run(pair.now + 10 * RTT);
+    let frame = Sent::Stream {
+        id: a,
+        offset: 0,
+        len: 5,
+        fin: false,
+    };
+    assert_eq!(
+        count(&sent_frames(&pair.client, from), frame),
+        2,
+        "the lost frame was sent again"
+    );
+    let conn = pair.client.conn_mut();
+    assert_eq!(conn.stream(a).unwrap().acked_end(), 5);
+    assert_eq!(edges(conn), [], "the bytes sent again report nothing");
+}
+
+#[test]
+fn sent_past_the_final_size_waits_for_the_fin_to_be_sent() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let a = conn.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut stream = conn.stream(a).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    assert_eq!(
+        stream.track_sent(6),
+        Ok(()),
+        "the FIN counts as the byte at the final size"
+    );
+    pair.step();
+    let conn = pair.client.conn_mut();
+    assert_eq!(conn.stream(a).unwrap().sent_end(), 5);
+    assert_eq!(edges(conn), [], "every byte is sent, but not the FIN");
+    assert_eq!(conn.stream(a).unwrap().finish(), Ok(()));
+    let from = pair.client.sent.len();
+    pair.step();
+    let fin_alone = Sent::Stream {
+        id: a,
+        offset: 5,
+        len: 0,
+        fin: true,
+    };
+    assert_eq!(
+        count(&sent_frames(&pair.client, from), fin_alone),
+        1,
+        "the FIN went in a frame of its own"
+    );
+    assert_eq!(edges(pair.client.conn_mut()), [(a, StreamReady::Sent)]);
+
+    let conn = pair.client.conn_mut();
+    let b = conn.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut stream = conn.stream(b).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    assert_eq!(stream.finish(), Ok(()));
+    assert_eq!(stream.track_sent(6), Ok(()));
+    pair.step();
+    assert_eq!(
+        edges(pair.client.conn_mut()),
+        [(b, StreamReady::Sent)],
+        "the FIN went with the bytes"
+    );
+}
+
+#[test]
+fn sent_at_an_offset_sent_already_is_reported_at_once() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let a = conn.open_stream(Dir::Bi, ORDER).unwrap();
+    assert_eq!(conn.stream(a).unwrap().track_sent(0), Ok(()));
+    assert_eq!(
+        edges(conn),
+        [(a, StreamReady::Sent)],
+        "every stream has sent the bytes below 0"
+    );
+    let mut stream = conn.stream(a).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    pair.step();
+    let conn = pair.client.conn_mut();
+    assert_eq!(edges(conn), [], "nothing is tracked after the edge");
+    assert_eq!(conn.stream(a).unwrap().track_sent(3), Ok(()));
+    assert_eq!(edges(conn), [(a, StreamReady::Sent)]);
+    assert_eq!(conn.stream(a).unwrap().track_sent(5), Ok(()));
+    assert_eq!(edges(conn), [(a, StreamReady::Sent)]);
+}
+
+#[test]
+fn tracking_a_new_sent_offset_drops_the_undelivered_edge_of_the_one_before() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let a = conn.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut stream = conn.stream(a).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    assert_eq!(stream.track_sent(5), Ok(()));
+    pair.step();
+    let mut stream = pair.client.conn_mut().stream(a).unwrap();
+    assert_eq!(stream.sent_end(), 5, "the edge for 5 is marked");
+    assert_eq!(stream.track_sent(10), Ok(()));
+    assert_eq!(edges(pair.client.conn_mut()), [], "10 replaced 5");
+    let mut stream = pair.client.conn_mut().stream(a).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"world")), Ok(5));
+    pair.step();
+    assert_eq!(edges(pair.client.conn_mut()), [(a, StreamReady::Sent)]);
+}
+
+#[test]
+fn a_reset_drops_an_undelivered_sent_edge() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let a = conn.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut stream = conn.stream(a).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    assert_eq!(stream.track_sent(5), Ok(()));
+    pair.step();
+    let conn = pair.client.conn_mut();
+    assert_eq!(conn.stream(a).unwrap().sent_end(), 5, "the edge is marked");
+    assert_eq!(conn.stream(a).unwrap().reset(AppCode::from_u32(7)), Ok(()));
+    assert_eq!(edges(conn), []);
+}
+
+#[test]
+fn track_sent_after_a_reset_or_the_peers_stop_is_refused_as_track_is() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let [a, b] = [(); 2].map(|()| conn.open_stream(Dir::Bi, ORDER).unwrap());
+    for id in [a, b] {
+        let mut stream = conn.stream(id).unwrap();
+        assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    }
+    pair.run(pair.now + RTT);
+    let mut stream = pair.client.conn_mut().stream(a).unwrap();
+    assert_eq!(stream.reset(AppCode::from_u32(7)), Ok(()));
+    assert_eq!(stream.track_sent(5), Err(SendError::Ended));
+    let code = AppCode::from_u32(9);
+    let server = pair.server.conn_mut();
+    assert_eq!(server.stream(b).unwrap().stop_sending(code), Ok(()));
+    pair.run(pair.now + RTT);
+    let conn = pair.client.conn_mut();
+    assert_eq!(edges(conn), [(b, StreamReady::Stopped { code })]);
+    assert_eq!(
+        conn.stream(b).unwrap().track_sent(5),
+        Err(SendError::Stopped { code })
+    );
+    assert_eq!(edges(conn), [], "a refused track marks nothing");
+}
+
+#[test]
+fn a_peer_stop_sending_cancels_a_sent_offset_not_yet_reached() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let a = conn.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut stream = conn.stream(a).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    assert_eq!(stream.track_sent(6), Ok(()), "waits for the FIN");
+    pair.step();
+    to_client(
+        &mut pair,
+        &[Frame::StopSending {
+            id: a,
+            error_code: varint(9),
+        }],
+    );
+    let code = AppCode::from_u32(9);
+    let conn = pair.client.conn_mut();
+    assert_eq!(edges(conn), [(a, StreamReady::Stopped { code })]);
+    assert_eq!(
+        conn.stream(a).unwrap().finish(),
+        Err(SendError::Stopped { code }),
+        "the FIN never goes"
+    );
+    assert_eq!(edges(conn), []);
+}
+
+#[test]
+fn with_nothing_tracked_sending_gives_no_sent_edge() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let a = conn.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut stream = conn.stream(a).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    assert_eq!(stream.finish(), Ok(()));
+    pair.step();
+    assert_eq!(pair.client.conn_mut().stream(a).unwrap().sent_end(), 5);
+    assert_eq!(edges(pair.client.conn_mut()), []);
+}
+
+#[test]
+fn an_offset_sent_before_a_stop_sending_is_processed_still_gives_its_edge_once_before_the_stop() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let a = conn.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut stream = conn.stream(a).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    assert_eq!(stream.track_sent(5), Ok(()));
+    pair.step();
+    assert_eq!(pair.client.conn_mut().stream(a).unwrap().sent_end(), 5);
+    // The STOP_SENDING is processed before the application takes the edge, as the driver's
+    // Receive phase comes between its first transmit and its second application phase.
+    to_client(
+        &mut pair,
+        &[Frame::StopSending {
+            id: a,
+            error_code: varint(9),
+        }],
+    );
+    let code = AppCode::from_u32(9);
+    assert!(
+        matches!(
+            send_state(&pair.client, a),
+            Some(SendState::ResetSent { .. })
+        ),
+        "the STOP_SENDING reset the send half"
+    );
+    assert_eq!(
+        edges(pair.client.conn_mut()),
+        [(a, StreamReady::Sent), (a, StreamReady::Stopped { code })],
+        "the byte left before the stop, which drops no edge already marked"
+    );
+    assert_eq!(edges(pair.client.conn_mut()), [], "the edge is given once");
+}
+
+#[test]
+fn the_sent_end_with_the_fin_counts_a_fin_sent_and_keeps_it_through_a_stop_sending() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let [a, b] = [(); 2].map(|()| conn.open_stream(Dir::Bi, ORDER).unwrap());
+    for (id, fin) in [(a, true), (b, false)] {
+        let mut stream = conn.stream(id).unwrap();
+        assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+        if fin {
+            assert_eq!(stream.finish(), Ok(()));
+        }
+        assert_eq!(stream.sent_end_with_fin(), 0, "staged, not sent");
+    }
+    pair.step();
+    let conn = pair.client.conn_mut();
+    assert_eq!(
+        conn.stream(a).unwrap().sent_end_with_fin(),
+        6,
+        "the FIN counts as the byte at the final size"
+    );
+    assert_eq!(conn.stream(b).unwrap().sent_end_with_fin(), 5, "no FIN");
+    // As in the driver's turn, the STOP_SENDING is processed after the transmit that sent the
+    // FIN and before the application takes what that transmit reached.
+    to_client(
+        &mut pair,
+        &[a, b].map(|id| Frame::StopSending {
+            id,
+            error_code: varint(9),
+        }),
+    );
+    for id in [a, b] {
+        assert!(
+            matches!(
+                send_state(&pair.client, id),
+                Some(SendState::ResetSent { .. })
+            ),
+            "the STOP_SENDING reset the send half"
+        );
+    }
+    let conn = pair.client.conn_mut();
+    assert_eq!(
+        conn.stream(a).unwrap().sent_end_with_fin(),
+        6,
+        "the FIN left before the stop"
+    );
+    assert_eq!(conn.stream(b).unwrap().sent_end_with_fin(), 5);
+}

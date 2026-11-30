@@ -168,6 +168,9 @@ pub enum StreamReady {
     Finished,
     /// The stream's allowance rose to its low-water mark, for senders that push data.
     Writable,
+    /// Every byte below the offset given to [`StreamMut::track_sent`](crate::StreamMut::track_sent)
+    /// was sent.
+    Sent,
     /// The peer acknowledged every byte below the offset given to
     /// [`StreamMut::track`](crate::StreamMut::track).
     Progress,

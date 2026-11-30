@@ -665,7 +665,8 @@ impl QuicSession for Echo {
             StreamReady::Closed => {
                 let _ = self.reports.send(Report::Closed("server", id));
             }
-            StreamReady::Progress
+            StreamReady::Sent
+            | StreamReady::Progress
             | StreamReady::CreditRaised
             | StreamReady::Stopped { .. }
             | StreamReady::Reset { .. } => {}
@@ -742,6 +743,7 @@ impl QuicSession for PushClient {
                 let _ = self.reports.send(Report::Closed("client", id));
             }
             StreamReady::Opened
+            | StreamReady::Sent
             | StreamReady::Progress
             | StreamReady::CreditRaised
             | StreamReady::Stopped { .. }

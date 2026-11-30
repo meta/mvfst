@@ -99,6 +99,16 @@ impl<P: Prioritizer> StreamMut<'_, P> {
             .map_or(0, SendBuffer::sent_end)
     }
 
+    /// Returns [`sent_end`](Self::sent_end) plus one once the FIN was sent, the FIN counting as
+    /// the byte at the final size as it does for [`track_sent`](Self::track_sent); zero without a
+    /// send half. A reset after the FIN was sent, such as the peer's STOP_SENDING read after the
+    /// FIN left, keeps counting it.
+    pub fn sent_end_with_fin(&self) -> u64 {
+        self.conn
+            .stream_send_buf(self.id)
+            .map_or(0, SendBuffer::sent_end_with_fin)
+    }
+
     /// Tracks `offset`, so that a [`StreamReady::Progress`](crate::StreamReady::Progress) edge is
     /// marked once the peer has acknowledged every byte below it. The FIN counts as the byte at
     /// the final size, so an offset past the final size is reached when every byte and the FIN
@@ -130,6 +140,19 @@ impl<P: Prioritizer> StreamMut<'_, P> {
     /// with [`SendError::Ended`] once the half is reset.
     pub fn notify_credit_above(&mut self, limit: u64) -> Result<(), SendError> {
         self.conn.stream_notify_credit_above(self.id, limit)
+    }
+
+    /// Asks for a [`StreamReady::Sent`](crate::StreamReady::Sent) edge once every byte below
+    /// `offset` has been sent. The FIN counts as the byte at the final size, so the final size
+    /// plus one waits for the FIN to be sent. An offset already reached gives the edge at once.
+    /// Each call replaces the offset tracked before, drops an undelivered edge for it, and gives
+    /// at most one edge. A reset by [`reset`](Self::reset) cancels the offset and drops an
+    /// undelivered edge; the peer's STOP_SENDING cancels an offset not yet reached and keeps an
+    /// edge already marked, and so does a later reset that releases the RESET_STREAM held for that
+    /// STOP_SENDING ([`hold_stop_sending_reset`](crate::TransportConfig::hold_stop_sending_reset)).
+    /// After either, tracking fails as [`track`](Self::track) does.
+    pub fn track_sent(&mut self, offset: u64) -> Result<(), SendError> {
+        self.conn.stream_track_sent(self.id, offset)
     }
 
     /// Moves the stream to a new place in the wire order.

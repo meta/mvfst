@@ -223,6 +223,12 @@ pub struct SendBuffer {
     /// The acks that moved `acked` without touching `acked_above`.
     #[cfg(test)]
     direct_acks: usize,
+    /// The offset [`take_sent`](Self::take_sent) waits for, set by
+    /// [`track_sent`](Self::track_sent); 0 when none is.
+    tracked_sent: u64,
+    /// Whether [`reset`](Self::reset) came after the FIN was sent, which
+    /// [`sent_end_with_fin`](Self::sent_end_with_fin) still counts.
+    reset_after_fin: bool,
 }
 
 /// Where the FIN is; the final size is `end` once the FIN is staged.
@@ -365,14 +371,16 @@ impl SendBuffer {
         (self.base - before) as usize
     }
 
-    /// Abandons the stream for a RESET_STREAM: drops every entry and lost range and the tracked
-    /// offset, and returns the final size, the offset after the highest byte sent, as RFC 9000
-    /// defines it.
+    /// Abandons the stream for a RESET_STREAM: drops every entry and lost range and both tracked
+    /// offsets, keeps whether the FIN was sent, and returns the final size, the offset after the
+    /// highest byte sent, as RFC 9000 defines it.
     pub fn reset(&mut self) -> u64 {
         self.entries.clear();
         self.lost.clear();
         self.acked_above.clear();
         self.tracked = 0;
+        self.tracked_sent = 0;
+        self.reset_after_fin = self.fin_sent();
         self.base = self.sent;
         self.end = self.sent;
         self.acked = self.sent;
@@ -410,6 +418,19 @@ impl SendBuffer {
         self.sent
     }
 
+    /// Returns [`sent_end`](Self::sent_end) plus one once the FIN was sent, the FIN counting as
+    /// the byte at the final size: the end an offset given to [`track_sent`](Self::track_sent) is
+    /// reached at. A reset after the FIN was sent keeps counting it.
+    pub fn sent_end_with_fin(&self) -> u64 {
+        self.sent + u64::from(self.fin_sent())
+    }
+
+    /// Returns whether the FIN was sent, before a reset or with none.
+    fn fin_sent(&self) -> bool {
+        matches!(self.fin, FinState::Sent | FinState::Lost | FinState::Acked)
+            || self.reset_after_fin
+    }
+
     /// Returns the offset after the last byte pushed.
     pub fn staged_end(&self) -> u64 {
         self.end
@@ -431,6 +452,33 @@ impl SendBuffer {
             return false;
         }
         self.tracked = 0;
+        true
+    }
+
+    /// Waits for every byte below `offset` to be sent, in place of any offset tracked before;
+    /// [`take_sent`](Self::take_sent) reports it. The FIN counts as the byte at the final size, as
+    /// mvfst counts it for TX callbacks. Returns whether the offset is reached already, which
+    /// stops tracking it.
+    pub fn track_sent(&mut self, offset: u64) -> bool {
+        self.tracked_sent = offset;
+        offset == 0 || self.take_sent()
+    }
+
+    /// Returns whether the offset tracked for sending is reached, and stops tracking it if so.
+    #[inline]
+    pub fn take_sent(&mut self) -> bool {
+        self.tracked_sent != 0 && self.reach_sent()
+    }
+
+    /// [`take_sent`](Self::take_sent) once an offset is tracked; kept out of the STREAM frame path,
+    /// which tracks none in most streams.
+    #[cold]
+    #[inline(never)]
+    fn reach_sent(&mut self) -> bool {
+        if self.tracked_sent > self.sent_end_with_fin() {
+            return false;
+        }
+        self.tracked_sent = 0;
         true
     }
 

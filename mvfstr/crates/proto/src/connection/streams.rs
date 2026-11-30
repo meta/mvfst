@@ -128,6 +128,11 @@ impl<P: Prioritizer> Connection<P> {
         self.sources.streams.credit_limit(id)
     }
 
+    /// Asks for a `Sent` edge on stream `id` once every byte below `offset` is sent.
+    pub(crate) fn stream_track_sent(&mut self, id: StreamId, offset: u64) -> Result<(), SendError> {
+        self.sources.streams.track_sent(id, offset)
+    }
+
     /// Returns stream `id`'s send buffer, if it has a send half here.
     pub(crate) fn stream_send_buf(&self, id: StreamId) -> Option<&SendBuffer> {
         self.sources.streams.send_buf(id)

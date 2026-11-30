@@ -104,26 +104,29 @@ pub(crate) enum Edge {
     Progress,
     /// The peer's limit on the send half rose above the armed value.
     CreditRaised,
+    /// The sent bytes reached the offset tracked for sending.
+    Sent,
 }
 
 /// Undelivered readiness edges, as bits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Edges(u8);
+struct Edges(u16);
 
 impl Edges {
-    const OPENED: u8 = 1;
-    const READABLE: u8 = 1 << 1;
-    const FINISHED: u8 = 1 << 2;
-    const RESET: u8 = 1 << 3;
-    const STOPPED: u8 = 1 << 4;
-    const WRITABLE: u8 = 1 << 5;
-    const PROGRESS: u8 = 1 << 6;
-    const CREDIT: u8 = 1 << 7;
+    const OPENED: u16 = 1;
+    const READABLE: u16 = 1 << 1;
+    const FINISHED: u16 = 1 << 2;
+    const RESET: u16 = 1 << 3;
+    const STOPPED: u16 = 1 << 4;
+    const WRITABLE: u16 = 1 << 5;
+    const PROGRESS: u16 = 1 << 6;
+    const CREDIT: u16 = 1 << 7;
+    const SENT: u16 = 1 << 8;
     /// The data edges, which a coalescing take takes together.
-    const DATA: u8 = Self::OPENED | Self::READABLE | Self::FINISHED;
+    const DATA: u16 = Self::OPENED | Self::READABLE | Self::FINISHED;
 
     /// Clears `bit`, returning whether it was set.
-    fn take(&mut self, bit: u8) -> bool {
+    fn take(&mut self, bit: u16) -> bool {
         let had = self.0 & bit != 0;
         self.0 &= !bit;
         had
@@ -989,8 +992,8 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
     }
 
     /// Abandons the send half with RESET_STREAM carrying `code` and `final_size` (the bytes sent
-    /// so far), and marks the frame owed. Pending writable, progress and credit edges are
-    /// dropped: the half does not take bytes, and the reset cancels the tracked offset and the
+    /// so far), and marks the frame owed. Pending writable, progress, sent and credit edges are
+    /// dropped: the half does not take bytes, and the reset cancels the tracked offsets and the
     /// armed credit value.
     pub(crate) fn reset(
         &mut self,
@@ -1000,7 +1003,7 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
         let stream = self.stream_mut();
         let transition = send_half(&mut stream.halves, "reset")?.reset(code, final_size)?;
         stream.owed.0 |= Owed::RESET_STREAM.0;
-        stream.edges.0 &= !(Edges::WRITABLE | Edges::PROGRESS | Edges::CREDIT);
+        stream.edges.0 &= !(Edges::WRITABLE | Edges::PROGRESS | Edges::SENT | Edges::CREDIT);
         Ok(transition)
     }
 
@@ -1020,6 +1023,12 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
     /// which was for the value armed before.
     pub(crate) fn on_credit_armed(&mut self) {
         self.stream_mut().edges.0 &= !Edges::CREDIT;
+    }
+
+    /// Records that the application tracks a new offset for sending, and drops a pending sent
+    /// edge: it reported the offset tracked before.
+    pub(crate) fn on_track_sent(&mut self) {
+        self.stream_mut().edges.0 &= !Edges::SENT;
     }
 
     /// Records that a packet carrying the RESET_STREAM was acknowledged.
@@ -1088,10 +1097,10 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
 
     /// Marks a readiness edge after the data parts changed: new in-order bytes, the FIN made
     /// readable, the allowance back at its low-water mark, the tracked offset acknowledged, or
-    /// the send limit raised above the armed value. Data edges after the receive half was reset
-    /// or read to the end, and writable edges after the send half ended, are dropped; a reset
-    /// cancels the tracked offset and the armed value, so neither a progress edge nor a credit
-    /// edge is marked after it.
+    /// the offset tracked for sending sent, or the send limit raised above the armed value. Data
+    /// edges after the receive half was reset or read to the end, and writable edges after the
+    /// send half ended, are dropped; a reset cancels both tracked offsets and the armed value, so
+    /// no progress, sent or credit edge is marked after it.
     pub(crate) fn mark(&mut self, edge: Edge) {
         let stream = self.stream_mut();
         let delivering = matches!(
@@ -1107,6 +1116,7 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
             ),
             Edge::Progress => (Edges::PROGRESS, true),
             Edge::CreditRaised => (Edges::CREDIT, true),
+            Edge::Sent => (Edges::SENT, true),
         };
         if permitted {
             stream.edges.0 |= bit;
@@ -1199,9 +1209,11 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
     }
 
     /// Delivers the stream's next readiness edge, in the order opened, readable, finished,
-    /// reset, stopped, writable, credit raised, progress, and last closed. While coalescing is on,
-    /// delivering opened, readable or finished takes the stream's other pending ones of the three
-    /// with it. Delivering a reset moves the receive half to Reset Read.
+    /// reset, writable, sent, stopped, credit raised, progress, and last closed. A sent edge goes
+    /// before a stopped one, as the bytes it reports left before the STOP_SENDING was read; a
+    /// stopped edge drops writable and credit raised ones, so neither waits with it. While
+    /// coalescing is on, delivering opened, readable or finished takes the stream's other pending
+    /// ones of the three with it. Delivering a reset moves the receive half to Reset Read.
     pub(crate) fn take_edge(&mut self) -> Option<StreamReady> {
         let coalesce = self.streams.coalesce;
         let stream = self.stream_mut();
@@ -1222,13 +1234,16 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
                 return Some(StreamReady::Reset { code, final_size });
             }
         }
+        if edges.take(Edges::WRITABLE) {
+            return Some(StreamReady::Writable);
+        }
+        if edges.take(Edges::SENT) {
+            return Some(StreamReady::Sent);
+        }
         if edges.take(Edges::STOPPED)
             && let Some(code) = stream.peer_stop
         {
             return Some(StreamReady::Stopped { code });
-        }
-        if edges.take(Edges::WRITABLE) {
-            return Some(StreamReady::Writable);
         }
         if edges.take(Edges::CREDIT) {
             return Some(StreamReady::CreditRaised);

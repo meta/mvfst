@@ -166,6 +166,28 @@ pub(crate) struct StreamParts {
     pub(crate) recv: Option<RecvPart>,
 }
 
+/// Returns the send buffer of `stream` for an offset to track in it: refused without a send half,
+/// and once the half was reset, by the application or by the peer's STOP_SENDING.
+fn tracked_buf<'a, P: Prioritizer>(
+    stream: &'a mut StreamGuard<'_, StreamParts, P>,
+) -> Result<&'a mut SendBuffer, SendError> {
+    let view = stream.view();
+    let reset = matches!(
+        view.send_state(),
+        Some(SendState::ResetSent { .. } | SendState::ResetRecvd { .. })
+    );
+    let peer_stop = view.peer_stop();
+    let send = stream
+        .data_mut()
+        .send
+        .as_mut()
+        .ok_or(SendError::NoSendHalf)?;
+    if reset {
+        return Err(peer_stop.map_or(SendError::Ended, |code| SendError::Stopped { code }));
+    }
+    Ok(&mut send.buf)
+}
+
 impl StreamData for StreamParts {
     fn wire_data(&self) -> Option<Pending> {
         let send = self.send.as_ref()?;
@@ -937,19 +959,7 @@ impl<P: Prioritizer> StreamState<P> {
         let Some(mut stream) = self.streams.stream(id) else {
             return Err(SendError::Ended);
         };
-        let view = stream.view();
-        let reset = matches!(
-            view.send_state(),
-            Some(SendState::ResetSent { .. } | SendState::ResetRecvd { .. })
-        );
-        let peer_stop = view.peer_stop();
-        let Some(send) = stream.data_mut().send.as_mut() else {
-            return Err(SendError::NoSendHalf);
-        };
-        if reset {
-            return Err(peer_stop.map_or(SendError::Ended, |code| SendError::Stopped { code }));
-        }
-        let reached = send.buf.track(offset);
+        let reached = tracked_buf(&mut stream)?.track(offset);
         stream.on_track();
         if reached {
             stream.mark(Edge::Progress);
@@ -997,6 +1007,19 @@ impl<P: Prioritizer> StreamState<P> {
             .get(id)
             .and_then(|stream| stream.data().send.as_ref())
             .map_or(0, |send| send.credit.limit())
+    }
+
+    /// Asks for a `Sent` edge on stream `id` once every byte below `offset` is sent.
+    pub(crate) fn track_sent(&mut self, id: StreamId, offset: u64) -> Result<(), SendError> {
+        let Some(mut stream) = self.streams.stream(id) else {
+            return Err(SendError::Ended);
+        };
+        let reached = tracked_buf(&mut stream)?.track_sent(offset);
+        stream.on_track_sent();
+        if reached {
+            stream.mark(Edge::Sent);
+        }
+        Ok(())
     }
 
     /// Returns stream `id`'s send buffer, if the stream has a send half here.

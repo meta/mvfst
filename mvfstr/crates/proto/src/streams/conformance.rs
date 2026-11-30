@@ -1633,7 +1633,7 @@ fn edge_run<P: Prioritizer>(seed: u64, list_edges: bool, coalesce: bool) -> (Vec
 fn edges_arrive_in_the_same_order_with_and_without_list_edges<P: Prioritizer>() {
     // Edges delivered with list edges on, by kind in the order a stream's edges go, and the
     // `Closed` edges right after a data edge of their stream.
-    let (mut kinds, mut closed_after_data, mut taken) = ([0; 9], 0, 0);
+    let (mut kinds, mut closed_after_data, mut taken) = ([0; 10], 0, 0);
     for seed in 111..=116 {
         let (with, list_edges) = edge_run::<P>(seed, true, false);
         let (without, none) = edge_run::<P>(seed, false, false);
@@ -1645,7 +1645,7 @@ fn edges_arrive_in_the_same_order_with_and_without_list_edges<P: Prioritizer>() 
         for (id, edge) in with.iter().flat_map(|step| &step.1) {
             let kind = edge_kind(edge);
             kinds[kind] += 1;
-            closed_after_data += usize::from(kind == 8 && last.get(id).is_some_and(|&k| k < 3));
+            closed_after_data += usize::from(kind == 9 && last.get(id).is_some_and(|&k| k < 3));
             last.insert(*id, kind);
         }
         taken += list_edges;
@@ -1653,7 +1653,7 @@ fn edges_arrive_in_the_same_order_with_and_without_list_edges<P: Prioritizer>() 
     assert!(
         kinds
             .iter()
-            .zip([120, 170, 85, 23, 40, 38, 0, 48, 88])
+            .zip([120, 170, 85, 23, 38, 0, 40, 0, 48, 88])
             .all(|(&n, least)| n >= least)
             && closed_after_data >= 50
             && taken >= 380,
@@ -1663,18 +1663,19 @@ fn edges_arrive_in_the_same_order_with_and_without_list_edges<P: Prioritizer>() 
 }
 
 /// Returns the place of `edge`'s kind in the order a stream's edges go: `Opened`, `Readable`,
-/// `Finished`, `Reset`, `Stopped`, `Writable`, `CreditRaised`, `Progress`, `Closed`.
+/// `Finished`, `Reset`, `Writable`, `Sent`, `Stopped`, `CreditRaised`, `Progress`, `Closed`.
 fn edge_kind(edge: &StreamReady) -> usize {
     match edge {
         StreamReady::Opened => 0,
         StreamReady::Readable => 1,
         StreamReady::Finished => 2,
         StreamReady::Reset { .. } => 3,
-        StreamReady::Stopped { .. } => 4,
-        StreamReady::Writable => 5,
-        StreamReady::CreditRaised => 6,
-        StreamReady::Progress => 7,
-        StreamReady::Closed => 8,
+        StreamReady::Writable => 4,
+        StreamReady::Sent => 5,
+        StreamReady::Stopped { .. } => 6,
+        StreamReady::CreditRaised => 7,
+        StreamReady::Progress => 8,
+        StreamReady::Closed => 9,
     }
 }
 
@@ -1685,7 +1686,7 @@ fn edge_kind(edge: &StreamReady) -> usize {
 fn coalesced_edges_arrive_in_the_same_order_with_and_without_list_edges<P: Prioritizer>() {
     // Edges delivered with list edges on, by kind, and the `Closed` edges right after a data edge
     // of their stream.
-    let (mut kinds, mut closed_after_data, mut taken) = ([0; 9], 0, 0);
+    let (mut kinds, mut closed_after_data, mut taken) = ([0; 10], 0, 0);
     for seed in 111..=116 {
         let (with, list_edges) = edge_run::<P>(seed, true, true);
         let (without, none) = edge_run::<P>(seed, false, true);
@@ -1706,7 +1707,7 @@ fn coalesced_edges_arrive_in_the_same_order_with_and_without_list_edges<P: Prior
                     data.push(*id);
                 }
                 kinds[kind] += 1;
-                closed_after_data += usize::from(kind == 8 && last.get(id).is_some_and(|&k| k < 3));
+                closed_after_data += usize::from(kind == 9 && last.get(id).is_some_and(|&k| k < 3));
                 last.insert(*id, kind);
             }
         }
@@ -1715,7 +1716,7 @@ fn coalesced_edges_arrive_in_the_same_order_with_and_without_list_edges<P: Prior
     assert!(
         kinds
             .iter()
-            .zip([120, 50, 43, 23, 40, 38, 0, 48, 88])
+            .zip([120, 50, 43, 23, 38, 0, 40, 0, 48, 88])
             .all(|(&n, least)| n >= least)
             && closed_after_data >= 50
             && taken >= 215,
