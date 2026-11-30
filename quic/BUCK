@@ -1,5 +1,5 @@
 load("@fbsource//tools/build_defs:fb_native_wrapper.bzl", "fb_native")
-load("@fbsource//xplat/quic:defs.bzl", "mvfst_cpp_library")
+load("@fbsource//xplat/quic:defs.bzl", "mvfst_cpp_library", "mvfst_cpp_test")
 
 oncall("traffic_protocols")
 
@@ -185,6 +185,22 @@ mvfst_cpp_library(
         }),
         "fbsource//tools/build_defs/config/apps/shared:constraint-value-quic-typealiases-mobile": _CONSTANTS_TYPEALIASES_MOBILE_DEPS,
     }),
+)
+
+mvfst_cpp_test(
+    # Compile the mobile implementation without linking the server constants.
+    # @autodeps-skip
+    name = "QuicConstantsMobileTest",
+    srcs = [
+        "facebook/QuicConstantsMobile.cpp",
+        "facebook/test/QuicConstantsMobileTest.cpp",
+    ],
+    headers = _CONSTANTS_SERVER_HEADERS,
+    deps = _CONSTANTS_SERVER_DEPS
+    + [
+        "fbsource//third-party/fmt:fmt",
+        "fbsource//xplat/folly/portability:gtest",
+    ],
 )
 
 mvfst_cpp_library(
