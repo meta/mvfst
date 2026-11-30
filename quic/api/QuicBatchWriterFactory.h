@@ -22,15 +22,12 @@ namespace quic {
 using BatchWriterFactoryOverride = std::function<BatchWriterPtr(
     const quic::QuicBatchingMode& batchingMode,
     uint32_t batchSize,
-    DataPathType dataPathType,
     QuicConnectionStateBase& conn,
     bool gsoSupported)>;
 
-BatchWriterPtr makeGsoBatchWriter(uint32_t batchSize);
 BatchWriterPtr makeGsoInPlaceBatchWriter(
     uint32_t batchSize,
     QuicConnectionStateBase& conn);
-BatchWriterPtr makeSendmmsgGsoBatchWriter(uint32_t batchSize);
 BatchWriterPtr makeSendmmsgInplaceGsoInplaceBatchWriter(
     uint32_t batchSize,
     QuicConnectionStateBase& conn);
@@ -40,7 +37,6 @@ class BatchWriterFactory {
   static BatchWriterPtr makeBatchWriter(
       const quic::QuicBatchingMode& batchingMode,
       uint32_t batchSize,
-      DataPathType dataPathType,
       QuicConnectionStateBase& conn,
       bool gsoSupported);
 };

@@ -135,7 +135,7 @@ ssize_t LibevQuicAsyncUDPSocket::write(
 quic::Expected<int, QuicError> LibevQuicAsyncUDPSocket::getGSO() {
 #if defined(UDP_SEGMENT)
   // If runtime fallback in writeGSO() marked GSO as unsupported, return -1
-  // immediately so the transport switches to SinglePacketBatchWriter.
+  // immediately so the transport switches to a single packet batch writer.
   if (gso_ == -1) {
     return gso_;
   }
@@ -209,7 +209,7 @@ ssize_t LibevQuicAsyncUDPSocket::writeGSO(
     // reject UDP GSO with EIO/EINVAL/EMSGSIZE even though
     // getsockopt(UDP_SEGMENT) succeeds. Fall back to sending each QUIC
     // packet individually without GSO and mark GSO as unsupported so the
-    // transport layer switches to SinglePacketBatchWriter.
+    // transport layer switches to a single packet batch writer.
     //
     // We split by options.gso (the segment size) rather than by iovec,
     // because the ContinuousMemory path concatenates all packets into a
@@ -681,7 +681,7 @@ int LibevQuicAsyncUDPSocket::recvmmsg(
     struct mmsghdr* msgvec,
     unsigned int vlen,
     unsigned int flags,
-    struct timespec* timeout) {
+    [[maybe_unused]] struct timespec* timeout) {
 // recvmmsg is a Linux-only syscall; it is absent from Darwin's libc, so on
 // macOS (which is not FOLLY_MOBILE) fall through to the recvmsg loop below.
 #if !FOLLY_MOBILE && !defined(__APPLE__)

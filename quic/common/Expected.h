@@ -51,6 +51,10 @@ namespace expected_lite = ::nonstd::expected_lite;
 } // namespace detail_expected_lite
 } // namespace quic
 
+// Always use the bundled implementation; with std::expected selected, the
+// vendor header would not define quic::Expected.
+#define nsel_CONFIG_SELECT_EXPECTED nsel_EXPECTED_NONSTD
+
 #include <quic/common/third-party/expected.hpp>
 
 // Expose the vendor implementation in the global namespace symbols that
@@ -78,8 +82,8 @@ namespace quic {
 // a simple namespace replacement.
 
 template <class T>
-constexpr Expected<typename std::decay<T>::type, int> make_expected(T&& value) {
-  return Expected<typename std::decay<T>::type, int>(std::forward<T>(value));
+constexpr Expected<std::decay_t<T>, int> make_expected(T&& value) {
+  return Expected<std::decay_t<T>, int>(std::forward<T>(value));
 }
 
 template <class E>

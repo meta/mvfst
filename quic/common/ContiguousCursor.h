@@ -51,7 +51,7 @@ class ContiguousReadCursor {
 
   template <class T>
   bool tryReadBE(T& val) noexcept {
-    if (FOLLY_UNLIKELY(!canAdvance(sizeof(T)))) {
+    if (!canAdvance(sizeof(T))) [[unlikely]] {
       return false;
     }
     readBE(val);
@@ -60,7 +60,7 @@ class ContiguousReadCursor {
 
   template <class T>
   bool tryRead(T& val) noexcept {
-    if (FOLLY_UNLIKELY(!canAdvance(sizeof(T)))) {
+    if (!canAdvance(sizeof(T))) [[unlikely]] {
       return false;
     }
     read(val);
@@ -68,7 +68,7 @@ class ContiguousReadCursor {
   }
 
   [[nodiscard]] ByteRange peekBytes() const noexcept {
-    return ByteRange(data_, end_);
+    return {data_, end_};
   }
 
   // lambda that returns bool if should rollback to where data_ was before

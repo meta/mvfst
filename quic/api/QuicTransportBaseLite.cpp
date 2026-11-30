@@ -516,13 +516,34 @@ quic::Expected<void, LocalErrorCode> QuicTransportBaseLite::stopSending(
   }
   auto* stream = conn_->streamManager->getStreamIfExists(id);
   if (!stream) {
-    return quic::make_unexpected(LocalErrorCode::STREAM_NOT_EXISTS);
+    return releaseRemovedStreamReadBytes(id);
+  }
+  if (stream->flowControlState.manualRead) {
+    auto releaseResult = endManualReadFlowControl(*stream, Clock::now());
+    if (!releaseResult.has_value()) {
+      closeImpl(QuicError(
+          QuicErrorCode(releaseResult.error().code),
+          std::string("stopSending() error")));
+      return quic::make_unexpected(LocalErrorCode::TRANSPORT_ERROR);
+    }
+    updateWriteLooper(true);
   }
   if (stream->recvState == StreamRecvState::Closed) {
     // skip STOP_SENDING if ingress is already closed
     return {};
   }
   processTxStopSending(*stream);
+  if (stream->stopSendingRequested && stream->reliableSizeFromPeer) {
+    // The reliable bytes of a pending reliable reset are now dropped, so close
+    // the receive side.
+    auto closeResult = maybeCloseRetiredIngress(*stream);
+    if (!closeResult.has_value()) {
+      closeImpl(QuicError(
+          closeResult.error().code, std::string("stopSending() error")));
+      return quic::make_unexpected(LocalErrorCode::TRANSPORT_ERROR);
+    }
+    updateReadLooper();
+  }
   // send STOP_SENDING frame to peer
   sendSimpleFrame(*conn_, StopSendingFrame(id, error));
   updateWriteLooper(true);
@@ -542,7 +563,7 @@ QuicTransportBaseLite::stopSendingAndDropIngress(
   [[maybe_unused]] auto self = sharedGuard();
   auto* stream = conn_->streamManager->getStreamIfExists(id);
   if (!stream) {
-    return quic::make_unexpected(LocalErrorCode::STREAM_NOT_EXISTS);
+    return releaseRemovedStreamReadBytes(id);
   }
   if (stream->ingressRetired) {
     return {};
@@ -1201,6 +1222,83 @@ QuicTransportBaseLite::read(StreamId id, size_t maxLen) {
   }
 }
 
+quic::Expected<void, LocalErrorCode> QuicTransportBaseLite::setStreamManualRead(
+    StreamId id) {
+  if (isSendingStream(conn_->nodeType, id)) {
+    return quic::make_unexpected(LocalErrorCode::INVALID_OPERATION);
+  }
+  if (closeState_ != CloseState::OPEN) {
+    return quic::make_unexpected(LocalErrorCode::CONNECTION_CLOSED);
+  }
+  auto* stream = conn_->streamManager->getStreamIfExists(id);
+  if (!stream) {
+    return quic::make_unexpected(LocalErrorCode::STREAM_NOT_EXISTS);
+  }
+  if (stream->streamReadError || stream->ingressRetired) {
+    return quic::make_unexpected(LocalErrorCode::INVALID_OPERATION);
+  }
+  stream->flowControlState.manualRead = true;
+  return {};
+}
+
+quic::Expected<void, LocalErrorCode>
+QuicTransportBaseLite::releaseManualReadFlowControl(
+    StreamId id,
+    uint64_t bytes) {
+  if (isSendingStream(conn_->nodeType, id)) {
+    return quic::make_unexpected(LocalErrorCode::INVALID_OPERATION);
+  }
+  if (closeState_ != CloseState::OPEN) {
+    return quic::make_unexpected(LocalErrorCode::CONNECTION_CLOSED);
+  }
+  quic::Expected<void, QuicError> releaseResult;
+  auto* stream = conn_->streamManager->getStreamIfExists(id);
+  if (stream) {
+    if ((stream->streamReadError || stream->ingressRetired) &&
+        !stream->flowControlState.manualRead) {
+      // A reset or dropped ingress already released everything.
+      return {};
+    }
+    if (!stream->flowControlState.manualRead) {
+      return quic::make_unexpected(LocalErrorCode::INVALID_OPERATION);
+    }
+    if (bytes == 0) {
+      return {};
+    }
+    if (bytes > stream->unreleasedReadBytes()) {
+      return quic::make_unexpected(LocalErrorCode::INVALID_OPERATION);
+    }
+    releaseResult =
+        quic::releaseManualReadFlowControl(*stream, bytes, Clock::now());
+  } else if (bytes == 0) {
+    return {};
+  } else {
+    auto consumed =
+        conn_->streamManager->consumeRemovedUnreleasedReadBytes(id, bytes);
+    if (!consumed.has_value()) {
+      return quic::make_unexpected(consumed.error());
+    }
+    releaseResult = releaseConnReadFlowControl(*conn_, bytes, Clock::now());
+  }
+  if (!releaseResult.has_value()) {
+    closeImpl(QuicError(
+        QuicErrorCode(releaseResult.error().code),
+        std::string("releaseManualReadFlowControl() error")));
+    return quic::make_unexpected(LocalErrorCode::TRANSPORT_ERROR);
+  }
+  updateWriteLooper(true);
+  return {};
+}
+
+quic::Expected<void, LocalErrorCode>
+QuicTransportBaseLite::releaseRemovedStreamReadBytes(StreamId id) {
+  auto unreleased = conn_->streamManager->removedUnreleasedReadBytes(id);
+  if (!unreleased) {
+    return quic::make_unexpected(LocalErrorCode::STREAM_NOT_EXISTS);
+  }
+  return releaseManualReadFlowControl(id, *unreleased);
+}
+
 void QuicTransportBaseLite::setQLogger(std::shared_ptr<QLogger> qLogger) {
   // setQLogger can be called multiple times for the same connection and with
   // the same qLogger we track the number of times it gets set and the number
@@ -1552,14 +1650,18 @@ void QuicTransportBaseLite::updateReadLooper() {
     readLooper_->stop();
     return;
   }
-  auto matcherFn = [&readCallbacks = readCallbacks_](StreamId s) {
-    auto readCb = readCallbacks.find(s);
-    if (readCb == readCallbacks.end()) {
+  auto matcherFn = [this](StreamId s) {
+    auto readCb = readCallbacks_.find(s);
+    if (readCb == readCallbacks_.end() || !readCb->second.readCb) {
       return false;
     }
-    // TODO: if the stream has an error and it is also paused we should
-    // still return an error
-    return readCb->second.readCb && readCb->second.resumed;
+    if (readCb->second.resumed) {
+      return true;
+    }
+    auto* stream = conn_->streamManager->getStreamIfExists(s);
+    return stream && stream->streamReadError &&
+        (!stream->reliableSizeFromPeer ||
+         *stream->reliableSizeFromPeer <= stream->currentReadOffset);
   };
   auto iter = std::find_if(
       conn_->streamManager->readableStreams().begin(),
@@ -2274,24 +2376,18 @@ quic::Expected<void, LocalErrorCode> QuicTransportBaseLite::resetStreamInternal(
     if (!stream) {
       return quic::make_unexpected(LocalErrorCode::STREAM_NOT_EXISTS);
     }
-    if (stream->appErrorCodeToPeer &&
-        *stream->appErrorCodeToPeer != errorCode) {
-      // We can't change the error code across resets for a stream
-      return quic::make_unexpected(LocalErrorCode::INVALID_OPERATION);
+    if (stream->appErrorCodeToPeer) {
+      // The error code can't change across resets for a stream
+      errorCode = *stream->appErrorCodeToPeer;
     }
     Optional<uint64_t> maybeReliableSize = std::nullopt;
     if (reliable) {
       maybeReliableSize = stream->reliableResetCheckpoint;
     }
-    if (stream->reliableSizeToPeer && maybeReliableSize &&
-        *maybeReliableSize > *stream->reliableSizeToPeer) {
-      // We can't increase the reliable size in a reset
-      return quic::make_unexpected(LocalErrorCode::INVALID_OPERATION);
-    }
-    if (maybeReliableSize && *maybeReliableSize > 0 &&
-        (stream->sendState == StreamSendState::ResetSent)) {
-      // We can't send a reliable reset with a non-zero reliable size if
-      // we've already sent a non-reliable reset
+    if (stream->sendState == StreamSendState::ResetSent &&
+        maybeReliableSize.value_or(0) >
+            stream->reliableSizeToPeer.value_or(0)) {
+      // We can't increase the reliable size in a subsequent reset
       return quic::make_unexpected(LocalErrorCode::INVALID_OPERATION);
     }
     // Invoke state machine
@@ -2491,10 +2587,20 @@ void QuicTransportBaseLite::handleDeliveryCallbacks() {
         conn_->streamManager->getStream(streamId).value_or(nullptr));
     auto maxOffsetToDeliver = getLargestDeliverableOffset(*stream);
 
-    if (maxOffsetToDeliver.has_value() && !stream->usesUnifiedSendBuffer()) {
+    if (maxOffsetToDeliver.has_value() && !stream->usesUnifiedSendBuffer() &&
+        *maxOffsetToDeliver >= stream->writeBufferStartOffset) {
       size_t amountTrimmed = stream->writeBuffer.trimStartAtMost(
-          *maxOffsetToDeliver - stream->writeBufferStartOffset);
+          *maxOffsetToDeliver - stream->writeBufferStartOffset + 1);
       stream->writeBufferStartOffset += amountTrimmed;
+      if (const auto* head = stream->writeBuffer.front();
+          head && head->length() == 0) {
+        const auto remainingLength = stream->writeBuffer.chainLength();
+        auto data = stream->writeBuffer.move();
+        do {
+          data = data->pop();
+        } while (data && data->length() == 0);
+        stream->writeBuffer = BufQueue(std::move(data), remainingLength);
+      }
     }
 
     if (maxOffsetToDeliver.has_value()) {
@@ -3467,18 +3573,6 @@ void QuicTransportBaseLite::setIdleTimer() {
 
 void QuicTransportBaseLite::setTransportSettings(
     TransportSettings transportSettings) {
-  if (conn_->nodeType == QuicNodeType::Client &&
-      transportSettings.dataPathType == DataPathType::ContinuousMemory) {
-    size_t capacity = 0;
-    MVCHECK(
-        folly::checked_mul(
-            &capacity,
-            static_cast<size_t>(kDefaultMaxUDPPayload),
-            static_cast<size_t>(transportSettings.maxBatchSize)),
-        "ContinuousMemory buffer capacity overflow");
-    createBufAccessor(capacity);
-  }
-
   // If transport parameters are encoded, we can only update congestion
   // control related params. Setting other transport settings again would be
   // buggy.
@@ -3486,11 +3580,16 @@ void QuicTransportBaseLite::setTransportSettings(
   if (conn_->transportParametersEncoded) {
     updateCongestionControlSettings(transportSettings);
   } else {
-    // TODO: We should let chain based GSO to use bufAccessor in the future as
-    // well.
-    MVCHECK(
-        conn_->bufAccessor ||
-        transportSettings.dataPathType != DataPathType::ContinuousMemory);
+    if (conn_->nodeType == QuicNodeType::Client) {
+      size_t capacity = 0;
+      MVCHECK(
+          folly::checked_mul(
+              &capacity,
+              static_cast<size_t>(kDefaultMaxUDPPayload),
+              static_cast<size_t>(transportSettings.maxBatchSize)),
+          "ContinuousMemory buffer capacity overflow");
+      createBufAccessor(capacity);
+    }
     conn_->transportSettings = std::move(transportSettings);
     if (conn_->transportSettings.advertiseSconeSupport ||
         conn_->transportSettings.enableSconeSend) {
@@ -3525,15 +3624,13 @@ void QuicTransportBaseLite::setTransportSettings(
       conn_->transportSettings.defaultCongestionController);
   if (conn_->transportSettings.pacingEnabled) {
     writeLooper_->enablePacingCallback();
-    bool usingBbr =
-        (conn_->transportSettings.defaultCongestionController ==
-             CongestionControlType::BBR ||
-         conn_->transportSettings.defaultCongestionController ==
-             CongestionControlType::BBR2 ||
-         conn_->transportSettings.defaultCongestionController ==
-             CongestionControlType::BBR2Modular);
-    auto minCwnd =
-        usingBbr ? kMinCwndInMssForBbr : conn_->transportSettings.minCwndInMss;
+    const auto type = conn_->transportSettings.defaultCongestionController;
+    const bool useBbrMinCwnd = type == CongestionControlType::BBR ||
+        type == CongestionControlType::BBR2 ||
+        type == CongestionControlType::C4 ||
+        type == CongestionControlType::BBR3;
+    auto minCwnd = useBbrMinCwnd ? kMinCwndInMssForBbr
+                                 : conn_->transportSettings.minCwndInMss;
     conn_->pacer = createPacer(*conn_, minCwnd);
     // Only set canBePaced during initial setup. After handshake,
     // updatePacingOnKeyEstablished() already set canBePaced = true, and we
@@ -3626,12 +3723,14 @@ bool QuicTransportBaseLite::isKnobSupported() const {
 
 void QuicTransportBaseLite::validateCongestionAndPacing(
     CongestionControlType& type) {
-  // Fallback to Cubic if Pacing isn't enabled with BBR together
+  // Fallback to Cubic if Pacing isn't enabled with BBR or C4
   if ((type == CongestionControlType::BBR ||
        type == CongestionControlType::BBR2 ||
-       type == CongestionControlType::BBR2Modular) &&
+       type == CongestionControlType::C4 ||
+       type == CongestionControlType::BBR3) &&
       !conn_->transportSettings.pacingEnabled) {
-    MVLOG_ERROR << "Unpaced BBR isn't supported";
+    MVLOG_ERROR << "Unpaced " << congestionControlTypeToString(type)
+                << " isn't supported";
     type = CongestionControlType::Cubic;
   }
 }

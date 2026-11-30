@@ -22,6 +22,8 @@
 #include <quic/folly_utils/Utils.h>
 #include <quic/mvfst-config.h>
 
+#include <utility>
+
 /**
  * This details the types of objects that can be serialized or deserialized
  * over the wire.
@@ -358,7 +360,7 @@ struct RstStreamFrame {
       : streamId(streamIdIn),
         errorCode(errorCodeIn),
         finalSize(finalSizeIn),
-        reliableSize(reliableSizeIn) {}
+        reliableSize(std::move(reliableSizeIn)) {}
 
   bool operator==(const RstStreamFrame& rhs) const {
     return streamId == rhs.streamId && errorCode == rhs.errorCode &&
@@ -789,6 +791,7 @@ struct HandshakeDoneFrame {
 
 struct DatagramFrame {
   size_t length;
+  Optional<size_t> encodedSize;
   BufQueue data;
 
   explicit DatagramFrame(size_t len, BufPtr buf)
@@ -796,9 +799,15 @@ struct DatagramFrame {
     MVCHECK_EQ(length, data.chainLength());
   }
 
+  DatagramFrame(size_t len, size_t encodedSizeIn, BufPtr buf)
+      : length(len), encodedSize(encodedSizeIn), data(std::move(buf)) {
+    MVCHECK_EQ(length, data.chainLength());
+  }
+
   // Variant requirement:
   DatagramFrame(const DatagramFrame& other)
       : length(other.length),
+        encodedSize(other.encodedSize),
         data(other.data.front() ? other.data.front()->clone() : nullptr) {
     MVCHECK_EQ(length, data.chainLength());
   }
@@ -1206,7 +1215,7 @@ struct StreamTypeField {
 
   struct Builder {
    public:
-    Builder() : field_(static_cast<uint8_t>(FrameType::STREAM)) {}
+    Builder() = default;
 
     Builder& setFin();
     Builder& setOffset();
@@ -1215,7 +1224,7 @@ struct StreamTypeField {
     StreamTypeField build();
 
    private:
-    uint8_t field_;
+    uint8_t field_{static_cast<uint8_t>(FrameType::STREAM)};
   };
 
  private:

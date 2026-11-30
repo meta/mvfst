@@ -10,6 +10,7 @@
 
 #include <quic/api/QuicTransportFunctions.h>
 #include <quic/codec/DefaultConnectionIdAlgo.h>
+#include <quic/common/BufAccessor.h>
 #include <quic/common/events/FollyQuicEventBase.h>
 #include <quic/common/test/TestUtils.h>
 #include <quic/fizz/server/handshake/FizzServerQuicHandshakeContext.h>
@@ -30,9 +31,11 @@ void verifyStreamReset(
   EXPECT_EQ(readOffsetExpected, stream.finalReadOffset.value());
 }
 
-std::unique_ptr<QuicServerConnectionState> createConn() {
+std::unique_ptr<QuicServerConnectionState> createConn(
+    BufAccessor* bufAccessor = nullptr) {
   auto conn = std::make_unique<QuicServerConnectionState>(
       FizzServerQuicHandshakeContext::Builder().build());
+  conn->bufAccessor = bufAccessor;
   conn->clientConnectionId = getTestConnectionId();
   conn->version = QuicVersion::MVFST;
   conn->ackStates.initialAckState->nextPacketNum = 1;
@@ -176,7 +179,8 @@ TEST_F(QuicOpenStateTest, ReceiveStreamFrameWithoutFIN) {
 }
 
 TEST_F(QuicOpenStateTest, AckStream) {
-  auto conn = createConn();
+  BufAccessor bufAccessor(kDefaultMaxUDPPayload * kDefaultQuicMaxBatchSize);
+  auto conn = createConn(&bufAccessor);
 
   auto stream = conn->streamManager->createNextBidirectionalStream().value();
   Optional<ConnectionId> serverChosenConnId = *conn->clientConnectionId;
@@ -266,7 +270,8 @@ TEST_F(QuicOpenStateTest, UnifiedAckReportsInclusiveDeliveryIntervals) {
 }
 
 TEST_F(QuicOpenStateTest, AckStreamMulti) {
-  auto conn = createConn();
+  BufAccessor bufAccessor(kDefaultMaxUDPPayload * kDefaultQuicMaxBatchSize);
+  auto conn = createConn(&bufAccessor);
 
   auto stream = conn->streamManager->createNextBidirectionalStream().value();
   Optional<ConnectionId> serverChosenConnId = *conn->clientConnectionId;
@@ -462,7 +467,8 @@ TEST_F(QuicOpenStateTest, ClosedUnifiedAckRejectsUnackedFin) {
 }
 #endif
 TEST_F(QuicOpenStateTest, RetxBufferSortedAfterAck) {
-  auto conn = createConn();
+  BufAccessor bufAccessor(kDefaultMaxUDPPayload * kDefaultQuicMaxBatchSize);
+  auto conn = createConn(&bufAccessor);
   auto stream = conn->streamManager->createNextBidirectionalStream().value();
   EventBase evb;
   auto qEvb = std::make_shared<FollyQuicEventBase>(&evb);
@@ -699,6 +705,126 @@ TEST_F(QuicResetSentStateTest, ResetSentToClosedTransition4) {
   EXPECT_EQ(stream.sendState, StreamSendState::ResetSent);
 }
 
+void ackFramesStraddlingReliableSize(
+    bool unified,
+    const std::vector<uint64_t>& chunkLens,
+    bool fin,
+    uint64_t reliableSize) {
+  BufAccessor bufAccessor(kDefaultMaxUDPPayload * kDefaultQuicMaxBatchSize);
+  auto conn = createConn(&bufAccessor);
+  conn->transportSettings.useUnifiedAppStreamSendBuffer = unified;
+  auto stream = conn->streamManager->createNextBidirectionalStream().value();
+  Optional<ConnectionId> serverChosenConnId = *conn->clientConnectionId;
+  serverChosenConnId.value().data()[0] ^= 0x01;
+  EventBase evb;
+  auto qEvb = std::make_shared<FollyQuicEventBase>(&evb);
+  auto sock = std::make_unique<quic::test::MockAsyncUDPSocket>(qEvb);
+  ON_CALL(*sock, getGSO).WillByDefault(testing::Return(0));
+
+  std::vector<WriteStreamFrame> sentFrames;
+  for (size_t i = 0; i < chunkLens.size(); ++i) {
+    auto buf = IOBuf::create(chunkLens[i]);
+    buf->append(chunkLens[i]);
+    const auto& packet = writeQuicPacket(
+        *conn,
+        *conn->clientConnectionId,
+        *serverChosenConnId,
+        *sock,
+        *stream,
+        *buf,
+        fin && i + 1 == chunkLens.size());
+    const WriteStreamFrame* streamFrame = nullptr;
+    for (const auto& frame : packet.frames) {
+      if (const auto* f = frame.asWriteStreamFrame()) {
+        ASSERT_EQ(streamFrame, nullptr);
+        streamFrame = f;
+      }
+    }
+    ASSERT_NE(streamFrame, nullptr);
+    ASSERT_EQ(streamFrame->len, chunkLens[i]);
+    sentFrames.push_back(*streamFrame);
+  }
+
+  ASSERT_FALSE(sendRstSMHandler(
+                   *stream, GenericApplicationErrorCode::UNKNOWN, reliableSize)
+                   .hasError());
+  ASSERT_EQ(stream->sendState, StreamSendState::ResetSent);
+  ASSERT_EQ(stream->reliableSizeToPeer, reliableSize);
+  if (!unified) {
+    const auto straddleOffset = sentFrames.back().offset;
+    ASSERT_LT(straddleOffset, reliableSize);
+    auto straddle = stream->retransmissionBuffer.find(straddleOffset);
+    ASSERT_NE(straddle, stream->retransmissionBuffer.end());
+    EXPECT_EQ(
+        straddle->second->data.chainLength(), reliableSize - straddleOffset);
+    EXPECT_FALSE(straddle->second->eof);
+  }
+
+  for (auto it = sentFrames.rbegin(); it != sentFrames.rend(); ++it) {
+    ASSERT_FALSE(sendAckSMHandler(*stream, *it).hasError());
+  }
+  EXPECT_TRUE(stream->allBytesAckedTill(reliableSize - 1));
+  if (!unified) {
+    EXPECT_FALSE(stream->allBytesAckedTill(reliableSize));
+  }
+
+  ASSERT_FALSE(sendRstAckSMHandler(*stream, reliableSize).hasError());
+  EXPECT_EQ(stream->sendState, StreamSendState::Closed);
+}
+
+TEST_F(QuicResetSentStateTest, AckFrameTruncatedByReliableReset) {
+  ackFramesStraddlingReliableSize(false, {517}, false, 3);
+}
+
+TEST_F(QuicResetSentStateTest, AckFrameTruncatedByReliableResetFin) {
+  ackFramesStraddlingReliableSize(false, {517}, true, 3);
+}
+
+TEST_F(QuicResetSentStateTest, AckNonZeroOffsetFrameTruncatedByReliableReset) {
+  ackFramesStraddlingReliableSize(false, {100, 417}, false, 150);
+}
+
+TEST_F(QuicResetSentStateTest, LostFinTruncatedByReliableReset) {
+  BufAccessor bufAccessor(kDefaultMaxUDPPayload * kDefaultQuicMaxBatchSize);
+  auto conn = createConn(&bufAccessor);
+  auto stream = conn->streamManager->createNextBidirectionalStream().value();
+  Optional<ConnectionId> serverChosenConnId = *conn->clientConnectionId;
+  serverChosenConnId.value().data()[0] ^= 0x01;
+  EventBase evb;
+  auto qEvb = std::make_shared<FollyQuicEventBase>(&evb);
+  auto sock = std::make_unique<quic::test::MockAsyncUDPSocket>(qEvb);
+  ON_CALL(*sock, getGSO).WillByDefault(testing::Return(0));
+
+  writeQuicPacket(
+      *conn,
+      *conn->clientConnectionId,
+      *serverChosenConnId,
+      *sock,
+      *stream,
+      *IOBuf::copyBuffer("0123456789"),
+      true);
+  // Move the sent buffer to the loss buffer, as markPacketLoss does.
+  auto sent = stream->retransmissionBuffer.find(0);
+  ASSERT_NE(sent, stream->retransmissionBuffer.end());
+  ASSERT_TRUE(sent->second->eof);
+  stream->insertIntoLossBuffer(std::move(sent->second));
+  stream->retransmissionBuffer.erase(sent);
+
+  ASSERT_FALSE(
+      sendRstSMHandler(*stream, GenericApplicationErrorCode::UNKNOWN, 5)
+          .hasError());
+  ASSERT_EQ(stream->lossBuffer.size(), 1);
+  EXPECT_EQ(stream->lossBuffer.front().offset, 0);
+  EXPECT_EQ(stream->lossBuffer.front().data.chainLength(), 5);
+  EXPECT_FALSE(stream->lossBuffer.front().eof);
+}
+
+TEST_F(QuicResetSentStateTest, UnifiedAckFrameTruncatedByReliableReset) {
+  ackFramesStraddlingReliableSize(true, {517}, false, 3);
+  ackFramesStraddlingReliableSize(true, {517}, true, 3);
+  ackFramesStraddlingReliableSize(true, {100, 417}, false, 150);
+}
+
 class QuicClosedStateTest : public Test {};
 
 TEST_F(QuicClosedStateTest, RstAck) {
@@ -775,7 +901,8 @@ TEST_F(QuicHalfClosedLocalStateTest, ReceiveStreamFrameWithoutFIN) {
 class QuicHalfClosedRemoteStateTest : public Test {};
 
 TEST_F(QuicHalfClosedRemoteStateTest, AckStream) {
-  auto conn = createConn();
+  BufAccessor bufAccessor(kDefaultMaxUDPPayload * kDefaultQuicMaxBatchSize);
+  auto conn = createConn(&bufAccessor);
   // create server chosen connId with processId = 0 and workerId = 0
   ServerConnectionIdParams params(0, 0, 0);
   auto connIdAlgo = std::make_unique<DefaultConnectionIdAlgo>();
@@ -869,6 +996,91 @@ TEST_F(QuicSendResetTest, FromResetSent) {
   stream.sendState = StreamSendState::ResetSent;
   auto result = sendRstSMHandler(stream, GenericApplicationErrorCode::UNKNOWN);
   ASSERT_FALSE(result.hasError());
+}
+
+TEST_F(QuicSendResetTest, RstAfterReliableRst) {
+  for (bool unified : {false, true}) {
+    SCOPED_TRACE(unified ? "unified send buffer" : "legacy send buffer");
+    auto conn = createConn();
+    conn->transportSettings.useUnifiedAppStreamSendBuffer = unified;
+    auto stream = conn->streamManager->createNextBidirectionalStream().value();
+    ASSERT_FALSE(
+        writeDataToQuicStream(*stream, IOBuf::copyBuffer("0123456789"), false)
+            .hasError());
+
+    ASSERT_FALSE(
+        sendRstSMHandler(*stream, GenericApplicationErrorCode::UNKNOWN, 6)
+            .hasError());
+    EXPECT_EQ(stream->sendState, StreamSendState::ResetSent);
+    EXPECT_EQ(stream->reliableSizeToPeer, 6u);
+    EXPECT_EQ(stream->pendingWriteBytes(), 6);
+    EXPECT_EQ(conn->pendingEvents.resets.at(stream->id).reliableSize, 6u);
+
+    ASSERT_FALSE(sendRstSMHandler(*stream, GenericApplicationErrorCode::UNKNOWN)
+                     .hasError());
+    EXPECT_EQ(stream->sendState, StreamSendState::ResetSent);
+    EXPECT_FALSE(stream->reliableSizeToPeer.has_value());
+    EXPECT_EQ(stream->pendingWriteBytes(), 0);
+    ASSERT_EQ(conn->pendingEvents.resets.size(), 1);
+    EXPECT_FALSE(
+        conn->pendingEvents.resets.at(stream->id).reliableSize.has_value());
+  }
+}
+
+TEST_F(QuicSendResetTest, ReduceReliableSize) {
+  for (bool unified : {false, true}) {
+    SCOPED_TRACE(unified ? "unified send buffer" : "legacy send buffer");
+    auto conn = createConn();
+    conn->transportSettings.useUnifiedAppStreamSendBuffer = unified;
+    auto stream = conn->streamManager->createNextBidirectionalStream().value();
+    ASSERT_FALSE(
+        writeDataToQuicStream(*stream, IOBuf::copyBuffer("0123456789"), false)
+            .hasError());
+
+    ASSERT_FALSE(
+        sendRstSMHandler(*stream, GenericApplicationErrorCode::UNKNOWN, 6)
+            .hasError());
+    ASSERT_FALSE(
+        sendRstSMHandler(*stream, GenericApplicationErrorCode::UNKNOWN, 3)
+            .hasError());
+    EXPECT_EQ(stream->reliableSizeToPeer, 3u);
+    EXPECT_EQ(stream->pendingWriteBytes(), 3);
+    EXPECT_EQ(conn->pendingEvents.resets.at(stream->id).reliableSize, 3u);
+  }
+}
+
+TEST_F(QuicSendResetTest, StopSendingAfterReliableRst) {
+  auto conn = createConn();
+  auto stream = conn->streamManager->createNextBidirectionalStream().value();
+  ASSERT_FALSE(
+      writeDataToQuicStream(*stream, IOBuf::copyBuffer("0123456789"), false)
+          .hasError());
+  ASSERT_FALSE(
+      sendRstSMHandler(*stream, GenericApplicationErrorCode::UNKNOWN, 6)
+          .hasError());
+
+  ASSERT_FALSE(
+      sendStopSendingSMHandler(
+          *stream,
+          StopSendingFrame(stream->id, GenericApplicationErrorCode::NO_ERROR))
+          .hasError());
+  EXPECT_THAT(
+      conn->streamManager->stopSendingStreams(),
+      ElementsAre(Pair(stream->id, GenericApplicationErrorCode::NO_ERROR)));
+}
+
+TEST_F(QuicSendResetTest, StopSendingAfterRst) {
+  auto conn = createConn();
+  auto stream = conn->streamManager->createNextBidirectionalStream().value();
+  ASSERT_FALSE(sendRstSMHandler(*stream, GenericApplicationErrorCode::UNKNOWN)
+                   .hasError());
+
+  ASSERT_FALSE(
+      sendStopSendingSMHandler(
+          *stream,
+          StopSendingFrame(stream->id, GenericApplicationErrorCode::NO_ERROR))
+          .hasError());
+  EXPECT_TRUE(conn->streamManager->stopSendingStreams().empty());
 }
 
 class QuicRecvResetTest : public Test {};

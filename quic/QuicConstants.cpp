@@ -20,8 +20,6 @@ std::string congestionControlTypeToString(CongestionControlType type) {
       return std::string(kCongestionControlBbrStr);
     case CongestionControlType::BBR2:
       return std::string(kCongestionControlBbr2Str);
-    case CongestionControlType::BBR2Modular:
-      return std::string(kCongestionControlBbr2ModularStr);
     case CongestionControlType::Copa:
       return std::string(kCongestionControlCopaStr);
     case CongestionControlType::NewReno:
@@ -32,6 +30,12 @@ std::string congestionControlTypeToString(CongestionControlType type) {
       return std::string(kCongestionControlCustomStr);
     case CongestionControlType::None:
       return std::string(kCongestionControlNoneStr);
+    case CongestionControlType::C4:
+      return std::string(kCongestionControlC4Str);
+    case CongestionControlType::BBR3:
+      return std::string(kCongestionControlBbr3Str);
+    case CongestionControlType::Cuback:
+      return std::string(kCongestionControlCubackStr);
     case CongestionControlType::MAX:
       return "MAX";
     default:
@@ -45,8 +49,6 @@ std::optional<CongestionControlType> congestionControlStrToType(
     return quic::CongestionControlType::Cubic;
   } else if (str == kCongestionControlBbr2Str) {
     return quic::CongestionControlType::BBR2;
-  } else if (str == kCongestionControlBbr2ModularStr) {
-    return quic::CongestionControlType::BBR2Modular;
   } else if (str == kCongestionControlBbrStr) {
     return quic::CongestionControlType::BBR;
   } else if (str == kCongestionControlCopaStr) {
@@ -59,6 +61,12 @@ std::optional<CongestionControlType> congestionControlStrToType(
     return quic::CongestionControlType::Custom;
   } else if (str == kCongestionControlNoneStr) {
     return quic::CongestionControlType::None;
+  } else if (str == kCongestionControlC4Str) {
+    return quic::CongestionControlType::C4;
+  } else if (str == kCongestionControlBbr3Str) {
+    return quic::CongestionControlType::BBR3;
+  } else if (str == kCongestionControlCubackStr) {
+    return quic::CongestionControlType::Cuback;
   }
   return std::nullopt;
 }

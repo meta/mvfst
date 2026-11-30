@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <stdexcept>
 
 #ifdef FOLLY_HAVE_MSG_ERRQUEUE
 #include <linux/net_tstamp.h>
@@ -92,15 +93,11 @@ QuicServerWorker::QuicServerWorker(
   pending0RttData_.setPruneHook(
       [&](auto, auto) { QUIC_STATS(statsCallback_, onZeroRttBufferedPruned); });
 
-  if (transportSettings_.dataPathType == DataPathType::ContinuousMemory) {
-    // TODO: maxBatchSize is only a good start value when each transport does
-    // its own socket writing. If we experiment with multiple transports GSO
-    // together, we will need a better value.
-    bufAccessor_ = std::make_unique<BufAccessor>(
-        kDefaultMaxUDPPayload * transportSettings_.maxBatchSize);
-    MVVLOG(10)
-        << "GSO write buf accessor created for ContinuousMemory data path";
-  }
+  // TODO: maxBatchSize is only a good start value when each transport does
+  // its own socket writing. If we experiment with multiple transports GSO
+  // together, we will need a better value.
+  bufAccessor_ = std::make_unique<BufAccessor>(
+      kDefaultMaxUDPPayload * transportSettings_.maxBatchSize);
 }
 
 folly::EventBase* QuicServerWorker::getEventBase() const {
@@ -207,15 +204,6 @@ void QuicServerWorker::setTransportSettingsOverrideFn(
   transportSettingsOverrideFn_ = std::move(fn);
 }
 
-void QuicServerWorker::setShouldRegisterKnobParamHandlerFn(
-    ShouldRegisterKnobParamHandlerFn fn) {
-  shouldRegisterKnobParamHandlerFn_ = std::move(fn);
-}
-
-void QuicServerWorker::setQuicExperimentHandlerFn(QuicExperimentHandlerFn fn) {
-  quicExperimentHandlerFn_ = std::move(fn);
-}
-
 void QuicServerWorker::setTransportStatsCallback(
     std::unique_ptr<QuicTransportStatsCallback> statsCallback) noexcept {
   MVCHECK(statsCallback);
@@ -233,17 +221,6 @@ void QuicServerWorker::setConnectionIdAlgo(
   connIdAlgo_ = std::move(connIdAlgo);
 }
 
-void QuicServerWorker::setCongestionControllerFactory(
-    std::shared_ptr<CongestionControllerFactory> ccFactory) {
-  MVCHECK(ccFactory);
-  ccFactory_ = ccFactory;
-}
-
-void QuicServerWorker::setBatchWriterFactoryOverride(
-    quic::BatchWriterFactoryOverride override) {
-  batchWriterFactoryOverride_ = std::move(override);
-}
-
 void QuicServerWorker::setRateLimiter(
     std::unique_ptr<RateLimiter> rateLimiter) {
   newConnRateLimiter_ = std::move(rateLimiter);
@@ -254,19 +231,44 @@ void QuicServerWorker::setUnfinishedHandshakeLimit(
   unfinishedHandshakeLimitFn_ = std::move(limitFn);
 }
 
-void QuicServerWorker::start() {
+void QuicServerWorker::prepareForStart() {
+  if (stopping_) {
+    throw std::runtime_error(
+        "QuicServerWorker::prepareForStart called while stopping");
+  }
+  if (!transportFactory_) {
+    throw std::runtime_error(
+        "QuicServerWorker::prepareForStart requires a transport factory");
+  }
   MVCHECK(socket_);
+  if (prepared_) {
+    return;
+  }
   if (!pacingTimer_) {
     pacingTimer_ = std::make_unique<HighResQuicTimer>(
         evb_.get(), transportSettings_.pacingTimerResolution);
   }
-  if (transportSettings_.shouldUseWrapperRecvmmsgForBatchRecv) {
+  if (transportSettings_.shouldUseWrapperRecvmmsgForBatchRecv && !quicSocket_) {
     auto qEvb = std::make_shared<FollyQuicEventBase>(evb_.get());
     quicSocket_ = std::make_shared<FollyQuicAsyncUDPSocket>(qEvb, *socket_);
     quicReadCallbackAdapter_ = std::make_unique<QuicReadCallbackAdapter>(this);
+  }
+  prepared_ = true;
+}
+
+void QuicServerWorker::start() {
+  prepareForStart();
+  if (quicSocket_) {
     quicSocket_->resumeRead(quicReadCallbackAdapter_.get());
   } else {
     socket_->resumeRead(this);
+  }
+  if (!started_) {
+    if (takeoverCB_ && !takeoverCB_->resume()) {
+      throw std::runtime_error(
+          "QuicServerWorker::start takeover read activation failed");
+    }
+    started_ = true;
   }
   MVVLOG(10) << fmt::format(
       "Registered read on worker={}, thread={}, processId={}",
@@ -298,7 +300,9 @@ void QuicServerWorker::pauseRead() {
 }
 
 int QuicServerWorker::getFD() {
-  MVCHECK(socket_);
+  if (!socket_) {
+    return -1;
+  }
   return socket_->getNetworkSocket().toFd();
 }
 
@@ -837,47 +841,21 @@ QuicServerTransport::Ptr QuicServerWorker::makeTransport(
   auto* evb = getEventBase();
   auto sock = zeroCopyEnabled_ ? makeAlias() : makeSocket(evb);
   auto trans =
-      transportFactory_->make(evb, std::move(sock), client, quicVersion, ctx_);
+      transportFactory_->make(evb, std::move(sock), client, quicVersion);
   if (trans) {
     globalUnfinishedHandshakes++;
     unfinishedHandshakes_++;
-    trans->setCongestionControllerFactory(ccFactory_);
-    if (batchWriterFactoryOverride_) {
-      trans->setBatchWriterFactoryOverride(batchWriterFactoryOverride_);
-    }
-    trans->setShouldRegisterKnobParamHandlerFn(
-        shouldRegisterKnobParamHandlerFn_);
-    trans->setQuicExperimentHandlerFn(quicExperimentHandlerFn_);
 
     auto transportSettingsCopy = transportSettings_;
     if (quicVersion == QuicVersion::QUIC_V1_ALIAS ||
+        quicVersion == QuicVersion::QUIC_V1_ALIAS2 ||
         quicVersion == QuicVersion::MVFST_EXPERIMENTAL) {
-      transportSettingsCopy.includeCwndHintsInSessionTicket = true;
-      transportSettingsCopy.useCwndHintsInSessionTicket = true;
-      if (transportSettingsCopy.defaultCongestionController ==
-          CongestionControlType::BBR2) {
-        transportSettingsCopy.defaultCongestionController =
-            CongestionControlType::BBR2Modular;
-      }
-    } else if (quicVersion == QuicVersion::QUIC_V1_ALIAS2) {
       transportSettingsCopy.includeCwndHintsInSessionTicket = true;
     }
 
     // Call the override function last so it can override any previous config.
     if (transportSettingsOverrideFn_) {
       transportSettingsOverrideFn_(transportSettingsCopy);
-    }
-    // Transports only use the worker's buffer with ContinuousMemory, so falling
-    // back to ChainedMemory per connection is fine, but not the reverse.
-    LOG_IF(
-        ERROR,
-        transportSettingsCopy.dataPathType == DataPathType::ContinuousMemory &&
-            transportSettings_.dataPathType != DataPathType::ContinuousMemory)
-        << "Overriding DataPathType to ContinuousMemory isn't supported";
-
-    BufAccessor* bufAccessor = nullptr;
-    if (transportSettings_.dataPathType == DataPathType::ContinuousMemory) {
-      bufAccessor = bufAccessor_.get();
     }
     trans->configureForAccept(
         ServerAcceptParams{
@@ -894,7 +872,7 @@ QuicServerTransport::Ptr QuicServerWorker::makeTransport(
                 workerId_),
             .connIdAlgo = connIdAlgo_.get(),
             .connIdRejector = this,
-            .bufAccessor = bufAccessor,
+            .bufAccessor = bufAccessor_.get(),
             .pacingTimer = pacingTimer_,
             .statsCallback = statsCallback_.get()});
     trans->setRoutingCallback(this);
@@ -1098,6 +1076,11 @@ void QuicServerWorker::dispatchPacketData(
   }
 
   if (routingData.headerForm == HeaderForm::Short) {
+    // Short headers try linked workers here; long headers do below, after
+    // sourceAddressMap_.
+    if (dispatchToLinkedWorker(client, routingData, networkData)) {
+      return;
+    }
     // Drop if short header packet w/ unrecognized dst conn id
     MVVLOG(3) << fmt::format(
         "Dropping short header packet with no connid match routingInfo={}",
@@ -1116,6 +1099,10 @@ void QuicServerWorker::dispatchPacketData(
     MVVLOG(4) << "Found existing connection for client=" << client << " "
               << sit->second.get();
     fwdNetworkDataToTransport(sit->second);
+    return;
+  }
+
+  if (dispatchToLinkedWorker(client, routingData, networkData)) {
     return;
   }
 
@@ -1442,18 +1429,27 @@ void QuicServerWorker::allowBeingTakenOver(
     const quic::SocketAddress& address) {
   MVDCHECK(!takeoverCB_);
   // We instantiate and bind the TakeoverHandlerCallback to the given address.
-  // It is reset at shutdownAllConnections (i.e. only when the process dies).
-  takeoverCB_ = std::make_unique<TakeoverHandlerCallback>(
+  // It is reset by resetTakeoverHandler() (e.g. to roll back a partially
+  // installed handler for retry) and by shutdownAllConnections() at teardown.
+  auto takeoverCb = std::make_unique<TakeoverHandlerCallback>(
       this, takeoverPktHandler_, transportSettings_, std::move(socket));
-  takeoverCB_->bind(address);
+  takeoverCb->bind(address, started_);
+  takeoverCB_ = std::move(takeoverCb);
 }
 
 const quic::SocketAddress& QuicServerWorker::overrideTakeoverHandlerAddress(
     std::unique_ptr<FollyAsyncUDPSocketAlias> socket,
     const quic::SocketAddress& address) {
   MVCHECK(takeoverCB_);
-  takeoverCB_->rebind(std::move(socket), address);
+  takeoverCB_->rebind(std::move(socket), address, started_);
   return takeoverCB_->getAddress();
+}
+
+void QuicServerWorker::resetTakeoverHandler() {
+  if (takeoverCB_) {
+    takeoverCB_->pause();
+    takeoverCB_.reset();
+  }
 }
 
 void QuicServerWorker::startPacketForwarding(
@@ -1465,6 +1461,88 @@ void QuicServerWorker::startPacketForwarding(
 void QuicServerWorker::stopPacketForwarding() {
   packetForwardingEnabled_ = false;
   takeoverPktHandler_.stop();
+}
+
+void QuicServerWorker::stopPacketForwardingAfter(
+    std::chrono::milliseconds delay) {
+  if (delay.count() == 0) {
+    stopPacketForwarding();
+    return;
+  }
+  takeoverPktHandler_.stopAfter(delay);
+}
+
+bool QuicServerWorker::setPredecessor(QuicServerWorker* predecessor) {
+  MVCHECK(predecessor);
+  MVCHECK_EQ(predecessor->getEventBase(), getEventBase());
+  MVDCHECK(getEventBase()->isInEventBaseThread());
+  // Only an unlinked worker joins, and only behind the newest worker of a
+  // chain, so a link can never form a cycle.
+  if (predecessor == this || shutdown_ || predecessor->shutdown_ ||
+      predecessor_ || successor_ || predecessor->successor_) {
+    return false;
+  }
+  predecessor_ = predecessor;
+  predecessor->successor_ = this;
+  return true;
+}
+
+void QuicServerWorker::unlinkFromChain() noexcept {
+  if (successor_) {
+    successor_->predecessor_ = predecessor_;
+  }
+  if (predecessor_) {
+    predecessor_->successor_ = successor_;
+  }
+  predecessor_ = nullptr;
+  successor_ = nullptr;
+}
+
+const QuicServerWorker* QuicServerWorker::newestLinkedWorker() const noexcept {
+  const auto* newest = this;
+  while (newest->successor_) {
+    newest = newest->successor_;
+  }
+  return newest;
+}
+
+QuicServerTransport::Ptr QuicServerWorker::findExistingTransport(
+    const quic::SocketAddress& client,
+    const RoutingData& routingData) const {
+  const auto& dstConnId = routingData.destinationConnId;
+  if (auto it = connectionIdMap_.find(dstConnId);
+      it != connectionIdMap_.end()) {
+    return it->second;
+  }
+  if (routingData.headerForm == HeaderForm::Long) {
+    if (auto it = sourceAddressMap_.find(std::make_pair(client, dstConnId));
+        it != sourceAddressMap_.end()) {
+      return it->second;
+    }
+  }
+  return nullptr;
+}
+
+bool QuicServerWorker::dispatchToLinkedWorker(
+    const quic::SocketAddress& client,
+    const RoutingData& routingData,
+    NetworkData& networkData) {
+  for (const auto* worker = newestLinkedWorker(); worker;
+       worker = worker->predecessor_) {
+    if (worker == this) {
+      continue;
+    }
+    if (auto transport = worker->findExistingTransport(client, routingData)) {
+      MVVLOG(4) << fmt::format(
+          "Found connection in linked worker for client={}, routingInfo={}",
+          client.describe(),
+          logRoutingInfo(routingData.destinationConnId));
+      QUIC_STATS(statsCallback_, onPacketRoutedToLinkedWorker);
+      transport->onNetworkData(socket_->address(), std::move(networkData));
+      return true;
+    }
+  }
+  return false;
 }
 
 void QuicServerWorker::onReadError(
@@ -1482,7 +1560,9 @@ void QuicServerWorker::onReadClosed() noexcept {
 }
 
 int QuicServerWorker::getTakeoverHandlerSocketFD() {
-  MVCHECK(takeoverCB_);
+  if (!takeoverCB_) {
+    return -1;
+  }
   return takeoverCB_->getSocketFD();
 }
 
@@ -1535,11 +1615,6 @@ void QuicServerWorker::setTransportFactory(
 void QuicServerWorker::setSupportedVersions(
     const std::vector<QuicVersion>& supportedVersions) {
   supportedVersions_ = supportedVersions;
-}
-
-void QuicServerWorker::setFizzContext(
-    std::shared_ptr<const fizz::server::FizzServerContext> ctx) {
-  ctx_ = ctx;
 }
 
 void QuicServerWorker::rejectNewConnections(
@@ -1754,6 +1829,7 @@ void QuicServerWorker::shutdownAllConnections(LocalErrorCode error) {
   }
   shutdown_ = true;
   stopping_ = true;
+  unlinkFromChain();
   if (runState_ && workerIndex_ < runState_->peers.size()) {
     runState_->peers[workerIndex_].target->worker = nullptr;
   }
@@ -1826,7 +1902,14 @@ QuicServerWorker::~QuicServerWorker() {
 
 bool QuicServerWorker::rejectConnectionId(
     const ConnectionId& candidate) const noexcept {
-  return connectionIdMap_.find(candidate) != connectionIdMap_.end();
+  for (const auto* worker = newestLinkedWorker(); worker;
+       worker = worker->predecessor_) {
+    if (worker->connectionIdMap_.find(candidate) !=
+        worker->connectionIdMap_.end()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::string QuicServerWorker::logRoutingInfo(const ConnectionId& connId) const {

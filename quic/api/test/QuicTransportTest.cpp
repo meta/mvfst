@@ -2386,6 +2386,101 @@ TEST_F(QuicTransportTest, RstStreamReliably) {
   EXPECT_EQ(stream->sendState, StreamSendState::Closed);
 }
 
+TEST_F(QuicTransportTest, RstStreamReliablyFallsBackWithoutPeerSupport) {
+  auto& conn = transport_->getConnectionState();
+  conn.transportSettings.advertisedReliableResetStreamSupport = true;
+  conn.peerAdvertisedReliableStreamResetSupport = false;
+  EXPECT_FALSE(transport_->isReliableResetSupported());
+
+  auto streamId = transport_->createBidirectionalStream().value();
+  auto stream = conn.streamManager->findStream(streamId);
+  auto buf = IOBuf::create(10);
+  buf->append(10);
+  ASSERT_FALSE(
+      transport_->writeChain(streamId, std::move(buf), false).hasError());
+  ASSERT_FALSE(
+      transport_->updateReliableDeliveryCheckpoint(streamId).hasError());
+
+  auto resetResult = transport_->resetStreamReliably(
+      streamId, GenericApplicationErrorCode::UNKNOWN);
+  EXPECT_FALSE(resetResult.hasError());
+
+  // A regular reset discards the checkpointed data.
+  EXPECT_EQ(stream->sendState, StreamSendState::ResetSent);
+  EXPECT_FALSE(stream->reliableSizeToPeer.has_value());
+  EXPECT_EQ(stream->pendingWrites.chainLength(), 0);
+
+  conn.peerAdvertisedReliableStreamResetSupport = true;
+  EXPECT_TRUE(transport_->isReliableResetSupported());
+}
+
+TEST_F(QuicTransportTest, RstStreamAfterRstStreamReliably) {
+  auto& conn = transport_->getConnectionState();
+  conn.transportSettings.advertisedReliableResetStreamSupport = true;
+  conn.peerAdvertisedReliableStreamResetSupport = true;
+
+  auto streamId = transport_->createBidirectionalStream().value();
+  auto stream = conn.streamManager->findStream(streamId);
+
+  EXPECT_CALL(*socket_, write(_, _, _))
+      .WillRepeatedly(testing::WithArgs<1, 2>(Invoke(getTotalIovecLen)));
+  auto buf1 = IOBuf::create(10);
+  buf1->append(10);
+  ASSERT_FALSE(
+      transport_->writeChain(streamId, std::move(buf1), false).hasError());
+  ASSERT_FALSE(
+      transport_->updateReliableDeliveryCheckpoint(streamId).hasError());
+  auto buf2 = IOBuf::create(5);
+  buf2->append(5);
+  ASSERT_FALSE(
+      transport_->writeChain(streamId, std::move(buf2), false).hasError());
+
+  ASSERT_FALSE(
+      transport_
+          ->resetStreamReliably(streamId, GenericApplicationErrorCode::UNKNOWN)
+          .hasError());
+  loopForWrites();
+
+  auto findReset = [&]() -> Optional<RstStreamFrame> {
+    auto& packet =
+        getLastOutstandingPacket(conn, PacketNumberSpace::AppData)->packet;
+    for (auto& frame : packet.frames) {
+      if (auto* rst = frame.asRstStreamFrame()) {
+        return *rst;
+      }
+    }
+    return std::nullopt;
+  };
+  auto reliableRst = findReset();
+  ASSERT_TRUE(reliableRst.has_value());
+  EXPECT_EQ(reliableRst->reliableSize, 10u);
+  EXPECT_EQ(reliableRst->finalSize, 10u);
+
+  // The downgrade keeps the first reset's error code.
+  ASSERT_FALSE(
+      transport_->resetStream(streamId, GenericApplicationErrorCode::NO_ERROR)
+          .hasError());
+  EXPECT_FALSE(stream->reliableSizeToPeer.has_value());
+  loopForWrites();
+
+  auto rst = findReset();
+  ASSERT_TRUE(rst.has_value());
+  EXPECT_FALSE(rst->reliableSize.has_value());
+  EXPECT_EQ(rst->finalSize, 10u);
+  EXPECT_EQ(rst->errorCode, GenericApplicationErrorCode::UNKNOWN);
+
+  // A reliable reset can't follow a non-reliable one.
+  EXPECT_EQ(
+      transport_
+          ->resetStreamReliably(streamId, GenericApplicationErrorCode::UNKNOWN)
+          .error(),
+      LocalErrorCode::INVALID_OPERATION);
+
+  // ACKing the RESET_STREAM closes the stream without the reliable bytes.
+  ASSERT_FALSE(sendRstAckSMHandler(*stream, std::nullopt).hasError());
+  EXPECT_EQ(stream->sendState, StreamSendState::Closed);
+}
+
 TEST_F(QuicTransportTest, StopSending) {
   auto streamId = transport_->createBidirectionalStream().value();
   EXPECT_CALL(*socket_, write(_, _, _))
@@ -4564,6 +4659,90 @@ TEST_F(QuicTransportTest, NoPacingNoBbr) {
   EXPECT_FALSE(isConnectionPaced(transport_->getConnectionState()));
   EXPECT_NE(
       CongestionControlType::BBR,
+      transport_->getTransportInfo().congestionControlType);
+}
+
+TEST_F(QuicTransportTest, NoPacingNoC4) {
+  TransportSettings transportSettings;
+  transportSettings.defaultCongestionController = CongestionControlType::C4;
+  transportSettings.pacingEnabled = false;
+  auto ccFactory = std::make_shared<DefaultCongestionControllerFactory>();
+  transport_->setCongestionControllerFactory(ccFactory);
+  transport_->setTransportSettings(transportSettings);
+  EXPECT_EQ(
+      CongestionControlType::Cubic,
+      transport_->getTransportInfo().congestionControlType);
+}
+
+TEST_F(QuicTransportTest, PacedC4) {
+  TransportSettings transportSettings;
+  transportSettings.defaultCongestionController = CongestionControlType::C4;
+  transportSettings.pacingEnabled = true;
+  auto ccFactory = std::make_shared<DefaultCongestionControllerFactory>();
+  transport_->setCongestionControllerFactory(ccFactory);
+  transport_->setPacingTimer(
+      std::make_shared<HighResQuicTimer>(
+          &evb_, transportSettings.pacingTimerResolution));
+  transport_->setTransportSettings(transportSettings);
+  EXPECT_NE(transport_->getConnectionState().pacer, nullptr);
+  EXPECT_EQ(
+      CongestionControlType::C4,
+      transport_->getTransportInfo().congestionControlType);
+}
+
+TEST_F(QuicTransportTest, NoPacingNoBbr3) {
+  TransportSettings transportSettings;
+  transportSettings.defaultCongestionController = CongestionControlType::BBR3;
+  transportSettings.pacingEnabled = false;
+  auto ccFactory = std::make_shared<DefaultCongestionControllerFactory>();
+  transport_->setCongestionControllerFactory(ccFactory);
+  transport_->setTransportSettings(transportSettings);
+  EXPECT_EQ(
+      CongestionControlType::Cubic,
+      transport_->getTransportInfo().congestionControlType);
+}
+
+TEST_F(QuicTransportTest, PacedBbr3) {
+  TransportSettings transportSettings;
+  transportSettings.defaultCongestionController = CongestionControlType::BBR3;
+  transportSettings.pacingEnabled = true;
+  auto ccFactory = std::make_shared<DefaultCongestionControllerFactory>();
+  transport_->setCongestionControllerFactory(ccFactory);
+  transport_->setPacingTimer(
+      std::make_shared<HighResQuicTimer>(
+          &evb_, transportSettings.pacingTimerResolution));
+  transport_->setTransportSettings(transportSettings);
+  EXPECT_NE(transport_->getConnectionState().pacer, nullptr);
+  EXPECT_EQ(
+      CongestionControlType::BBR3,
+      transport_->getTransportInfo().congestionControlType);
+}
+
+TEST_F(QuicTransportTest, NoPacingCuback) {
+  TransportSettings transportSettings;
+  transportSettings.defaultCongestionController = CongestionControlType::Cuback;
+  transportSettings.pacingEnabled = false;
+  auto ccFactory = std::make_shared<DefaultCongestionControllerFactory>();
+  transport_->setCongestionControllerFactory(ccFactory);
+  transport_->setTransportSettings(transportSettings);
+  EXPECT_EQ(
+      CongestionControlType::Cuback,
+      transport_->getTransportInfo().congestionControlType);
+}
+
+TEST_F(QuicTransportTest, PacedCuback) {
+  TransportSettings transportSettings;
+  transportSettings.defaultCongestionController = CongestionControlType::Cuback;
+  transportSettings.pacingEnabled = true;
+  auto ccFactory = std::make_shared<DefaultCongestionControllerFactory>();
+  transport_->setCongestionControllerFactory(ccFactory);
+  transport_->setPacingTimer(
+      std::make_shared<HighResQuicTimer>(
+          &evb_, transportSettings.pacingTimerResolution));
+  transport_->setTransportSettings(transportSettings);
+  EXPECT_NE(transport_->getConnectionState().pacer, nullptr);
+  EXPECT_EQ(
+      CongestionControlType::Cuback,
       transport_->getTransportInfo().congestionControlType);
 }
 

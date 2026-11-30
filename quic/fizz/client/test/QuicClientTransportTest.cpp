@@ -32,6 +32,7 @@
 #include <quic/samples/echo/EchoHandler.h>
 #include <quic/samples/echo/EchoServer.h>
 #include <quic/server/QuicServer.h>
+#include <quic/server/ThreadedQuicServer.h>
 #include <algorithm>
 
 using namespace testing;
@@ -153,13 +154,12 @@ class QuicClientTransportIntegrationTest : public TestWithParam<TestingParams> {
     auto transportSettings = client->getTransportSettings();
     transportSettings.attemptEarlyData = true;
     transportSettings.removeStreamAfterEomCallbackUnset = true;
-    transportSettings.dataPathType = DataPathType::ContinuousMemory;
     transportSettings.batchingMode = QuicBatchingMode::BATCHING_MODE_GSO;
     client->setTransportSettings(transportSettings);
     return client;
   }
 
-  std::shared_ptr<QuicServer> createServer(
+  std::unique_ptr<ThreadedQuicServer> createServer(
       ProcessId processId,
       bool withRetryPacket = false,
       bool enableScone = false,
@@ -177,28 +177,26 @@ class QuicClientTransportIntegrationTest : public TestWithParam<TestingParams> {
     if (enableSconeSendOnly) {
       transportSettings.enableSconeSend = true;
     }
-    auto server = QuicServer::createQuicServer(transportSettings);
-
     auto statsFactory = std::make_unique<NiceMock<MockQuicStatsFactory>>();
     ON_CALL(*statsFactory, make()).WillByDefault(Invoke([&]() {
       auto newStatsCallback = std::make_unique<NiceMock<MockQuicStats>>();
       statsCallbacks_.push_back(newStatsCallback.get());
       return newStatsCallback;
     }));
+    ServerOptions options;
+    options.transportSettings = std::move(transportSettings);
     if (withRetryPacket) {
-      server->setRateLimit([]() { return 0u; }, 1s);
+      options.rateLimitCount = []() { return uint64_t{0}; };
+      options.rateLimitWindow = std::chrono::seconds(1);
     }
-    server->setTransportStatsCallbackFactory(std::move(statsFactory));
-    server->setQuicServerTransportFactory(
+    options.transportStatsFactory = std::move(statsFactory);
+    options.socketFactory = std::make_unique<QuicSharedUDPSocketFactory>();
+    options.supportedVersions = {getVersion(), MVFST1};
+    options.processId = processId;
+    auto server = std::make_unique<ThreadedQuicServer>(
+        std::move(options),
         std::make_unique<EchoServerTransportFactory>(serverCtx));
-    server->setQuicUDPSocketFactory(
-        std::make_unique<QuicSharedUDPSocketFactory>());
-    server->setFizzContext(serverCtx);
-    server->setSupportedVersion({getVersion(), MVFST1});
-    quic::SocketAddress addr("::1", 0);
-    server->setProcessId(processId);
-    server->start(addr, 1);
-    server->waitUntilInitialized();
+    server->start(folly::SocketAddress("::1", 0), 1);
     return server;
   }
 
@@ -312,7 +310,7 @@ class QuicClientTransportIntegrationTest : public TestWithParam<TestingParams> {
   std::shared_ptr<fizz::client::FizzClientContext> clientCtx;
   std::shared_ptr<fizz::CertificateVerifier> verifier;
   std::shared_ptr<QuicPskCache> pskCache_;
-  std::shared_ptr<QuicServer> server_;
+  std::unique_ptr<ThreadedQuicServer> server_;
   bool connected_{false};
   std::shared_ptr<MockQuicStats> quicStats_;
   std::vector<MockQuicStats*> statsCallbacks_;
@@ -1007,8 +1005,8 @@ TEST_P(QuicClientTransportIntegrationTest, TestZeroRttSuccess) {
   auto cachedPsk = setupZeroRttOnClientCtx(*clientCtx, hostname);
   pskCache_->putPsk(hostname, cachedPsk);
   setupZeroRttOnServerCtx(*serverCtx, cachedPsk);
-  // Change the ctx
-  server_->setFizzContext(serverCtx);
+  // The echo factory holds this same context object; mutations above are
+  // visible to new transports without a server setter.
   Optional<std::string> alpn = std::string("h3");
   bool performedValidation = false;
   earlyDataHandler_.validateFn =
@@ -1099,8 +1097,7 @@ TEST_P(QuicClientTransportIntegrationTest, ZeroRttRetryPacketTest) {
   auto cachedPsk = setupZeroRttOnClientCtx(*clientCtx, hostname);
   pskCache_->putPsk(hostname, cachedPsk);
   setupZeroRttOnServerCtx(*serverCtx, cachedPsk);
-  // Change the ctx
-  retryServer->setFizzContext(serverCtx);
+  // The echo factory holds this same context object (see above).
 
   std::vector<uint8_t> clientConnIdVec = {};
   ConnectionId clientConnId =
@@ -1317,8 +1314,8 @@ TEST_P(QuicClientTransportIntegrationTest, TestZeroRttRejection) {
   client->getNonConstConn().qLogger = qLogger;
   auto cachedPsk = setupZeroRttOnClientCtx(*clientCtx, hostname);
   pskCache_->putPsk(hostname, cachedPsk);
-  // Change the ctx
-  server_->setFizzContext(serverCtx);
+  // The echo factory holds this same context object; mutations above are
+  // visible to new transports without a server setter.
   bool performedValidation = false;
   earlyDataHandler_.validateFn = [&](const Optional<std::string>&,
                                      const BufPtr&) {
@@ -1403,8 +1400,8 @@ TEST_P(QuicClientTransportIntegrationTest, TestZeroRttNotAttempted) {
   expectTransportCallbacks();
   auto cachedPsk = setupZeroRttOnClientCtx(*clientCtx, hostname);
   pskCache_->putPsk(hostname, cachedPsk);
-  // Change the ctx
-  server_->setFizzContext(serverCtx);
+  // The echo factory holds this same context object; mutations above are
+  // visible to new transports without a server setter.
   client->getNonConstConn().transportSettings.attemptEarlyData = false;
   earlyDataHandler_.validateFn = [&](const Optional<std::string>&,
                                      const BufPtr&) {
@@ -1445,8 +1442,8 @@ TEST_P(QuicClientTransportIntegrationTest, TestZeroRttInvalidAppParams) {
   expectTransportCallbacks();
   auto cachedPsk = setupZeroRttOnClientCtx(*clientCtx, hostname);
   pskCache_->putPsk(hostname, cachedPsk);
-  // Change the ctx
-  server_->setFizzContext(serverCtx);
+  // The echo factory holds this same context object; mutations above are
+  // visible to new transports without a server setter.
   bool performedValidation = false;
   earlyDataHandler_.validateFn = [&](const Optional<std::string>&,
                                      const BufPtr&) {
@@ -1804,6 +1801,8 @@ TEST_F(QuicClientTransportTest, onNetworkSwitchReplaceAfterHandshake) {
   auto& conn = client->getNonConstConn();
   conn.oneRttWriteCipher = test::createNoOpAead();
   conn.oneRttWriteHeaderCipher = test::createNoOpHeaderCipherNoThrow();
+  // This test skips start(), which creates the write buffer.
+  client->setTransportSettings(client->getTransportSettings());
   auto mockQLogger = std::make_shared<MockQLogger>(VantagePoint::Client);
   client->setQLogger(mockQLogger);
 
@@ -2369,6 +2368,12 @@ class QuicClientTransportHappyEyeballsTest
       const SocketAddress& firstAddress,
       const SocketAddress& secondAddress) {
     auto& conn = client->getConn();
+    int firstAddressFailures = 0;
+    client->setHappyEyeballsFirstAddressFailureCallback(
+        [&](const SocketAddress& failedAddress) {
+          ++firstAddressFailures;
+          EXPECT_EQ(failedAddress, firstAddress);
+        });
     EXPECT_CALL(*sock, write(firstAddress, _, _))
         .WillOnce(SetErrnoAndReturn(EBADF, -1));
     // Socket is paused read once during happy eyeballs
@@ -2382,6 +2387,7 @@ class QuicClientTransportHappyEyeballsTest
     // Give up first socket
     EXPECT_FALSE(conn.happyEyeballsState.shouldWriteToFirstSocket);
     EXPECT_TRUE(conn.happyEyeballsState.shouldWriteToSecondSocket);
+    EXPECT_EQ(firstAddressFailures, 1);
     EXPECT_FALSE(client->happyEyeballsConnAttemptDelayTimeout()
                      .isTimerCallbackScheduled());
 
@@ -2396,6 +2402,12 @@ class QuicClientTransportHappyEyeballsTest
       [[maybe_unused]] const SocketAddress& firstAddress,
       [[maybe_unused]] const SocketAddress& secondAddress) {
     auto& conn = client->getConn();
+    int firstAddressFailures = 0;
+    client->setHappyEyeballsFirstAddressFailureCallback(
+        [&](const SocketAddress& failedAddress) {
+          ++firstAddressFailures;
+          EXPECT_EQ(failedAddress, firstAddress);
+        });
     EXPECT_CALL(*sock, write(firstAddress, _, _));
     // Socket is paused read once during happy eyeballs
     // Socket is paused read for the second time when QuicClientTransport dies
@@ -2422,6 +2434,7 @@ class QuicClientTransportHappyEyeballsTest
     client->errMessage(cmsgbuf.hdr);
     EXPECT_FALSE(conn.happyEyeballsState.shouldWriteToFirstSocket);
     EXPECT_TRUE(conn.happyEyeballsState.shouldWriteToSecondSocket);
+    EXPECT_EQ(firstAddressFailures, 1);
     EXPECT_FALSE(client->happyEyeballsConnAttemptDelayTimeout()
                      .isTimerCallbackScheduled());
 
@@ -3318,7 +3331,29 @@ class QuicClientTransportVersionAndRetryTest
     expectVersionNegotiationFatal(std::move(packet), serverAddr);
   }
 
-  void receiveVerifiedRetry() {
+  class MigratingPathValidationCallback
+      : public QuicPathManager::PathValidationCallback {
+   public:
+    explicit MigratingPathValidationCallback(QuicClientTransportLite* client)
+        : client_(client) {}
+
+    void onPathValidationResult(const PathInfo& info) override {
+      called = true;
+      lastId = info.id;
+      lastStatus = info.status;
+      migrationSucceeded = client_->migrateConnection(info.id).has_value();
+    }
+
+    bool called{false};
+    PathIdType lastId{0};
+    PathStatus lastStatus{PathStatus::NotValid};
+    bool migrationSucceeded{false};
+
+   private:
+    QuicClientTransportLite* client_;
+  };
+
+  void receiveVerifiedRetry(bool validIntegrityTag = true) {
     const auto retrySourceConnectionId = ConnectionId::createAndMaybeCrash(
         {0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5});
     const std::string retryToken = "version-negotiation-retry";
@@ -3335,6 +3370,9 @@ class QuicClientTransportVersionAndRetryTest
     auto integrityTag =
         tagGenerator.getRetryIntegrityTag(retryVersion, pseudoPacket.get());
     ASSERT_TRUE(integrityTag);
+    if (!validIntegrityTag) {
+      integrityTag->writableData()[0] ^= 1;
+    }
 
     folly::IOBuf retryPacket;
     BufAppender appender(&retryPacket, 100);
@@ -3360,9 +3398,17 @@ class QuicClientTransportVersionAndRetryTest
             *client->getConn().originalDestinationConnectionId,
             *parsed.retryPacket());
     ASSERT_TRUE(verified.has_value());
-    ASSERT_TRUE(verified.value());
+    if (validIntegrityTag) {
+      ASSERT_TRUE(verified.value());
+    } else {
+      ASSERT_FALSE(verified.value());
+    }
 
     deliverData(serverAddr, retryPacket.coalesce());
+
+    if (!validIntegrityTag) {
+      return;
+    }
 
     ASSERT_EQ(client->getConn().retryToken, retryToken);
     ASSERT_FALSE(client->getConn().retryToken.empty());
@@ -3421,7 +3467,6 @@ class QuicClientTransportRetryCapacityTest
  public:
   void SetUpChild() override {
     auto settings = client->getTransportSettings();
-    settings.dataPathType = DataPathType::ContinuousMemory;
     settings.batchingMode = QuicBatchingMode::BATCHING_MODE_GSO;
     settings.maxRecvPacketSize = 1404;
     client->setTransportSettings(settings);
@@ -4151,6 +4196,125 @@ TEST_F(
   // Now the old path should be cleaned up.
   EXPECT_EQ(conn.pathManager->getPath(initialPathId), nullptr);
   EXPECT_NE(conn.pathManager->getPath(probePathId), nullptr);
+}
+
+TEST_F(
+    QuicClientTransportAfterStartTest,
+    StatelessResetAfterMigrationClosesTransport) {
+  auto& conn = client->getNonConstConn();
+  handshakeConfirmed(conn);
+
+  auto newCidToken = *conn.statelessResetToken;
+  newCidToken[0] = ~newCidToken[0];
+  conn.peerConnectionIds.emplace_back(
+      ConnectionId::createAndMaybeCrash({5, 6, 7, 8}), 1, newCidToken);
+
+  quic::SocketAddress probeLocalAddr("1.2.3.4", 1234);
+  auto probeSock = getMockSocketWithExpectations(qEvb_);
+  ON_CALL(*probeSock, isBound()).WillByDefault(Return(true));
+  ON_CALL(*probeSock, address())
+      .WillByDefault(Return(
+          quic::Expected<quic::SocketAddress, QuicError>{probeLocalAddr}));
+  auto probeRes = client->startPathProbe(std::move(probeSock));
+  ASSERT_TRUE(probeRes.has_value()) << probeRes.error();
+  auto migRes = client->migrateConnection(probeRes.value());
+  ASSERT_TRUE(migRes.has_value()) << migRes.error();
+
+  // A reset that is not recognized falls through to decryption; drop it there.
+  auto aead =
+      dynamic_cast<const MockAead*>(conn.readCodec->getOneRttReadCipher());
+  ASSERT_TRUE(aead);
+  EXPECT_CALL(*aead, _tryDecrypt(_, _, _))
+      .WillRepeatedly(Invoke([&](auto&, auto, auto) { return std::nullopt; }));
+
+  StatelessResetPacketBuilder builder(kDefaultUDPSendPacketLen, newCidToken);
+  auto packet = std::move(builder).buildPacket();
+  EXPECT_CALL(clientConnCallback, onConnectionError(_));
+  deliverDataWithoutErrorCheck(packet->coalesce());
+
+  EXPECT_TRUE(client->isClosed());
+  ASSERT_TRUE(conn.peerConnectionError.has_value());
+  EXPECT_EQ(
+      conn.peerConnectionError->code,
+      QuicErrorCode(LocalErrorCode::CONNECTION_RESET));
+}
+
+class QuicClientTransportMigrationResetTest
+    : public QuicClientTransportAfterStartTest {
+ protected:
+  StatelessResetToken addUnusedPeerConnectionId() {
+    auto& conn = client->getNonConstConn();
+    auto token = *conn.statelessResetToken;
+    token[0] = ~token[0];
+    conn.peerConnectionIds.emplace_back(
+        ConnectionId::createAndMaybeCrash({5, 6, 7, 8}), 1, token);
+    return token;
+  }
+
+  void migrateToNewPath() {
+    handshakeConfirmed(client->getNonConstConn());
+    auto probeSock = getMockSocketWithExpectations(qEvb_);
+    ON_CALL(*probeSock, isBound()).WillByDefault(Return(true));
+    ON_CALL(*probeSock, address())
+        .WillByDefault(Return(
+            quic::Expected<quic::SocketAddress, QuicError>{
+                quic::SocketAddress("1.2.3.4", 1234)}));
+    auto probeRes = client->startPathProbe(std::move(probeSock));
+    ASSERT_TRUE(probeRes.has_value()) << probeRes.error();
+    auto migRes = client->migrateConnection(probeRes.value());
+    ASSERT_TRUE(migRes.has_value()) << migRes.error();
+  }
+
+  // Undecryptable packets are dropped, so a stateless reset the client does not
+  // recognize leaves the connection open.
+  void failOneRttDecryption() {
+    auto& readCodec = *client->getNonConstConn().readCodec;
+    auto currentCipher = std::make_unique<MockAead>();
+    ON_CALL(*currentCipher, _tryDecrypt(_, _, _))
+        .WillByDefault(Invoke([](auto&, auto, auto) { return std::nullopt; }));
+    readCodec.setOneRttReadCipher(std::move(currentCipher));
+    auto nextCipher = std::make_unique<MockAead>();
+    ON_CALL(*nextCipher, _tryDecrypt(_, _, _))
+        .WillByDefault(Invoke([](auto&, auto, auto) { return std::nullopt; }));
+    readCodec.setNextOneRttReadCipher(std::move(nextCipher));
+  }
+};
+
+TEST_F(QuicClientTransportMigrationResetTest, TokensFollowConnectionIdsInUse) {
+  using Tokens = std::vector<StatelessResetToken>;
+  auto& conn = client->getNonConstConn();
+  auto initialPathId = conn.currentPathId;
+  auto handshakeToken = *conn.statelessResetToken;
+  auto newCidToken = addUnusedPeerConnectionId();
+  EXPECT_EQ(conn.readCodec->getStatelessResetTokens(), Tokens{handshakeToken});
+
+  ASSERT_NO_FATAL_FAILURE(migrateToNewPath());
+  EXPECT_EQ(
+      conn.readCodec->getStatelessResetTokens(),
+      (Tokens{handshakeToken, newCidToken}));
+
+  ASSERT_TRUE(client->removePath(initialPathId).has_value());
+  EXPECT_EQ(conn.readCodec->getStatelessResetTokens(), Tokens{newCidToken});
+}
+
+TEST_F(
+    QuicClientTransportMigrationResetTest,
+    ResetForPreviousPathClosesTransport) {
+  auto& conn = client->getNonConstConn();
+  auto handshakeToken = *conn.statelessResetToken;
+  addUnusedPeerConnectionId();
+  ASSERT_NO_FATAL_FAILURE(migrateToNewPath());
+  failOneRttDecryption();
+
+  StatelessResetPacketBuilder builder(kDefaultUDPSendPacketLen, handshakeToken);
+  EXPECT_CALL(clientConnCallback, onConnectionError(_));
+  deliverDataWithoutErrorCheck(std::move(builder).buildPacket()->coalesce());
+
+  EXPECT_TRUE(client->isClosed());
+  ASSERT_TRUE(conn.peerConnectionError.has_value());
+  EXPECT_EQ(
+      conn.peerConnectionError->code,
+      QuicErrorCode(LocalErrorCode::CONNECTION_RESET));
 }
 
 bool verifyFramePresent(
@@ -5640,6 +5804,95 @@ TEST_F(QuicClientTransportVersionAndRetryTest, AfterAcceptedRetry) {
 }
 
 TEST_F(
+    QuicClientTransportVersionAndRetryTest,
+    PathValidationCallbackSurvivesRetry) {
+  client->getNonConstConn().serverConnectionId =
+      ConnectionId::createAndMaybeCrash({1, 2, 3, 4});
+  const auto* originalPathManager = client->getConn().pathManager.get();
+  receiveVerifiedRetry();
+  auto& conn = client->getNonConstConn();
+  ASSERT_NE(conn.pathManager.get(), originalPathManager);
+  ASSERT_FALSE(client->isClosed());
+  conn.oneRttWriteCipher = test::createNoOpAead();
+  conn.oneRttWriteHeaderCipher = test::createNoOpHeaderCipher().value();
+  conn.readCodec->setOneRttReadCipher(test::createNoOpAead());
+  conn.readCodec->setOneRttHeaderCipher(test::createNoOpHeaderCipher().value());
+  handshakeConfirmed(conn);
+
+  conn.peerSupportsActiveConnectionMigration = true;
+  conn.peerConnectionIds.emplace_back(
+      ConnectionId::createAndMaybeCrash({5, 6, 7, 8}), 1);
+
+  const quic::SocketAddress probeLocalAddr("1.2.3.4", 1234);
+  auto probeSocket = getMockSocketWithExpectations(qEvb_);
+  ON_CALL(*probeSocket, isBound()).WillByDefault(Return(true));
+  ON_CALL(*probeSocket, address())
+      .WillByDefault(Return(
+          quic::Expected<quic::SocketAddress, QuicError>{probeLocalAddr}));
+
+  MigratingPathValidationCallback callback(client.get());
+  auto probeResult = client->startPathProbe(std::move(probeSocket), &callback);
+  ASSERT_TRUE(probeResult.has_value()) << probeResult.error();
+  const auto probePathId = probeResult.value();
+
+  auto challengeResult =
+      conn.pathManager->prepareChallengeForSending(probePathId);
+  ASSERT_TRUE(challengeResult.has_value()) << challengeResult.error();
+  PathResponseFrame response{challengeResult.value().pathData};
+  const auto* validated =
+      conn.pathManager->onPathResponseReceived(response, probePathId);
+  ASSERT_NE(validated, nullptr);
+  ASSERT_EQ(validated->status, PathStatus::Validated);
+
+  EXPECT_EQ(
+      std::make_tuple(
+          callback.called,
+          callback.lastId,
+          callback.lastStatus,
+          callback.migrationSucceeded,
+          conn.currentPathId),
+      std::make_tuple(
+          true, probePathId, PathStatus::Validated, true, probePathId));
+}
+
+TEST_F(
+    QuicClientTransportVersionAndRetryZeroLengthCidTest,
+    InvalidRetryIntegrityTagIsDropped) {
+  const auto& conn = client->getConn();
+  const auto version = conn.version;
+  const auto originalDestinationConnectionId =
+      conn.originalDestinationConnectionId;
+  const auto initialDestinationConnectionId =
+      conn.initialDestinationConnectionId;
+  const auto clientConnectionId = conn.clientConnectionId;
+  const auto retryToken = conn.retryToken;
+  ASSERT_TRUE(retryToken.empty());
+  ASSERT_FALSE(client->isClosed());
+  socketWrites.clear();
+
+  receiveVerifiedRetry(false);
+
+  const auto& finalConn = client->getConn();
+  EXPECT_EQ(
+      std::make_tuple(
+          finalConn.version,
+          finalConn.originalDestinationConnectionId,
+          finalConn.initialDestinationConnectionId,
+          finalConn.clientConnectionId,
+          finalConn.retryToken,
+          socketWrites.empty(),
+          client->isClosed()),
+      std::make_tuple(
+          version,
+          originalDestinationConnectionId,
+          initialDestinationConnectionId,
+          clientConnectionId,
+          retryToken,
+          true,
+          false));
+}
+
+TEST_F(
     QuicClientTransportVersionAndRetryZeroLengthCidTest,
     ValidUnsupportedZeroLengthClientCid) {
   ASSERT_EQ(client->getConn().clientConnectionId->size(), 0);
@@ -6487,6 +6740,53 @@ TEST_F(
   EXPECT_TRUE(client->isClosed());
 }
 
+TEST_F(
+    QuicClientTransportAfterStartTest,
+    ReceiveDatagramLenEncodedSizeAtAndAboveLimit) {
+  auto& conn = client->getNonConstConn();
+  conn.datagramState.maxReadBufferSize = 3;
+
+  auto buildDatagramPacket = [&](size_t payloadSize) {
+    ShortHeader header(
+        ProtectionType::KeyPhaseZero, *originalConnId, appDataPacketNum++);
+    RegularQuicPacketBuilder builder(
+        conn.udpSendPacketLen, std::move(header), 0 /* largestAcked */);
+    EXPECT_FALSE(builder.encodePacketHeader().hasError());
+    DatagramFrame frame(
+        payloadSize, IOBuf::copyBuffer(std::string(payloadSize, 'd')));
+    EXPECT_FALSE(writeFrame(frame, builder).hasError());
+    return packetToBuf(std::move(builder).buildPacket());
+  };
+
+  EXPECT_CALL(*quicStats_, onDatagramRead(_)).Times(2);
+  EXPECT_CALL(*quicStats_, onDatagramDroppedOnRead()).Times(0);
+  EXPECT_CALL(clientConnCallback, onConnectionError(_)).Times(0);
+
+  // 1-byte type + 1-byte length + 63-byte payload.
+  conn.datagramState.maxReadFrameSize = 65;
+  deliverData(buildDatagramPacket(63)->coalesce());
+
+  // Crossing 63/64 expands the length varint from one byte to two.
+  // 1-byte type + 2-byte length + 64-byte payload.
+  conn.datagramState.maxReadFrameSize = 67;
+  deliverData(buildDatagramPacket(64)->coalesce());
+  ASSERT_EQ(conn.datagramState.readBuffer.size(), 2);
+  conn.datagramState.readBuffer.clear();
+
+  EXPECT_CALL(
+      clientConnCallback,
+      onConnectionError(IsError(TransportErrorCode::PROTOCOL_VIOLATION)));
+  conn.datagramState.maxReadFrameSize = 66;
+  deliverDataWithoutErrorCheck(buildDatagramPacket(64)->coalesce());
+
+  EXPECT_TRUE(conn.datagramState.readBuffer.empty());
+  ASSERT_TRUE(conn.localConnectionError.has_value());
+  EXPECT_EQ(
+      conn.localConnectionError->code,
+      QuicErrorCode(TransportErrorCode::PROTOCOL_VIOLATION));
+  EXPECT_TRUE(client->isClosed());
+}
+
 TEST_F(QuicClientTransportAfterStartTest, ReceiveDatagramFrameAndStore) {
   auto& conn = client->getNonConstConn();
   conn.datagramState.maxReadFrameSize = std::numeric_limits<uint16_t>::max();
@@ -6797,6 +7097,13 @@ class QuicZeroRttClientTest : public QuicClientTransportAfterStartTestBase {
     return false;
   }
 
+  void addServerTransportParam(TransportParameterId id, uint64_t value) {
+    auto param = encodeIntegerParameter(id, value);
+    ASSERT_FALSE(param.hasError());
+    mockClientHandshake->params_->parameters.push_back(
+        std::move(param.value()));
+  }
+
  protected:
   std::shared_ptr<MockQuicPskCache> mockQuicPskCache_;
   TestEarlyDataAppParamsHandler earlyDataHandler_;
@@ -6877,6 +7184,39 @@ TEST_F(QuicZeroRttClientTest, TestReplaySafeCallback) {
             params.initialMaxStreamsUni, std::numeric_limits<uint32_t>::max());
       }));
   mockClientHandshake->triggerOnNewCachedPsk();
+}
+
+TEST_F(
+    QuicZeroRttClientTest,
+    ZeroRttAcceptedUsesServerReceiveTimestampsParams) {
+  auto clientSettings = client->getTransportSettings();
+  clientSettings.maybeAckReceiveTimestampsConfigSentToPeer =
+      AckReceiveTimestampsConfig{};
+  client->setTransportSettings(clientSettings);
+  EXPECT_CALL(*mockQuicPskCache_, getPsk(hostname_))
+      .WillOnce(InvokeWithoutArgs([]() {
+        QuicCachedPsk quicCachedPsk;
+        quicCachedPsk.transportParams.cachedReceiveTimestampsVersion =
+            AckReceiveTimestampsVersion::DraftIetf02;
+        quicCachedPsk.transportParams.draft02MaxReceiveTimestampsPerAck = 30;
+        return quicCachedPsk;
+      }));
+  startClient();
+  addServerTransportParam(
+      TransportParameterId::ack_receive_timestamps_enabled, 1);
+  addServerTransportParam(
+      TransportParameterId::max_receive_timestamps_per_ack, 5);
+  addServerTransportParam(TransportParameterId::receive_timestamps_exponent, 3);
+  mockClientHandshake->setZeroRttRejected(
+      false /*rejected*/, false /*canResendZeroRtt*/);
+  recvServerHello();
+
+  const auto& conn = client->getConn();
+  ASSERT_EQ(
+      conn.negotiatedOutgoingAckReceiveTimestampsVersion,
+      AckReceiveTimestampsVersion::LegacyMvfst);
+  EXPECT_EQ(
+      conn.maybePeerReceiveTimestampsConfig->maxReceiveTimestampsPerAck, 5);
 }
 
 TEST_F(QuicZeroRttClientTest, TestEarlyRetransmit0Rtt) {

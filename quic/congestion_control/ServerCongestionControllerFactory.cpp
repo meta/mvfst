@@ -9,12 +9,14 @@
 
 #include <quic/congestion_control/Bbr.h>
 #include <quic/congestion_control/Bbr2.h>
+#include <quic/congestion_control/Bbr3.h>
 #include <quic/congestion_control/BbrBandwidthSampler.h>
 #include <quic/congestion_control/BbrRttSampler.h>
+#include <quic/congestion_control/C4.h>
 #include <quic/congestion_control/Copa.h>
 #include <quic/congestion_control/NewReno.h>
+#include <quic/congestion_control/QuicCuback.h>
 #include <quic/congestion_control/QuicCubic.h>
-#include <quic/congestion_control/modular/Bbr2Startup.h>
 
 #include <memory>
 
@@ -51,11 +53,6 @@ ServerCongestionControllerFactory::makeCongestionController(
       congestionController = std::move(bbr2);
       break;
     }
-    case CongestionControlType::BBR2Modular: {
-      auto bbr2Modular = std::make_unique<Bbr2Startup>(conn);
-      congestionController = std::move(bbr2Modular);
-      break;
-    }
     case CongestionControlType::StaticCwnd: {
       throw QuicInternalException(
           "StaticCwnd Congestion Controller cannot be "
@@ -68,6 +65,15 @@ ServerCongestionControllerFactory::makeCongestionController(
           "constructed via CongestionControllerFactory.",
           LocalErrorCode::INTERNAL_ERROR);
     }
+    case CongestionControlType::C4:
+      congestionController = std::make_unique<C4CongestionController>(conn);
+      break;
+    case CongestionControlType::BBR3:
+      congestionController = std::make_unique<Bbr3CongestionController>(conn);
+      break;
+    case CongestionControlType::Cuback:
+      congestionController = std::make_unique<Cuback>(conn);
+      break;
     case CongestionControlType::None:
       break;
     case CongestionControlType::MAX:

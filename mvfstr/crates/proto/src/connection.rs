@@ -1,0 +1,1831 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! A QUIC connection and its public operations.
+//!
+//! A [`Connection`] is plain data driven through `&mut self`. It is `Send`, so it can move between
+//! threads, and `!Sync`; it does not use interior mutability or refer to the endpoint or other
+//! connections. Every input is a method call, and the connection calls back only into the sink
+//! and sealer passed to [`Connection::poll_transmit`].
+//!
+//! The submodules hold packet processing (`recv`: header protection, decryption, frame dispatch,
+//! the TLS glue and key installation), the transmit attempt (`send`), the transport parameters
+//! (`params`), 1-RTT key phases (`key_update`, RFC 9001) and path validation with passive migration
+//! (`path`, RFC 9000). This module holds the state they share, the timers (one
+//! [`Connection::next_deadline`] for loss and PTO, delayed ACKs, the idle timeout, the closing and
+//! draining periods, key discard and path validation), the methods that close the connection
+//! (RFC 9000), connection ID issuance and the key update policy.
+
+#[cfg(test)]
+mod accessor_tests;
+#[cfg(test)]
+mod ack_tests;
+mod buffered;
+#[cfg(test)]
+mod cc_tests;
+#[cfg(test)]
+mod client_auth_tests;
+#[cfg(test)]
+mod client_tests;
+#[cfg(test)]
+mod datagram_tests;
+#[cfg(test)]
+mod horizon_tests;
+mod key_update;
+#[cfg(test)]
+mod manage_tests;
+mod params;
+mod path;
+#[cfg(test)]
+mod rate_tests;
+mod recv;
+mod send;
+#[cfg(test)]
+mod share_tests;
+#[cfg(test)]
+mod stream_tests;
+mod streams;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tls_tests;
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::fmt;
+use std::marker::PhantomData;
+use std::net::IpAddr;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+use buffered::BufferedPackets;
+pub(crate) use buffered::DatagramPool;
+use bytes::Bytes;
+use key_update::KeyPhases;
+use mvfstr_crypto::KeySet;
+use mvfstr_crypto::PacketKeys;
+use mvfstr_crypto::Sealer;
+use mvfstr_tls::Level;
+use mvfstr_tls::TlsError;
+use mvfstr_tls::TlsInput;
+use mvfstr_tls::TlsSession;
+use mvfstr_tls::TlsStep;
+use mvfstr_wire::ConnectionId;
+use mvfstr_wire::Dir;
+use mvfstr_wire::ResetToken;
+use mvfstr_wire::Side;
+use mvfstr_wire::StreamId;
+use mvfstr_wire::TransportErrorCode;
+use mvfstr_wire::TransportParameters;
+use mvfstr_wire::VarInt;
+use mvfstr_wire::Version;
+pub use params::RawTransportParams;
+pub use params::RawTransportParamsIter;
+use path::AltPath;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::ServerName;
+
+use crate::AlpnPolicy;
+use crate::AppCode;
+use crate::ClientTls;
+use crate::CloseReason;
+use crate::CongestionControl;
+use crate::ConnEvent;
+use crate::DatagramError;
+use crate::DatagramStats;
+use crate::EndpointEvent;
+use crate::Initiator;
+use crate::KeepAlive;
+use crate::KeyUpdatePolicy;
+use crate::MvfstOrder;
+use crate::OpenError;
+use crate::Prioritizer;
+use crate::Random;
+use crate::RecvSummary;
+use crate::RxDatagram;
+use crate::SegmentSink;
+use crate::SendOrder;
+use crate::ServerTls;
+use crate::StreamError;
+use crate::StreamMut;
+use crate::StreamReady;
+use crate::TransportConfig;
+use crate::TxExplain;
+use crate::TxLimits;
+use crate::TxOutcome;
+use crate::TxReport;
+use crate::cc::AckOrLoss;
+use crate::cc::AckPart;
+use crate::cc::Cc;
+use crate::cc::CcConfig;
+use crate::cc::CcStart;
+use crate::cc::CongestionSignal;
+use crate::cid::CidGenerator;
+use crate::cid::Cids;
+use crate::cid::ConnRng;
+use crate::cid::LocalCids;
+use crate::cid::MAX_LOCAL_CIDS;
+use crate::cid::PeerCids;
+use crate::datagram;
+use crate::endpoint::SrcPortState;
+use crate::pacer::Bursts;
+use crate::pacer::Pacer;
+use crate::recovery::LossRecovery;
+use crate::recovery::RecoveryConfig;
+use crate::recovery::Space;
+use crate::recovery::loss::TimeoutOutcome;
+use crate::recovery::sent::LossSummary;
+use crate::sources::CloseFrame;
+use crate::sources::Sources;
+use crate::sources::path::ALTERNATE;
+use crate::sources::path::CURRENT;
+use crate::streams::conn::StreamState;
+use crate::streams::recv_buf::PagePool;
+use crate::streams::recv_buf::RecvBuffer;
+
+/// The smallest datagram every QUIC path carries, and the least a datagram carrying a client's
+/// Initial or any ack-eliciting Initial takes (RFC 9000).
+pub(crate) const MIN_DATAGRAM: u16 = 1200;
+/// The number of ACK ranges kept per space.
+const MAX_ACK_RANGES: usize = 32;
+/// The out-of-order CRYPTO bytes a level holds past the bytes TLS has read; RFC 9000 requires at
+/// least 4,096.
+const MAX_CRYPTO_BUFFER: u64 = 64 * 1024;
+/// The timer granularity of loss recovery (RFC 9002).
+const GRANULARITY: Duration = Duration::from_millis(1);
+
+/// A connection error: the CONNECTION_CLOSE sent for a protocol violation or TLS failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConnError {
+    pub(crate) code: TransportErrorCode,
+    pub(crate) frame_type: Option<VarInt>,
+    pub(crate) reason: &'static str,
+}
+
+impl ConnError {
+    pub(crate) fn new(code: TransportErrorCode, reason: &'static str) -> Self {
+        Self {
+            code,
+            frame_type: None,
+            reason,
+        }
+    }
+}
+
+/// The reason [`Connection::tls_deliver`] refused a step; the connection did not change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsDeliverError {
+    /// The connection is not waiting for a step: its handshake runs on rustls inside it, or
+    /// [`tls_input`](Connection::tls_input) has not returned an input since the last step.
+    NotPending,
+    /// The connection is closed. Its host's work is cancelled once
+    /// [`take_tls_cancel`](Connection::take_tls_cancel) has returned `true` and the caller has
+    /// called [`TlsHost::cancel`](mvfstr_tls::TlsHost::cancel).
+    Closed,
+}
+
+impl fmt::Display for TlsDeliverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotPending => "the connection waits for no TLS step",
+            Self::Closed => "the connection is closed",
+        })
+    }
+}
+
+impl std::error::Error for TlsDeliverError {}
+
+/// One packet number space's keys and received CRYPTO bytes; its frame sources live in
+/// [`Sources`].
+#[derive(Debug, Default)]
+struct PacketSpace {
+    keys: Option<KeySet>,
+    discarded: bool,
+    crypto_recv: RecvBuffer,
+}
+
+/// What the TLS host of an External handshake holds for the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostState {
+    /// The host does not hold state: it has not had an input, it has answered `Finish`, or its
+    /// work was cancelled after a close.
+    Idle,
+    /// The handshake's state.
+    Live,
+    /// The state it frees once it answers the `Finish` input it has.
+    Finishing,
+}
+
+/// Where the connection is in its life (RFC 9000).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// Handshaking or established.
+    Open,
+    /// Sent CONNECTION_CLOSE; answers received packets with it until `deadline`.
+    Closing {
+        deadline: Instant,
+        /// Packets received since closing.
+        received: u32,
+        /// The received count at which the CLOSE is sent again; doubles each time.
+        next_reply: u32,
+    },
+    /// The peer closed; the connection does not send until `deadline`.
+    Draining { deadline: Instant },
+    /// Gone: `Drained` has been reported.
+    Drained,
+}
+
+/// The current path's address validation (RFC 9000).
+#[derive(Clone, Copy, Debug, Default)]
+struct PathCredit {
+    validated: bool,
+    received: u64,
+    sent: u64,
+}
+
+impl PathCredit {
+    /// Returns the bytes that may still be sent before validation: three times those received,
+    /// less those sent, counting every byte of every datagram.
+    fn credit(&self) -> u64 {
+        if self.validated {
+            u64::MAX
+        } else {
+            self.received.saturating_mul(3).saturating_sub(self.sent)
+        }
+    }
+}
+
+/// Handshake progress (RFC 9001).
+#[derive(Debug, Default)]
+struct Handshake {
+    complete: bool,
+    confirmed: bool,
+    peer_params: Option<PeerParams>,
+    /// What a handshake on rustls negotiated, taken when it completes: a server's rustls state is
+    /// freed then.
+    tls_info: Option<TlsInfo>,
+}
+
+/// The peer's transport parameters, once checked and applied.
+#[derive(Debug)]
+struct PeerParams {
+    decoded: TransportParameters,
+    /// The extension as received.
+    raw: Box<[u8]>,
+}
+
+/// The idle timer (RFC 9000).
+#[derive(Clone, Copy, Debug)]
+struct IdleTimer {
+    /// When the timer last restarted.
+    base: Instant,
+    /// Whether an ack-eliciting packet was sent since the last packet was received; only the
+    /// first one restarts the timer.
+    sent_since_receive: bool,
+}
+
+/// The Retry a client followed (RFC 9000).
+#[derive(Debug)]
+struct RetryState {
+    /// The token every later Initial carries.
+    token: Bytes,
+    /// The Retry's Source Connection ID.
+    scid: ConnectionId,
+}
+
+/// 0-RTT state (RFC 9001).
+#[derive(Debug)]
+struct EarlyState {
+    /// A client's 0-RTT write keys, until the handshake completes; a server's 0-RTT read keys,
+    /// until it opens a 1-RTT packet.
+    keys: Option<PacketKeys>,
+    /// A client's view of the parameters the server remembered (RFC 9000), in force until the
+    /// server's own arrive.
+    params: Option<TransportParameters>,
+}
+
+/// What a connection is created with; the endpoint builds it.
+#[derive(Clone, Debug)]
+pub(crate) struct ConnSetup {
+    pub(crate) now: Instant,
+    pub(crate) version: Version,
+    pub(crate) transport: Arc<TransportConfig>,
+    pub(crate) alpn: AlpnPolicy,
+    pub(crate) remote: SocketAddr,
+    pub(crate) local_ip: Option<IpAddr>,
+    /// This endpoint's connection ID.
+    pub(crate) local_cid: ConnectionId,
+    /// The peer's connection ID; for a client, the random first Destination Connection ID.
+    pub(crate) remote_cid: ConnectionId,
+    /// The Destination Connection ID of the client's first Initial.
+    pub(crate) original_dcid: ConnectionId,
+    /// The generator of the connection's later connection IDs and their reset tokens.
+    pub(crate) cids: CidGenerator,
+    /// The seed of the connection's random source.
+    pub(crate) rng_seed: [u8; 32],
+    /// How far ahead of now the connection may build paced runs.
+    pub(crate) horizon: Duration,
+    /// The endpoint's source port blocklist, which a server connection checks when its peer
+    /// moves.
+    pub(crate) src_ports: Option<Arc<SrcPortState>>,
+    /// The endpoint's buffers for packets kept until their keys arrive.
+    pub(crate) pool: DatagramPool,
+    /// The endpoint's receive pages.
+    pub(crate) pages: PagePool,
+}
+
+impl ConnSetup {
+    /// Returns the setup with its horizon lowered so that the advertised max_ack_delay stays below
+    /// 2^14 ms, as RFC 9000 requires.
+    fn with_capped_horizon(self) -> Self {
+        let max_ack_delay = self.transport.ack_policy().max_ack_delay;
+        Self {
+            horizon: params::capped_horizon(self.horizon, max_ack_delay),
+            ..self
+        }
+    }
+}
+
+/// One QUIC connection, client or server, created by
+/// [`Endpoint::accept`](crate::Endpoint::accept) or [`Endpoint::connect`](crate::Endpoint::connect).
+///
+/// Dropping a connection does not send anything. `P` is the [`Prioritizer`] that orders its
+/// streams on the wire and splits its staging budget.
+pub struct Connection<P: Prioritizer = MvfstOrder> {
+    side: Side,
+    version: Version,
+    config: Arc<TransportConfig>,
+    alpn_policy: AlpnPolicy,
+    remote: SocketAddr,
+    local_ip: Option<IpAddr>,
+    local_cid: ConnectionId,
+    original_dcid: ConnectionId,
+    /// The Source Connection ID of the peer's first Initial, once known; the peer's
+    /// initial_source_connection_id must match it (RFC 9000).
+    peer_initial_scid: Option<ConnectionId>,
+    tls: TlsSession,
+    tls_host: HostState,
+    spaces: [PacketSpace; 3],
+    sources: Sources<P>,
+    cid_gen: CidGenerator,
+    rng: ConnRng,
+    /// The 1-RTT key phases, once 1-RTT keys exist.
+    key_phases: Option<KeyPhases>,
+    /// The number of received packets that failed authentication, across all keys (RFC 9001).
+    auth_failures: u64,
+    /// The smallest integrity limit of the read keys installed so far.
+    integrity_limit: u64,
+    /// Whether authentication failures exceeded the integrity limit; packets then stay unopened.
+    integrity_exceeded: bool,
+    recovery: LossRecovery,
+    cc: Cc,
+    /// Whether the last transmit attempt left the window underused for want of data, so ACKs do
+    /// not grow it.
+    app_limited: bool,
+    pacer: Pacer,
+    /// H_conn, how far ahead of now paced runs are built, fixed at creation.
+    horizon: Duration,
+    path: PathCredit,
+    alt: Option<AltPath>,
+    /// The address a migration not yet validated left.
+    migrated_from: Option<SocketAddr>,
+    /// The endpoint's source port blocklist, which a server connection checks when its peer
+    /// moves.
+    src_ports: Option<Arc<SrcPortState>>,
+    /// The largest 1-RTT packet number received in a packet with a non-probing frame.
+    largest_non_probing: Option<u64>,
+    /// The Destination Connection ID of the peer's latest such packet on the current path.
+    rx_dcid: ConnectionId,
+    handshake: Handshake,
+    peer_ack_delay_exponent: u8,
+    /// The size of the datagrams built.
+    mtu: u16,
+    idle: IdleTimer,
+    state: State,
+    shutdown: bool,
+    /// Keeps its peak capacity: each receive batch that carries DATAGRAM frames queues an event.
+    events: VecDeque<ConnEvent>,
+    endpoint_events: VecDeque<EndpointEvent>,
+    /// The peer reset tokens last reported to the endpoint.
+    reported_tokens: [Option<(SocketAddr, ResetToken)>; 2],
+    buffered: BufferedPackets,
+    /// Whether keys or handshake progress may have made buffered packets processable.
+    replay_due: bool,
+    /// TLS output, reused during the handshake.
+    tls_out: Vec<u8>,
+    /// The sent-frame records of the packets being built, one list per space, reused.
+    sent_frames: [Vec<crate::recovery::SentFrame>; 3],
+    /// The sequence number of the next datagram built.
+    tx_seq: u64,
+    /// The DATAGRAM frames (RFC 9221) received and not yet read.
+    datagrams_received: datagram::RecvQueue,
+    stats: ConnStats,
+    /// The rustls error behind a local TLS failure.
+    local_tls_error: Option<Box<rustls::Error>>,
+    /// The Retry a client followed.
+    retry: Option<Box<RetryState>>,
+    /// The received datagrams whose header a client parsed to look for a Retry.
+    #[cfg(test)]
+    retry_probes: u64,
+    /// Discard times computed for the previous 1-RTT read keys, for tests of their cost.
+    #[cfg(test)]
+    key_discard_times: u64,
+    /// 0-RTT keys and parameters while they are in use.
+    early: Option<Box<EarlyState>>,
+    /// When an ack-eliciting packet last went out or the keepalive last fired: the keepalive
+    /// interval runs from here.
+    keepalive_base: Instant,
+    /// The latest time passed to a receive batch, transmit attempt or timer: the clock of the
+    /// stream API's flow-control updates.
+    now: Instant,
+    /// `Cell` makes the connection `!Sync` while keeping it `Send`.
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+impl<P: Prioritizer> Connection<P> {
+    /// Creates a client connection and, on rustls, its ClientHello; an External client's host
+    /// writes it from the first [`tls_input`](Self::tls_input).
+    pub(crate) fn client(
+        setup: ConnSetup,
+        tls: &ClientTls,
+        server_name: ServerName<'static>,
+    ) -> Result<Self, TlsError> {
+        let setup = setup.with_capped_horizon();
+        let params = params::local_params(
+            &setup.transport,
+            setup.horizon,
+            params::LocalIds {
+                initial_scid: setup.local_cid,
+                original_dcid: None,
+                reset_token: None,
+                retry_scid: None,
+            },
+        );
+        Self::client_with_params(setup, tls, server_name, encode(&params))
+    }
+
+    /// Creates a client connection whose ClientHello carries the encoded transport parameters
+    /// `params`.
+    fn client_with_params(
+        setup: ConnSetup,
+        tls: &ClientTls,
+        server_name: ServerName<'static>,
+        params: Vec<u8>,
+    ) -> Result<Self, TlsError> {
+        let session = match tls {
+            ClientTls::Rustls(tls) => {
+                TlsSession::client(tls.clone(), setup.version, server_name, params)?
+            }
+            ClientTls::External => {
+                TlsSession::external_client(setup.version, &server_name.to_str(), params)?
+            }
+        };
+        let mut conn = Self::new(setup.cids.reset_token(&setup.local_cid), setup, session)?;
+        // A client does not need to validate the path, which it chose.
+        conn.path.validated = true;
+        let now = conn.idle.base;
+        if let Err(error) = conn.drain_tls() {
+            conn.close_on_error(now, error);
+        }
+        conn.start_early_data();
+        Ok(conn)
+    }
+
+    /// Creates a server connection for a client's first Initial, before processing it. With
+    /// `without_alpn`, a ClientHello that does not offer ALPN gets that config instead of the
+    /// rustls config in `tls`.
+    pub(crate) fn server(
+        setup: ConnSetup,
+        tls: &ServerTls,
+        without_alpn: Option<Arc<rustls::ServerConfig>>,
+    ) -> Result<Self, TlsError> {
+        let setup = setup.with_capped_horizon();
+        let token = setup.cids.reset_token(&setup.local_cid);
+        let params = params::local_params(
+            &setup.transport,
+            setup.horizon,
+            params::LocalIds {
+                initial_scid: setup.local_cid,
+                original_dcid: Some(setup.original_dcid),
+                // With zero-length IDs every connection would share one token.
+                reset_token: (!setup.local_cid.is_empty()).then_some(token),
+                retry_scid: None,
+            },
+        );
+        let params = params::encode_server_params(&setup.transport, setup.version, params);
+        let session = match (tls, without_alpn) {
+            (ServerTls::Rustls(tls), Some(without_alpn)) => TlsSession::server_choosing_by_alpn(
+                tls.clone(),
+                without_alpn,
+                setup.version,
+                params,
+            )?,
+            (ServerTls::Rustls(tls), None) => {
+                TlsSession::server(tls.clone(), setup.version, params)?
+            }
+            (ServerTls::External, _) => TlsSession::external_server(setup.version, params)?,
+        };
+        let peer_scid = setup.remote_cid;
+        let mut conn = Self::new(token, setup, session)?;
+        conn.peer_initial_scid = Some(peer_scid);
+        Ok(conn)
+    }
+
+    fn new(token: ResetToken, setup: ConnSetup, tls: TlsSession) -> Result<Self, TlsError> {
+        let (side, version) = (tls.side(), setup.version);
+        let initial = mvfstr_crypto::initial_keys(version, &setup.original_dcid, side)
+            .map_err(|_| TlsError::UnsupportedVersion(version))?;
+        let config = setup.transport;
+        let recovery_config = RecoveryConfig {
+            initial_rtt: config.initial_rtt(),
+            rate_samples: crate::cc::takes_rate_samples(config.congestion_control()),
+            ..RecoveryConfig::default()
+        };
+        let recovery = LossRecovery::new(recovery_config, side, setup.now, [0; 3])
+            .expect("should accept the RTT a validated transport config holds");
+        let mut rng = ConnRng::new(setup.rng_seed);
+        let mtu = config.datagram_size().initial();
+        let (cc, pacer) = congestion_state(&config, mtu, setup.horizon, &recovery, &mut rng);
+        let integrity_limit = initial.remote.integrity_limit();
+        let mut spaces: [PacketSpace; 3] = Default::default();
+        spaces[Space::Initial.index()].keys = Some(initial);
+        let cids = Cids {
+            local: LocalCids::new(setup.local_cid, token),
+            peer: PeerCids::new(setup.remote_cid, config.active_connection_id_limit()),
+        };
+        Ok(Self {
+            side,
+            version,
+            alpn_policy: setup.alpn,
+            remote: setup.remote,
+            local_ip: setup.local_ip,
+            local_cid: setup.local_cid,
+            original_dcid: setup.original_dcid,
+            peer_initial_scid: None,
+            tls,
+            tls_host: HostState::Idle,
+            spaces,
+            sources: Sources::new(
+                MAX_ACK_RANGES,
+                StreamState::new(side, &config, setup.pages),
+                cids,
+            ),
+            cid_gen: setup.cids,
+            rng,
+            key_phases: None,
+            auth_failures: 0,
+            integrity_limit,
+            integrity_exceeded: false,
+            recovery,
+            cc,
+            app_limited: false,
+            pacer,
+            horizon: setup.horizon,
+            path: PathCredit::default(),
+            alt: None,
+            migrated_from: None,
+            src_ports: setup.src_ports,
+            largest_non_probing: None,
+            rx_dcid: setup.local_cid,
+            handshake: Handshake::default(),
+            peer_ack_delay_exponent: 3,
+            mtu,
+            idle: IdleTimer {
+                base: setup.now,
+                sent_since_receive: false,
+            },
+            state: State::Open,
+            shutdown: false,
+            events: VecDeque::new(),
+            endpoint_events: VecDeque::new(),
+            reported_tokens: [None; 2],
+            buffered: BufferedPackets::new(setup.pool),
+            replay_due: false,
+            tls_out: Vec::new(),
+            sent_frames: Default::default(),
+            tx_seq: 0,
+            datagrams_received: datagram::RecvQueue::new(config.datagram_recv_queue()),
+            stats: ConnStats::default(),
+            local_tls_error: None,
+            retry: None,
+            #[cfg(test)]
+            retry_probes: 0,
+            #[cfg(test)]
+            key_discard_times: 0,
+            early: None,
+            keepalive_base: setup.now,
+            now: setup.now,
+            config,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Processes every datagram routed to this connection in one receive batch: removes header
+    /// protection, decrypts in place, discards duplicates, dispatches frames, and makes the
+    /// once-per-batch ACK decision. `now` is the batch's processing time; each datagram's
+    /// receive time comes from its [`RxMeta`](crate::RxMeta).
+    pub fn recv_batch(&mut self, now: Instant, datagrams: &mut [RxDatagram<'_>]) -> RecvSummary {
+        self.now = self.now.max(now);
+        let summary = self.receive(now, datagrams);
+        self.refresh_pacing_rate();
+        self.wake_writable();
+        summary
+    }
+
+    /// Returns the next input for the [`TlsHost`](mvfstr_tls::TlsHost) of a connection whose
+    /// handshake runs outside it ([`ServerTls::External`], [`ClientTls::External`]), or `None`
+    /// while the handshake does not need one, the host has not answered the previous one, or the
+    /// connection has closed. Hand it to the host and give its step to
+    /// [`tls_deliver`](Self::tls_deliver), at once or later; timers and received packets go on
+    /// meanwhile.
+    pub fn tls_input(&mut self) -> Option<TlsInput<'_>> {
+        if self.state != State::Open {
+            return None;
+        }
+        let input = self.tls.tls_input()?;
+        self.tls_host = match input {
+            TlsInput::Finish => HostState::Finishing,
+            _ => HostState::Live,
+        };
+        Some(input)
+    }
+
+    /// Applies the host's step for the input [`tls_input`](Self::tls_input) last returned: queues
+    /// its CRYPTO bytes, installs its keys, takes what it negotiated, and opens the buffered
+    /// packets the keys open. A step that fails the handshake, such as one with an alert, closes
+    /// the connection. Call `tls_input` again afterwards, since the step may leave another input
+    /// ready.
+    pub fn tls_deliver(&mut self, now: Instant, step: TlsStep) -> Result<(), TlsDeliverError> {
+        if self.state != State::Open {
+            return Err(TlsDeliverError::Closed);
+        }
+        if !self.tls.is_pending() {
+            return Err(TlsDeliverError::NotPending);
+        }
+        self.now = self.now.max(now);
+        match self.tls.deliver(step) {
+            Err(error) => self.close_on_error(now, recv::tls_failure(&error)),
+            Ok(()) => {
+                if self.tls_host == HostState::Finishing {
+                    self.tls_host = HostState::Idle;
+                }
+                match self.feed_tls() {
+                    Ok(()) => self.replay_after_tls(now),
+                    Err(error) => self.close_on_error(now, error),
+                }
+            }
+        }
+        // A server's step can confirm the handshake outside a received packet, and a later packet
+        // may never come, so the step discards the Handshake keys, as RFC 9001 requires.
+        if self.handshake.confirmed {
+            self.discard_space(Space::Handshake, now);
+        }
+        self.refresh_pacing_rate();
+        self.wake_writable();
+        Ok(())
+    }
+
+    /// Returns `true` once after the connection closed while its TLS host held state for it;
+    /// the caller then calls [`TlsHost::cancel`](mvfstr_tls::TlsHost::cancel) for it, which also
+    /// drops any step the host has not returned.
+    pub fn take_tls_cancel(&mut self) -> bool {
+        if self.state == State::Open || self.tls_host == HostState::Idle {
+            return false;
+        }
+        self.tls_host = HostState::Idle;
+        true
+    }
+
+    /// Returns whether [`tls_input`](Self::tls_input) or
+    /// [`take_tls_cancel`](Self::take_tls_cancel) has work for the TLS host.
+    fn tls_due(&self) -> bool {
+        if self.state == State::Open {
+            self.tls.has_tls_input()
+        } else {
+            self.tls_host != HostState::Idle
+        }
+    }
+
+    /// Makes one transmit attempt: builds packets into slots from `sink`, seals each with
+    /// `sealer`, and stops at the first limit, which the returned [`TxOutcome`] names. An attempt
+    /// that does not build a packet does not change any state the next attempt depends on, with
+    /// one exception: when sealing fails, the CRYPTO bytes the datagram held go back as lost, as
+    /// for a lost packet, and the attempt ends [`Stop::Inconsistent`](crate::Stop::Inconsistent).
+    pub fn poll_transmit<S: SegmentSink, Z: Sealer>(
+        &mut self,
+        limits: &TxLimits,
+        sink: &mut S,
+        sealer: &mut Z,
+    ) -> TxOutcome {
+        debug_assert!(
+            limits.epoch.is_some() || self.horizon.is_zero(),
+            "a connection with a build horizon was given no clock epoch"
+        );
+        self.now = self.now.max(limits.now);
+        if !self.sources.streams.datagrams.is_empty() {
+            let max_frame = usize::from(self.mtu.min(limits.max_datagram))
+                .saturating_sub(self.one_rtt_overhead());
+            self.sources.streams.datagrams.prune(limits.now, max_frame);
+        }
+        let outcome = self.transmit(limits, sink, sealer);
+        self.wake_writable();
+        outcome
+    }
+
+    /// Applies a backend's report about datagrams this connection built: the packets of dropped
+    /// datagrams are declared lost at once, without a congestion response.
+    pub fn on_tx_report(&mut self, _now: Instant, report: TxReport) {
+        let TxReport::Dropped { tx, .. } = report else {
+            return;
+        };
+        let Self {
+            recovery,
+            sources,
+            stats,
+            ..
+        } = self;
+        let lost = recovery.on_tx_dropped(tx, |event| {
+            sources.on_packet_event(None, event, true, None);
+        });
+        stats.lost_packets += u64::from(lost.lost_packets);
+    }
+
+    /// Describes what [`poll_transmit`](Self::poll_transmit) would do now and why, without
+    /// changing anything.
+    pub fn explain_transmit(&self, limits: &TxLimits) -> TxExplain {
+        self.explain(limits)
+    }
+
+    /// Returns the earliest time [`on_deadline`](Self::on_deadline) must run: loss detection or
+    /// PTO, ACK delay, idle timeout, drain, key discard and path validation. Pacing is not
+    /// included; it comes from [`TxOutcome::pacing_at`].
+    pub fn next_deadline(&self) -> Option<Instant> {
+        match self.state {
+            State::Closing { deadline, .. } | State::Draining { deadline } => {
+                return Some(deadline);
+            }
+            State::Drained => return None,
+            State::Open => {}
+        }
+        let loss = self
+            .recovery
+            .loss_detection_timer(self.amplification_blocked())
+            .map(|(at, _)| at);
+        let acks = self.sources.ack.iter().filter_map(|ack| ack.deadline());
+        let key_discard = self.key_phases.as_ref().and_then(KeyPhases::discard_at);
+        [
+            self.idle_deadline(),
+            loss,
+            key_discard,
+            self.path_deadline(),
+            self.keepalive_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(acks)
+        .min()
+    }
+
+    /// Runs every timer due at `now`.
+    pub fn on_deadline(&mut self, now: Instant) {
+        self.now = self.now.max(now);
+        match self.state {
+            State::Closing { deadline, .. } | State::Draining { deadline } => {
+                if now >= deadline {
+                    self.drained();
+                }
+                return;
+            }
+            State::Drained => return,
+            State::Open => {}
+        }
+        if self.idle_deadline().is_some_and(|at| now >= at) {
+            self.push_event(ConnEvent::Closed {
+                reason: CloseReason::Silent,
+                initiator: Initiator::IdleTimeout,
+            });
+            self.drained();
+            return;
+        }
+        for ack in &mut self.sources.ack {
+            ack.on_deadline(now);
+        }
+        if let Some(phases) = &mut self.key_phases {
+            phases.discard_due(now);
+        }
+        self.on_path_deadline(now);
+        self.check_retire_bound(now);
+        if self.state != State::Open {
+            return;
+        }
+        if self.keepalive_deadline().is_some_and(|at| now >= at) {
+            self.sources.ping.queue();
+            self.keepalive_base = now;
+        }
+        let amplification_blocked = self.amplification_blocked();
+        let Self {
+            recovery,
+            sources,
+            stats,
+            cc,
+            ..
+        } = self;
+        let outcome = recovery.on_timeout(now, amplification_blocked, |event| {
+            sources.on_packet_event(None, event, false, None);
+        });
+        match outcome {
+            TimeoutOutcome::Lost(_, lost) => {
+                stats.lost_packets += u64::from(lost.lost_packets);
+                on_losses(cc, now, &lost);
+                if recovery.takes_rate_samples() {
+                    on_ack_or_loss(cc, recovery, now, None, &lost, 0);
+                }
+            }
+            TimeoutOutcome::Probe(_) => {
+                // A probe in a handshake space carries the unacknowledged CRYPTO bytes, so one
+                // lost flight does not wait for loss detection (RFC 9002).
+                for space in [Space::Initial, Space::Handshake] {
+                    if recovery.probes_due(space) > 0 {
+                        sources.crypto[space.index()].resend_unacked();
+                    }
+                }
+                // Each 1-RTT probe carries the frames of the oldest packet still in flight that
+                // has any left to send, and a PING only when it cannot carry anything else.
+                let mut left = recovery.probes_due(Space::Data);
+                for packet in recovery.space(Space::Data).outstanding() {
+                    if left == 0 {
+                        break;
+                    }
+                    if sources.requeue(packet) {
+                        left -= 1;
+                    }
+                }
+            }
+            TimeoutOutcome::None => {}
+        }
+        // As mvfst does with maxNumPTOs, close silently on a peer that does not answer, since it
+        // would not receive a CONNECTION_CLOSE.
+        if matches!(outcome, TimeoutOutcome::Probe(_))
+            && self
+                .config
+                .max_ptos()
+                .is_some_and(|max| self.recovery.pto_count() >= max)
+        {
+            self.push_event(ConnEvent::Closed {
+                reason: CloseReason::Silent,
+                initiator: Initiator::PtoLimit,
+            });
+            self.drained();
+            return;
+        }
+        self.refresh_pacing_rate();
+    }
+
+    /// Opens a stream in direction `dir` at place `order` in the wire order.
+    pub fn open_stream(&mut self, dir: Dir, order: SendOrder) -> Result<StreamId, OpenError> {
+        if self.state != State::Open {
+            return Err(OpenError::Closed);
+        }
+        self.sources.streams.open(dir, order)
+    }
+
+    /// Gives mutable access to an open stream.
+    pub fn stream(&mut self, id: StreamId) -> Result<StreamMut<'_, P>, StreamError> {
+        if !self.sources.streams.is_open(id) {
+            return Err(StreamError::Closed);
+        }
+        Ok(StreamMut::new(self, id))
+    }
+
+    /// Drains the streams whose readiness changed since the last call, each with its edge.
+    pub fn readiness(&mut self) -> Readiness<'_, P> {
+        Readiness { conn: self }
+    }
+
+    /// Returns whether taking readiness edges made a frame due since the last call, and clears
+    /// it: MAX_STREAMS, once a [`StreamReady::Closed`] edge from [`readiness`](Self::readiness)
+    /// reaps a peer's stream and so frees enough of the stream limit. A driver that makes transmit
+    /// attempts only after the calls that give the connection something to send checks it after
+    /// taking edges.
+    pub fn take_frames_due(&mut self) -> bool {
+        self.sources.streams.take_frames_due()
+    }
+
+    /// Turns on or off the coalescing of each stream's data edges, [`StreamReady::Opened`],
+    /// [`StreamReady::Readable`] and [`StreamReady::Finished`]. It is off by default, and a change
+    /// applies from the next edge that [`readiness`](Self::readiness) takes.
+    ///
+    /// While it is on, taking a stream's next edge takes all of its pending data edges at once and
+    /// reports the first of them in that order. Any of the three then means that the stream may
+    /// have just opened, may have new readable bytes and may have its FIN, so the session reads
+    /// [`StreamMut::readable`] and [`StreamMut::peer_finished`] instead of inferring them from the
+    /// edge's kind. A data edge marked after the take is delivered as usual, and the other edges
+    /// do not change. Edges already taken stay as they were delivered: turning it off does not
+    /// report again the data edges that an earlier take took together.
+    pub fn coalesce_data_edges(&mut self, on: bool) {
+        self.sources.streams.streams.set_coalesce(on);
+    }
+
+    /// Returns the streams whose producer should be polled for data, in wire order, each with its
+    /// allowance. A stream with room is listed from [`StreamMut::wake_producer`] until
+    /// [`StreamMut::park_producer`].
+    pub fn pull_ready(&mut self) -> PullReady<'_, P> {
+        let budget = self.staging_budget();
+        self.sources.streams.collect_pull_ready(budget);
+        PullReady {
+            conn: self,
+            index: 0,
+        }
+    }
+
+    /// Sends a PING in a 1-RTT packet, or a 0-RTT one before the 1-RTT keys: an application
+    /// keepalive or RTT probe.
+    pub fn ping(&mut self) {
+        if self.state == State::Open {
+            self.sources.ping.queue();
+        }
+    }
+
+    /// Takes the next connection event, if any.
+    pub fn poll_event(&mut self) -> Option<ConnEvent> {
+        self.events.pop_front()
+    }
+
+    /// Takes the next growth of a local send half's acknowledged prefix, oldest first: the stream
+    /// and the bytes from offset 0 the peer has acknowledged without a gap, the FIN not counted.
+    /// Growths of one stream not yet polled coalesce into one entry with the latest value. A
+    /// stream's last value is queued no later than its [`StreamReady::Closed`] edge and stays
+    /// queued after the stream is reaped. Only a client connection whose transport config turns
+    /// on [`stream_ack_progress`](crate::config::TransportConfigBuilder::stream_ack_progress)
+    /// queues growths; otherwise this returns `None`.
+    pub fn poll_stream_acked(&mut self) -> Option<(StreamId, u64)> {
+        self.sources.streams.poll_acked()
+    }
+
+    /// Returns the rustls error behind the TLS failure that closed this connection, if one did
+    /// here; if TLS raised an alert, the CONNECTION_CLOSE carried it as CRYPTO_ERROR (RFC 9001).
+    pub fn local_tls_error(&self) -> Option<&rustls::Error> {
+        self.local_tls_error.as_deref()
+    }
+
+    /// Returns what the TLS handshake negotiated once it is complete, if it ran on rustls.
+    pub fn tls_info(&self) -> Option<TlsInfo> {
+        self.handshake.tls_info
+    }
+
+    /// Returns the peer's limit on streams this endpoint opens in direction `dir`, as a count: 0
+    /// before its transport parameters arrive, or the remembered limit while sending 0-RTT.
+    pub fn peer_max_streams(&self, dir: Dir) -> u64 {
+        self.sources.streams.streams.local_limit(dir).0
+    }
+
+    /// Takes the next fact for the endpoint's routing table, if any.
+    pub fn poll_endpoint_event(&mut self) -> Option<EndpointEvent> {
+        // The tokens follow every change of path or peer ID, wherever it happened.
+        if self.state != State::Drained {
+            let tokens = self.peer_tokens();
+            if tokens != self.reported_tokens {
+                self.reported_tokens = tokens;
+                let [current, alternate] = tokens;
+                self.endpoint_events
+                    .push_back(EndpointEvent::PeerResetTokens { current, alternate });
+            }
+        }
+        let event = self.endpoint_events.pop_front();
+        // Endpoint events are rare, so a drained queue is freed rather than kept.
+        if event.is_none() && self.endpoint_events.capacity() > 0 {
+            self.endpoint_events = VecDeque::new();
+        }
+        event
+    }
+
+    /// Closes the connection with an application CONNECTION_CLOSE and enters the closing period
+    /// of three PTOs, or the draining period if the peer's CONNECTION_CLOSE arrives (RFC 9000).
+    pub fn close(&mut self, now: Instant, code: AppCode, reason: Bytes) {
+        let frame = CloseFrame::Application {
+            code: code.0,
+            reason: reason.clone(),
+        };
+        self.enter_closing(
+            now,
+            frame,
+            CloseReason::Application { code, reason },
+            Initiator::Local,
+        );
+    }
+
+    /// Closes the connection with a transport CONNECTION_CLOSE carrying `code`, such as NO_ERROR
+    /// for a graceful shutdown, and enters the closing period.
+    pub fn close_transport(&mut self, now: Instant, code: TransportErrorCode, reason: Bytes) {
+        let frame = CloseFrame::Transport {
+            code,
+            frame_type: VarInt::ZERO,
+            reason: reason.clone(),
+        };
+        let close = CloseReason::Transport {
+            code,
+            frame_type: None,
+            reason,
+        };
+        self.enter_closing(now, frame, close, Initiator::Local);
+    }
+
+    /// Stops accepting new streams (MAX_STREAMS is frozen) and lets open streams finish; the
+    /// application decides whether to send its own GOAWAY.
+    pub fn shutdown(&mut self, _now: Instant) {
+        self.shutdown = true;
+        self.sources.streams.streams.shutdown();
+    }
+
+    /// Ends the connection at once without sending anything: `Closed` and then `Drained` follow.
+    pub fn abort(&mut self) {
+        match self.state {
+            State::Drained => return,
+            State::Open => self.push_event(ConnEvent::Closed {
+                reason: CloseReason::Silent,
+                initiator: Initiator::Local,
+            }),
+            State::Closing { .. } | State::Draining { .. } => {}
+        }
+        self.drained();
+    }
+
+    /// Returns this endpoint's role.
+    pub fn side(&self) -> Side {
+        self.side
+    }
+
+    /// Returns the negotiated QUIC version.
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// Returns the peer's address on the current path.
+    pub fn remote_address(&self) -> SocketAddr {
+        self.remote
+    }
+
+    /// Returns the negotiated ALPN protocol, once the handshake has agreed on one.
+    pub fn alpn(&self) -> Option<&[u8]> {
+        self.tls.alpn()
+    }
+
+    /// Returns the certificate chain the peer presented, end-entity certificate first, once TLS has
+    /// verified it, and through the rest of the connection; on a resumed connection, the chain is
+    /// the one verified when the session was first established. A client has the server's chain. A
+    /// server has the client's when it is configured to request client certificates
+    /// ([`mvfstr_tls::server_config_with_client_auth`]) and the client presented one; a client that
+    /// did not present one leaves it `None`. A connection whose handshake runs on a
+    /// [`TlsHost`](mvfstr_tls::TlsHost) returns `None`.
+    pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
+        self.tls.peer_certificates()
+    }
+
+    /// Returns the build horizon H_conn: how far ahead of now the connection builds paced runs,
+    /// fixed at creation. A driver can choose its pacing wakes by it.
+    pub fn build_horizon(&self) -> Duration {
+        self.horizon
+    }
+
+    /// Returns the newest RTT sample on the current path (RFC 9002), not adjusted for the peer's
+    /// ACK delay; zero before the first sample.
+    pub fn latest_rtt(&self) -> Duration {
+        self.recovery.rtt().latest()
+    }
+
+    /// Returns how many more streams in direction `dir` [`open_stream`](Self::open_stream) would
+    /// open now: the peer's stream limit less the streams already opened, or 0 once the connection
+    /// is closing or [`shutdown`](Self::shutdown) was called.
+    pub fn openable_streams(&self, dir: Dir) -> u64 {
+        if self.state != State::Open {
+            return 0;
+        }
+        self.sources.streams.streams.openable_local(dir)
+    }
+
+    /// Returns the transport parameters extension the peer sent, unknown and reserved parameters
+    /// included, or `None` until those parameters have been checked and applied.
+    pub fn peer_transport_params(&self) -> Option<RawTransportParams<'_>> {
+        let peer = self.handshake.peer_params.as_ref()?;
+        Some(RawTransportParams::new(&peer.raw))
+    }
+
+    /// Returns the peer's max_datagram_frame_size (RFC 9221), or 0 before its transport parameters
+    /// arrive. 0, the default when the peer leaves it out, means that the peer does not take
+    /// DATAGRAM frames.
+    pub fn peer_max_datagram_frame_size(&self) -> u64 {
+        self.handshake
+            .peer_params
+            .as_ref()
+            // The value was checked on receipt.
+            .map_or(0, |peer| {
+                params::max_datagram_frame_size(&peer.decoded).unwrap_or(0)
+            })
+    }
+
+    /// Returns the longest datagram [`send_datagram`](Self::send_datagram) takes now, or 0 while
+    /// the peer does not take DATAGRAM frames with data (see [`DatagramError::Unsupported`]).
+    pub fn max_datagram_size(&self) -> usize {
+        let peer = self.peer_max_datagram_frame_size();
+        if peer == 0 {
+            return 0;
+        }
+        let room = usize::from(self.mtu).saturating_sub(self.one_rtt_overhead());
+        datagram::max_data(room.min(usize::try_from(peer).unwrap_or(usize::MAX)))
+    }
+
+    /// Returns the bytes of datagrams worth producing now: what the congestion window has left
+    /// after the queued DATAGRAM frames, or 0 while the connection is not open or the peer does
+    /// not take DATAGRAM frames with data.
+    pub fn datagram_allowance(&self) -> usize {
+        if self.state != State::Open || self.max_datagram_size() == 0 {
+            return 0;
+        }
+        let room = self
+            .cc
+            .cwnd()
+            .saturating_sub(self.recovery.bytes_in_flight());
+        usize::try_from(room)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(self.sources.streams.datagrams.bytes())
+    }
+
+    /// Returns the bytes of a 1-RTT packet on the current path besides its frames, at the largest
+    /// packet number.
+    fn one_rtt_overhead(&self) -> usize {
+        self.packet_room(Space::Data, crate::PathId(0), 1) - 1
+    }
+
+    /// Queues a datagram whose data is `parts` in order, to be sent at `order` in the wire order
+    /// and dropped unsent once `expiry` passes.
+    pub fn send_datagram(
+        &mut self,
+        parts: &[Bytes],
+        order: SendOrder,
+        expiry: Option<Instant>,
+    ) -> Result<(), DatagramError> {
+        if self.state != State::Open {
+            return Err(DatagramError::Closed);
+        }
+        if expiry.is_some_and(|expiry| expiry <= self.now) {
+            return Err(DatagramError::Expired);
+        }
+        if parts.len() > datagram::MAX_PARTS {
+            return Err(DatagramError::TooManyParts);
+        }
+        let max = self.max_datagram_size();
+        if max == 0 {
+            return Err(DatagramError::Unsupported);
+        }
+        let len: usize = parts.iter().map(Bytes::len).sum();
+        if len > max {
+            return Err(DatagramError::TooLarge);
+        }
+        self.sources
+            .streams
+            .datagrams
+            .push(parts, len, order, expiry);
+        Ok(())
+    }
+
+    /// Takes the oldest received datagram not yet read, if any.
+    pub fn read_datagram(&mut self) -> Option<Bytes> {
+        self.datagrams_received.pop()
+    }
+
+    /// Returns the connection's datagram counters.
+    pub fn datagram_stats(&self) -> DatagramStats {
+        let mut stats = DatagramStats::default();
+        self.sources.streams.datagrams.add_stats(&mut stats);
+        self.datagrams_received.add_stats(&mut stats);
+        stats
+    }
+
+    /// Returns counters and current values for logs and benchmarks.
+    pub fn stats(&self) -> ConnStats {
+        ConnStats {
+            cwnd: self.cc.cwnd(),
+            bytes_in_flight: self.recovery.bytes_in_flight(),
+            smoothed_rtt: self.recovery.rtt().smoothed(),
+            latest_rtt: self.recovery.rtt().latest(),
+            rtt_var: self.recovery.rtt().var(),
+            ..self.stats
+        }
+    }
+
+    /// Returns the number of packets sent, the `sent_packets` of [`stats`](Self::stats), without
+    /// building the other stats.
+    pub fn sent_packets(&self) -> u64 {
+        self.stats.sent_packets
+    }
+
+    /// Paces at the congestion controller's rate for the current window and RTT. An unpaced
+    /// connection's pacer only stamps releases, which do not depend on the rate.
+    fn refresh_pacing_rate(&mut self) {
+        if !self.config.pacing() {
+            return;
+        }
+        let rate = self.cc.pacing_rate(self.recovery.rtt().smoothed());
+        self.pacer.set_rate(rate);
+    }
+
+    /// Returns the peer's connection ID in use on the current path, for a test where it has one.
+    #[cfg(test)]
+    fn remote_cid(&self) -> ConnectionId {
+        self.dcid_of(crate::PathId(0))
+            .expect("a test of a current path with a peer ID")
+    }
+
+    /// Returns whether `space` has its write key.
+    fn has_keys(&self, space: Space) -> bool {
+        self.spaces[space.index()].keys.is_some()
+    }
+
+    /// Returns, for each space, whether this endpoint holds its keys.
+    fn keyed_spaces(&self) -> [bool; 3] {
+        Space::ALL.map(|space| self.has_keys(space))
+    }
+
+    /// Returns whether a server is at its anti-amplification limit, so that it cannot send a
+    /// probe and must not arm the PTO (RFC 9002). A probe carrying an Initial fills a datagram up
+    /// to the send size within the credit, and needs at least 1,200 bytes; a Handshake probe needs
+    /// only a short packet.
+    fn amplification_blocked(&self) -> bool {
+        let probe = if self
+            .recovery
+            .space(Space::Initial)
+            .ack_eliciting_in_flight()
+            > 0
+        {
+            usize::from(MIN_DATAGRAM)
+        } else {
+            self.min_packet_len(Space::Handshake)
+        };
+        self.path.credit() < probe as u64
+    }
+
+    /// Returns the PTO without backoff, the base of the closing, draining and idle periods.
+    fn pto_interval(&self) -> Duration {
+        self.recovery.rtt().pto_base(GRANULARITY) + self.peer_max_ack_delay()
+    }
+
+    /// Returns the peer's max_ack_delay, 25 ms until its transport parameters arrive (RFC 9000).
+    fn peer_max_ack_delay(&self) -> Duration {
+        self.handshake
+            .peer_params
+            .as_ref()
+            .map_or(Duration::from_millis(25), |p| {
+                Duration::from_millis(p.decoded.max_ack_delay.into_inner())
+            })
+    }
+
+    /// Returns the effective idle timeout: the smaller of both endpoints' non-zero values, and at
+    /// least three PTOs (RFC 9000).
+    fn idle_timeout(&self) -> Option<Duration> {
+        let peer = self
+            .peer_params_in_force()
+            .map(|p| p.max_idle_timeout.into_inner())
+            .filter(|&millis| millis > 0)
+            .map(Duration::from_millis);
+        let timeout = match (self.config.idle_timeout(), peer) {
+            (Some(local), Some(peer)) => local.min(peer),
+            (local, peer) => local.or(peer)?,
+        };
+        Some(timeout.max(3 * self.pto_interval()))
+    }
+
+    fn idle_deadline(&self) -> Option<Instant> {
+        self.idle_timeout().map(|timeout| self.idle.base + timeout)
+    }
+
+    /// Returns the peer's transport parameters, or a 0-RTT client's view of the remembered ones
+    /// until those arrive.
+    fn peer_params_in_force(&self) -> Option<&TransportParameters> {
+        self.handshake
+            .peer_params
+            .as_ref()
+            .map(|p| &p.decoded)
+            .or_else(|| self.early.as_ref().and_then(|early| early.params.as_ref()))
+    }
+
+    /// Returns the keepalive interval, once the handshake is complete. The negotiated one is 85%
+    /// of the smaller non-zero max_idle_timeout of the two sides, in whole milliseconds as mvfst
+    /// computes it, without the three-PTO floor of the idle timeout.
+    fn keepalive_interval(&self) -> Option<Duration> {
+        if !self.handshake.complete {
+            return None;
+        }
+        match self.config.keep_alive()? {
+            KeepAlive::Interval(interval) => Some(interval),
+            KeepAlive::NegotiatedIdle => {
+                let local = self
+                    .config
+                    .idle_timeout()
+                    .map(|t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX));
+                let peer = self
+                    .handshake
+                    .peer_params
+                    .as_ref()
+                    .map(|p| p.decoded.max_idle_timeout.into_inner())
+                    .filter(|&millis| millis > 0);
+                let idle = match (local, peer) {
+                    (Some(local), Some(peer)) => local.min(peer),
+                    (local, peer) => local.or(peer)?,
+                };
+                // idle * 15 / 100, split so that the products do not overflow.
+                let reduction = idle / 100 * 15 + idle % 100 * 15 / 100;
+                Some(Duration::from_millis(idle - reduction))
+            }
+        }
+    }
+
+    /// Returns when the keepalive sends a PING: an interval after the last ack-eliciting packet.
+    fn keepalive_deadline(&self) -> Option<Instant> {
+        if self.state != State::Open {
+            return None;
+        }
+        self.keepalive_interval()
+            .map(|interval| self.keepalive_base + interval)
+    }
+
+    /// For a client resuming a session that allows early data, installs the 0-RTT write keys and
+    /// the remembered parameters as 0-RTT uses them (RFC 9000 and RFC 9001). The client does not
+    /// send 0-RTT when either cannot be used.
+    fn start_early_data(&mut self) {
+        if self.state != State::Open {
+            return;
+        }
+        let Some(tls) = self.tls.rustls() else {
+            return;
+        };
+        let Some(keys) = tls
+            .zero_rtt_keys()
+            .and_then(|keys| PacketKeys::from_rustls(keys).ok())
+        else {
+            return;
+        };
+        let Some(remembered) = tls
+            .quic_transport_parameters()
+            .and_then(|raw| TransportParameters::decode(raw, &[]).ok())
+        else {
+            return;
+        };
+        let view = params::zero_rtt_view(&remembered);
+        if self.apply_peer_payload_size(&view).is_err() {
+            return;
+        }
+        if self.sources.streams.on_peer_params(&view).is_err() {
+            return;
+        }
+        self.early = Some(Box::new(EarlyState {
+            keys: Some(keys),
+            params: Some(view),
+        }));
+        self.push_event(ConnEvent::EarlyDataWritable);
+    }
+
+    /// Returns the keys that seal 0-RTT packets while a client sends them, before its 1-RTT keys.
+    fn zero_rtt_write_keys(&self) -> Option<&PacketKeys> {
+        if self.side != Side::Client || self.has_keys(Space::Data) {
+            return None;
+        }
+        self.early.as_ref()?.keys.as_ref()
+    }
+
+    /// Returns whether this endpoint can seal a packet in `space`: with its keys, or with 0-RTT
+    /// keys in the application data space.
+    fn can_seal(&self, space: Space) -> bool {
+        self.has_keys(space) || (space == Space::Data && self.zero_rtt_write_keys().is_some())
+    }
+
+    /// Queues a connection event unless an equal one is queued, so the queue stays bounded.
+    fn push_event(&mut self, event: ConnEvent) {
+        if !self.events.contains(&event) {
+            self.events.push_back(event);
+        }
+    }
+
+    /// Closes the connection on a protocol violation or TLS failure.
+    fn close_on_error(&mut self, now: Instant, error: ConnError) {
+        let initiator = if error.code == TransportErrorCode::INTERNAL_ERROR {
+            Initiator::Internal
+        } else {
+            Initiator::Local
+        };
+        let reason = Bytes::from_static(error.reason.as_bytes());
+        let frame = CloseFrame::Transport {
+            code: error.code,
+            frame_type: error.frame_type.unwrap_or(VarInt::ZERO),
+            reason: reason.clone(),
+        };
+        let close = CloseReason::Transport {
+            code: error.code,
+            frame_type: error.frame_type,
+            reason,
+        };
+        self.enter_closing(now, frame, close, initiator);
+    }
+
+    /// Enters the closing state and queues `frame` in every space the peer may have keys for
+    /// (RFC 9000).
+    fn enter_closing(
+        &mut self,
+        now: Instant,
+        frame: CloseFrame,
+        reason: CloseReason,
+        initiator: Initiator,
+    ) {
+        if self.state != State::Open {
+            return;
+        }
+        // A current path that waits for a peer connection ID lacks one for the CLOSE's header,
+        // so the connection drains without sending it.
+        if self.dcid_of(crate::PathId(0)).is_none() {
+            self.enter_draining(now, reason, initiator);
+            return;
+        }
+        self.sources.close.start(frame, self.keyed_spaces());
+        self.state = State::Closing {
+            deadline: now + 3 * self.pto_interval(),
+            received: 0,
+            next_reply: 1,
+        };
+        self.push_event(ConnEvent::Closed { reason, initiator });
+    }
+
+    /// Enters the draining state, for three PTOs or until the closing deadline if already closing,
+    /// after the peer's CONNECTION_CLOSE, a stateless reset or a close that cannot be sent. A
+    /// draining connection does not send (RFC 9000).
+    fn enter_draining(&mut self, now: Instant, reason: CloseReason, initiator: Initiator) {
+        let deadline = match self.state {
+            State::Open => {
+                self.push_event(ConnEvent::Closed { reason, initiator });
+                now + 3 * self.pto_interval()
+            }
+            State::Closing { deadline, .. } => deadline,
+            State::Draining { .. } | State::Drained => return,
+        };
+        self.sources.close = Default::default();
+        self.state = State::Draining { deadline };
+    }
+
+    /// Counts a packet received while closing and queues the CLOSE again after 1, 2, 4, ... such
+    /// packets, so a peer that keeps sending cannot make this endpoint amplify (RFC 9000).
+    fn on_packet_while_closing(&mut self) {
+        let State::Closing {
+            received,
+            next_reply,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        *received += 1;
+        if *received >= *next_reply {
+            *next_reply = next_reply.saturating_mul(2);
+            let spaces = self.keyed_spaces();
+            self.sources.close.owe_again(spaces);
+        }
+    }
+
+    /// Ends the connection and reports `Drained` to the application and the endpoint.
+    fn drained(&mut self) {
+        self.state = State::Drained;
+        self.sources.close = Default::default();
+        self.push_event(ConnEvent::Drained);
+        self.endpoint_events.push_back(EndpointEvent::Drained);
+    }
+
+    /// Issues local connection IDs until the peer holds as many as its
+    /// active_connection_id_limit allows, at most [`MAX_LOCAL_CIDS`] (RFC 9000). A
+    /// zero-length ID cannot be replaced.
+    fn issue_cids(&mut self) {
+        let Some(peer) = &self.handshake.peer_params else {
+            return;
+        };
+        if self.local_cid.is_empty() {
+            return;
+        }
+        let limit = peer
+            .decoded
+            .active_connection_id_limit
+            .into_inner()
+            .min(MAX_LOCAL_CIDS);
+        while self.sources.cids.local.active() < limit {
+            let Some((cid, reset_token)) = self
+                .sources
+                .cids
+                .local
+                .issue_new(&self.cid_gen, &mut self.rng)
+            else {
+                break;
+            };
+            self.endpoint_events
+                .push_back(EndpointEvent::NewLocalCid { cid, reset_token });
+        }
+    }
+
+    /// Initiates a key update: the next 1-RTT keys become current in both directions, and the
+    /// current read keys stay for delayed packets (RFC 9001).
+    fn initiate_key_update(&mut self) {
+        let (Some(phases), Some(keys)) = (
+            &mut self.key_phases,
+            &mut self.spaces[Space::Data.index()].keys,
+        ) else {
+            return;
+        };
+        phases.advance(keys, None);
+    }
+
+    /// Initiates a key update when the policy and RFC 9001 allow, after packets were sealed with
+    /// the current keys; closes the connection when the keys near their confidentiality limit and
+    /// cannot be updated.
+    fn maybe_update_keys(&mut self, now: Instant) {
+        if self.state != State::Open {
+            return;
+        }
+        let Some(phases) = &self.key_phases else {
+            return;
+        };
+        let at_limit = phases.confidentiality_limit / 5 * 4;
+        let reason = if self.version == Version::MVFST {
+            if phases.sealed < at_limit {
+                return;
+            }
+            "an MVFST connection does not initiate key updates"
+        } else {
+            let interval = match self.config.key_update() {
+                KeyUpdatePolicy::Every(packets) => packets.min(at_limit),
+                KeyUpdatePolicy::AtLimit => at_limit,
+            };
+            if phases.sealed < interval {
+                return;
+            }
+            if self.handshake.confirmed && phases.may_initiate(now, 3 * self.pto_interval()) {
+                self.initiate_key_update();
+                return;
+            }
+            if phases.sealed < phases.confidentiality_limit / 10 * 9 {
+                return;
+            }
+            "no key update is allowed before the confidentiality limit"
+        };
+        self.close_on_error(
+            now,
+            ConnError::new(TransportErrorCode::AEAD_LIMIT_REACHED, reason),
+        );
+    }
+
+    /// Returns the stateless reset tokens of the peer IDs in use, each with the address it is used
+    /// at: the current path's and the alternate path's (RFC 9000).
+    fn peer_tokens(&self) -> [Option<(SocketAddr, ResetToken)>; 2] {
+        let ids = &self.sources.cids.peer;
+        let current = ids.token_of(CURRENT).map(|token| (self.remote, token));
+        let alternate = self
+            .alt
+            .and_then(|alt| ids.token_of(ALTERNATE).map(|token| (alt.remote, token)));
+        [current, alternate]
+    }
+
+    /// Discards the keys and all state of `space` (RFC 9001, RFC 9002).
+    fn discard_space(&mut self, space: Space, now: Instant) {
+        let state = &mut self.spaces[space.index()];
+        if state.discarded {
+            return;
+        }
+        state.discarded = true;
+        state.keys = None;
+        state.crypto_recv = RecvBuffer::new();
+        self.sources.discard(space, MAX_ACK_RANGES);
+        self.recovery.discard_space(space, now);
+        self.buffered.discard(space);
+    }
+}
+
+/// Returns the state a path starts with: `config`'s congestion controller for datagrams of
+/// `max_datagram_size` bytes on a connection with build horizon `horizon`, and a pacer with
+/// `config`'s bursts at its rate for `recovery`'s smoothed RTT. A controller that takes rate
+/// samples starts from `recovery`'s counts, and BBR3 draws its seed from `rng`; NewReno and CUBIC
+/// leave `rng` untouched.
+fn congestion_state(
+    config: &TransportConfig,
+    max_datagram_size: u16,
+    horizon: Duration,
+    recovery: &LossRecovery,
+    rng: &mut ConnRng,
+) -> (Cc, Pacer) {
+    let windows = CcConfig {
+        initial_window_packets: config.initial_window(),
+        min_window_packets: config.min_window(),
+        max_window_packets: config.max_window(),
+        ..CcConfig::default()
+    };
+    let kind = config.congestion_control();
+    let mut seed = [0; 8];
+    if kind == CongestionControl::Bbr3 {
+        rng.fill(&mut seed);
+    }
+    let rtt = recovery.rtt();
+    let start = CcStart {
+        seed: u64::from_le_bytes(seed),
+        srtt: rtt.first_sample_time().map(|_| rtt.smoothed()),
+        total_sent: recovery.total_sent(),
+        pacing_granularity: config.pacing_granularity(),
+        horizon,
+    };
+    let cc = Cc::start(kind, &windows, max_datagram_size, &start)
+        .expect("should accept a validated config's windows and datagrams of at least 1,200 bytes");
+    let bursts = Bursts {
+        granularity: config.pacing_granularity(),
+        min: config.pacing_min_burst(),
+        max: config.pacing_max_burst(),
+    };
+    let pacer = Pacer::new(max_datagram_size, bursts, cc.pacing_rate(rtt.smoothed()));
+    (cc, pacer)
+}
+
+/// Reports to `cc` the losses loss detection declared at `now`.
+fn on_losses(cc: &mut Cc, now: Instant, loss: &LossSummary) {
+    if let Some(sent) = loss.largest_lost_sent {
+        cc.on_congestion_event(now, sent, CongestionSignal::Loss);
+    }
+    if loss.persistent_congestion {
+        cc.on_persistent_congestion();
+    }
+}
+
+/// Gives a controller that takes rate samples one ACK frame, with its `ack` part, or one loss
+/// timeout, without, as of `now`: `loss` is what loss detection declared and `spurious` the
+/// in-flight packets acknowledged after being declared lost. As in mvfst, only an event that
+/// newly acknowledged an on-path in-flight packet, declared an in-flight packet lost or
+/// acknowledged a spurious loss reaches it. Marks the connection app-limited when the controller
+/// returns true.
+fn on_ack_or_loss(
+    cc: &mut Cc,
+    recovery: &mut LossRecovery,
+    now: Instant,
+    ack: Option<AckPart>,
+    loss: &LossSummary,
+    spurious: u32,
+) {
+    if ack.and_then(|a| a.largest_acked_sent).is_none() && loss.newly_lost == 0 && spurious == 0 {
+        return;
+    }
+    let event = AckOrLoss {
+        now,
+        ack,
+        delivered: recovery.delivered(),
+        total_sent: recovery.total_sent(),
+        bytes_in_flight: recovery.bytes_in_flight(),
+        lost: recovery.lost_samples(),
+        largest_lost_sent: loss.largest_lost_sent,
+        persistent_congestion: loss.persistent_congestion,
+        spurious,
+        newly_lost: loss.newly_lost,
+        declared_lost: recovery.declared_lost(),
+    };
+    if cc.on_ack_or_loss(&event) {
+        recovery.mark_app_limited();
+    }
+}
+
+/// Returns the space of an encryption level.
+fn level_space(level: Level) -> Space {
+    match level {
+        Level::Initial => Space::Initial,
+        Level::Handshake => Space::Handshake,
+        Level::OneRtt => Space::Data,
+    }
+}
+
+/// Encodes transport parameters a validated config produced.
+fn encode(params: &TransportParameters) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    params
+        .encode(&mut out)
+        .expect("should encode the parameters of a validated transport config");
+    out
+}
+
+impl<P: Prioritizer> fmt::Debug for Connection<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("side", &self.side)
+            .field("version", &self.version)
+            .field("remote", &self.remote)
+            .field("state", &self.state)
+            .field("shutdown", &self.shutdown)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Streams whose readiness changed, from [`Connection::readiness`].
+pub struct Readiness<'a, P: Prioritizer = MvfstOrder> {
+    conn: &'a mut Connection<P>,
+}
+
+impl<P: Prioritizer> Iterator for Readiness<'_, P> {
+    type Item = (StreamId, StreamReady);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(edge) = self.conn.sources.streams.next_edge() {
+            return Some(edge);
+        }
+        // A sender that got a `Writable` edge but did not stage bytes no longer holds its room, so
+        // the refused senders after it may be woken now.
+        if !self.conn.sources.streams.take_rewake() {
+            return None;
+        }
+        self.conn.wake_writable();
+        self.conn.sources.streams.next_edge()
+    }
+}
+
+impl<P: Prioritizer> fmt::Debug for Readiness<'_, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Readiness").finish_non_exhaustive()
+    }
+}
+
+/// Streams ready to be polled for data with their allowances, from
+/// [`Connection::pull_ready`].
+pub struct PullReady<'a, P: Prioritizer = MvfstOrder> {
+    conn: &'a mut Connection<P>,
+    /// The index of the next collected stream.
+    index: usize,
+}
+
+impl<P: Prioritizer> Iterator for PullReady<'_, P> {
+    type Item = (StreamId, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (id, allowance) = self.conn.sources.streams.pulled(self.index)?;
+        self.index += 1;
+        Some((id, usize::try_from(allowance).unwrap_or(usize::MAX)))
+    }
+}
+
+impl<P: Prioritizer> fmt::Debug for PullReady<'_, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PullReady").finish_non_exhaustive()
+    }
+}
+
+/// What the TLS handshake of a connection negotiated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlsInfo {
+    /// The key exchange group; `None` on a resumption without a key exchange.
+    pub group: Option<rustls::NamedGroup>,
+    /// Whether the handshake resumed a session.
+    pub resumed: bool,
+    /// The cipher suite.
+    pub suite: Option<rustls::CipherSuite>,
+}
+
+impl TlsInfo {
+    /// Returns what a rustls connection negotiated.
+    fn of(tls: &rustls::quic::Connection) -> TlsInfo {
+        TlsInfo {
+            group: tls
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            resumed: tls.handshake_kind() == Some(rustls::HandshakeKind::Resumed),
+            suite: tls.negotiated_cipher_suite().map(|suite| suite.suite()),
+        }
+    }
+}
+
+/// Connection counters and current values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConnStats {
+    /// Packets sent.
+    pub sent_packets: u64,
+    /// Bytes sent in UDP payloads.
+    pub sent_bytes: u64,
+    /// Packets declared lost.
+    pub lost_packets: u64,
+    /// Packets received and processed.
+    pub recv_packets: u64,
+    /// Bytes received in UDP payloads.
+    pub recv_bytes: u64,
+    /// The congestion window in bytes.
+    pub cwnd: u64,
+    /// Bytes in flight.
+    pub bytes_in_flight: u64,
+    /// The smoothed RTT.
+    pub smoothed_rtt: Duration,
+    /// The latest RTT sample.
+    pub latest_rtt: Duration,
+    /// The RTT variation (RFC 9002).
+    pub rtt_var: Duration,
+    /// Candidates that did not fit an empty packet and were skipped; expected to stay zero.
+    pub tx_inconsistent: u64,
+    /// ACK frames received, in every packet number space.
+    pub acks_received: u64,
+}

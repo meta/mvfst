@@ -39,11 +39,13 @@ mvfst_add_library(mvfst_congestion_control_congestion_controller_factory
     mvfst_common_mvfst_logging
     mvfst_congestion_control_bbr
     mvfst_congestion_control_bbr2
+    mvfst_congestion_control_bbr3
     mvfst_congestion_control_bbr_bandwidth_sampler
     mvfst_congestion_control_bbr_rtt_sampler
+    mvfst_congestion_control_c4
     mvfst_congestion_control_copa
+    mvfst_congestion_control_cuback
     mvfst_congestion_control_cubic
-    mvfst_congestion_control_modular_bbr2_startup
     mvfst_congestion_control_newreno
   EXPORTED_DEPS
     mvfst_constants
@@ -67,11 +69,13 @@ mvfst_add_library(mvfst_congestion_control_server_congestion_controller_factory
   DEPS
     mvfst_congestion_control_bbr
     mvfst_congestion_control_bbr2
+    mvfst_congestion_control_bbr3
     mvfst_congestion_control_bbr_bandwidth_sampler
     mvfst_congestion_control_bbr_rtt_sampler
+    mvfst_congestion_control_c4
     mvfst_congestion_control_copa
+    mvfst_congestion_control_cuback
     mvfst_congestion_control_cubic
-    mvfst_congestion_control_modular_bbr2_startup
     mvfst_congestion_control_newreno
   EXPORTED_DEPS
     mvfst_congestion_control_congestion_controller_factory
@@ -88,6 +92,7 @@ mvfst_add_library(mvfst_congestion_control_cubic
     mvfst_logging_qlogger_macros
     mvfst_state_connection_oops_fields
     mvfst_state_state_functions
+    Folly::folly_chrono
   EXPORTED_DEPS
     mvfst_congestion_control_congestion_control_functions
     mvfst_congestion_control_congestion_controller
@@ -171,6 +176,64 @@ mvfst_add_library(mvfst_congestion_control_bbr2
     mvfst_state_transport_settings
 )
 
+mvfst_add_library(mvfst_congestion_control_bbr3
+  SRCS
+    Bbr3.cpp
+  DEPS
+    mvfst_common_mvfst_logging
+    mvfst_congestion_control_congestion_control_functions
+    mvfst_logging_qlogger_constants
+    mvfst_logging_qlogger_macros
+    Folly::folly_lang_assume
+    Folly::folly_random
+  EXPORTED_DEPS
+    mvfst_congestion_control_bandwidth
+    mvfst_congestion_control_bbr3_rate_sampler
+    mvfst_congestion_control_congestion_controller
+    mvfst_congestion_control_third_party_chromium_windowed_filter
+    mvfst_state_quic_state_machine
+)
+
+mvfst_add_library(mvfst_congestion_control_bbr3_rate_sampler
+  SRCS
+    Bbr3RateSampler.cpp
+  EXPORTED_DEPS
+    mvfst_common_circular_deque
+    mvfst_congestion_control_bandwidth
+    mvfst_state_ack_event
+    mvfst_state_loss_event
+    mvfst_state_quic_state_machine
+)
+
+mvfst_add_library(mvfst_congestion_control_c4
+  SRCS
+    C4.cpp
+  DEPS
+    mvfst_common_mvfst_logging
+    mvfst_congestion_control_congestion_control_functions
+    mvfst_logging_qlogger_constants
+    mvfst_logging_qlogger_macros
+    Folly::folly_lang_assume
+  EXPORTED_DEPS
+    mvfst_congestion_control_bandwidth
+    mvfst_congestion_control_congestion_controller
+    mvfst_state_quic_state_machine
+)
+
+mvfst_add_library(mvfst_congestion_control_cuback
+  SRCS
+    QuicCuback.cpp
+  DEPS
+    mvfst_congestion_control_congestion_control_functions
+    mvfst_congestion_control_ecn_l4s_tracker
+    mvfst_logging_qlogger_constants
+    mvfst_logging_qlogger_macros
+    Folly::folly_lang_assume
+  EXPORTED_DEPS
+    mvfst_congestion_control_congestion_controller
+    mvfst_state_quic_state_machine
+)
+
 mvfst_add_library(mvfst_congestion_control_bbr_rtt_sampler
   SRCS
     BbrRttSampler.cpp
@@ -240,7 +303,6 @@ mvfst_add_library(mvfst_congestion_control_ecn_l4s_tracker
   SRCS
     EcnL4sTracker.cpp
   DEPS
-    mvfst_exception
     mvfst_logging_qlogger_macros
     mvfst_observer_socket_observer_macros
   EXPORTED_DEPS
@@ -248,7 +310,6 @@ mvfst_add_library(mvfst_congestion_control_ecn_l4s_tracker
     mvfst_state_quic_state_machine
 )
 
-add_subdirectory(modular)
 add_subdirectory(third_party)
 
 add_subdirectory(test)

@@ -91,7 +91,10 @@ quic::Expected<void, QuicError> onResetQuicStream(
         TransportErrorCode::FINAL_SIZE_ERROR, "Reset in middle of stream"));
   }
   // Drop non-reliable data:
+  const auto rangesBefore = stream.readBuffer.size();
   stream.removeFromReadBufferStartingAtOffset(*stream.reliableSizeFromPeer);
+  stream.conn.streamManager->updateReadBufferRanges(
+      rangesBefore, stream.readBuffer.size());
   stream.finalReadOffset = frame.finalSize;
   stream.streamReadError = frame.errorCode;
   // If the currentReadOffset > finalReadOffset we have already processed
@@ -111,6 +114,11 @@ quic::Expected<void, QuicError> onResetQuicStream(
     }
     stream.maxOffsetObserved = frame.finalSize;
     auto result = updateFlowControlOnReceiveReset(stream, Clock::now());
+    if (!result) {
+      return quic::make_unexpected(result.error());
+    }
+  } else if (appReadAllBytes) {
+    auto result = endManualReadFlowControl(stream, Clock::now());
     if (!result) {
       return quic::make_unexpected(result.error());
     }
@@ -168,7 +176,13 @@ bool isAllDataReceivedUntil(const QuicStreamState& stream, uint64_t offset) {
 
 quic::Expected<void, QuicError> retireIngress(QuicStreamState& stream) {
   stream.markIngressRetired();
+  stream.conn.streamManager->updateReadBufferRanges(
+      stream.readBuffer.size(), 0);
   stream.readBuffer.clear();
+  auto releaseResult = endManualReadFlowControl(stream, Clock::now());
+  if (!releaseResult.has_value()) {
+    return releaseResult;
+  }
   auto closeResult = maybeCloseRetiredIngress(stream);
   if (!closeResult.has_value()) {
     return closeResult;

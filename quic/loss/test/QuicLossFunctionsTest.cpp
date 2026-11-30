@@ -10,12 +10,13 @@
 #include <quic/codec/Types.h>
 #include <quic/state/AckEvent.h>
 
-#include <folly/io/async/test/MockTimeoutManager.h>
+#include <folly/io/async/testing/MockTimeoutManager.h>
 #include <quic/api/QuicTransportFunctions.h>
 #include <quic/api/test/MockQuicSocket.h>
 #include <quic/api/test/Mocks.h>
 #include <quic/client/state/ClientStateMachine.h>
 #include <quic/codec/DefaultConnectionIdAlgo.h>
+#include <quic/common/BufAccessor.h>
 #include <quic/common/events/FollyQuicEventBase.h>
 #include <quic/common/test/TestUtils.h>
 #include <quic/common/testutil/MockAsyncUDPSocket.h>
@@ -28,6 +29,7 @@
 #include <quic/state/stream/StreamSendHandlers.h>
 #include <quic/state/test/MockQuicStats.h>
 #include <quic/state/test/Mocks.h>
+#include <algorithm>
 #include <chrono>
 
 using namespace folly::test;
@@ -102,6 +104,7 @@ class QuicLossFunctionsTest : public TestWithParam<PacketNumberSpace> {
   std::unique_ptr<QuicServerConnectionState> createConn() {
     auto conn = std::make_unique<QuicServerConnectionState>(
         FizzServerQuicHandshakeContext::Builder().build());
+    conn->bufAccessor = &bufAccessor_;
     conn->clientConnectionId = getTestConnectionId();
     conn->version = QuicVersion::MVFST;
     conn->ackStates.initialAckState->nextPacketNum = 1;
@@ -161,6 +164,7 @@ class QuicLossFunctionsTest : public TestWithParam<PacketNumberSpace> {
   }
 
   EventBase evb;
+  BufAccessor bufAccessor_{kDefaultMaxUDPPayload * kDefaultQuicMaxBatchSize};
   std::unique_ptr<Aead> aead;
   std::unique_ptr<PacketNumberCipher> headerCipher;
   MockLossTimeout timeout;
@@ -285,9 +289,8 @@ PacketNum QuicLossFunctionsTest::sendPacket(
   if (maybeClonedPacketIdentifier) {
     conn.outstandings.clonedPacketCount[packetNumberSpace]++;
     // Simulates what the real writer does.
-    auto it = std::find_if(
-        conn.outstandings.packets.begin(),
-        conn.outstandings.packets.end(),
+    auto it = std::ranges::find_if(
+        conn.outstandings.packets,
         [&maybeClonedPacketIdentifier](const auto& packet) {
           auto packetNum = packet.packet.header.getPacketSequenceNum();
           auto packetNumSpace = packet.packet.header.getPacketNumberSpace();
@@ -1263,6 +1266,81 @@ TEST_F(QuicLossFunctionsTest, TestMarkRstLoss) {
     rstFound = true;
   }
   EXPECT_TRUE(rstFound);
+}
+
+TEST_F(QuicLossFunctionsTest, TestMarkReliableRstLossAfterReduction) {
+  auto conn = createConn();
+  folly::EventBase evb;
+  auto qEvb = std::make_shared<FollyQuicEventBase>(&evb);
+  MockAsyncUDPSocket socket(qEvb);
+  ON_CALL(socket, getGSO).WillByDefault(testing::Return(0));
+
+  auto stream = conn->streamManager->createNextBidirectionalStream().value();
+  stream->sendState = StreamSendState::ResetSent;
+  stream->reliableSizeToPeer = 5;
+  RstStreamFrame rstFrame(
+      stream->id, GenericApplicationErrorCode::UNKNOWN, 10, 5);
+  conn->pendingEvents.resets.insert({stream->id, rstFrame});
+  ASSERT_FALSE(writeQuicDataToSocket(
+                   socket,
+                   *conn,
+                   *conn->clientConnectionId,
+                   *conn->serverConnectionId,
+                   *aead,
+                   *headerCipher,
+                   *conn->version,
+                   conn->transportSettings.writeConnectionDataPacketsLimit)
+                   .hasError());
+  ASSERT_EQ(conn->outstandings.packets.size(), 1);
+  ASSERT_TRUE(conn->pendingEvents.resets.empty());
+
+  // The reliable size drops to 2 while the frame is in flight.
+  stream->reliableSizeToPeer = 2;
+  auto& packet =
+      getFirstOutstandingPacket(*conn, PacketNumberSpace::AppData)->packet;
+  ASSERT_FALSE(
+      markPacketLoss(*conn, conn->currentPathId, packet, false).hasError());
+  ASSERT_TRUE(conn->pendingEvents.resets.contains(stream->id));
+  auto& retx = conn->pendingEvents.resets.at(stream->id);
+  EXPECT_EQ(retx.reliableSize, 2u);
+  EXPECT_EQ(retx.finalSize, 10);
+}
+
+TEST_F(QuicLossFunctionsTest, TestMarkReliableRstLossAfterNonReliableRst) {
+  auto conn = createConn();
+  folly::EventBase evb;
+  auto qEvb = std::make_shared<FollyQuicEventBase>(&evb);
+  MockAsyncUDPSocket socket(qEvb);
+  ON_CALL(socket, getGSO).WillByDefault(testing::Return(0));
+
+  auto stream = conn->streamManager->createNextBidirectionalStream().value();
+  stream->sendState = StreamSendState::ResetSent;
+  stream->reliableSizeToPeer = 5;
+  RstStreamFrame rstFrame(
+      stream->id, GenericApplicationErrorCode::UNKNOWN, 10, 5);
+  conn->pendingEvents.resets.insert({stream->id, rstFrame});
+  ASSERT_FALSE(writeQuicDataToSocket(
+                   socket,
+                   *conn,
+                   *conn->clientConnectionId,
+                   *conn->serverConnectionId,
+                   *aead,
+                   *headerCipher,
+                   *conn->version,
+                   conn->transportSettings.writeConnectionDataPacketsLimit)
+                   .hasError());
+  ASSERT_EQ(conn->outstandings.packets.size(), 1);
+
+  // A RESET_STREAM followed, so the lost RESET_STREAM_AT is resent as one.
+  stream->reliableSizeToPeer = std::nullopt;
+  auto& packet =
+      getFirstOutstandingPacket(*conn, PacketNumberSpace::AppData)->packet;
+  ASSERT_FALSE(
+      markPacketLoss(*conn, conn->currentPathId, packet, false).hasError());
+  ASSERT_TRUE(conn->pendingEvents.resets.contains(stream->id));
+  auto& retx = conn->pendingEvents.resets.at(stream->id);
+  EXPECT_FALSE(retx.reliableSize.has_value());
+  EXPECT_EQ(retx.finalSize, 10);
 }
 
 TEST_F(QuicLossFunctionsTest, ReorderingThresholdChecksSamePacketNumberSpace) {

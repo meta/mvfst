@@ -6,6 +6,7 @@
  */
 
 #include <sstream>
+#include <utility>
 
 #include <fizz/crypto/Utils.h>
 #include <folly/io/async/AsyncUDPSocket.h>
@@ -18,7 +19,7 @@
 namespace quic::tperf {
 
 TPerfClient::TPerfClient(
-    const std::string& host,
+    std::string host,
     uint16_t port,
     std::chrono::milliseconds transportTimerResolution,
     int32_t duration,
@@ -27,7 +28,6 @@ TPerfClient::TPerfClient(
     bool gso,
     quic::CongestionControlType congestionControlType,
     uint32_t maxReceivePacketSize,
-    bool useInplaceWrite,
     std::string knobsStr,
     bool useAckReceiveTimestamps,
     bool useDraft02AckReceiveTimestamps,
@@ -37,7 +37,7 @@ TPerfClient::TPerfClient(
     bool useL4sEcn,
     bool readEcn,
     uint32_t dscp)
-    : host_(host),
+    : host_(std::move(host)),
       port_(port),
       fEvb_(transportTimerResolution),
       qEvb_(std::make_shared<FollyQuicEventBase>(&fEvb_)),
@@ -47,8 +47,7 @@ TPerfClient::TPerfClient(
       gso_(gso),
       congestionControlType_(congestionControlType),
       maxReceivePacketSize_(maxReceivePacketSize),
-      useInplaceWrite_(useInplaceWrite),
-      knobsStr_(knobsStr),
+      knobsStr_(std::move(knobsStr)),
       useAckReceiveTimestamps_(useAckReceiveTimestamps),
       useDraft02AckReceiveTimestamps_(useDraft02AckReceiveTimestamps),
       advertiseLegacyAckReceiveTimestamps_(advertiseLegacyAckReceiveTimestamps),
@@ -207,8 +206,8 @@ void TPerfClient::start() {
   }
   if (gso_) {
     settings.batchingMode = QuicBatchingMode::BATCHING_MODE_GSO;
-    settings.maxBatchSize = 16;
   }
+  settings.maxBatchSize = 1;
   settings.maxRecvPacketSize = maxReceivePacketSize_;
   if (!knobsStr_.empty()) {
     settings.knobs.push_back(
@@ -231,10 +230,6 @@ void TPerfClient::start() {
     settings.advertiseLegacyAckReceiveTimestamps =
         advertiseLegacyAckReceiveTimestamps_;
     settings.sendDraft02AckReceiveTimestamps = sendDraft02AckReceiveTimestamps_;
-  }
-  if (useInplaceWrite_) {
-    settings.maxBatchSize = 1;
-    settings.dataPathType = DataPathType::ContinuousMemory;
   }
   if (useL4sEcn_) {
     settings.enableEcnOnEgress = true;

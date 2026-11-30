@@ -130,6 +130,7 @@ std::string toString(LocalErrorCode code) {
       return "Migration failed";
   }
 
+  MVLOG_WARNING << "toString has unhandled LocalErrorCode";
   return "Unknown error";
 }
 

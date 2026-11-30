@@ -28,18 +28,10 @@ void BatchWriterDeleter::operator()(BatchWriter* batchWriter) {
   delete batchWriter;
 }
 
-BatchWriterPtr makeGsoBatchWriter(uint32_t batchSize) {
-  return BatchWriterPtr(new GSOPacketBatchWriter(batchSize));
-}
-
 BatchWriterPtr makeGsoInPlaceBatchWriter(
     uint32_t batchSize,
     QuicConnectionStateBase& conn) {
   return BatchWriterPtr(new GSOInplacePacketBatchWriter(conn, batchSize));
-}
-
-BatchWriterPtr makeSendmmsgGsoBatchWriter(uint32_t batchSize) {
-  return BatchWriterPtr(new SendmmsgGSOPacketBatchWriter(batchSize));
 }
 
 BatchWriterPtr makeSendmmsgInplaceGsoInplaceBatchWriter(
@@ -52,12 +44,11 @@ BatchWriterPtr makeSendmmsgInplaceGsoInplaceBatchWriter(
 BatchWriterPtr BatchWriterFactory::makeBatchWriter(
     const quic::QuicBatchingMode& batchingMode,
     uint32_t batchSize,
-    DataPathType dataPathType,
     QuicConnectionStateBase& conn,
     bool gsoSupported) {
   if (conn.batchWriterFactoryOverride) {
     auto batchWriter = conn.batchWriterFactoryOverride(
-        batchingMode, batchSize, dataPathType, conn, gsoSupported);
+        batchingMode, batchSize, conn, gsoSupported);
     if (batchWriter) {
       return batchWriter;
     }
@@ -65,42 +56,23 @@ BatchWriterPtr BatchWriterFactory::makeBatchWriter(
 
   switch (batchingMode) {
     case quic::QuicBatchingMode::BATCHING_MODE_NONE:
-      if (dataPathType == DataPathType::ContinuousMemory) {
-        return BatchWriterPtr(new SinglePacketInplaceBatchWriter(conn));
-      }
-      return BatchWriterPtr(new SinglePacketBatchWriter());
+      return BatchWriterPtr(new SinglePacketInplaceBatchWriter(conn));
     case quic::QuicBatchingMode::BATCHING_MODE_GSO: {
       if (gsoSupported) {
-        if (dataPathType == DataPathType::ChainedMemory) {
-          return makeGsoBatchWriter(batchSize);
-        }
         return makeGsoInPlaceBatchWriter(batchSize, conn);
       }
       // Fall through to Sendmmsg batching if gso is not supported.
     }
       [[fallthrough]];
     case quic::QuicBatchingMode::BATCHING_MODE_SENDMMSG:
-      switch (dataPathType) {
-        case DataPathType::ChainedMemory:
-          return BatchWriterPtr(new SendmmsgPacketBatchWriter(batchSize));
-        case DataPathType::ContinuousMemory:
-          return BatchWriterPtr(
-              new SendmmsgInplacePacketBatchWriter(conn, batchSize));
-      }
+      return BatchWriterPtr(
+          new SendmmsgInplacePacketBatchWriter(conn, batchSize));
     case quic::QuicBatchingMode::BATCHING_MODE_SENDMMSG_GSO: {
       if (gsoSupported) {
-        if (dataPathType == DataPathType::ChainedMemory) {
-          return makeSendmmsgGsoBatchWriter(batchSize);
-        } else if (dataPathType == DataPathType::ContinuousMemory) {
-          return makeSendmmsgInplaceGsoInplaceBatchWriter(batchSize, conn);
-        }
+        return makeSendmmsgInplaceGsoInplaceBatchWriter(batchSize, conn);
       }
-
-      if (dataPathType == DataPathType::ContinuousMemory) {
-        return BatchWriterPtr(
-            new SendmmsgInplacePacketBatchWriter(conn, batchSize));
-      }
-      return BatchWriterPtr(new SendmmsgPacketBatchWriter(batchSize));
+      return BatchWriterPtr(
+          new SendmmsgInplacePacketBatchWriter(conn, batchSize));
     }
       // no default so we can catch missing case at compile time
   }

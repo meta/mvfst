@@ -15,10 +15,12 @@
 #include <quic/common/MvfstLogging.h>
 #include <quic/common/test/TestUtils.h>
 #include <quic/common/udpsocket/FollyQuicAsyncUDPSocket.h>
+#include <quic/congestion_control/ServerCongestionControllerFactory.h>
 #include <quic/congestion_control/StaticCwndCongestionController.h>
 #include <quic/logging/FileQLogger.h>
 #include <quic/logging/oops_logger/GlogOopsLogger.h>
 #include <quic/tools/tperf/PacingObserver.h>
+#include <quic/tools/tperf/TperfHugePageArena.h>
 #include <quic/tools/tperf/TperfServer.h>
 
 #include <array>
@@ -134,6 +136,13 @@ BatchWriterPtr wrapBatchWriterWithTiming(
       new TimingBatchWriter(std::move(batchWriter), writeStats));
 }
 
+// No-op deleter for arena-backed slab IOBufs: the arena owns the memory and
+// outlives every IOBuf wrapping it. Reclaim is explicit, via
+// TperfInplaceZcSlabPool::notifyDroppedSlab, so that it always happens on the
+// owning worker thread — an IOBuf freed by folly on some other thread must
+// not touch the arena's free list.
+void hugePageSlabNoopFree(void* /*buf*/, void* /*userData*/) {}
+
 // Thread-local pool of slab IOBufs reused across MSG_ZEROCOPY sends. mvfst
 // borrows a slab from this pool, encrypts directly into it, and hands
 // ownership to folly's writeChain. The pool implements
@@ -160,6 +169,21 @@ class TperfInplaceZcSlabPool : public folly::AsyncWriter::ReleaseIOBufCallback {
     }
   }
 
+  // Switches fresh-slab allocation from malloc to a per-worker huge-page
+  // arena. Must be called before the first tryAcquireIdle so every slab in
+  // circulation comes from the same allocator.
+  // `arenaStats` receives the one-off arena info and heap-fallback counts
+  // even when per-write stats are disabled: they are what proves a run was
+  // actually huge-page backed.
+  void setHugePages(
+      bool enabled,
+      size_t arenaBytes,
+      std::shared_ptr<TPerfWriteStats> arenaStats) {
+    hugePagesRequested_ = enabled;
+    hugePageArenaBytes_ = arenaBytes;
+    arenaStats_ = std::move(arenaStats);
+  }
+
   BufPtr tryAcquireIdle(
       size_t capacity,
       const std::shared_ptr<TPerfWriteStats>& stats) {
@@ -175,15 +199,18 @@ class TperfInplaceZcSlabPool : public folly::AsyncWriter::ReleaseIOBufCallback {
       }
       return buf;
     }
-    if (totalAllocated_ < maxSlabs_) {
-      auto buf = folly::IOBuf::createCombined(slabCapacity_);
-      ++totalAllocated_;
-      if (stats) {
-        stats->recordUdpZerocopyInplacePoolAcquire(/*reused=*/false);
-      }
-      return buf;
+    if (totalAllocated_ >= maxSlabs_) {
+      return nullptr;
     }
-    return nullptr;
+    auto buf = allocateSlab();
+    if (!buf) {
+      return nullptr;
+    }
+    ++totalAllocated_;
+    if (stats) {
+      stats->recordUdpZerocopyInplacePoolAcquire(/*reused=*/false);
+    }
+    return buf;
   }
 
   // Returns a slab to the idle pool. Decrements the outstanding-slab
@@ -209,9 +236,20 @@ class TperfInplaceZcSlabPool : public folly::AsyncWriter::ReleaseIOBufCallback {
   // totalAllocated_ (so the pool can re-allocate up to the cap) and
   // record the matching release on the outstanding-slabs counter so it
   // doesn't drift upward over persistent ZC failures.
-  void notifyDroppedSlab(const std::shared_ptr<TPerfWriteStats>& stats) {
+  //
+  // `slabMem` is the slab's backing buffer, captured before the BufPtr was
+  // moved into writeChain. For arena-backed slabs it is the only way to get
+  // the memory back: the IOBuf's free function is a no-op precisely so that
+  // reclaim happens here, on the worker thread that owns the arena, rather
+  // than wherever folly happened to destroy the IOBuf.
+  void notifyDroppedSlab(
+      void* slabMem,
+      const std::shared_ptr<TPerfWriteStats>& stats) {
     if (totalAllocated_ > 0) {
       --totalAllocated_;
+    }
+    if (slabMem && arena_.contains(slabMem)) {
+      arena_.freeSlab(slabMem);
     }
     if (stats) {
       stats->recordUdpZerocopyInplacePoolRelease();
@@ -232,11 +270,50 @@ class TperfInplaceZcSlabPool : public folly::AsyncWriter::ReleaseIOBufCallback {
   }
 
  private:
+  // Fresh slab from the huge-page arena when this backend asked for one,
+  // otherwise from malloc. Falls back to malloc — loudly, via the
+  // heap-fallback counter — if the arena could not be created or is full, so
+  // a mis-sized arena degrades into a slower run rather than a stall.
+  BufPtr allocateSlab() {
+    if (!hugePagesRequested_) {
+      return folly::IOBuf::createCombined(slabCapacity_);
+    }
+    if (!hugePagesInitialized_) {
+      hugePagesInitialized_ = true;
+      if (!arena_.init(hugePageArenaBytes_, slabCapacity_)) {
+        MVLOG_ERROR << "tperf hugepage: arena unavailable on this worker; "
+                    << "slabs will be malloc-backed and this run is NOT a "
+                    << "huge-page measurement";
+      } else if (arenaStats_) {
+        arenaStats_->recordUdpZerocopyHugepageArena(arena_.info());
+      }
+    }
+    if (arena_.ready()) {
+      if (void* mem = arena_.allocSlab()) {
+        return folly::IOBuf::takeOwnership(
+            mem,
+            slabCapacity_,
+            /*length=*/0,
+            hugePageSlabNoopFree,
+            /*userData=*/nullptr);
+      }
+    }
+    if (arenaStats_) {
+      arenaStats_->recordUdpZerocopyHugepageHeapFallback();
+    }
+    return folly::IOBuf::createCombined(slabCapacity_);
+  }
+
   std::vector<BufPtr> idle_;
   size_t totalAllocated_{0};
   size_t slabCapacity_{0};
   size_t maxSlabs_{kDefaultMaxSlabs};
   std::shared_ptr<TPerfWriteStats> stats_;
+  bool hugePagesRequested_{false};
+  bool hugePagesInitialized_{false};
+  size_t hugePageArenaBytes_{0};
+  std::shared_ptr<TPerfWriteStats> arenaStats_;
+  TperfHugePageArena arena_;
 };
 
 TperfInplaceZcSlabPool& threadLocalInplaceZcSlabPool() {
@@ -264,13 +341,13 @@ TperfInplaceZcWriteCallback& threadLocalInplaceZcWriteCallback() {
   return wcb;
 }
 
-// Inplace + MSG_ZEROCOPY batch writer. Hijacks conn.bufAccessor (requires
-// DataPathType::ContinuousMemory) to install a pool-borrowed slab for each
-// write event. mvfst encrypts directly into the slab; we then send via
-// writeChain with the per-write WriteCallback that hands the slab to the
-// per-fd ZeroCopyFdBookkeeping on success. The bookkeeping invokes our
-// release callback once the kernel completion arrives on the listener
-// fd's POLLERR path, returning the slab to the idle list.
+// Inplace + MSG_ZEROCOPY batch writer. Hijacks conn.bufAccessor to install a
+// pool-borrowed slab for each write event. mvfst encrypts directly into the
+// slab; we then send via writeChain with the per-write WriteCallback that
+// hands the slab to the per-fd ZeroCopyFdBookkeeping on success. The
+// bookkeeping invokes our release callback once the kernel completion
+// arrives on the listener fd's POLLERR path, returning the slab to the idle
+// list.
 //
 // Lifetime: mvfst constructs a fresh writer every write event, so all
 // persistent slab state lives in the thread_local pool. This writer's
@@ -298,11 +375,15 @@ class UdpGsoZerocopyInplaceBatchWriter : public quic::BatchWriter {
       : conn_(conn),
         maxPackets_(maxPackets),
         config_(config),
-        writeStats_(std::move(writeStats)),
+        writeStats_{config.perWriteStats ? writeStats : nullptr},
         pool_(threadLocalInplaceZcSlabPool()) {
     MVCHECK(conn_.nodeType == quic::QuicNodeType::Server);
     pool_.setStats(writeStats_);
     pool_.setMaxSlabs(static_cast<size_t>(config_.poolBuffers));
+    pool_.setHugePages(
+        config_.hugePages,
+        static_cast<size_t>(config_.hugePageBytes),
+        std::move(writeStats));
     auto& accessor = *conn_.bufAccessor;
     if (!accessor.ownsBuffer()) {
       return;
@@ -407,6 +488,10 @@ class UdpGsoZerocopyInplaceBatchWriter : public quic::BatchWriter {
       // restore originalBuf_ in the destructor).
       auto& udpSocket = follySock->getFollySocket();
       auto slabBuf = accessor.obtain();
+      // Capture the backing buffer before ownership moves into writeChain —
+      // on the failure path below it is the only handle left for returning an
+      // arena-backed slab to its arena.
+      void* const slabMem = slabBuf->writableBuffer();
       haveSlabInAccessor_ = false;
       folly::AsyncUDPSocket::WriteOptions opts(gsoVal, true /*zerocopy*/);
       opts.txTime = txTime_;
@@ -429,7 +514,7 @@ class UdpGsoZerocopyInplaceBatchWriter : public quic::BatchWriter {
         // persistent ZC failures drift the counter upward and permanently
         // shrink the effective pool cap.
         zcFailed = true;
-        pool_.notifyDroppedSlab(writeStats_);
+        pool_.notifyDroppedSlab(slabMem, writeStats_);
       } else {
         // Successful ZC send: bookkeeping owns the buf. Publish the
         // per-fd kernel MSG_ZEROCOPY counters into writeStats from this
@@ -904,7 +989,10 @@ class TPerfServerTransportFactory : public quic::QuicServerTransportFactory {
       uint64_t maxPacingRate,
       std::string qloggerPath,
       std::string pacingObserver,
-      TPerfServer::DoneCallback* doneCallback)
+      TPerfServer::DoneCallback* doneCallback,
+      std::shared_ptr<const fizz::server::FizzServerContext> ctx,
+      std::shared_ptr<quic::CongestionControllerFactory> ccFactory,
+      quic::BatchWriterFactoryOverride batchWriterFactoryOverride)
       : blockSize_(blockSize),
         numStreams_(numStreams),
         maxBytesPerStream_(maxBytesPerStream),
@@ -912,15 +1000,16 @@ class TPerfServerTransportFactory : public quic::QuicServerTransportFactory {
         maxPacingRate_(maxPacingRate),
         qloggerPath_(std::move(qloggerPath)),
         pacingObserver_(std::move(pacingObserver)),
-        doneCallback_(doneCallback) {}
+        doneCallback_(doneCallback),
+        ctx_(std::move(ctx)),
+        ccFactory_(std::move(ccFactory)),
+        batchWriterFactoryOverride_(std::move(batchWriterFactoryOverride)) {}
 
   quic::QuicServerTransport::Ptr make(
       folly::EventBase* evb,
       std::unique_ptr<folly::AsyncUDPSocket> sock,
       const quic::SocketAddress&,
-      QuicVersion,
-      std::shared_ptr<const fizz::server::FizzServerContext> ctx) noexcept
-      override {
+      QuicVersion) noexcept override {
     MVCHECK_EQ(evb, sock->getEventBase());
     auto serverHandler = std::make_unique<ServerStreamHandler>(
         evb,
@@ -932,7 +1021,11 @@ class TPerfServerTransportFactory : public quic::QuicServerTransportFactory {
         maxPacingRate_,
         doneCallback_);
     auto transport = quic::QuicServerTransport::make(
-        evb, std::move(sock), serverHandler.get(), serverHandler.get(), ctx);
+        evb, std::move(sock), serverHandler.get(), serverHandler.get(), ctx_);
+    transport->setCongestionControllerFactory(ccFactory_);
+    if (batchWriterFactoryOverride_) {
+      transport->setBatchWriterFactoryOverride(batchWriterFactoryOverride_);
+    }
     if (!qloggerPath_.empty()) {
       auto qlogger = std::make_shared<FileQLogger>(
           VantagePoint::Server,
@@ -982,10 +1075,13 @@ class TPerfServerTransportFactory : public quic::QuicServerTransportFactory {
   std::string qloggerPath_;
   std::string pacingObserver_;
   TPerfServer::DoneCallback* doneCallback_{nullptr};
+  std::shared_ptr<const fizz::server::FizzServerContext> ctx_;
+  std::shared_ptr<quic::CongestionControllerFactory> ccFactory_;
+  quic::BatchWriterFactoryOverride batchWriterFactoryOverride_;
 };
 
 TPerfServer::TPerfServer(
-    const std::string& host,
+    std::string host,
     uint16_t port,
     uint64_t blockSize,
     uint64_t writesPerLoop,
@@ -996,7 +1092,6 @@ TPerfServer::TPerfServer(
     uint32_t numStreams,
     uint64_t maxBytesPerStream,
     uint32_t maxReceivePacketSize,
-    bool useInplaceWrite,
     bool overridePacketSize,
     double latencyFactor,
     bool useAckReceiveTimestamps,
@@ -1018,7 +1113,7 @@ TPerfServer::TPerfServer(
     const std::string& pacingObserver,
     DoneCallback* doneCallback,
     StaticCwndConfig staticCwndConfig)
-    : host_(host),
+    : host_(std::move(host)),
       port_(port),
       writeStats_(std::make_shared<TPerfWriteStats>()),
       acceptObserver_(
@@ -1043,11 +1138,6 @@ TPerfServer::TPerfServer(
   FIZZ_THROW_ON_ERROR(fizz::CryptoUtils::init(err), err);
   eventBase_.setName("tperf_server");
   quic::TransportSettings settings;
-  if (useInplaceWrite && gso) {
-    settings.dataPathType = DataPathType::ContinuousMemory;
-  } else {
-    settings.dataPathType = DataPathType::ChainedMemory;
-  }
   settings.maxCwndInMss = maxCwndInMss;
   settings.writeConnectionDataPacketsLimit = writesPerLoop;
   settings.defaultCongestionController = congestionControlType;
@@ -1096,23 +1186,36 @@ TPerfServer::TPerfServer(
          writeStats = writeStats_](
             const quic::QuicBatchingMode& /*batchingMode*/,
             uint32_t batchSize,
-            DataPathType dataPathType,
             QuicConnectionStateBase& conn,
             bool gsoSupported) -> BatchWriterPtr {
       if (udpGsoZerocopyConfig.enabled && udpGsoZerocopyConfig.inplace &&
-          gsoSupported && dataPathType == DataPathType::ContinuousMemory) {
-        return wrapBatchWriterWithTiming(
-            BatchWriterPtr(new UdpGsoZerocopyInplaceBatchWriter(
-                conn, batchSize, udpGsoZerocopyConfig, writeStats)),
-            writeStats);
+          gsoSupported) {
+        BatchWriterPtr writer(new UdpGsoZerocopyInplaceBatchWriter(
+            conn, batchSize, udpGsoZerocopyConfig, writeStats));
+        if (!udpGsoZerocopyConfig.perWriteStats) {
+          return writer;
+        }
+        return wrapBatchWriterWithTiming(std::move(writer), writeStats);
       }
       // Fall through to the default factory.
       return nullptr;
     };
   }
 
-  server_ = QuicServer::createQuicServer(settings);
-  server_->setQuicServerTransportFactory(
+  auto serverCtx = quic::test::createServerCtx();
+  serverCtx->setClock(std::make_shared<fizz::SystemClock>());
+  std::shared_ptr<quic::CongestionControllerFactory> ccFactory;
+  if (congestionControlType == quic::CongestionControlType::StaticCwnd) {
+    ccFactory = std::make_shared<TperfStaticCwndCongestionControllerFactory>(
+        staticCwndConfig.staticCwndInBytes,
+        staticCwndConfig.pacerIntervalSource);
+  } else {
+    ccFactory = std::make_shared<ServerCongestionControllerFactory>();
+  }
+  quic::ServerOptions options;
+  options.transportSettings = std::move(settings);
+  server_ = std::make_unique<quic::ThreadedQuicServer>(
+      std::move(options),
       std::make_unique<TPerfServerTransportFactory>(
           blockSize,
           numStreams,
@@ -1121,43 +1224,31 @@ TPerfServer::TPerfServer(
           maxPacingRate_,
           std::move(qloggerPath),
           pacingObserver,
-          doneCallback));
-  auto serverCtx = quic::test::createServerCtx();
-  serverCtx->setClock(std::make_shared<fizz::SystemClock>());
-  server_->setFizzContext(serverCtx);
-
-  if (congestionControlType == quic::CongestionControlType::StaticCwnd) {
-    server_->setCongestionControllerFactory(
-        std::make_shared<TperfStaticCwndCongestionControllerFactory>(
-            staticCwndConfig.staticCwndInBytes,
-            staticCwndConfig.pacerIntervalSource));
-  } else {
-    server_->setCongestionControllerFactory(
-        std::make_shared<ServerCongestionControllerFactory>());
-  }
+          doneCallback,
+          serverCtx,
+          ccFactory,
+          batchWriterFactoryOverride_));
 }
 
 void TPerfServer::start() {
   // Create a SocketAddress and the default or passed in host.
   quic::SocketAddress addr1(host_.c_str(), port_);
   addr1.setFromHostPort(host_, port_);
-  if (batchWriterFactoryOverride_) {
-    server_->setBatchWriterFactoryOverride(batchWriterFactoryOverride_);
-  }
-  server_->start(addr1, numServerWorkers_);
+  server_->bind(addr1, numServerWorkers_);
   if (udpGsoZerocopyConfig_.enabled && udpGsoZerocopyConfig_.inplace) {
-    auto result = server_->enableZeroCopy();
+    auto result = server_->server().enableZeroCopy();
     if (result.hasError()) {
+      server_->shutdown();
       throw std::runtime_error(
           fmt::format(
               "QuicServer::enableZeroCopy failed: {}", result.error().message));
     }
     MVLOG_INFO << "tperf server enabled MSG_ZEROCOPY for inplace data path";
   }
-  auto workerEvbs = server_->getWorkerEvbs();
-  for (auto evb : workerEvbs) {
-    server_->addAcceptObserver(evb, acceptObserver_.get());
+  for (auto evb : server_->getWorkerEvbs()) {
+    server_->server().addAcceptObserver(evb, acceptObserver_.get());
   }
+  server_->start();
   MVLOG_INFO << "tperf server started at: " << addr1.describe();
   scheduleWriteStatsLog();
   eventBase_.loopForever();

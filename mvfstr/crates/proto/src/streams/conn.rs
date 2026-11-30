@@ -1,0 +1,2493 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! A connection's streams: the stream table with its lists and prioritizer, each stream's data
+//! parts (send buffer and credit, receive buffer and window), connection flow control both ways,
+//! and the staged bytes, which the application has handed a stream and which are not sent yet.
+//!
+//! The staging budget ([`staging_budget`]) bounds the staged bytes of all streams. It is split in
+//! the wire order among the streams with demand. A stream's allowance, the bytes it may stage now,
+//! is its part, within its stream credit and the per-stream cap on staged bytes, [`STREAM_CAP`].
+//!
+//! The Control and Scheduled frame sources and the connection's receive dispatch work on this
+//! state; every per-stream change goes through the stream guard, whose drop recomputes the
+//! stream's list and scheduler membership from what [`StreamData`] reports, except taking a
+//! readiness edge that changes only the readiness list.
+
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::time::Duration;
+use std::time::Instant;
+
+use bytes::Bytes;
+use mvfstr_wire::Dir;
+use mvfstr_wire::Side;
+use mvfstr_wire::StreamId;
+use mvfstr_wire::TransportErrorCode;
+use mvfstr_wire::TransportParameters;
+use roxygen_bufqueue::BufQueue;
+
+use super::guard::Edge;
+use super::guard::List;
+use super::guard::Owed;
+use super::guard::StreamData;
+use super::guard::StreamGuard;
+use super::guard::Streams;
+use super::map::Half;
+use super::prioritizer::Figures;
+use super::prioritizer::MvfstOrder;
+use super::prioritizer::Prioritizer;
+use super::recv_buf::PagePool;
+use super::recv_buf::RecvBuffer;
+use super::recv_buf::RecvError;
+use super::send_buf::Pending;
+use super::send_buf::PushError;
+use super::send_buf::SendBuffer;
+use super::state::RecvState;
+use super::state::SendState;
+use super::state::Transition;
+use crate::AppCode;
+use crate::CreditDue;
+use crate::OpenError;
+use crate::SendError;
+use crate::SendOrder;
+use crate::StreamError;
+use crate::StreamReady;
+use crate::TransportConfig;
+use crate::connection::ConnError;
+use crate::datagram::SendQueue;
+use crate::flow_control::RecvWindow;
+use crate::flow_control::SendCredit;
+use crate::flow_control::StreamRecvFlow;
+use crate::recovery::sent::ControlKind;
+use crate::recovery::sent::SentFrame;
+use crate::sources::delivery::IncrementalValue;
+
+/// The bytes an incremental stream is served per turn: about one packet's payload.
+const QUANTUM: u64 = 1200;
+
+/// The place of a stream the peer opens until the application moves it: RFC 9218's default
+/// urgency 3, not incremental, in the class after the control streams'.
+const PEER_ORDER: SendOrder = SendOrder {
+    class: 1,
+    urgency: 3,
+    incremental: false,
+    order: 0,
+};
+
+/// The per-stream cap: the most bytes one stream stages.
+pub(crate) const STREAM_CAP: u64 = 64 * 1024;
+
+/// A stream's low-water mark: the allowance it must have before it is polled or gets a `Writable`
+/// edge again, `min(16 KiB, STREAM_CAP / 4)` or less (see [`reaches_low_water`]).
+const LOW_WATER: u64 = 16 * 1024;
+
+/// The smallest staging budget of a connection.
+const MIN_STAGING_BUDGET: u64 = 256 * 1024;
+
+/// The most out-of-order ranges the receive buffers of a connection's streams hold together;
+/// each stream's buffer holds at most [`MAX_RANGES`](super::recv_buf::MAX_RANGES).
+const MAX_CONN_RANGES: usize = 8192;
+
+/// The number of the latest reaped streams whose final sizes later frames are still checked
+/// against. RFC 9000 makes the check after a stream closes a SHOULD, so older ones are forgotten
+/// to bound the memory.
+const REAPED_SIZES: usize = 128;
+
+/// Returns the staging budget of a connection with congestion window `cwnd`: the most bytes it
+/// stages on all its streams, twice the window and at least [`MIN_STAGING_BUDGET`].
+pub(crate) fn staging_budget(cwnd: u64) -> u64 {
+    cwnd.saturating_mul(2).max(MIN_STAGING_BUDGET)
+}
+
+/// Marks a [`SendPart`] field that holds a stream limit, or a value compared with one, as unset.
+/// Every peer limit stays below it, since a limit is below 2^62, and a plain `u64` with this value
+/// takes half the room of an `Option<u64>` in every stream.
+const NO_LIMIT: u64 = u64::MAX;
+
+/// A stream's sending part.
+#[derive(Debug)]
+pub(crate) struct SendPart {
+    pub(crate) buf: SendBuffer,
+    /// Credit from the peer's MAX_STREAM_DATA.
+    pub(crate) credit: SendCredit,
+    /// Whether a push sender was refused bytes and waits for a `Writable` edge.
+    pub(crate) push_blocked: bool,
+    /// The limit of the last STREAM_DATA_BLOCKED the peer acknowledged, or [`NO_LIMIT`].
+    blocked_delivered: u64,
+    /// The value armed by `notify_credit_above`, or [`NO_LIMIT`]: a raise of the credit limit
+    /// above it marks a `CreditRaised` edge and disarms it.
+    credit_armed: u64,
+}
+
+impl SendPart {
+    /// Returns whether the credit limit is above the armed value, and disarms it if so.
+    fn take_credit_raise(&mut self) -> bool {
+        let raised = self.credit.limit() > self.credit_armed;
+        if raised {
+            self.credit_armed = NO_LIMIT;
+        }
+        raised
+    }
+
+    /// Returns the stream credit beyond the staged bytes, or zero once the FIN is staged.
+    fn credit_room(&self) -> u64 {
+        if self.buf.final_size().is_some() {
+            return 0;
+        }
+        self.credit.limit().saturating_sub(self.buf.staged_end())
+    }
+
+    /// Returns the bytes the stream itself may stage now: its stream credit beyond the staged
+    /// bytes, up to the per-stream cap, or zero once the FIN is staged.
+    fn room(&self) -> u64 {
+        self.credit_room()
+            .min(STREAM_CAP.saturating_sub(self.buf.staged()))
+    }
+
+    /// Returns what the split of the staging budget reads of the stream.
+    fn figures(&self) -> Figures {
+        Figures {
+            room: self.room(),
+            credit: self.credit_room(),
+            staged: self.buf.staged(),
+        }
+    }
+}
+
+/// A stream's receiving part.
+#[derive(Debug)]
+pub(crate) struct RecvPart {
+    pub(crate) buf: RecvBuffer,
+    pub(crate) flow: StreamRecvFlow,
+    /// Whether the peer acknowledged our STOP_SENDING.
+    stop_delivered: bool,
+}
+
+/// A stream's data parts; a half the stream does not have here is `None`.
+#[derive(Debug)]
+pub(crate) struct StreamParts {
+    pub(crate) send: Option<SendPart>,
+    pub(crate) recv: Option<RecvPart>,
+}
+
+impl StreamData for StreamParts {
+    fn wire_data(&self) -> Option<Pending> {
+        let send = self.send.as_ref()?;
+        send.buf.pending(send.credit.limit())
+    }
+
+    fn has_pull_room(&self) -> bool {
+        self.send.as_ref().is_some_and(|send| send.room() > 0)
+    }
+
+    fn has_demand(&self) -> bool {
+        self.send
+            .as_ref()
+            .is_some_and(|send| send.buf.staged() > 0 || send.push_blocked)
+    }
+
+    fn figures(&self) -> Figures {
+        self.send
+            .as_ref()
+            .map_or_else(Figures::default, SendPart::figures)
+    }
+}
+
+/// What the streams hold back from the wire, for the app-limited test of a controller that
+/// takes rate samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SendBacklog {
+    /// Bytes staged on every stream and not yet sent, those connection flow control holds back
+    /// included.
+    pub(crate) staged: u64,
+    /// Whether a push sender was refused bytes and waits for `Writable`.
+    pub(crate) push_blocked: bool,
+    /// Whether a producer is pull-ready.
+    pub(crate) pull_ready: bool,
+    /// Whether a stream's lost bytes or lost FIN wait for retransmission.
+    pub(crate) lost: bool,
+}
+
+/// A stream with demand and its allowance, from [`StreamState::rank`].
+#[derive(Clone, Copy, Debug)]
+struct Ranked {
+    id: StreamId,
+    slot: u32,
+    /// Whether it is on the pull-ready list.
+    pull: bool,
+    /// The allowance if it reaches the stream's low-water mark, zero otherwise.
+    allowance: u64,
+}
+
+const _: () = assert!(size_of::<Ranked>() == 24);
+
+/// Initial stream windows of one side, by the kind of stream they apply to.
+#[derive(Clone, Copy, Debug, Default)]
+struct Windows {
+    /// initial_max_stream_data_bidi_local: bidirectional streams the side itself opens.
+    bidi_local: u64,
+    /// initial_max_stream_data_bidi_remote: bidirectional streams its peer opens.
+    bidi_remote: u64,
+    /// initial_max_stream_data_uni: unidirectional streams its peer opens.
+    uni: u64,
+}
+
+/// What a new stream's data parts start from.
+#[derive(Clone, Copy, Debug)]
+struct PartsConfig {
+    side: Side,
+    /// Our receive windows.
+    local: Windows,
+    /// The ceiling our stream receive windows autotune to.
+    autotune: Option<u64>,
+    /// The peer's receive windows: our send credit.
+    peer: Windows,
+}
+
+impl PartsConfig {
+    /// Returns the data parts of a stream opened by `initiator` in direction `dir`: the halves
+    /// it has here, with their initial windows.
+    fn parts(&self, initiator: Side, dir: Dir) -> StreamParts {
+        let (send, recv) = match (dir, initiator == self.side) {
+            (Dir::Bi, true) => (Some(self.peer.bidi_remote), Some(self.local.bidi_local)),
+            (Dir::Bi, false) => (Some(self.peer.bidi_local), Some(self.local.bidi_remote)),
+            (Dir::Uni, true) => (Some(self.peer.uni), None),
+            (Dir::Uni, false) => (None, Some(self.local.uni)),
+        };
+        StreamParts {
+            send: send.map(|limit| SendPart {
+                buf: SendBuffer::new(),
+                credit: SendCredit::new(limit),
+                push_blocked: false,
+                blocked_delivered: NO_LIMIT,
+                credit_armed: NO_LIMIT,
+            }),
+            recv: recv.map(|window| RecvPart {
+                buf: RecvBuffer::new(),
+                flow: StreamRecvFlow::new(window, self.autotune),
+                stop_delivered: false,
+            }),
+        }
+    }
+}
+
+/// Takes a new peer limit for `stream`'s send half, from MAX_STREAM_DATA or a 0-RTT server's
+/// transport parameters. A limit that rises makes a pending STREAM_DATA_BLOCKED stale, and one
+/// that rises above the armed value marks `CreditRaised`. On a stream that is not armed, a raise
+/// costs one comparison more.
+fn raise_credit<P: Prioritizer>(stream: &mut StreamGuard<'_, StreamParts, P>, limit: u64) {
+    let Some(send) = stream.data_mut().send.as_mut() else {
+        return;
+    };
+    if !send.credit.on_max(limit) {
+        return;
+    }
+    let raised = send.take_credit_raise();
+    stream.on_control_sent(Owed::STREAM_DATA_BLOCKED);
+    if raised {
+        stream.mark(Edge::CreditRaised);
+    }
+}
+
+/// Returns whether an `allowance` reaches its stream's low-water mark: [`LOW_WATER`], but never
+/// more than the stream's `share` (an incremental peer's entitlement, or what the streams ahead
+/// leave a sequential one) or the stream credit it has beyond its staged bytes (`credit`), so a
+/// stream with demand reaches it once its share or credit is free. The per-stream cap does not
+/// lower it: a stream near the cap waits until a quarter of the cap is free again.
+fn reaches_low_water(allowance: u64, share: u64, credit: u64) -> bool {
+    allowance > 0 && allowance >= LOW_WATER.min(share).min(credit)
+}
+
+/// Returns the index of direction `dir` in per-direction arrays.
+pub(crate) fn dir_index(dir: Dir) -> usize {
+    match dir {
+        Dir::Bi => 0,
+        Dir::Uni => 1,
+    }
+}
+
+/// A connection's streams and flow control, and the datagrams it sends in the streams' wire order,
+/// which the prioritizer `P` sets.
+pub(crate) struct StreamState<P: Prioritizer = MvfstOrder> {
+    pub(crate) streams: Streams<StreamParts, P>,
+    /// The DATAGRAM frames (RFC 9221) waiting to be sent.
+    pub(crate) datagrams: SendQueue,
+    config: PartsConfig,
+    /// Connection send credit from the peer's MAX_DATA.
+    pub(crate) conn_send: SendCredit,
+    /// The connection receive window our MAX_DATA advertises.
+    pub(crate) conn_recv: RecvWindow,
+    /// DATA_BLOCKED at the peer's connection limit.
+    pub(crate) data_blocked: IncrementalValue,
+    /// MAX_STREAMS for peer streams, by direction.
+    pub(crate) max_streams: [IncrementalValue; 2],
+    /// STREAMS_BLOCKED at the peer's stream limit, by direction.
+    pub(crate) streams_blocked: [IncrementalValue; 2],
+    /// Whether an open failed at the peer's stream limit, by direction: `StreamsAvailable`
+    /// follows a rise.
+    open_refused: [bool; 2],
+    /// Bytes staged on every stream and not yet sent.
+    pub(crate) staged: u64,
+    /// The number of streams whose push sender was refused bytes and waits for `Writable`.
+    push_blocked: u32,
+    /// Whether a `Writable` edge was delivered since the last wake: its stream's demand may have
+    /// ended, which raises the shares of the streams after it.
+    rewake: bool,
+    /// Whether a reap made MAX_STREAMS due since the last
+    /// [`take_frames_due`](Self::take_frames_due).
+    frames_due: bool,
+    /// The endpoint's pages for received STREAM and CRYPTO data.
+    pool: PagePool,
+    /// The out-of-order ranges the streams' receive buffers hold.
+    ranges: usize,
+    /// What `readable` shows for a stream without received bytes.
+    empty: BufQueue,
+    /// The streams of the last [`rank`](Self::rank) in wire order; after
+    /// [`collect_pull_ready`](Self::collect_pull_ready), the pull-ready ones with an allowance.
+    ranked: Vec<Ranked>,
+    /// The final sizes of the latest reaped streams that had a receive half, oldest first.
+    reaped_sizes: VecDeque<(StreamId, u64)>,
+    /// Growths of the acknowledged prefixes of send halves not yet polled; only a client with
+    /// `stream_ack_progress` on has them.
+    acked: Option<AckedProgress>,
+}
+
+/// Growths of acknowledged prefixes in the order they happened, one entry per stream with the
+/// latest value.
+#[derive(Debug, Default)]
+struct AckedProgress {
+    order: VecDeque<StreamId>,
+    latest: HashMap<StreamId, u64>,
+}
+
+impl AckedProgress {
+    fn record(&mut self, id: StreamId, acked: u64) {
+        if self.latest.insert(id, acked).is_none() {
+            self.order.push_back(id);
+        }
+    }
+
+    fn pop(&mut self) -> Option<(StreamId, u64)> {
+        let id = self.order.pop_front()?;
+        self.latest.remove(&id).map(|acked| (id, acked))
+    }
+}
+
+impl<P: Prioritizer> std::fmt::Debug for StreamState<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamState")
+            .field("conn_send", &self.conn_send)
+            .field("conn_recv", &self.conn_recv)
+            .field("staged", &self.staged)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Feeds formatted text to a hasher, so the empty-attempt digest hashes `Debug` output without
+/// building a `String`.
+#[cfg(debug_assertions)]
+pub(crate) struct HashWriter<'a, H>(pub(crate) &'a mut H);
+
+#[cfg(debug_assertions)]
+impl<H: std::hash::Hasher> std::fmt::Write for HashWriter<'_, H> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+impl<P: Prioritizer> StreamState<P> {
+    /// Creates the streams of a new connection at the endpoint whose role is `side`, with the
+    /// endpoint's receive pages.
+    pub(crate) fn new(side: Side, config: &TransportConfig, pool: PagePool) -> Self {
+        Self {
+            streams: Streams::new(
+                side,
+                config.max_streams_bidi(),
+                config.max_streams_uni(),
+                QUANTUM,
+            ),
+            datagrams: SendQueue::new(config.datagram_send_queue()),
+            config: PartsConfig {
+                side,
+                local: Windows {
+                    bidi_local: config.max_stream_data_bidi_local(),
+                    bidi_remote: config.max_stream_data_bidi_remote(),
+                    uni: config.max_stream_data_uni(),
+                },
+                autotune: config.max_stream_data_autotune(),
+                peer: Windows::default(),
+            },
+            conn_send: SendCredit::new(0),
+            conn_recv: RecvWindow::new(config.max_data(), config.max_data_autotune()),
+            data_blocked: IncrementalValue::idle(),
+            max_streams: [
+                IncrementalValue::delivered(config.max_streams_bidi()),
+                IncrementalValue::delivered(config.max_streams_uni()),
+            ],
+            streams_blocked: [IncrementalValue::idle(); 2],
+            open_refused: [false; 2],
+            staged: 0,
+            push_blocked: 0,
+            rewake: false,
+            frames_due: false,
+            pool,
+            ranges: 0,
+            empty: BufQueue::new(0),
+            ranked: Vec::new(),
+            reaped_sizes: VecDeque::new(),
+            acked: (side == Side::Client && config.stream_ack_progress())
+                .then(AckedProgress::default),
+        }
+    }
+
+    /// Returns the endpoint's receive pages.
+    pub(crate) fn pool(&self) -> &PagePool {
+        &self.pool
+    }
+
+    /// Takes the next growth of a send half's acknowledged prefix (see
+    /// [`Connection::poll_stream_acked`](crate::Connection::poll_stream_acked)).
+    pub(crate) fn poll_acked(&mut self) -> Option<(StreamId, u64)> {
+        self.acked.as_mut()?.pop()
+    }
+
+    /// Returns how many streams have a growth queued for [`poll_acked`](Self::poll_acked).
+    #[cfg(test)]
+    pub(crate) fn acked_len(&self) -> usize {
+        self.acked.as_ref().map_or(0, |acked| acked.order.len())
+    }
+
+    /// Hashes what a later transmit attempt reads of the streams, for the empty-attempt digest:
+    /// the connection's flow control and lists, and each stream's state, data parts and scheduler
+    /// record.
+    #[cfg(debug_assertions)]
+    pub(crate) fn digest(&self, h: &mut impl std::hash::Hasher) {
+        use std::fmt::Write;
+
+        let lists = List::ALL.map(|l| self.streams.len(l));
+        let mut out = HashWriter(h);
+        let _ = write!(
+            out,
+            "{:?} {:?} {} {} {:?} {:?} {:?} {:?} {}",
+            self.conn_send,
+            self.conn_recv,
+            self.staged,
+            self.push_blocked,
+            self.data_blocked,
+            self.max_streams,
+            self.streams_blocked,
+            lists,
+            self.streams.prioritizer().len(),
+        );
+        for stream in self.streams.iter() {
+            let parts = stream.data();
+            let send = parts.send.as_ref().map(|send| {
+                (
+                    send.buf.digest(),
+                    send.credit,
+                    send.push_blocked,
+                    send.blocked_delivered,
+                )
+            });
+            let recv = parts
+                .recv
+                .as_ref()
+                .map(|recv| (recv.buf.digest(), &recv.flow, recv.stop_delivered));
+            let _ = write!(
+                out,
+                "; {} {:?} {:?} {:?} {:?}",
+                stream.id(),
+                stream.digest(),
+                send,
+                recv,
+                self.streams.prioritizer().digest(stream.slot()),
+            );
+        }
+    }
+
+    /// Takes the peer's transport parameters: our stream limits and send credit. Returns, by
+    /// direction, whether `StreamsAvailable` is due, as for MAX_STREAMS. Fails with
+    /// TRANSPORT_PARAMETER_ERROR when a stream limit is above 2^60, as RFC 9000 requires.
+    pub(crate) fn on_peer_params(
+        &mut self,
+        peer: &TransportParameters,
+    ) -> Result<[bool; 2], TransportErrorCode> {
+        self.conn_send = SendCredit::new(peer.initial_max_data.into_inner());
+        self.config.peer = Windows {
+            bidi_local: peer.initial_max_stream_data_bidi_local.into_inner(),
+            bidi_remote: peer.initial_max_stream_data_bidi_remote.into_inner(),
+            uni: peer.initial_max_stream_data_uni.into_inner(),
+        };
+        let mut available = [false; 2];
+        for (dir, max) in [
+            (Dir::Bi, peer.initial_max_streams_bidi),
+            (Dir::Uni, peer.initial_max_streams_uni),
+        ] {
+            available[dir_index(dir)] = self
+                .raise_stream_limit(dir, max.into_inner())
+                .map_err(|_| TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
+        }
+        Ok(available)
+    }
+
+    /// Takes the transport parameters of a server that accepted 0-RTT sent under the
+    /// remembered ones, which they may only raise: the connection credit, the windows of
+    /// streams already open and to come, and the stream limits rise without forgetting what
+    /// 0-RTT used. Returns, by direction, whether `StreamsAvailable` is due.
+    pub(crate) fn raise_peer_params(
+        &mut self,
+        peer: &TransportParameters,
+    ) -> Result<[bool; 2], TransportErrorCode> {
+        self.on_max_data(peer.initial_max_data.into_inner());
+        self.config.peer = Windows {
+            bidi_local: peer.initial_max_stream_data_bidi_local.into_inner(),
+            bidi_remote: peer.initial_max_stream_data_bidi_remote.into_inner(),
+            uni: peer.initial_max_stream_data_uni.into_inner(),
+        };
+        // 0-RTT opened local streams below the remembered limits only.
+        let side = self.config.side;
+        let opened = [Dir::Bi, Dir::Uni].into_iter().flat_map(|dir| {
+            let (_, next) = self.streams.local_limit(dir);
+            (0..next).filter_map(move |index| StreamId::new(side, dir, index))
+        });
+        for id in opened.collect::<Vec<_>>() {
+            let window = match id.dir() {
+                Dir::Bi => self.config.peer.bidi_remote,
+                Dir::Uni => self.config.peer.uni,
+            };
+            let Some(mut stream) = self.streams.stream(id) else {
+                continue;
+            };
+            raise_credit(&mut stream, window);
+        }
+        let mut available = [false; 2];
+        for (dir, max) in [
+            (Dir::Bi, peer.initial_max_streams_bidi),
+            (Dir::Uni, peer.initial_max_streams_uni),
+        ] {
+            available[dir_index(dir)] = self
+                .raise_stream_limit(dir, max.into_inner())
+                .map_err(|_| TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
+        }
+        Ok(available)
+    }
+
+    /// Returns whether stream `id` is open here, materializing a peer stream opened implicitly
+    /// and not yet named by a frame.
+    pub(crate) fn is_open(&mut self, id: StreamId) -> bool {
+        let config = self.config;
+        self.streams.get(id).is_some()
+            || self.streams.materialize(id, |id| {
+                (PEER_ORDER, config.parts(id.initiator(), id.dir()))
+            })
+    }
+
+    /// Returns the allowance of stream `id` when the connection stages at most `budget` bytes:
+    /// its room, up to its part of what the budget has left as [`rank`](Self::rank) splits it,
+    /// counting the stream among its bucket's peers, as a stream offering bytes has demand.
+    pub(crate) fn allowance(&self, id: StreamId, budget: u64) -> u64 {
+        #[cfg(test)]
+        super::guard::census::count(|c| c.allowances += 1);
+        self.uncounted_allowance(id, budget)
+    }
+
+    /// Returns the allowance of stream `id` as [`allowance`](Self::allowance) does, without
+    /// counting it in the census.
+    fn uncounted_allowance(&self, id: StreamId, budget: u64) -> u64 {
+        let Some(stream) = self.streams.get(id) else {
+            return 0;
+        };
+        if !stream.send_state().is_some_and(|s| s.takes_new_data()) {
+            return 0;
+        }
+        let asker = stream.peer();
+        if asker.figures.room == 0 {
+            return 0;
+        }
+        self.streams
+            .allowance(asker, budget.saturating_sub(self.staged))
+    }
+
+    /// Checks that stream `id`'s send half takes bytes, and fails with the reason if not.
+    fn check_send(&self, id: StreamId) -> Result<(), SendError> {
+        let Some(stream) = self.streams.get(id) else {
+            return Err(SendError::Ended);
+        };
+        let Some(send) = stream.data().send.as_ref() else {
+            return Err(SendError::NoSendHalf);
+        };
+        if let Some(code) = stream.peer_stop() {
+            return Err(SendError::Stopped { code });
+        }
+        if !stream.send_state().is_some_and(|s| s.takes_new_data())
+            || send.buf.final_size().is_some()
+        {
+            return Err(SendError::Ended);
+        }
+        Ok(())
+    }
+
+    /// Stages the longest prefix of `data` that stream `id`'s allowance takes (see
+    /// [`allowance`](Self::allowance)) and returns its length.
+    pub(crate) fn send(
+        &mut self,
+        id: StreamId,
+        data: &mut Bytes,
+        budget: u64,
+    ) -> Result<usize, SendError> {
+        self.check_send(id)?;
+        let allowance = usize::try_from(self.allowance(id, budget)).unwrap_or(usize::MAX);
+        let take = allowance.min(data.len());
+        let chunk = data.split_to(take);
+        self.stage(id, !data.is_empty(), |buf| buf.push(chunk))?;
+        Ok(take)
+    }
+
+    /// Stages a per-stream `header` and a `shared` payload on stream `id`, both or neither.
+    pub(crate) fn send_parts(
+        &mut self,
+        id: StreamId,
+        header: Bytes,
+        shared: Bytes,
+        budget: u64,
+    ) -> Result<(), SendError> {
+        self.check_send(id)?;
+        let len = header.len() as u64 + shared.len() as u64;
+        if len > self.allowance(id, budget) {
+            self.stage(id, true, |_| Ok(()))?;
+            return Err(SendError::OverAllowance);
+        }
+        self.stage(id, false, |buf| buf.push_parts(header, shared))
+    }
+
+    /// Stages on stream `id`, whose send half takes bytes, what `push` hands its send buffer
+    /// within the allowance; `refused` records that some of the sender's bytes were refused, so
+    /// it waits for `Writable`.
+    fn stage(
+        &mut self,
+        id: StreamId,
+        refused: bool,
+        push: impl FnOnce(&mut SendBuffer) -> Result<(), PushError>,
+    ) -> Result<(), SendError> {
+        let Some(mut stream) = self.streams.stream(id) else {
+            return Err(SendError::Ended);
+        };
+        let Some(send) = stream.data_mut().send.as_mut() else {
+            return Err(SendError::NoSendHalf);
+        };
+        let before = send.buf.staged_end();
+        push(&mut send.buf).expect("should take bytes within the allowance of an open send half");
+        let staged = send.buf.staged_end() - before;
+        let blocked = refused && !std::mem::replace(&mut send.push_blocked, true);
+        // Refused with every byte of stream credit sent, as at a zero initial limit: a later STREAM
+        // frame does not spend the credit and note the block, so STREAM_DATA_BLOCKED is due now, as
+        // RFC 9000 recommends.
+        if refused && send.credit.note_blocked().is_some() {
+            stream.owe(Owed::STREAM_DATA_BLOCKED);
+        }
+        drop(stream);
+        if blocked {
+            self.push_blocked += 1;
+        }
+        self.staged += staged;
+        self.note_conn_blocked();
+        Ok(())
+    }
+
+    /// Makes DATA_BLOCKED due, once per limit, when staged bytes wait for connection credit alone
+    /// (the allowance keeps staged bytes within stream credit).
+    pub(crate) fn note_conn_blocked(&mut self) {
+        if self.staged > 0
+            && let Some(limit) = self.conn_send.note_blocked()
+        {
+            self.data_blocked.raise(limit);
+        }
+    }
+
+    /// Marks `Writable` on every stream whose push sender was refused bytes and whose allowance
+    /// is back at its low-water mark (see [`rank`](Self::rank)) when the connection stages at
+    /// most `budget` bytes, whether or not it is pull-ready: a refused sender has demand, so it
+    /// is ranked.
+    pub(crate) fn wake_writable(&mut self, budget: u64) {
+        self.rewake = false;
+        if self.push_blocked == 0 || self.staged >= budget {
+            return;
+        }
+        self.rank(budget);
+        for index in 0..self.ranked.len() {
+            let ranked = self.ranked[index];
+            if ranked.allowance == 0 {
+                continue;
+            }
+            // Read before guarding: the reindex on a guard's drop changes nothing for a stream
+            // that was not refused.
+            let refused = self
+                .streams
+                .get_slot(ranked.slot)
+                .and_then(|stream| stream.data().send.as_ref())
+                .is_some_and(|send| send.push_blocked);
+            if !refused {
+                continue;
+            }
+            let Some(mut stream) = self.streams.by_slot(ranked.slot) else {
+                continue;
+            };
+            if let Some(send) = stream.data_mut().send.as_mut() {
+                send.push_blocked = false;
+            }
+            stream.mark(Edge::Writable);
+            self.push_blocked -= 1;
+            if self.push_blocked == 0 {
+                break;
+            }
+        }
+        self.ranked.clear();
+    }
+
+    /// Returns what the streams hold back from the wire, read from counters without visiting a
+    /// stream.
+    pub(crate) fn backlog(&self) -> SendBacklog {
+        SendBacklog {
+            staged: self.staged,
+            push_blocked: self.push_blocked > 0,
+            pull_ready: self.has_pull_ready(),
+            lost: self.streams.lost() > 0,
+        }
+    }
+
+    /// Returns whether any stream's producer should be polled for data.
+    pub(crate) fn has_pull_ready(&self) -> bool {
+        self.streams.first(List::PullReady).is_some()
+    }
+
+    /// Collects the pull-ready streams in the prioritizer's order, which is the wire order for the
+    /// streams it schedules, with their allowances when the connection stages at most `budget`
+    /// bytes, for [`pulled`](Self::pulled).
+    pub(crate) fn collect_pull_ready(&mut self, budget: u64) {
+        if !self.has_pull_ready() {
+            self.ranked.clear();
+            return;
+        }
+        self.rank(budget);
+        self.ranked.retain(|r| r.pull && r.allowance > 0);
+    }
+
+    /// Ranks the streams with demand in wire order with their allowances when the connection
+    /// stages at most `budget` bytes, as the prioritizer splits what the budget has left. An
+    /// allowance below the stream's low-water mark, 16 KiB capped by its share and by its stream
+    /// credit, is zero. The streams the split leaves out are not ranked, so their allowances are
+    /// zero.
+    fn rank(&mut self, budget: u64) {
+        #[cfg(test)]
+        super::guard::census::count(|c| c.ranks += 1);
+        let mut ranked = std::mem::take(&mut self.ranked);
+        ranked.clear();
+        let left = budget.saturating_sub(self.staged);
+        self.streams.split(left, |slot, stream, allowance, share| {
+            let reached = reaches_low_water(allowance, share, stream.figures.credit);
+            ranked.push(Ranked {
+                id: stream.id,
+                slot,
+                pull: stream.pull,
+                allowance: if reached { allowance } else { 0 },
+            });
+        });
+        self.ranked = ranked;
+    }
+
+    /// Returns the `index`th collected pull-ready stream and its allowance, if any.
+    pub(crate) fn pulled(&self, index: usize) -> Option<(StreamId, u64)> {
+        self.ranked.get(index).map(|r| (r.id, r.allowance))
+    }
+
+    /// Ends stream `id`'s send half after its staged bytes.
+    pub(crate) fn finish(&mut self, id: StreamId) -> Result<(), SendError> {
+        self.check_send(id)?;
+        let Some(mut stream) = self.streams.stream(id) else {
+            return Err(SendError::Ended);
+        };
+        let Some(send) = stream.data_mut().send.as_mut() else {
+            return Err(SendError::NoSendHalf);
+        };
+        send.buf.finish().map_err(|_| SendError::Ended)?;
+        let was_blocked = std::mem::take(&mut send.push_blocked);
+        stream.on_fin_staged();
+        drop(stream);
+        self.push_blocked -= u32::from(was_blocked);
+        Ok(())
+    }
+
+    /// Abandons stream `id`'s send half with RESET_STREAM carrying `code` and the bytes sent so
+    /// far as the final size; staged and lost bytes are dropped.
+    pub(crate) fn reset(&mut self, id: StreamId, code: AppCode) -> Result<(), SendError> {
+        let Some(mut stream) = self.streams.stream(id) else {
+            return Err(SendError::Ended);
+        };
+        let resettable = stream
+            .view()
+            .send_state()
+            .is_some_and(|s| s.may_send_stream());
+        let Some(send) = stream.data_mut().send.as_mut() else {
+            return Err(SendError::NoSendHalf);
+        };
+        if !resettable {
+            return Err(SendError::Ended);
+        }
+        let unsent = send.buf.staged();
+        let final_size = send.buf.reset();
+        let was_blocked = std::mem::take(&mut send.push_blocked);
+        send.credit_armed = NO_LIMIT;
+        let reset = stream.reset(code, final_size);
+        debug_assert!(reset.is_ok(), "a send half that may send may reset");
+        drop(stream);
+        self.drop_staged(unsent);
+        self.push_blocked -= u32::from(was_blocked);
+        Ok(())
+    }
+
+    /// Records that `unsent` staged bytes were dropped without being sent, by a reset or the
+    /// peer's STOP_SENDING.
+    fn drop_staged(&mut self, unsent: u64) {
+        self.staged -= unsent;
+        self.drop_stale_data_blocked();
+    }
+
+    /// Drops a pending DATA_BLOCKED once zero bytes are staged, since it is no longer current;
+    /// bytes that later wait at the same limit make it due again. A copy in flight is checked
+    /// again once lost, so it still covers bytes staged before then.
+    fn drop_stale_data_blocked(&mut self) {
+        if self.staged == 0 && self.data_blocked.pending().is_some() {
+            self.data_blocked.cancel();
+            self.conn_send.forget_blocked();
+        }
+    }
+
+    /// Requests that the peer stop sending on stream `id` with `code`, and drops its ingress: the
+    /// unread bytes return to the connection window. The receive half ends once every byte up to
+    /// the final size or the peer's RESET_STREAM arrives, and until then STOP_SENDING is owed, as
+    /// RFC 9000 describes.
+    pub(crate) fn stop_sending(
+        &mut self,
+        id: StreamId,
+        code: AppCode,
+        now: Instant,
+        srtt: Duration,
+    ) -> Result<(), StreamError> {
+        let Some(mut stream) = self.streams.stream(id) else {
+            return Err(StreamError::Closed);
+        };
+        let view = stream.view();
+        let (state, stopped) = (view.recv_state(), view.stop_code().is_some());
+        let Some(state) = state else {
+            return Err(StreamError::NoReceiveHalf);
+        };
+        if stopped || !state.may_send_stop_sending() {
+            return Err(StreamError::ReceiveEnded);
+        }
+        let asked = stream.stop_sending(code);
+        debug_assert!(
+            asked.is_ok(),
+            "a receive half in Recv or Size Known may stop"
+        );
+        stream.on_control_sent(Owed::MAX_STREAM_DATA);
+        if let Some(recv) = stream.data_mut().recv.as_mut() {
+            recv.buf.stop(&self.pool);
+            recv.flow.stop(&mut self.conn_recv, now, srtt);
+        }
+        Ok(())
+    }
+
+    /// Tracks `offset` on stream `id`, for a `Progress` edge once every byte below it is
+    /// acknowledged.
+    pub(crate) fn track(&mut self, id: StreamId, offset: u64) -> Result<(), SendError> {
+        let Some(mut stream) = self.streams.stream(id) else {
+            return Err(SendError::Ended);
+        };
+        let view = stream.view();
+        let reset = matches!(
+            view.send_state(),
+            Some(SendState::ResetSent { .. } | SendState::ResetRecvd { .. })
+        );
+        let peer_stop = view.peer_stop();
+        let Some(send) = stream.data_mut().send.as_mut() else {
+            return Err(SendError::NoSendHalf);
+        };
+        if reset {
+            return Err(peer_stop.map_or(SendError::Ended, |code| SendError::Stopped { code }));
+        }
+        let reached = send.buf.track(offset);
+        stream.on_track();
+        if reached {
+            stream.mark(Edge::Progress);
+        }
+        Ok(())
+    }
+
+    /// Arms stream `id` for a `CreditRaised` edge once its send credit limit is above `limit`,
+    /// at once if it is already.
+    pub(crate) fn notify_credit_above(
+        &mut self,
+        id: StreamId,
+        limit: u64,
+    ) -> Result<(), SendError> {
+        let Some(mut stream) = self.streams.stream(id) else {
+            return Err(SendError::Ended);
+        };
+        let view = stream.view();
+        let reset = matches!(
+            view.send_state(),
+            Some(SendState::ResetSent { .. } | SendState::ResetRecvd { .. })
+        );
+        let peer_stop = view.peer_stop();
+        let Some(send) = stream.data_mut().send.as_mut() else {
+            return Err(SendError::NoSendHalf);
+        };
+        if let Some(code) = peer_stop {
+            return Err(SendError::Stopped { code });
+        }
+        if reset {
+            return Err(SendError::Ended);
+        }
+        send.credit_armed = limit;
+        let raised = send.take_credit_raise();
+        stream.on_credit_armed();
+        if raised {
+            stream.mark(Edge::CreditRaised);
+        }
+        Ok(())
+    }
+
+    /// Returns the peer's absolute limit on stream `id`'s send half, or zero without one.
+    pub(crate) fn credit_limit(&self, id: StreamId) -> u64 {
+        self.streams
+            .get(id)
+            .and_then(|stream| stream.data().send.as_ref())
+            .map_or(0, |send| send.credit.limit())
+    }
+
+    /// Returns stream `id`'s send buffer, if the stream has a send half here.
+    pub(crate) fn send_buf(&self, id: StreamId) -> Option<&SendBuffer> {
+        self.streams
+            .get(id)
+            .and_then(|stream| stream.data().send.as_ref())
+            .map(|send| &send.buf)
+    }
+
+    /// Returns the in-order bytes of stream `id` not yet consumed.
+    pub(crate) fn readable(&self, id: StreamId) -> &BufQueue {
+        self.streams
+            .get(id)
+            .and_then(|stream| stream.data().recv.as_ref())
+            .map_or(&self.empty, |recv| recv.buf.readable())
+    }
+
+    /// Returns whether the peer's FIN and every byte before it arrived on stream `id`, so that its
+    /// receive half is in Data Recvd or Data Read, and this endpoint did not request STOP_SENDING.
+    pub(crate) fn peer_finished(&self, id: StreamId) -> bool {
+        self.streams.get(id).is_some_and(|stream| {
+            stream.stop_code().is_none()
+                && matches!(
+                    stream.recv_state(),
+                    Some(RecvState::DataRecvd | RecvState::DataRead)
+                )
+        })
+    }
+
+    /// Consumes `n` readable bytes of stream `id`, returning their credit to both receive
+    /// windows, and returns whether an update is due.
+    pub(crate) fn consume(
+        &mut self,
+        id: StreamId,
+        n: usize,
+        now: Instant,
+        srtt: Duration,
+    ) -> Result<CreditDue, StreamError> {
+        let Some(mut stream) = self.streams.stream(id) else {
+            return Err(StreamError::Closed);
+        };
+        let Some(recv) = stream.data_mut().recv.as_mut() else {
+            return Err(StreamError::NoReceiveHalf);
+        };
+        recv.buf
+            .consume(n, &self.pool)
+            .map_err(|_| StreamError::BeyondReadable)?;
+        let due = recv
+            .flow
+            .on_consumed(&mut self.conn_recv, n as u64, now, srtt);
+        let (wants_update, finished) = (recv.flow.wants_update(), recv.buf.is_finished());
+        if wants_update {
+            stream.owe(Owed::MAX_STREAM_DATA);
+        }
+        if finished {
+            let _ = stream.on_all_data_read();
+        }
+        Ok(due)
+    }
+
+    /// Returns whether a `Writable` edge was delivered since the last wake (see
+    /// [`wake_writable`](Self::wake_writable)), and clears it.
+    pub(crate) fn take_rewake(&mut self) -> bool {
+        std::mem::take(&mut self.rewake)
+    }
+
+    /// Returns whether a reap made MAX_STREAMS due since the last call, and clears it.
+    pub(crate) fn take_frames_due(&mut self) -> bool {
+        std::mem::take(&mut self.frames_due)
+    }
+
+    /// Takes the next readiness edge of any stream.
+    pub(crate) fn next_edge(&mut self) -> Option<(StreamId, StreamReady)> {
+        while let Some(slot) = self.streams.first(List::Readiness) {
+            if let Some(edge) = self.streams.take_list_edge(slot) {
+                return Some(edge);
+            }
+            let mut stream = self.streams.by_slot(slot)?;
+            if let Some(edge) = stream.take_edge() {
+                let id = stream.id();
+                let (final_size, held) = stream
+                    .view()
+                    .data()
+                    .recv
+                    .as_ref()
+                    .map_or((None, 0), |recv| (recv.buf.final_size(), recv.buf.ranges()));
+                // Delivering the last edge of a closed stream reaps it.
+                drop(stream);
+                match edge {
+                    StreamReady::Closed => {
+                        self.ranges -= held;
+                        self.on_reaped(id, final_size);
+                    }
+                    StreamReady::Writable => self.rewake = true,
+                    _ => {}
+                }
+                return Some((id, edge));
+            }
+        }
+        None
+    }
+
+    /// Records that stream `id`, whose receive half ended at `final_size` if it had one, was
+    /// reaped: makes MAX_STREAMS due for each direction whose limit that raised, and keeps the
+    /// final size.
+    fn on_reaped(&mut self, id: StreamId, final_size: Option<u64>) {
+        for dir in [Dir::Bi, Dir::Uni] {
+            self.frames_due |=
+                self.max_streams[dir_index(dir)].raise(self.streams.max_streams(dir));
+        }
+        if let Some(size) = final_size {
+            if self.reaped_sizes.len() == REAPED_SIZES {
+                self.reaped_sizes.pop_front();
+            }
+            self.reaped_sizes.push_back((id, size));
+        }
+    }
+
+    /// Checks a frame for reaped stream `id` whose data ends at `end` against the stream's final
+    /// size while it is recorded: the end may not pass it, and must equal it for a FIN or a
+    /// RESET_STREAM (`exact`), as RFC 9000 recommends for a closed stream.
+    fn check_reaped(&self, id: StreamId, end: u64, exact: bool) -> Result<(), ConnError> {
+        let size = self
+            .reaped_sizes
+            .iter()
+            .rev()
+            .find_map(|&(of, size)| (of == id).then_some(size));
+        match size {
+            Some(size) if end > size || (exact && end != size) => Err(ConnError::new(
+                TransportErrorCode::FINAL_SIZE_ERROR,
+                "a frame for a closed stream against its final size",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Takes the peer's MAX_STREAMS for `dir`; returns whether `StreamsAvailable` is due: the
+    /// limit rose after an open failed at it.
+    pub(crate) fn on_max_streams(&mut self, dir: Dir, max: u64) -> Result<bool, ConnError> {
+        self.raise_stream_limit(dir, max)
+            .map_err(|code| ConnError::new(code, "MAX_STREAMS above 2^60"))
+    }
+
+    /// Applies the peer's stream limit for `dir`. A rise unblocks the next open, so a pending
+    /// STREAMS_BLOCKED is no longer current; returns whether `StreamsAvailable` is due.
+    fn raise_stream_limit(&mut self, dir: Dir, max: u64) -> Result<bool, TransportErrorCode> {
+        if !self.streams.on_peer_max_streams(dir, max)? {
+            return Ok(false);
+        }
+        self.streams_blocked[dir_index(dir)].cancel();
+        Ok(std::mem::take(&mut self.open_refused[dir_index(dir)]))
+    }
+
+    /// Takes a STREAM frame for stream `id`: `data` at `offset`, with the FIN if `fin`.
+    pub(crate) fn on_stream_frame(
+        &mut self,
+        id: StreamId,
+        offset: u64,
+        data: &[u8],
+        fin: bool,
+        now: Instant,
+        srtt: Duration,
+    ) -> Result<(), ConnError> {
+        let config = self.config;
+        let Some(mut stream) = self
+            .streams
+            .peer_frame(id, Half::Recv, |id| {
+                (PEER_ORDER, config.parts(id.initiator(), id.dir()))
+            })
+            .map_err(|code| ConnError::new(code, "STREAM frame for a stream not open here"))?
+        else {
+            return self.check_reaped(id, offset.saturating_add(data.len() as u64), fin);
+        };
+        let Some(recv) = stream.data_mut().recv.as_mut() else {
+            return Ok(());
+        };
+        let end = offset.saturating_add(data.len() as u64);
+        recv.flow
+            .on_data(&mut self.conn_recv, end, fin, now, srtt)
+            .map_err(|e| ConnError::new(e.code(), "STREAM data past the flow control limit"))?;
+        let held = recv.buf.ranges();
+        let inserted = recv
+            .buf
+            .insert(offset, data, fin, &self.pool)
+            .map_err(|e| ConnError::new(e.code(), "STREAM data the receive buffer refuses"))?;
+        self.ranges = self.ranges - held + recv.buf.ranges();
+        if self.ranges > MAX_CONN_RANGES {
+            return Err(ConnError::new(
+                RecvError::TooManyRanges.code(),
+                "more out-of-order ranges than a connection holds",
+            ));
+        }
+        // Every byte before the FIN was read already, if the stream had any.
+        let read = recv.buf.is_finished();
+        if inserted.readable > 0 {
+            stream.mark(Edge::Readable);
+        }
+        if fin {
+            stream.on_fin();
+        }
+        if inserted.complete {
+            let _ = stream.on_all_received();
+            // A stopped receive half does not deliver bytes, so it counts as read once complete.
+            if stream.view().stop_code().is_some() {
+                let _ = stream.on_all_data_read();
+            } else {
+                stream.mark(Edge::Finished);
+                if read {
+                    let _ = stream.on_all_data_read();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies what the frames of a sealed packet change only once sealed: each stream's bytes are
+    /// committed to the prioritizer, which may move the stream in the wire order.
+    pub(crate) fn on_sealed(&mut self, frames: &[SentFrame]) {
+        for frame in frames {
+            if let SentFrame::Stream { id, len, .. } = *frame
+                && let Some(slot) = self.streams.get(id).map(|stream| stream.slot())
+            {
+                self.streams.commit(slot, id, u64::from(len));
+            }
+        }
+    }
+
+    /// Takes a RESET_STREAM for stream `id` with the peer's `code` and `final_size`. Unless the
+    /// receive half already ended, delivery stops and the unread bytes return to the connection
+    /// window; either way the final size must agree with what arrived.
+    pub(crate) fn on_reset_stream(
+        &mut self,
+        id: StreamId,
+        code: AppCode,
+        final_size: u64,
+        now: Instant,
+        srtt: Duration,
+    ) -> Result<(), ConnError> {
+        let config = self.config;
+        let Some(mut stream) = self
+            .streams
+            .peer_frame(id, Half::Recv, |id| {
+                (PEER_ORDER, config.parts(id.initiator(), id.dir()))
+            })
+            .map_err(|code| ConnError::new(code, "RESET_STREAM for a stream not open here"))?
+        else {
+            return self.check_reaped(id, final_size, true);
+        };
+        let receiving = matches!(
+            stream.view().recv_state(),
+            Some(RecvState::Recv | RecvState::SizeKnown)
+        );
+        let Some(recv) = stream.data_mut().recv.as_mut() else {
+            return Ok(());
+        };
+        let final_size_error = || {
+            ConnError::new(
+                TransportErrorCode::FINAL_SIZE_ERROR,
+                "RESET_STREAM against the final size",
+            )
+        };
+        if !receiving {
+            return match recv.buf.final_size() {
+                Some(size) if size == final_size => Ok(()),
+                _ => Err(final_size_error()),
+            };
+        }
+        let held = recv.buf.ranges();
+        recv.buf
+            .on_reset(final_size, &self.pool)
+            .map_err(|_| final_size_error())?;
+        self.ranges -= held;
+        recv.flow
+            .on_reset(&mut self.conn_recv, final_size, now, srtt)
+            .map_err(|e| ConnError::new(e.code(), "RESET_STREAM past the flow control limit"))?;
+        stream.on_reset_received(code, final_size);
+        Ok(())
+    }
+
+    /// Takes a STOP_SENDING for stream `id` with the peer's `code`: the send half resets with the
+    /// peer's code at once, queueing RESET_STREAM whatever the application does, as RFC 9000
+    /// requires until the FIN is sent, the armed credit value is dropped, and the application
+    /// gets `Stopped`.
+    pub(crate) fn on_stop_sending(&mut self, id: StreamId, code: AppCode) -> Result<(), ConnError> {
+        let config = self.config;
+        let Some(mut stream) = self
+            .streams
+            .peer_frame(id, Half::Send, |id| {
+                (PEER_ORDER, config.parts(id.initiator(), id.dir()))
+            })
+            .map_err(|code| ConnError::new(code, "STOP_SENDING for a stream not open here"))?
+        else {
+            return Ok(());
+        };
+        let resets = stream
+            .view()
+            .send_state()
+            .is_some_and(|s| s.may_send_stream());
+        let Some(final_size) = stream
+            .view()
+            .data()
+            .send
+            .as_ref()
+            .map(|send| send.buf.sent_end())
+        else {
+            return Ok(());
+        };
+        if stream.on_stop_sending(code, final_size) == Transition::Moved
+            && let Some(send) = stream.data_mut().send.as_mut()
+        {
+            send.credit_armed = NO_LIMIT;
+            if resets {
+                let unsent = send.buf.staged();
+                send.buf.reset();
+                let was_blocked = std::mem::take(&mut send.push_blocked);
+                drop(stream);
+                self.drop_staged(unsent);
+                self.push_blocked -= u32::from(was_blocked);
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the peer's MAX_DATA; the streams waiting for connection credit never left the
+    /// scheduler, so they send again at once.
+    pub(crate) fn on_max_data(&mut self, max: u64) {
+        if self.conn_send.on_max(max) {
+            self.data_blocked.cancel();
+        }
+    }
+
+    /// Takes the peer's DATA_BLOCKED, which makes our MAX_DATA due.
+    pub(crate) fn on_data_blocked(&mut self) {
+        self.conn_recv.on_peer_blocked();
+    }
+
+    /// Takes the peer's MAX_STREAM_DATA for stream `id`.
+    pub(crate) fn on_max_stream_data(&mut self, id: StreamId, max: u64) -> Result<(), ConnError> {
+        let config = self.config;
+        let Some(mut stream) = self
+            .streams
+            .peer_frame(id, Half::Send, |id| {
+                (PEER_ORDER, config.parts(id.initiator(), id.dir()))
+            })
+            .map_err(|code| ConnError::new(code, "MAX_STREAM_DATA for a stream not open here"))?
+        else {
+            return Ok(());
+        };
+        raise_credit(&mut stream, max);
+        Ok(())
+    }
+
+    /// Takes the peer's STREAM_DATA_BLOCKED for stream `id`, which makes our MAX_STREAM_DATA due.
+    pub(crate) fn on_stream_data_blocked(&mut self, id: StreamId) -> Result<(), ConnError> {
+        let config = self.config;
+        let Some(mut stream) = self
+            .streams
+            .peer_frame(id, Half::Recv, |id| {
+                (PEER_ORDER, config.parts(id.initiator(), id.dir()))
+            })
+            .map_err(|code| {
+                ConnError::new(code, "STREAM_DATA_BLOCKED for a stream not open here")
+            })?
+        else {
+            return Ok(());
+        };
+        let due = stream
+            .data_mut()
+            .recv
+            .as_mut()
+            .is_some_and(|recv| recv.flow.on_peer_blocked() == CreditDue::Due);
+        if due {
+            stream.owe(Owed::MAX_STREAM_DATA);
+        }
+        Ok(())
+    }
+
+    /// Records that the packets carrying stream `id`'s bytes `offset..offset + len` (and its FIN
+    /// if `fin`) were acknowledged.
+    pub(crate) fn on_stream_acked(&mut self, id: StreamId, offset: u64, len: u64, fin: bool) {
+        let Some(mut stream) = self.streams.stream(id) else {
+            return;
+        };
+        let Some(send) = stream.data_mut().send.as_mut() else {
+            return;
+        };
+        let before = send.buf.acked_end();
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        send.buf.on_ack(offset, len, fin);
+        let after = send.buf.acked_end();
+        let all_acked = send.buf.is_acked();
+        let progress = send.buf.take_progress();
+        if after > before
+            && let Some(acked) = &mut self.acked
+        {
+            acked.record(id, after);
+        }
+        if all_acked {
+            let _ = stream.on_all_acked();
+        }
+        if progress {
+            stream.mark(Edge::Progress);
+        }
+    }
+
+    /// Records that a packet carrying stream `id`'s bytes `offset..offset + len` (and its FIN if
+    /// `fin`) was lost, or never sealed: they go again unless the send half was reset. Returns
+    /// whether any of them became pending again.
+    pub(crate) fn on_stream_lost(
+        &mut self,
+        id: StreamId,
+        offset: u64,
+        len: u16,
+        fin: bool,
+    ) -> bool {
+        let Some(mut stream) = self.streams.stream(id) else {
+            return false;
+        };
+        if !stream
+            .view()
+            .send_state()
+            .is_some_and(|s| s.may_send_stream())
+        {
+            return false;
+        }
+        stream
+            .data_mut()
+            .send
+            .as_mut()
+            .is_some_and(|send| send.buf.on_lost(offset, usize::from(len), fin))
+    }
+
+    /// Records that a packet carrying a control frame of `kind` about `key` with `value` was
+    /// acknowledged.
+    pub(crate) fn on_control_acked(&mut self, kind: ControlKind, key: u64, value: u64) {
+        match kind {
+            ControlKind::MaxData => self.conn_recv.on_update_acked(value),
+            ControlKind::MaxStreamData => {
+                if let Ok(id) = StreamId::try_from(key)
+                    && let Some(mut stream) = self.streams.stream(id)
+                    && let Some(recv) = stream.data_mut().recv.as_mut()
+                {
+                    recv.flow.on_update_acked(value);
+                    if !recv.flow.wants_update() {
+                        stream.on_control_sent(Owed::MAX_STREAM_DATA);
+                    }
+                }
+            }
+            ControlKind::MaxStreamsBidi => self.max_streams[dir_index(Dir::Bi)].on_acked(value),
+            ControlKind::MaxStreamsUni => self.max_streams[dir_index(Dir::Uni)].on_acked(value),
+            ControlKind::DataBlocked => self.data_blocked.on_acked(value),
+            ControlKind::StreamsBlockedBidi => {
+                self.streams_blocked[dir_index(Dir::Bi)].on_acked(value);
+            }
+            ControlKind::StreamsBlockedUni => {
+                self.streams_blocked[dir_index(Dir::Uni)].on_acked(value);
+            }
+            ControlKind::ResetStream => {
+                if let Ok(id) = StreamId::try_from(key)
+                    && let Some(mut stream) = self.streams.stream(id)
+                {
+                    let _ = stream.on_reset_acked();
+                }
+            }
+            ControlKind::StreamDataBlocked => {
+                if let Ok(id) = StreamId::try_from(key)
+                    && let Some(mut stream) = self.streams.stream(id)
+                    && let Some(send) = stream.data_mut().send.as_mut()
+                    && send.credit.limit() == value
+                {
+                    send.blocked_delivered = value;
+                    stream.on_control_sent(Owed::STREAM_DATA_BLOCKED);
+                }
+            }
+            ControlKind::StopSending => {
+                if let Ok(id) = StreamId::try_from(key)
+                    && let Some(mut stream) = self.streams.stream(id)
+                    && let Some(recv) = stream.data_mut().recv.as_mut()
+                {
+                    recv.stop_delivered = true;
+                    stream.on_control_sent(Owed::STOP_SENDING);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Records that a packet carrying a control frame of `kind` about `key` with `value` was
+    /// lost, or never sealed: the frame is pending again only while `value` is current.
+    /// Returns whether it became pending again.
+    pub(crate) fn on_control_lost(&mut self, kind: ControlKind, key: u64, value: u64) -> bool {
+        let dir = |bidi: bool| if bidi { Dir::Bi } else { Dir::Uni };
+        match kind {
+            ControlKind::MaxData => self.conn_recv.on_update_lost(value) == CreditDue::Due,
+            ControlKind::MaxStreamsBidi | ControlKind::MaxStreamsUni => {
+                let dir = dir(kind == ControlKind::MaxStreamsBidi);
+                self.max_streams[dir_index(dir)].on_lost(value)
+            }
+            ControlKind::DataBlocked => {
+                if !(self.conn_send.is_blocked_at(value) && self.data_blocked.on_lost(value)) {
+                    return false;
+                }
+                self.drop_stale_data_blocked();
+                self.data_blocked.pending().is_some()
+            }
+            ControlKind::StreamsBlockedBidi | ControlKind::StreamsBlockedUni => {
+                let dir = dir(kind == ControlKind::StreamsBlockedBidi);
+                self.streams.streams_blocked(dir) == Some(value)
+                    && self.streams_blocked[dir_index(dir)].on_lost(value)
+            }
+            ControlKind::MaxStreamData
+            | ControlKind::StreamDataBlocked
+            | ControlKind::ResetStream
+            | ControlKind::StopSending => self.on_stream_control_lost(kind, key, value),
+            _ => false,
+        }
+    }
+
+    /// Records that a stream's control frame was lost. RESET_STREAM and STOP_SENDING are owed
+    /// again and go out while the half states permit them; MAX_STREAM_DATA and STREAM_DATA_BLOCKED
+    /// only while their limit is current. A frame is not owed again once the peer acknowledged
+    /// another copy.
+    fn on_stream_control_lost(&mut self, kind: ControlKind, key: u64, value: u64) -> bool {
+        let Ok(id) = StreamId::try_from(key) else {
+            return false;
+        };
+        let Some(mut stream) = self.streams.stream(id) else {
+            return false;
+        };
+        let parts = stream.data_mut();
+        let owed = match kind {
+            ControlKind::MaxStreamData => parts
+                .recv
+                .as_mut()
+                .is_some_and(|recv| recv.flow.on_update_lost(value) == CreditDue::Due)
+                .then_some(Owed::MAX_STREAM_DATA),
+            ControlKind::StreamDataBlocked => parts
+                .send
+                .as_ref()
+                .filter(|send| send.credit.is_blocked_at(value) && send.blocked_delivered != value)
+                .map(|_| Owed::STREAM_DATA_BLOCKED),
+            ControlKind::ResetStream => Some(Owed::RESET_STREAM),
+            ControlKind::StopSending => parts
+                .recv
+                .as_ref()
+                .filter(|recv| !recv.stop_delivered)
+                .map(|_| Owed::STOP_SENDING),
+            _ => None,
+        };
+        owed.is_some_and(|owed| stream.owe(owed))
+    }
+
+    /// Opens a local stream in direction `dir` at `order`.
+    pub(crate) fn open(&mut self, dir: Dir, order: SendOrder) -> Result<StreamId, OpenError> {
+        let parts = self.config.parts(self.config.side, dir);
+        let opened = self
+            .streams
+            .open_local(dir, order, parts)
+            .map(|stream| stream.id());
+        match opened {
+            Ok(id) => Ok(id),
+            Err(OpenError::StreamLimit) => {
+                self.open_refused[dir_index(dir)] = true;
+                if let Some(limit) = self.streams.streams_blocked(dir) {
+                    self.streams_blocked[dir_index(dir)].raise(limit);
+                }
+                Err(OpenError::StreamLimit)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl StreamState<MvfstOrder> {
+    /// Stages a per-stream `header` and a `shared` payload on stream `id`, both or neither,
+    /// against `allowance`, the stream's allowance as its sender carries it through a poll, and
+    /// takes the staged bytes off it (see
+    /// [`StreamMut::send_parts_within`](crate::StreamMut::send_parts_within)).
+    pub(crate) fn send_parts_within(
+        &mut self,
+        id: StreamId,
+        allowance: &mut u64,
+        header: Bytes,
+        shared: Bytes,
+        budget: u64,
+    ) -> Result<(), SendError> {
+        debug_assert_eq!(
+            self.uncounted_allowance(id, budget),
+            *allowance,
+            "the carried allowance went stale: a stream other than this one staged, or a call on \
+             its handle changed it, after the allowance was read"
+        );
+        self.check_send(id)?;
+        let len = header.len() as u64 + shared.len() as u64;
+        let room = self
+            .streams
+            .get(id)
+            .and_then(|stream| stream.data().send.as_ref())
+            .map_or(0, SendPart::room);
+        // A stale carried allowance can change the split between streams, but it never stages
+        // past the stream's room or the staging budget.
+        if len > *allowance || len > room || len > budget.saturating_sub(self.staged) {
+            self.stage(id, true, |_| Ok(()))?;
+            return Err(SendError::OverAllowance);
+        }
+        self.stage(id, false, |buf| buf.push_parts(header, shared))?;
+        *allowance -= len;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mvfstr_wire::VarInt;
+
+    use super::*;
+    use crate::recovery::test_epoch;
+    use crate::streams::guard::census;
+    use crate::streams::prioritizer::FairShare;
+    use crate::streams::prioritizer::MirroredUrgency;
+    use crate::streams::prioritizer::MvfstOrder;
+
+    fn state() -> StreamState {
+        let config = TransportConfig::builder()
+            .build()
+            .expect("a valid transport config");
+        StreamState::new(Side::Server, &config, PagePool::new())
+    }
+
+    #[cfg(debug_assertions)]
+    fn digest(s: &StreamState) -> u64 {
+        use std::hash::Hasher;
+
+        let mut h = std::hash::DefaultHasher::new();
+        s.digest(&mut h);
+        h.finish()
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_digest_covers_the_state_of_each_stream() {
+        let now = test_epoch();
+        let srtt = Duration::from_millis(20);
+        let mut s = state();
+        let a = StreamId::new(Side::Client, Dir::Bi, 0).unwrap();
+        s.on_stream_frame(a, 0, &[0; 10], false, now, srtt).unwrap();
+        let before = digest(&s);
+        s.streams.stream(a).unwrap().set_order(SendOrder {
+            urgency: 0,
+            ..PEER_ORDER
+        });
+        let moved = digest(&s);
+        assert_ne!(moved, before, "the stream's place in the wire order");
+        // With the FIN staged, more stream credit does not change list or scheduler membership.
+        s.finish(a).unwrap();
+        let finished = digest(&s);
+        s.on_max_stream_data(a, 100).unwrap();
+        assert_ne!(digest(&s), finished, "the stream's send credit");
+    }
+
+    #[test]
+    fn a_late_ack_of_a_frame_declared_lost_keeps_its_resent_copy_from_going_again() {
+        let mut s = state();
+        let limit = s.max_streams[0].state().0 + 1;
+        s.max_streams[0].raise(limit);
+        // Written into a packet declared lost, then into another.
+        s.max_streams[0].on_written(limit);
+        s.on_control_lost(ControlKind::MaxStreamsBidi, 0, limit);
+        s.max_streams[0].on_written(limit);
+        // The first packet is acknowledged after all, then the second is lost.
+        s.on_control_acked(ControlKind::MaxStreamsBidi, 0, limit);
+        s.on_control_lost(ControlKind::MaxStreamsBidi, 0, limit);
+        assert_eq!(s.max_streams[0].pending(), None, "the peer has the limit");
+    }
+
+    #[test]
+    fn a_late_ack_of_a_blocked_frame_declared_lost_keeps_its_resent_copy_from_going_again() {
+        // Before the peer's transport parameters, the connection credit and the stream limits
+        // are zero. A staged byte keeps DATA_BLOCKED owed.
+        let mut s = state();
+        s.staged = 1;
+        assert!(s.conn_send.is_blocked_at(0));
+        assert_eq!(s.streams.streams_blocked(Dir::Bi), Some(0));
+        s.data_blocked.raise(0);
+        s.streams_blocked[0].raise(0);
+        fn machine(s: &mut StreamState, kind: ControlKind) -> &mut IncrementalValue {
+            match kind {
+                ControlKind::DataBlocked => &mut s.data_blocked,
+                _ => &mut s.streams_blocked[0],
+            }
+        }
+        for kind in [ControlKind::DataBlocked, ControlKind::StreamsBlockedBidi] {
+            machine(&mut s, kind).on_written(0);
+            s.on_control_lost(kind, 0, 0);
+            machine(&mut s, kind).on_written(0);
+            s.on_control_acked(kind, 0, 0);
+            s.on_control_lost(kind, 0, 0);
+            assert_eq!(
+                machine(&mut s, kind).pending(),
+                None,
+                "the peer has {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_loss_with_nothing_staged_leaves_a_data_blocked_frame_the_peer_has() {
+        // Before the peer's transport parameters, the connection credit is zero.
+        let mut s = state();
+        s.staged = 1;
+        s.note_conn_blocked();
+        assert_eq!(s.data_blocked.pending(), Some(0));
+        // Written into a packet declared lost, then into another; the bytes are dropped, and
+        // the first packet is acknowledged after all before the second is lost.
+        s.data_blocked.on_written(0);
+        s.on_control_lost(ControlKind::DataBlocked, 0, 0);
+        s.data_blocked.on_written(0);
+        s.drop_staged(1);
+        s.on_control_acked(ControlKind::DataBlocked, 0, 0);
+        s.on_control_lost(ControlKind::DataBlocked, 0, 0);
+        s.staged = 1;
+        s.note_conn_blocked();
+        assert_eq!(
+            s.data_blocked.pending(),
+            None,
+            "the peer has DATA_BLOCKED(0)"
+        );
+    }
+
+    #[test]
+    fn a_reap_reports_frames_due_only_when_it_raises_a_stream_limit() {
+        fn close(s: &mut StreamState, index: u64) {
+            let id = StreamId::new(Side::Client, Dir::Uni, index).unwrap();
+            s.on_stream_frame(id, 0, &[], true, test_epoch(), Duration::from_millis(20))
+                .unwrap();
+            let edges: Vec<_> = std::iter::from_fn(|| s.next_edge()).collect();
+            assert_eq!(edges.last(), Some(&(id, StreamReady::Closed)), "{edges:?}");
+        }
+        let config = TransportConfig::builder()
+            .max_streams_uni(4)
+            .build()
+            .expect("a valid transport config");
+        let mut s = StreamState::new(Side::Server, &config, PagePool::new());
+        close(&mut s, 0);
+        assert!(
+            !s.take_frames_due(),
+            "one free stream of four leaves the limit where it was"
+        );
+        close(&mut s, 1);
+        assert_eq!(s.max_streams[1].pending(), Some(6));
+        assert!(
+            s.take_frames_due(),
+            "two free streams of four raise the limit to six"
+        );
+        assert!(!s.take_frames_due(), "taking it clears it");
+    }
+
+    #[test]
+    fn the_census_counts_each_ranking() {
+        let mut s = state();
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_uni: VarInt::from_u32(1 << 20),
+            initial_max_streams_uni: VarInt::from_u32(1),
+            ..TransportParameters::default()
+        })
+        .unwrap();
+        let id = s.open(Dir::Uni, PEER_ORDER).unwrap();
+        s.streams.stream(id).unwrap().set_producer_pending(false);
+        assert!(s.has_pull_ready());
+        census::reset();
+        s.collect_pull_ready(1 << 20);
+        s.collect_pull_ready(1 << 20);
+        assert_eq!(s.pulled(0).map(|(pulled, _)| pulled), Some(id));
+        assert_eq!(census::read().ranks, 2, "one ranking per collection");
+    }
+
+    /// An edge, and the reindexes, reshares and edges taken without a guard that its delivery
+    /// counted.
+    type EdgeCounts = (StreamReady, u64, u64, u64);
+
+    /// Delivers the edges of the eighth request stream of a client on a server whose streams `P`
+    /// orders, taking edges without a guard if `list_edges`. The seven before it have staged
+    /// responses. Its request arrives in one frame with the FIN, and its response is staged after
+    /// its `Readable` edge, before its `Finished` edge; with `coalesce`, its data edges are taken
+    /// as one `Opened` edge, and the response is staged after that. Then its request is read and
+    /// its send half is reset and acknowledged, which closes it. Returns what the census counted
+    /// around each edge's delivery alone, and whether the stream was reaped.
+    fn request_edge_counts<P: Prioritizer>(
+        list_edges: bool,
+        coalesce: bool,
+    ) -> (Vec<EdgeCounts>, bool) {
+        const BUDGET: u64 = 1 << 20;
+        let (now, srtt) = (test_epoch(), Duration::from_millis(20));
+        let config = TransportConfig::builder()
+            .build()
+            .expect("a valid transport config");
+        let mut s = StreamState::<P>::new(Side::Server, &config, PagePool::new());
+        s.streams.set_list_edges(list_edges);
+        s.streams.set_coalesce(coalesce);
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_bidi_local: VarInt::from_u32(1 << 16),
+            ..TransportParameters::default()
+        })
+        .unwrap();
+        let request = |s: &mut StreamState<P>, index| {
+            let id = StreamId::new(Side::Client, Dir::Bi, index).unwrap();
+            s.on_stream_frame(id, 0, &[0; 58], true, now, srtt).unwrap();
+            id
+        };
+        let respond = |s: &mut StreamState<P>, id| {
+            let head = Bytes::from_static(&[0; 15]);
+            s.send_parts(id, head, Bytes::new(), BUDGET).unwrap();
+        };
+        for index in 0..7 {
+            let id = request(&mut s, index);
+            while s.next_edge().is_some() {}
+            respond(&mut s, id);
+        }
+        let id = request(&mut s, 7);
+        let mut counts = Vec::new();
+        let mut deliver = |s: &mut StreamState<P>| {
+            census::reset();
+            let (of, edge) = s.next_edge().expect("an edge of the request stream");
+            let counted = census::read();
+            assert_eq!(of, id);
+            counts.push((
+                edge,
+                counted.reindexes,
+                counted.reshares,
+                counted.list_edges,
+            ));
+        };
+        deliver(&mut s);
+        if !coalesce {
+            deliver(&mut s);
+        }
+        respond(&mut s, id);
+        s.finish(id).unwrap();
+        if !coalesce {
+            deliver(&mut s);
+        }
+        assert_eq!(
+            s.streams.len(List::Demand),
+            8,
+            "eight responses share the budget"
+        );
+        s.streams.assert_indexed();
+        s.consume(id, 58, now, srtt).unwrap();
+        s.reset(id, AppCode::from_u32(1)).unwrap();
+        s.on_control_acked(ControlKind::ResetStream, id.into_inner(), 0);
+        deliver(&mut s);
+        s.streams.assert_indexed();
+        (counts, s.streams.get(id).is_none())
+    }
+
+    #[test]
+    fn opened_readable_and_finished_edges_take_no_reindex() {
+        let want = vec![
+            (StreamReady::Opened, 0, 0, 1),
+            (StreamReady::Readable, 0, 0, 1),
+            (StreamReady::Finished, 0, 0, 1),
+            (StreamReady::Closed, 1, 0, 0),
+        ];
+        assert_eq!(
+            [
+                ("FairShare", request_edge_counts::<FairShare>(true, false)),
+                ("MvfstOrder", request_edge_counts::<MvfstOrder>(true, false)),
+            ],
+            [
+                ("FairShare", (want.clone(), true)),
+                ("MvfstOrder", (want, true))
+            ],
+            "by plug and edge: reindexes, reshares and edges taken without a guard; then whether \
+             the Closed edge reaped the stream"
+        );
+        // Through the guard, each edge reindexes. At its `Finished` edge the stream has demand
+        // among others: the byte-fair plug reshares it, and the default plug does not, as it
+        // leaves the newest peer of a sequential group unrecorded.
+        let guarded = |reshares| {
+            vec![
+                (StreamReady::Opened, 1, 0, 0),
+                (StreamReady::Readable, 1, 0, 0),
+                (StreamReady::Finished, 1, reshares, 0),
+                (StreamReady::Closed, 1, 0, 0),
+            ]
+        };
+        assert_eq!(
+            [
+                ("FairShare", request_edge_counts::<FairShare>(false, false)),
+                (
+                    "MvfstOrder",
+                    request_edge_counts::<MvfstOrder>(false, false)
+                ),
+            ],
+            [
+                ("FairShare", (guarded(1), true)),
+                ("MvfstOrder", (guarded(0), true)),
+            ],
+            "with list edges off"
+        );
+        // With coalescing on, the request's data edges arrive as one `Opened` edge, taken as one
+        // list edge, and the response is staged after it, so its reindex through the guard does
+        // not reshare. The `Closed` edge counts the same as without coalescing.
+        let coalesced = |reindexes, list_edges| {
+            vec![
+                (StreamReady::Opened, reindexes, 0, list_edges),
+                (StreamReady::Closed, 1, 0, 0),
+            ]
+        };
+        assert_eq!(
+            [
+                ("FairShare", request_edge_counts::<FairShare>(true, true)),
+                ("MvfstOrder", request_edge_counts::<MvfstOrder>(true, true)),
+            ],
+            [
+                ("FairShare", (coalesced(0, 1), true)),
+                ("MvfstOrder", (coalesced(0, 1), true)),
+            ],
+            "with coalescing on"
+        );
+        assert_eq!(
+            [
+                ("FairShare", request_edge_counts::<FairShare>(false, true)),
+                ("MvfstOrder", request_edge_counts::<MvfstOrder>(false, true)),
+            ],
+            [
+                ("FairShare", (coalesced(1, 0), true)),
+                ("MvfstOrder", (coalesced(1, 0), true)),
+            ],
+            "with coalescing on and list edges off"
+        );
+    }
+
+    /// An edge, and the reindexes and edges taken without a guard that its delivery counted.
+    type GuardCounts = (StreamReady, u64, u64);
+
+    /// Delivers the edges of a request stream on a server whose streams `P` orders, taking edges
+    /// without a guard if `list_edges`. The request arrives in one frame without the FIN, which
+    /// leaves its `Opened` and `Readable` edges pending. The server then arms credit below the
+    /// stream's limit and, if `track`, tracks offset 0, each of which marks its edge at once.
+    /// Returns what the census counted around each edge's delivery alone, and whether the stream
+    /// is still on the readiness list after the last one.
+    fn credit_edge_counts<P: Prioritizer>(
+        list_edges: bool,
+        track: bool,
+    ) -> (Vec<GuardCounts>, bool) {
+        const LIMIT: u32 = 1 << 16;
+        let (now, srtt) = (test_epoch(), Duration::from_millis(20));
+        let config = TransportConfig::builder()
+            .build()
+            .expect("a valid transport config");
+        let mut s = StreamState::<P>::new(Side::Server, &config, PagePool::new());
+        s.streams.set_list_edges(list_edges);
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_bidi_local: VarInt::from_u32(LIMIT),
+            ..TransportParameters::default()
+        })
+        .unwrap();
+        let id = StreamId::new(Side::Client, Dir::Bi, 0).unwrap();
+        s.on_stream_frame(id, 0, &[0; 58], false, now, srtt)
+            .unwrap();
+        assert_eq!(s.notify_credit_above(id, u64::from(LIMIT) - 1), Ok(()));
+        if track {
+            assert_eq!(s.track(id, 0), Ok(()));
+        }
+        let mut counts = Vec::new();
+        loop {
+            census::reset();
+            let Some((of, edge)) = s.next_edge() else {
+                break;
+            };
+            let counted = census::read();
+            assert_eq!(of, id);
+            counts.push((edge, counted.reindexes, counted.list_edges));
+        }
+        s.streams.assert_indexed();
+        let slot = s.streams.get(id).expect("the stream is open").slot();
+        (counts, s.streams.is_on(List::Readiness, slot))
+    }
+
+    #[test]
+    fn a_credit_edge_keeps_its_reindex_and_its_place_after_the_list_edges() {
+        let listed = vec![
+            (StreamReady::Opened, 0, 1),
+            (StreamReady::Readable, 0, 1),
+            (StreamReady::CreditRaised, 1, 0),
+            (StreamReady::Progress, 1, 0),
+        ];
+        let guarded = vec![
+            (StreamReady::Opened, 1, 0),
+            (StreamReady::Readable, 1, 0),
+            (StreamReady::CreditRaised, 1, 0),
+            (StreamReady::Progress, 1, 0),
+        ];
+        for (list_edges, want) in [(true, listed), (false, guarded)] {
+            assert_eq!(
+                [
+                    (
+                        "FairShare",
+                        credit_edge_counts::<FairShare>(list_edges, true)
+                    ),
+                    (
+                        "MvfstOrder",
+                        credit_edge_counts::<MvfstOrder>(list_edges, true)
+                    ),
+                ],
+                [
+                    ("FairShare", (want.clone(), false)),
+                    ("MvfstOrder", (want, false)),
+                ],
+                "list edges {list_edges}: by plug and edge, reindexes and edges taken without a \
+                 guard; then whether the stream is still on the readiness list"
+            );
+        }
+        // Without a tracked offset, the pending credit edge alone keeps the stream on the readiness
+        // list once its data edges are taken without a guard.
+        let want = vec![
+            (StreamReady::Opened, 0, 1),
+            (StreamReady::Readable, 0, 1),
+            (StreamReady::CreditRaised, 1, 0),
+        ];
+        assert_eq!(
+            [
+                ("FairShare", credit_edge_counts::<FairShare>(true, false)),
+                ("MvfstOrder", credit_edge_counts::<MvfstOrder>(true, false)),
+            ],
+            [
+                ("FairShare", (want.clone(), false)),
+                ("MvfstOrder", (want, false)),
+            ],
+            "without a tracked offset"
+        );
+    }
+
+    #[test]
+    fn a_writable_edge_keeps_its_reindex() {
+        const BUDGET: u64 = 1 << 20;
+        let (mut s, id) = one_stream(10);
+        let refused = s.send_parts(id, Bytes::from_static(&[0; 20]), Bytes::new(), BUDGET);
+        assert_eq!(refused, Err(SendError::OverAllowance));
+        s.on_max_stream_data(id, 1 << 20).unwrap();
+        s.wake_writable(BUDGET);
+        let slot = s.streams.get(id).unwrap().slot();
+        assert!(
+            s.streams.is_on(List::Demand, slot),
+            "the refused sender keeps its demand until its Writable edge is delivered"
+        );
+        census::reset();
+        assert_eq!(s.next_edge(), Some((id, StreamReady::Writable)));
+        let counted = census::read();
+        assert_eq!(
+            (counted.reindexes, counted.list_edges),
+            (1, 0),
+            "the Writable edge goes through the guard"
+        );
+        assert!(
+            !s.streams.is_on(List::Demand, slot),
+            "its delivery releases the demand"
+        );
+        assert!(s.take_rewake(), "the senders after it are woken again");
+        s.streams.assert_indexed();
+    }
+
+    #[test]
+    fn the_census_counts_one_allowance_per_poll() {
+        let (mut s, id) = one_stream(1 << 20);
+        census::reset();
+        let mut allowance = s.allowance(id, 1 << 20);
+        for part in [&b"head"[..], b"body"] {
+            s.send_parts_within(
+                id,
+                &mut allowance,
+                Bytes::from_static(part),
+                Bytes::new(),
+                1 << 20,
+            )
+            .unwrap();
+        }
+        assert_eq!(allowance, STREAM_CAP - 8);
+        assert_eq!(
+            census::read().allowances,
+            1,
+            "one computation, for the read before the pushes"
+        );
+    }
+
+    #[test]
+    fn arming_credit_leaves_a_carried_allowance_fresh() {
+        const BUDGET: u64 = 1 << 20;
+        const WINDOW: u64 = 10_000;
+        let mut s = state();
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_uni: VarInt::from_u64(WINDOW).unwrap(),
+            initial_max_streams_uni: VarInt::from_u32(2),
+            ..TransportParameters::default()
+        })
+        .unwrap();
+        // Both streams have staged bytes, so they have demand, and a reindex after an arm may
+        // reshare the budget between them.
+        let [a, b] = [(); 2].map(|()| s.open(Dir::Uni, PEER_ORDER).unwrap());
+        for id in [a, b] {
+            let staged = Bytes::from_static(&[0; 1_000]);
+            s.send_parts(id, staged, Bytes::new(), BUDGET).unwrap();
+        }
+        let mut allowance = s.allowance(a, BUDGET);
+        assert_eq!(
+            allowance,
+            WINDOW - 1_000,
+            "the stream credit beyond the staged bytes bounds the allowance"
+        );
+        // Below the limit, which gives the edge at once, then at the limit, which drops it.
+        assert_eq!(s.notify_credit_above(a, WINDOW - 1), Ok(()));
+        assert_eq!(s.notify_credit_above(a, WINDOW), Ok(()));
+        for part in [&b"head"[..], b"body"] {
+            let pushed = s.send_parts_within(
+                a,
+                &mut allowance,
+                Bytes::from_static(part),
+                Bytes::new(),
+                BUDGET,
+            );
+            assert_eq!(pushed, Ok(()), "the carried allowance takes the push");
+        }
+        assert_eq!(allowance, WINDOW - 1_008);
+        assert_eq!(
+            allowance,
+            s.allowance(a, BUDGET),
+            "arming leaves every input of the allowance as it was"
+        );
+    }
+
+    /// Returns a server's streams with one unidirectional stream of `window` bytes of stream
+    /// credit, and the stream.
+    fn one_stream(window: u32) -> (StreamState, StreamId) {
+        let mut s = state();
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_uni: VarInt::from_u32(window),
+            initial_max_streams_uni: VarInt::from_u32(1),
+            ..TransportParameters::default()
+        })
+        .unwrap();
+        let id = s.open(Dir::Uni, PEER_ORDER).unwrap();
+        (s, id)
+    }
+
+    /// What a push left on stream `id`: the result, whether its sender waits for `Writable`, the
+    /// number of such senders, whether STREAM_DATA_BLOCKED is owed, and the staged bytes.
+    fn after_push(
+        s: &StreamState,
+        id: StreamId,
+        result: Result<(), SendError>,
+    ) -> (Result<(), SendError>, bool, u32, bool, u64) {
+        let stream = s.streams.get(id).unwrap();
+        let blocked = stream.data().send.as_ref().unwrap().push_blocked;
+        let owed = stream.owed().contains(Owed::STREAM_DATA_BLOCKED);
+        (result, blocked, s.push_blocked, owed, s.staged)
+    }
+
+    #[test]
+    fn a_carried_allowance_keeps_the_send_parts_errors() {
+        const BUDGET: u64 = 1 << 20;
+        const CODE: AppCode = AppCode::from_u32(7);
+        let stop = |s: &mut StreamState, id| s.on_stop_sending(id, CODE).unwrap();
+        let finish = |s: &mut StreamState, id| s.finish(id).unwrap();
+        let none = |_: &mut StreamState, _: StreamId| {};
+        let cases: [(&str, u32, &dyn Fn(&mut StreamState, StreamId), usize, _); 4] = [
+            (
+                "stopped",
+                10_000,
+                &stop,
+                100,
+                SendError::Stopped { code: CODE },
+            ),
+            ("finished", 10_000, &finish, 100, SendError::Ended),
+            (
+                "over the allowance",
+                10_000,
+                &none,
+                10_001,
+                SendError::OverAllowance,
+            ),
+            (
+                "at zero stream credit",
+                0,
+                &none,
+                1,
+                SendError::OverAllowance,
+            ),
+        ];
+        for (name, window, setup, len, error) in cases {
+            let push = || Bytes::from(vec![0; len]);
+            let (mut by_parts, id) = one_stream(window);
+            setup(&mut by_parts, id);
+            let result = by_parts.send_parts(id, push(), Bytes::new(), BUDGET);
+            let wanted = after_push(&by_parts, id, result);
+            let (mut within, id) = one_stream(window);
+            setup(&mut within, id);
+            let mut allowance = within.allowance(id, BUDGET);
+            let before = allowance;
+            let result = within.send_parts_within(id, &mut allowance, push(), Bytes::new(), BUDGET);
+            assert_eq!(after_push(&within, id, result), wanted, "{name}");
+            assert_eq!(result, Err(error), "{name}");
+            assert_eq!(
+                allowance, before,
+                "{name}: a refused push keeps the carried allowance"
+            );
+            let refused = error == SendError::OverAllowance;
+            assert_eq!(wanted.1, refused, "{name}: the sender waits for Writable");
+            assert_eq!(wanted.3, window == 0, "{name}: STREAM_DATA_BLOCKED");
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_wrong_carried_allowance_does_not_pass_the_room_or_the_budget() {
+        // Release builds do not check a carried allowance against a fresh one. A value above the
+        // stream's room, or above what the staging budget leaves, still refuses a push past them
+        // as over the allowance.
+        let (mut s, id) = one_stream(10_000);
+        let mut allowance = 20_000;
+        let push = Bytes::from(vec![0; 15_000]);
+        let result = s.send_parts_within(id, &mut allowance, push, Bytes::new(), 1 << 20);
+        assert_eq!(
+            after_push(&s, id, result),
+            (Err(SendError::OverAllowance), true, 1, false, 0),
+            "past the room"
+        );
+        assert_eq!(allowance, 20_000);
+
+        let (mut s, id) = one_stream(10_000);
+        let mut allowance = 5_000;
+        let push = Bytes::from(vec![0; 2_000]);
+        let result = s.send_parts_within(id, &mut allowance, push, Bytes::new(), 1_000);
+        assert_eq!(
+            after_push(&s, id, result),
+            (Err(SendError::OverAllowance), true, 1, false, 0),
+            "past the budget"
+        );
+        assert_eq!(allowance, 5_000);
+        let push = Bytes::from(vec![0; 1_000]);
+        let result = s.send_parts_within(id, &mut allowance, push, Bytes::new(), 1_000);
+        assert_eq!(result, Ok(()), "within both");
+        assert_eq!((allowance, s.staged), (4_000, 1_000));
+    }
+
+    /// Returns a client's streams after the server's transport parameters, which give the send
+    /// halves of the server's bidirectional streams credit.
+    fn client() -> StreamState {
+        let config = TransportConfig::builder()
+            .build()
+            .expect("a valid transport config");
+        let mut s = StreamState::new(Side::Client, &config, PagePool::new());
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_bidi_local: VarInt::from_u32(1 << 20),
+            ..TransportParameters::default()
+        })
+        .unwrap();
+        s
+    }
+
+    /// Delivers `frames` STREAM frames of 1,200 bytes in order on peer stream `id` from offset 0,
+    /// and returns what the census counted for them.
+    fn receive(s: &mut StreamState, id: StreamId, frames: u64) -> census::Census {
+        let (now, srtt) = (test_epoch(), Duration::from_millis(20));
+        census::reset();
+        for frame in 0..frames {
+            s.on_stream_frame(id, frame * 1200, &[0; 1200], false, now, srtt)
+                .unwrap();
+        }
+        census::read()
+    }
+
+    #[test]
+    fn receive_only_frames_do_not_reshare() {
+        let mut s = client();
+        let uni = StreamId::new(Side::Server, Dir::Uni, 0).unwrap();
+        let bidi = StreamId::new(Side::Server, Dir::Bi, 0).unwrap();
+        let on_uni = receive(&mut s, uni, 10);
+        let on_bidi = receive(&mut s, bidi, 10);
+        assert_eq!(
+            (on_uni.reindexes, on_bidi.reindexes),
+            (10, 10),
+            "one reindex per frame"
+        );
+        assert!(s.check_send(bidi).is_ok(), "the send half takes bytes");
+        assert_eq!(s.streams.len(List::Demand), 0, "neither stream has demand");
+        assert_eq!(
+            (on_uni.reshares, on_bidi.reshares),
+            (0, 0),
+            "a frame on a stream without demand does not reshare it"
+        );
+        s.streams.assert_indexed();
+
+        // A reindex that adds or removes demand still records the stream in the shares.
+        census::reset();
+        let mut bytes = Bytes::from_static(&[0; 100]);
+        assert_eq!(s.send(bidi, &mut bytes, 1 << 20), Ok(100));
+        assert_eq!(census::read().reshares, 1, "joining the demand list");
+        s.streams.assert_indexed();
+        s.reset(bidi, AppCode::from_u32(1)).unwrap();
+        assert_eq!(census::read().reshares, 2, "leaving the demand list");
+        assert_eq!(s.streams.len(List::Demand), 0);
+        s.streams.assert_indexed();
+        assert_eq!(
+            receive(&mut s, bidi, 1).reshares,
+            0,
+            "a frame after the reset"
+        );
+    }
+
+    #[test]
+    fn reading_streams_without_demand_does_not_reshare() {
+        let mut s = client();
+        let uni = StreamId::new(Side::Server, Dir::Uni, 0).unwrap();
+        let bidi = StreamId::new(Side::Server, Dir::Bi, 0).unwrap();
+        receive(&mut s, uni, 10);
+        receive(&mut s, bidi, 10);
+        census::reset();
+        let edges: Vec<_> = std::iter::from_fn(|| s.next_edge()).collect();
+        for id in [uni, bidi] {
+            let len = s.readable(id).chain_length();
+            assert_eq!(len, 12_000, "every byte of stream {id} is readable");
+            s.consume(id, len, test_epoch(), Duration::from_millis(20))
+                .unwrap();
+        }
+        let counted = census::read();
+        assert_eq!(
+            edges,
+            [
+                (uni, StreamReady::Opened),
+                (uni, StreamReady::Readable),
+                (bidi, StreamReady::Opened),
+                (bidi, StreamReady::Readable),
+            ]
+        );
+        assert_eq!(
+            (counted.reindexes, counted.list_edges),
+            (2, 4),
+            "one reindex per consume, and the edges taken without a guard"
+        );
+        assert_eq!(
+            counted.reshares, 0,
+            "reading a stream without demand does not reshare it"
+        );
+        s.streams.assert_indexed();
+    }
+
+    /// Opens sequential streams of class 1 at urgencies 0 and 7 on a server whose streams `P`
+    /// orders and makes both pull-ready, checking the streams' indexes. Returns them, their
+    /// allowances and the collected pull-ready streams when the connection stages at most one
+    /// stream's cap.
+    fn split_one_cap<P: Prioritizer>() -> ([StreamId; 2], [u64; 2], Vec<(StreamId, u64)>) {
+        let config = TransportConfig::builder()
+            .build()
+            .expect("a valid transport config");
+        let mut s = StreamState::<P>::new(Side::Server, &config, PagePool::new());
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_uni: VarInt::from_u32(1 << 20),
+            initial_max_streams_uni: VarInt::from_u32(2),
+            ..TransportParameters::default()
+        })
+        .unwrap();
+        let ids = [0, 7].map(|urgency| {
+            let order = SendOrder {
+                urgency,
+                ..PEER_ORDER
+            };
+            let id = s.open(Dir::Uni, order).unwrap();
+            s.streams.stream(id).unwrap().set_producer_pending(false);
+            id
+        });
+        s.streams.assert_indexed();
+        s.collect_pull_ready(STREAM_CAP);
+        s.streams.assert_indexed();
+        let pulled = (0..).map_while(|index| s.pulled(index)).collect();
+        (ids, ids.map(|id| s.allowance(id, STREAM_CAP)), pulled)
+    }
+
+    #[test]
+    fn the_staging_budget_is_split_in_the_wire_order_of_the_plug() {
+        // Either stream could stage the whole budget; the one first in the wire order takes it.
+        let ([urgent, _], allowances, pulled) = split_one_cap::<FairShare>();
+        assert_eq!(
+            allowances,
+            [STREAM_CAP, 0],
+            "the byte-fair plug gives the budget to the most urgent stream"
+        );
+        assert_eq!(pulled, [(urgent, STREAM_CAP)]);
+
+        let ([_, background], allowances, pulled) = split_one_cap::<MirroredUrgency<FairShare>>();
+        assert_eq!(
+            allowances,
+            [0, STREAM_CAP],
+            "a plug that mirrors urgencies gives the budget to the least urgent stream"
+        );
+        assert_eq!(pulled, [(background, STREAM_CAP)]);
+    }
+
+    /// Opens four streams of class 1 on a server whose streams `P` orders, with stream windows of
+    /// 10,000 bytes: `first`, sequential at urgency 1 with 1,000 bytes staged; `full` and `free`,
+    /// incremental at urgency 2, `full` with more stream credit and 60,000 bytes staged, its room
+    /// cut to 5,536 by the per-stream cap, and `free` pull-ready without staged bytes; and
+    /// `behind`, sequential at urgency 5 and pull-ready. Returns the state and the streams in that
+    /// order.
+    fn behind_an_incremental_bucket<P: Prioritizer>() -> (StreamState<P>, [StreamId; 4]) {
+        let config = TransportConfig::builder()
+            .build()
+            .expect("a valid transport config");
+        let mut s = StreamState::<P>::new(Side::Server, &config, PagePool::new());
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 24),
+            initial_max_stream_data_uni: VarInt::from_u32(10_000),
+            initial_max_streams_uni: VarInt::from_u32(4),
+            ..TransportParameters::default()
+        })
+        .unwrap();
+        let ids = [(1, false), (2, true), (2, true), (5, false)].map(|(urgency, incremental)| {
+            let order = SendOrder {
+                urgency,
+                incremental,
+                ..PEER_ORDER
+            };
+            s.open(Dir::Uni, order).unwrap()
+        });
+        let [first, full, free, behind] = ids;
+        s.on_max_stream_data(full, 1 << 20).unwrap();
+        for (id, len) in [(first, 1_000), (full, 60_000)] {
+            let bytes = Bytes::from(vec![0; len]);
+            s.stage(id, false, |buf| buf.push(bytes)).unwrap();
+        }
+        for id in [free, behind] {
+            s.streams.stream(id).unwrap().set_producer_pending(false);
+        }
+        assert_eq!(s.staged, 61_000);
+        (s, ids)
+    }
+
+    /// Returns the allowances of `ids` and the pull-ready streams when the connection stages at
+    /// most 91,000 bytes, 30,000 more than the streams hold.
+    fn split_behind<P: Prioritizer>(
+        s: &mut StreamState<P>,
+        ids: [StreamId; 4],
+    ) -> ([u64; 4], Vec<(StreamId, u64)>) {
+        let budget = 91_000;
+        let allowances = ids.map(|id| s.allowance(id, budget));
+        s.collect_pull_ready(budget);
+        let pulled = (0..).map_while(|index| s.pulled(index)).collect();
+        (allowances, pulled)
+    }
+
+    #[test]
+    fn mvfst_order_leaves_a_later_bucket_what_the_rooms_of_an_incremental_bucket_leave() {
+        // 30,000 bytes are free. `first` takes its room, 9,000, and 21,000 reach the incremental
+        // bucket, whose two peers, holding 60,000, are entitled to 40,500 each: `full` already
+        // holds more and gets an allowance of 0, and `free` gets its room, 10,000.
+        let (mut s, ids) = behind_an_incremental_bucket::<FairShare>();
+        let [_, _, free, behind] = ids;
+        let (allowances, pulled) = split_behind(&mut s, ids);
+        // The byte-fair plug passes on what its incremental peers do not take: 11,000.
+        assert_eq!(allowances, [9_000, 0, 10_000, 10_000], "FairShare");
+        assert_eq!(pulled, [(free, 10_000), (behind, 10_000)], "FairShare");
+        s.streams.assert_indexed();
+
+        // The counter split passes on what the incremental peers' rooms leave: 21,000 less
+        // 5,536 and 10,000, whatever the peers take.
+        let (mut s, ids) = behind_an_incremental_bucket::<MvfstOrder>();
+        let [_, _, free, behind] = ids;
+        let (allowances, pulled) = split_behind(&mut s, ids);
+        assert_eq!(allowances, [9_000, 0, 10_000, 5_464], "MvfstOrder");
+        assert_eq!(pulled, [(free, 10_000), (behind, 5_464)], "MvfstOrder");
+        s.streams.assert_indexed();
+    }
+
+    #[test]
+    fn commits_of_incremental_peers_leave_the_default_split_alone() {
+        let mut s = state();
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_uni: VarInt::from_u32(1 << 20),
+            initial_max_streams_uni: VarInt::from_u32(2),
+            ..TransportParameters::default()
+        })
+        .unwrap();
+        let order = SendOrder {
+            incremental: true,
+            ..PEER_ORDER
+        };
+        let ids = [(); 2].map(|()| s.open(Dir::Uni, order).unwrap());
+        for id in ids {
+            let bytes = Bytes::from(vec![0; 20_000]);
+            s.stage(id, false, |buf| buf.push(bytes)).unwrap();
+        }
+        s.streams.assert_indexed();
+        census::reset();
+        // Ten packets, each carrying a full datagram of one peer, taking turns.
+        for packet in 0..10u64 {
+            let id = ids[(packet % 2) as usize];
+            let offset = packet / 2 * 1200;
+            s.on_sealed(&[SentFrame::Stream {
+                id,
+                offset,
+                len: 1200,
+                fin: false,
+            }]);
+        }
+        let counted = census::read();
+        assert_eq!(
+            (counted.share_rekeys, counted.reshares),
+            (0, 0),
+            "a commit moves an incremental peer in the wire order only"
+        );
+        s.streams.assert_indexed();
+    }
+}

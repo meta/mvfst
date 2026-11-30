@@ -5,10 +5,12 @@ shipit_project = mcrouter
 shipit_fbcode_builder = true
 
 [git]
-repo_url = https://github.com/facebook/mcrouter.git
+repo_url = https://github.com/meta/mcrouter.git
 
 [dependencies]
-folly
+# mcrouter's LZ4 codecs need folly built with LZ4 and use <lz4.h> directly.
+folly = lz4
+lz4
 wangle
 fizz
 fbthrift
@@ -19,6 +21,9 @@ boost
 libevent
 openssl
 zlib
+
+[dependencies.os=linux]
+systemd
 
 [shipit.pathmap]
 fbcode/mcrouter/public_tld = .

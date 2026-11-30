@@ -20,6 +20,9 @@
 #include <quic/congestion_control/PacerFactory.h>
 #include <quic/fizz/client/handshake/FizzClientQuicHandshakeContext.h>
 #include <quic/handshake/TransportParameters.h>
+#include <array>
+
+#include <limits>
 
 using namespace ::testing;
 
@@ -88,10 +91,6 @@ TEST_F(ClientStateMachineTest, TestUpdateTransportParamsFromCachedEarlyParams) {
   client_->transportSettings.canIgnorePathMTU = true;
   client_->peerAdvertisedKnobFrameSupport = false;
   client_->peerAdvertisedExtendedAckFeatures = 0;
-  client_->maybePeerReceiveTimestampsConfig = PeerReceiveTimestampsConfig{
-      .version = AckReceiveTimestampsVersion::LegacyMvfst,
-      .maxReceiveTimestampsPerAck = 10,
-      .exponent = 0};
 
   ASSERT_FALSE(
       updateTransportParamsFromCachedEarlyParams(*client_, kParams).hasError());
@@ -109,16 +108,6 @@ TEST_F(ClientStateMachineTest, TestUpdateTransportParamsFromCachedEarlyParams) {
       initialMaxStreamDataUni);
   EXPECT_EQ(client_->peerAdvertisedKnobFrameSupport, knobFrameSupport);
   EXPECT_EQ(client_->peerAdvertisedExtendedAckFeatures, extendedAckSupport);
-  ASSERT_TRUE(client_->maybePeerReceiveTimestampsConfig.has_value());
-  EXPECT_EQ(
-      client_->maybePeerReceiveTimestampsConfig->version,
-      AckReceiveTimestampsVersion::LegacyMvfst);
-  EXPECT_EQ(
-      client_->maybePeerReceiveTimestampsConfig->maxReceiveTimestampsPerAck,
-      maxReceiveTimestampsPerAck);
-  EXPECT_EQ(
-      client_->maybePeerReceiveTimestampsConfig->exponent,
-      ackReceiveTimestampsExponent);
 
   for (unsigned long i = 0; i < initialMaxStreamsBidi; i++) {
     EXPECT_TRUE(
@@ -148,20 +137,23 @@ TEST_F(ClientStateMachineTest, PreserveHappyeyabllsDuringUndo) {
   EXPECT_NE(nullptr, newConn->happyEyeballsState.secondSocket);
 }
 
-TEST_F(ClientStateMachineTest, PreservePacingStateDuringUndo) {
+class ClientStateMachinePacingTest
+    : public ClientStateMachineTest,
+      public WithParamInterface<CongestionControlType> {};
+
+TEST_P(ClientStateMachinePacingTest, PreservePacingStateDuringUndo) {
   auto randomCid = ConnectionId::createRandom(8);
   ASSERT_TRUE(randomCid.has_value());
   client_->clientConnectionId = randomCid.value();
   client_->transportSettings.pacingEnabled = true;
-  client_->transportSettings.defaultCongestionController =
-      CongestionControlType::BBR2Modular;
+  client_->transportSettings.defaultCongestionController = GetParam();
   client_->canBePaced = true;
   client_->pacer = createPacer(*client_, kMinCwndInMssForBbr);
   client_->congestionControllerFactory =
       std::make_shared<DefaultCongestionControllerFactory>();
   client_->congestionController =
       client_->congestionControllerFactory->makeCongestionController(
-          *client_, CongestionControlType::BBR2Modular);
+          *client_, GetParam());
   const auto* originalPacer = client_->pacer.get();
 
   auto newConn = undoAllClientStateForRetry(std::move(client_));
@@ -170,10 +162,13 @@ TEST_F(ClientStateMachineTest, PreservePacingStateDuringUndo) {
   EXPECT_NE(originalPacer, newConn->pacer.get());
   EXPECT_TRUE(newConn->canBePaced);
   ASSERT_NE(nullptr, newConn->congestionController);
-  EXPECT_EQ(
-      CongestionControlType::BBR2Modular,
-      newConn->congestionController->type());
+  EXPECT_EQ(GetParam(), newConn->congestionController->type());
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    BbrVersions,
+    ClientStateMachinePacingTest,
+    Values(CongestionControlType::BBR2, CongestionControlType::BBR3));
 
 TEST_F(ClientStateMachineTest, PreserveSconeReceiveStateDuringUndo) {
   auto randomCid = ConnectionId::createRandom(8);
@@ -281,6 +276,30 @@ TEST_F(ClientStateMachineTest, TestProcessMaxDatagramSizeZeroOk) {
   ASSERT_FALSE(processServerInitialParams(clientConn, serverTransportParams, 0)
                    .hasError());
   EXPECT_EQ(clientConn.datagramState.maxWriteFrameSize, 0);
+}
+
+TEST_F(ClientStateMachineTest, TestProcessMaxDatagramSizeAboveUint32Max) {
+  for (uint64_t maxDatagramFrameSize :
+       {1ULL << 32,
+        (1ULL << 32) + 1,
+        (1ULL << 32) + kMaxDatagramPacketOverhead}) {
+    SCOPED_TRACE(maxDatagramFrameSize);
+    QuicClientConnectionState clientConn(
+        FizzClientQuicHandshakeContext::Builder().build());
+    std::vector<TransportParameter> transportParams;
+    auto paramResult = encodeIntegerParameter(
+        TransportParameterId::max_datagram_frame_size, maxDatagramFrameSize);
+    ASSERT_FALSE(paramResult.hasError());
+    transportParams.push_back(std::move(paramResult.value()));
+    ServerTransportParameters serverTransportParams = {
+        std::move(transportParams)};
+    ASSERT_FALSE(
+        processServerInitialParams(clientConn, serverTransportParams, 0)
+            .hasError());
+    EXPECT_EQ(
+        clientConn.datagramState.maxWriteFrameSize,
+        std::numeric_limits<uint32_t>::max());
+  }
 }
 
 TEST_F(ClientStateMachineTest, TestProcessMaxDatagramSizeOk) {
@@ -431,6 +450,37 @@ TEST_F(ClientStateMachineTest, TestProcessReliableStreamResetNonEmptyParam) {
   EXPECT_EQ(result.error().code, TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
 }
 
+TEST_F(ClientStateMachineTest, TestProcessReliableStreamResetLegacyParam) {
+  QuicClientConnectionState clientConn(
+      FizzClientQuicHandshakeContext::Builder().build());
+  std::vector<TransportParameter> transportParams;
+  transportParams.push_back(
+      encodeEmptyParameter(TransportParameterId::reliable_stream_reset_legacy));
+  ServerTransportParameters serverTransportParams = {
+      std::move(transportParams)};
+  ASSERT_FALSE(processServerInitialParams(clientConn, serverTransportParams, 0)
+                   .hasError());
+  EXPECT_TRUE(clientConn.peerAdvertisedReliableStreamResetSupport);
+}
+
+TEST_F(
+    ClientStateMachineTest,
+    TestProcessReliableStreamResetLegacyNonEmptyParam) {
+  QuicClientConnectionState clientConn(
+      FizzClientQuicHandshakeContext::Builder().build());
+  std::vector<TransportParameter> transportParams;
+  auto paramResult = encodeIntegerParameter(
+      TransportParameterId::reliable_stream_reset_legacy, 0);
+  ASSERT_FALSE(paramResult.hasError());
+  transportParams.push_back(std::move(paramResult.value()));
+  ServerTransportParameters serverTransportParams = {
+      std::move(transportParams)};
+  auto result =
+      processServerInitialParams(clientConn, serverTransportParams, 0);
+  EXPECT_TRUE(result.hasError());
+  EXPECT_EQ(result.error().code, TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+}
+
 TEST_F(
     ClientStateMachineTest,
     TestEncodeReliableStreamResetSupportedParamEnabled) {
@@ -447,6 +497,13 @@ TEST_F(
   auto it = findParameter(
       customTransportParams, TransportParameterId::reliable_stream_reset);
   EXPECT_TRUE(it->value->empty());
+  EXPECT_THAT(
+      customTransportParams,
+      Not(Contains(
+          testing::Field(
+              &TransportParameter::parameter,
+              testing::Eq(
+                  TransportParameterId::reliable_stream_reset_legacy)))));
 }
 
 TEST_F(
@@ -720,7 +777,7 @@ TEST_F(ClientStateMachineTest, DeserializeLegacyCachedTransportParamsThrows) {
         fizz::detail::write(err, ExtendedAckFeatureMaskType{2}, appender), err);
     // Intentionally no draft-02 trailer.
   }
-  std::string legacyBytes = legacyOut->to<std::string>();
+  auto legacyBytes = legacyOut->to<std::string>();
 
   auto buf = folly::IOBuf::wrapBuffer(legacyBytes.data(), legacyBytes.length());
   folly::io::Cursor cursor(buf.get());
@@ -749,7 +806,7 @@ TEST_F(
     folly::io::Appender appender(out.get(), 512);
     writeCachedServerTransportParameters(in, appender);
   }
-  std::string bytes = out->to<std::string>();
+  auto bytes = out->to<std::string>();
 
   auto buf = folly::IOBuf::wrapBuffer(bytes.data(), bytes.length());
   folly::io::Cursor cursor(buf.get());
@@ -765,66 +822,17 @@ TEST_F(
   EXPECT_EQ(roundTripped.draft02ReceiveTimestampsExponent, 5);
 }
 
-// On 0-RTT reject, `processServerInitialParams` runs against the real server
-// TPs after `updateTransportParamsFromCachedEarlyParams` has populated the
-// peer receive-timestamps fields from cache. When the real server advertises
-// no timestamp support, the populate block must clear the cached value so
-// `updateNegotiatedAckFeatures` does not enable a wire format the server
-// never agreed to.
-TEST_F(
-    ClientStateMachineTest,
-    ProcessServerParamsClearsStalePeerReceiveTimestampsConfig) {
-  QuicClientConnectionState clientConn(
-      FizzClientQuicHandshakeContext::Builder().build());
-  clientConn.maybePeerReceiveTimestampsConfig = PeerReceiveTimestampsConfig{
-      .version = AckReceiveTimestampsVersion::DraftIetf02,
-      .maxReceiveTimestampsPerAck = 5,
-      .exponent = 2,
-  };
-  ServerTransportParameters serverParams = buildServerTpsWithTimestampParams(
-      std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt);
-
-  ASSERT_FALSE(
-      processServerInitialParams(clientConn, serverParams, 0).hasError());
-
-  EXPECT_FALSE(clientConn.maybePeerReceiveTimestampsConfig.has_value());
-}
-
-TEST_F(
-    ClientStateMachineTest,
-    UpdateTransportParamsFromCachedEarlyParamsDraft02) {
-  client_->transportSettings.canIgnorePathMTU = true;
-  client_->transportSettings.enableIetfAckReceiveTimestamps = true;
-  CachedServerTransportParameters params{};
-  params.idleTimeout = std::chrono::milliseconds(kDefaultIdleTimeout).count();
-  params.cachedReceiveTimestampsVersion =
-      AckReceiveTimestampsVersion::DraftIetf02;
-  params.draft02MaxReceiveTimestampsPerAck = 6;
-  params.draft02ReceiveTimestampsExponent = 4;
-
-  ASSERT_FALSE(
-      updateTransportParamsFromCachedEarlyParams(*client_, params).hasError());
-
-  ASSERT_TRUE(client_->maybePeerReceiveTimestampsConfig.has_value());
-  EXPECT_EQ(
-      client_->maybePeerReceiveTimestampsConfig->version,
-      AckReceiveTimestampsVersion::DraftIetf02);
-  EXPECT_EQ(
-      client_->maybePeerReceiveTimestampsConfig->maxReceiveTimestampsPerAck, 6);
-  EXPECT_EQ(client_->maybePeerReceiveTimestampsConfig->exponent, 4);
-}
-
 // When the peer advertises both legacy and draft-02 TPs but the local
-// endpoint has `enableIetfAckReceiveTimestamps=false`, the parser must
+// endpoint has `sendDraft02AckReceiveTimestamps=false`, the parser must
 // populate `maybePeerReceiveTimestampsConfig` with the legacy version. Local
-// cannot speak draft-02, so picking it would strand the negotiated outgoing
+// does not send draft-02, so picking it would strand the negotiated outgoing
 // version at None even though legacy is mutually supported.
 TEST_F(
     ClientStateMachineTest,
     ProcessServerParamsBothFormatsDraftDisabledFallsBackToLegacy) {
   QuicClientConnectionState clientConn(
       FizzClientQuicHandshakeContext::Builder().build());
-  clientConn.transportSettings.enableIetfAckReceiveTimestamps = false;
+  clientConn.transportSettings.sendDraft02AckReceiveTimestamps = false;
   auto serverParams = buildServerTpsWithTimestampParams(
       /*legacyEnabled=*/1,
       /*legacyMax=*/7,
@@ -843,39 +851,6 @@ TEST_F(
       clientConn.maybePeerReceiveTimestampsConfig->maxReceiveTimestampsPerAck,
       7);
   EXPECT_EQ(clientConn.maybePeerReceiveTimestampsConfig->exponent, 3);
-}
-
-// 0-RTT cached-TP restore: a cache with
-// `cachedReceiveTimestampsVersion=DraftIetf02` falls back to LegacyMvfst
-// (using the legacy cache fields) when the restoring client does not enable
-// draft-02.
-TEST_F(
-    ClientStateMachineTest,
-    UpdateTransportParamsFromCachedEarlyParamsDraft02DisabledFallsBack) {
-  client_->transportSettings.canIgnorePathMTU = true;
-  client_->transportSettings.enableIetfAckReceiveTimestamps = false;
-  CachedServerTransportParameters params{};
-  params.idleTimeout = std::chrono::milliseconds(kDefaultIdleTimeout).count();
-  params.cachedReceiveTimestampsVersion =
-      AckReceiveTimestampsVersion::DraftIetf02;
-  params.draft02MaxReceiveTimestampsPerAck = 6;
-  params.draft02ReceiveTimestampsExponent = 4;
-  // Legacy cache fields populated as well: a cache from a dual-advertising
-  // server carries both.
-  params.ackReceiveTimestampsEnabled = true;
-  params.maxReceiveTimestampsPerAck = 5;
-  params.receiveTimestampsExponent = 2;
-
-  ASSERT_FALSE(
-      updateTransportParamsFromCachedEarlyParams(*client_, params).hasError());
-
-  ASSERT_TRUE(client_->maybePeerReceiveTimestampsConfig.has_value());
-  EXPECT_EQ(
-      client_->maybePeerReceiveTimestampsConfig->version,
-      AckReceiveTimestampsVersion::LegacyMvfst);
-  EXPECT_EQ(
-      client_->maybePeerReceiveTimestampsConfig->maxReceiveTimestampsPerAck, 5);
-  EXPECT_EQ(client_->maybePeerReceiveTimestampsConfig->exponent, 2);
 }
 
 // The convenience wrapper must return a coalesced IOBuf so callers can use
@@ -925,6 +900,34 @@ TEST_F(
       AckReceiveTimestampsVersion::DraftIetf02);
   EXPECT_EQ(roundTripped.draft02MaxReceiveTimestampsPerAck, 11);
   EXPECT_EQ(roundTripped.draft02ReceiveTimestampsExponent, 5);
+}
+
+TEST_F(ClientStateMachineTest, TestProcessAckDelayExponentUpdatesReadCodec) {
+  QuicClientConnectionState clientConn(
+      FizzClientQuicHandshakeContext::Builder().build());
+  clientConn.readCodec = std::make_unique<QuicReadCodec>(QuicNodeType::Client);
+  std::vector<TransportParameter> transportParams;
+  auto paramResult =
+      encodeIntegerParameter(TransportParameterId::ack_delay_exponent, 8);
+  ASSERT_FALSE(paramResult.hasError());
+  transportParams.push_back(std::move(paramResult.value()));
+  ServerTransportParameters serverTransportParams = {
+      std::move(transportParams)};
+  ASSERT_FALSE(processServerInitialParams(clientConn, serverTransportParams, 0)
+                   .hasError());
+  EXPECT_EQ(clientConn.peerAckDelayExponent, 8);
+
+  // A 1-RTT ACK frame: Largest Acknowledged 5, ACK Delay 1, no more ranges.
+  constexpr std::array<uint8_t, 4> ackFrame = {0x05, 0x01, 0x00, 0x00};
+  ContiguousReadCursor cursor(ackFrame.data(), ackFrame.size());
+  auto connId = ConnectionId::createRandom(8);
+  ASSERT_TRUE(connId.has_value());
+  PacketHeader header{
+      ShortHeader(ProtectionType::KeyPhaseZero, connId.value(), 1)};
+  auto ack = decodeAckFrame(
+      cursor, header, clientConn.readCodec->getCodecParameters());
+  ASSERT_TRUE(ack.has_value());
+  EXPECT_EQ(ack->ackDelay.count(), 1 << 8);
 }
 
 } // namespace quic::test

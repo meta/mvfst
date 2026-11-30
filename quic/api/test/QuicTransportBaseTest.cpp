@@ -16,6 +16,9 @@
 #include <quic/codec/DefaultConnectionIdAlgo.h>
 #include <quic/common/events/FollyQuicEventBase.h>
 #include <quic/common/test/TestUtils.h>
+#include <quic/congestion_control/Bbr.h>
+#include <quic/congestion_control/CongestionControllerFactory.h>
+#include <quic/congestion_control/QuicCubic.h>
 #include <quic/fizz/server/handshake/FizzServerQuicHandshakeContext.h>
 #include <quic/logging/QLoggerConstants.h>
 #include <quic/logging/oops_logger/OopsLogger.h>
@@ -29,6 +32,8 @@
 #include <quic/state/test/Mocks.h>
 
 #include <quic/common/testutil/MockAsyncUDPSocket.h>
+#include <array>
+#include <cstring>
 #include <memory>
 
 using namespace testing;
@@ -247,6 +252,9 @@ class TestQuicTransport
     transportConn = conn.get();
     conn_.reset(conn.release());
     initializePathManagerState(*conn_);
+    bufAccessor_ = std::make_unique<BufAccessor>(
+        kDefaultMaxUDPPayload * conn_->transportSettings.maxBatchSize);
+    conn_->bufAccessor = bufAccessor_.get();
     aead = test::createNoOpAead();
     headerCipher = test::createNoOpHeaderCipher().value();
     connIdAlgo_ = std::make_unique<DefaultConnectionIdAlgo>();
@@ -316,7 +324,10 @@ class TestQuicTransport
         }
       } else if (type == TestFrameType::DATAGRAM) {
         auto buffer = decodeDatagramFrame(cursor);
-        auto frame = DatagramFrame(buffer.second, std::move(buffer.first));
+        const auto encodedSize = kDatagramFrameTypeSize +
+            QuicInteger(buffer.second).getSize().value() + buffer.second;
+        auto frame =
+            DatagramFrame(buffer.second, encodedSize, std::move(buffer.first));
         auto datagramResult =
             handleDatagram(*conn_, frame, udpPacket.timings.receiveTimePoint);
         if (datagramResult.hasError()) {
@@ -461,6 +472,12 @@ class TestQuicTransport
     conn_->streamManager->updatePeekableStreams(*stream);
     // peekableStreams is updated to contain streams with streamReadError
     updatePeekLooper();
+    updateReadLooper();
+  }
+
+  void addStreamReset(const RstStreamFrame& frame) {
+    ASSERT_FALSE(receiveRstStreamSMHandler(*getStream(frame.streamId), frame)
+                     .hasError());
     updateReadLooper();
   }
 
@@ -650,6 +667,7 @@ class TestQuicTransport
   std::unique_ptr<ConnectionIdAlgo> connIdAlgo_;
   bool transportClosed{false};
   PacketNum packetNum_{0};
+  std::unique_ptr<BufAccessor> bufAccessor_;
 
   // Container of observers for the socket / transport.
   //
@@ -937,6 +955,64 @@ TEST_F(QuicTransportImplTestBase, StopSendingClosesIngress) {
   EXPECT_TRUE(streamManager.closedStreams().contains(id));
   transport->readLooper()->runLoopCallback();
 
+  transport.reset();
+}
+
+// With dropIngressOnStopSending, the reliable bytes of a RESET_STREAM_AT are
+// never delivered. In either order the reset must close the receive side and
+// release connection credit up to the final size.
+TEST_F(QuicTransportImplTestBase, StopSendingDropsIngressThenReliableReset) {
+  auto transportSettings = transport->getTransportSettings();
+  transportSettings.dropIngressOnStopSending = true;
+  transport->setTransportSettings(transportSettings);
+  auto& conn = *transport->transportConn;
+  constexpr auto kErrCode = GenericApplicationErrorCode::NO_ERROR;
+  auto data = folly::IOBuf::copyBuffer("some ingress stream data");
+  const auto len = data->computeChainDataLength();
+
+  auto id = transport->createBidirectionalStream().value();
+  NiceMock<MockReadCallback> readCb;
+  ASSERT_FALSE(transport->setReadCallback(id, &readCb).hasError());
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0));
+  auto* stream = transport->getStream(id);
+  const auto sumBefore = conn.flowControlState.sumCurReadOffset;
+
+  ASSERT_FALSE(transport->stopSending(id, kErrCode).hasError());
+  ASSERT_FALSE(receiveRstStreamSMHandler(
+                   *stream, RstStreamFrame(id, kErrCode, 2 * len, len + 5))
+                   .hasError());
+  EXPECT_EQ(stream->recvState, StreamRecvState::Closed);
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + 2 * len);
+  transport.reset();
+}
+
+TEST_F(QuicTransportImplTestBase, ReliableResetThenStopSendingDropsIngress) {
+  auto transportSettings = transport->getTransportSettings();
+  transportSettings.dropIngressOnStopSending = true;
+  transport->setTransportSettings(transportSettings);
+  auto& conn = *transport->transportConn;
+  constexpr auto kErrCode = GenericApplicationErrorCode::NO_ERROR;
+  auto data = folly::IOBuf::copyBuffer("some ingress stream data");
+  const auto len = data->computeChainDataLength();
+
+  auto id = transport->createBidirectionalStream().value();
+  NiceMock<MockReadCallback> readCb;
+  ASSERT_FALSE(transport->setReadCallback(id, &readCb).hasError());
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0));
+  auto* stream = transport->getStream(id);
+  const auto sumBefore = conn.flowControlState.sumCurReadOffset;
+
+  // The reset stays pending until the reliable bytes arrive.
+  ASSERT_FALSE(receiveRstStreamSMHandler(
+                   *stream, RstStreamFrame(id, kErrCode, 2 * len, len + 5))
+                   .hasError());
+  EXPECT_EQ(stream->recvState, StreamRecvState::Open);
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore);
+
+  // Dropping ingress means they never will, so the reset completes.
+  ASSERT_FALSE(transport->stopSending(id, kErrCode).hasError());
+  EXPECT_EQ(stream->recvState, StreamRecvState::Closed);
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + 2 * len);
   transport.reset();
 }
 
@@ -1687,6 +1763,326 @@ TEST_F(QuicTransportImplTestBase, ReadData) {
   transport.reset();
 }
 
+// On a manual stream, read() releases no credit. The app releases it with
+// releaseManualReadFlowControl(), and stopSending() releases the rest.
+TEST_F(QuicTransportImplTestBase, ManualReadReleaseFlowControl) {
+  auto& conn = *transport->transportConn;
+  auto id = transport->createBidirectionalStream().value();
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+  NiceMock<MockReadCallback> readCb;
+  ASSERT_FALSE(transport->setReadCallback(id, &readCb).hasError());
+  auto data = folly::IOBuf::copyBuffer("actual stream data");
+  const auto len = data->computeChainDataLength();
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0));
+
+  const auto sumBefore = conn.flowControlState.sumCurReadOffset;
+  auto readResult = transport->read(id, 0);
+  ASSERT_TRUE(readResult.has_value());
+  EXPECT_EQ(readResult.value().first->computeChainDataLength(), len);
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore);
+  auto* stream = transport->getStream(id);
+  EXPECT_EQ(stream->unreleasedReadBytes(), len);
+
+  EXPECT_EQ(
+      transport->releaseManualReadFlowControl(id, len + 1).error(),
+      LocalErrorCode::INVALID_OPERATION);
+  ASSERT_FALSE(transport->releaseManualReadFlowControl(id, 4).hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + 4);
+  EXPECT_EQ(stream->unreleasedReadBytes(), len - 4);
+
+  EXPECT_EQ(
+      transport->releaseManualReadFlowControl(id + 400, 1).error(),
+      LocalErrorCode::STREAM_NOT_EXISTS);
+
+  ASSERT_FALSE(transport->stopSending(id, GenericApplicationErrorCode::NO_ERROR)
+                   .hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + len);
+  EXPECT_FALSE(stream->flowControlState.manualRead);
+  EXPECT_EQ(
+      transport->releaseManualReadFlowControl(id, 4).error(),
+      LocalErrorCode::INVALID_OPERATION);
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + len);
+  transport.reset();
+}
+
+TEST_F(QuicTransportImplTestBase, ManualReadConsumeDefersRelease) {
+  auto& conn = *transport->transportConn;
+  auto id = transport->createBidirectionalStream().value();
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+  auto data = folly::IOBuf::copyBuffer("actual stream data");
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0));
+
+  const auto sumBefore = conn.flowControlState.sumCurReadOffset;
+  ASSERT_FALSE(transport->consume(id, 5).hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore);
+  EXPECT_EQ(transport->getStream(id)->unreleasedReadBytes(), 5);
+  ASSERT_FALSE(transport->releaseManualReadFlowControl(id, 5).hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + 5);
+  transport.reset();
+}
+
+// Releasing enough credit queues MAX_STREAM_DATA. Reading alone does not.
+TEST_F(QuicTransportImplTestBase, ManualReadReleaseQueuesWindowUpdate) {
+  auto data = folly::IOBuf::copyBuffer("actual stream data");
+  const auto len = data->computeChainDataLength();
+  auto transportSettings = transport->getTransportSettings();
+  transportSettings.advertisedInitialBidiLocalStreamFlowControlWindow = len + 2;
+  transport->setTransportSettings(transportSettings);
+  auto& conn = *transport->transportConn;
+  auto id = transport->createBidirectionalStream().value();
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0));
+
+  ASSERT_TRUE(transport->read(id, 0).has_value());
+  EXPECT_FALSE(conn.streamManager->pendingWindowUpdate(id));
+  ASSERT_FALSE(transport->releaseManualReadFlowControl(id, len).hasError());
+  EXPECT_TRUE(conn.streamManager->pendingWindowUpdate(id));
+  transport.reset();
+}
+
+// A reset after a partial release returns everything the app read and the
+// unread tail. A duplicate reset releases nothing more.
+TEST_F(QuicTransportImplTestBase, ManualReadResetReleasesEverythingOnce) {
+  auto& conn = *transport->transportConn;
+  auto id = transport->createBidirectionalStream().value();
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+  auto data = folly::IOBuf::copyBuffer("actual stream data");
+  const auto len = data->computeChainDataLength();
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0));
+
+  const auto sumBefore = conn.flowControlState.sumCurReadOffset;
+  ASSERT_TRUE(transport->read(id, 0).has_value());
+  ASSERT_FALSE(transport->releaseManualReadFlowControl(id, 4).hasError());
+  auto* stream = transport->getStream(id);
+  RstStreamFrame rst(id, GenericApplicationErrorCode::NO_ERROR, len + 10);
+  ASSERT_FALSE(receiveRstStreamSMHandler(*stream, rst).hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + len + 10);
+  EXPECT_FALSE(stream->flowControlState.manualRead);
+
+  ASSERT_FALSE(receiveRstStreamSMHandler(*stream, rst).hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + len + 10);
+  ASSERT_FALSE(transport->releaseManualReadFlowControl(id, 4).hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + len + 10);
+  transport.reset();
+}
+
+// A reliable reset releases nothing until the app reads the reliable bytes,
+// then releases everything up to the final size.
+TEST_F(QuicTransportImplTestBase, ManualReadReliableResetReleasesAfterRead) {
+  auto& conn = *transport->transportConn;
+  auto id = transport->createBidirectionalStream().value();
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+  auto data = folly::IOBuf::copyBuffer("actual stream data");
+  const auto len = data->computeChainDataLength();
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0));
+
+  const auto sumBefore = conn.flowControlState.sumCurReadOffset;
+  auto* stream = transport->getStream(id);
+  ASSERT_FALSE(receiveRstStreamSMHandler(
+                   *stream,
+                   RstStreamFrame(
+                       id, GenericApplicationErrorCode::NO_ERROR, 2 * len, len))
+                   .hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore);
+
+  ASSERT_TRUE(transport->read(id, 0).has_value());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + 2 * len);
+  EXPECT_FALSE(stream->flowControlState.manualRead);
+  transport.reset();
+}
+
+// stopSending() releases read data even when the receive side has already
+// closed on FIN.
+TEST_F(QuicTransportImplTestBase, ManualReadStopSendingAfterFin) {
+  auto& conn = *transport->transportConn;
+  auto id = transport->createBidirectionalStream().value();
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+  auto data = folly::IOBuf::copyBuffer("actual stream data");
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0, true));
+  auto* stream = transport->getStream(id);
+  stream->recvState = StreamRecvState::Closed;
+
+  const auto sumBefore = conn.flowControlState.sumCurReadOffset;
+  ASSERT_TRUE(transport->read(id, 5).has_value());
+  ASSERT_FALSE(transport->stopSending(id, GenericApplicationErrorCode::NO_ERROR)
+                   .hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + 5);
+  EXPECT_FALSE(stream->flowControlState.manualRead);
+  transport.reset();
+}
+
+// Dropping ingress releases the held bytes and the discarded ones.
+TEST_F(QuicTransportImplTestBase, ManualReadDropIngressReleasesEverything) {
+  auto& conn = *transport->transportConn;
+  auto id = transport->createBidirectionalStream().value();
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+  auto data = folly::IOBuf::copyBuffer("actual stream data");
+  const auto len = data->computeChainDataLength();
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0, true));
+
+  const auto sumBefore = conn.flowControlState.sumCurReadOffset;
+  ASSERT_TRUE(transport->read(id, 5).has_value());
+  ASSERT_FALSE(
+      transport
+          ->stopSendingAndDropIngress(id, GenericApplicationErrorCode::NO_ERROR)
+          .hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + len);
+  EXPECT_FALSE(transport->getStream(id)->flowControlState.manualRead);
+  EXPECT_FALSE(transport->releaseManualReadFlowControl(id, 5).hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + len);
+  EXPECT_EQ(
+      transport->setStreamManualRead(id).error(),
+      LocalErrorCode::INVALID_OPERATION);
+  transport.reset();
+}
+
+// After FIN is read and the stream is removed, the app can still release the
+// remaining bytes. Only connection credit moves.
+TEST_F(QuicTransportImplTestBase, ManualReadReleaseAfterStreamRemoved) {
+  auto& conn = *transport->transportConn;
+  auto id = transport->createBidirectionalStream().value();
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+  auto data = folly::IOBuf::copyBuffer("actual stream data");
+  const auto len = data->computeChainDataLength();
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0, true));
+
+  const auto sumBefore = conn.flowControlState.sumCurReadOffset;
+  auto readResult = transport->read(id, 0);
+  ASSERT_TRUE(readResult.has_value());
+  EXPECT_TRUE(readResult.value().second);
+  auto* stream = transport->getStream(id);
+  stream->recvState = StreamRecvState::Closed;
+  stream->sendState = StreamSendState::Closed;
+  ASSERT_FALSE(conn.streamManager->removeClosedStream(id).hasError());
+  EXPECT_EQ(conn.streamManager->removedUnreleasedReadBytes(id), len);
+
+  EXPECT_EQ(
+      transport->releaseManualReadFlowControl(id, len + 1).error(),
+      LocalErrorCode::INVALID_OPERATION);
+  ASSERT_FALSE(transport->releaseManualReadFlowControl(id, 4).hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + 4);
+  ASSERT_FALSE(transport->releaseManualReadFlowControl(id, len - 4).hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + len);
+  EXPECT_FALSE(conn.streamManager->removedUnreleasedReadBytes(id).has_value());
+  EXPECT_EQ(
+      transport->releaseManualReadFlowControl(id, 1).error(),
+      LocalErrorCode::STREAM_NOT_EXISTS);
+  EXPECT_FALSE(transport->releaseManualReadFlowControl(id, 0).hasError());
+  transport.reset();
+}
+
+TEST_F(QuicTransportImplTestBase, ManualReadStopSendingAfterStreamRemoved) {
+  auto& conn = *transport->transportConn;
+  auto id = transport->createBidirectionalStream().value();
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+  auto data = folly::IOBuf::copyBuffer("actual stream data");
+  const auto len = data->computeChainDataLength();
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0, true));
+
+  const auto sumBefore = conn.flowControlState.sumCurReadOffset;
+  ASSERT_TRUE(transport->read(id, 0).has_value());
+  auto* stream = transport->getStream(id);
+  stream->recvState = StreamRecvState::Closed;
+  stream->sendState = StreamSendState::Closed;
+  ASSERT_FALSE(conn.streamManager->removeClosedStream(id).hasError());
+
+  EXPECT_FALSE(transport->stopSending(id, GenericApplicationErrorCode::UNKNOWN)
+                   .hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + len);
+  EXPECT_FALSE(conn.streamManager->removedUnreleasedReadBytes(id).has_value());
+  EXPECT_EQ(
+      transport->stopSending(id, GenericApplicationErrorCode::UNKNOWN).error(),
+      LocalErrorCode::STREAM_NOT_EXISTS);
+  transport.reset();
+}
+
+// A reset received after the app read FIN still releases the unreleased bytes.
+TEST_F(QuicTransportImplTestBase, ManualReadResetAfterFinReleases) {
+  auto& conn = *transport->transportConn;
+  auto id = transport->createBidirectionalStream().value();
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+  auto data = folly::IOBuf::copyBuffer("actual stream data");
+  const auto len = data->computeChainDataLength();
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0, true));
+
+  const auto sumBefore = conn.flowControlState.sumCurReadOffset;
+  ASSERT_TRUE(transport->read(id, 0).has_value());
+  auto* stream = transport->getStream(id);
+  ASSERT_FALSE(
+      receiveRstStreamSMHandler(
+          *stream,
+          RstStreamFrame(id, GenericApplicationErrorCode::NO_ERROR, len))
+          .hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + len);
+  EXPECT_EQ(stream->unreleasedReadBytes(), 0);
+  transport.reset();
+}
+
+TEST_F(QuicTransportImplTestBase, SetStreamManualReadErrors) {
+  auto id = transport->createBidirectionalStream().value();
+  EXPECT_EQ(
+      transport->releaseManualReadFlowControl(id, 1).error(),
+      LocalErrorCode::INVALID_OPERATION);
+  auto sendOnly = transport->createUnidirectionalStream().value();
+  EXPECT_EQ(
+      transport->setStreamManualRead(sendOnly).error(),
+      LocalErrorCode::INVALID_OPERATION);
+  EXPECT_EQ(
+      transport->setStreamManualRead(id + 400).error(),
+      LocalErrorCode::STREAM_NOT_EXISTS);
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+
+  auto resetId = transport->createBidirectionalStream().value();
+  auto* resetStream = transport->getStream(resetId);
+  ASSERT_FALSE(
+      receiveRstStreamSMHandler(
+          *resetStream,
+          RstStreamFrame(resetId, GenericApplicationErrorCode::NO_ERROR, 0))
+          .hasError());
+  EXPECT_EQ(
+      transport->setStreamManualRead(resetId).error(),
+      LocalErrorCode::INVALID_OPERATION);
+  transport.reset();
+}
+
+// Opting in after some data was read leaves that data released. Only later
+// reads wait for an explicit release.
+TEST_F(QuicTransportImplTestBase, SetStreamManualReadAfterRead) {
+  auto& conn = *transport->transportConn;
+  auto id = transport->createBidirectionalStream().value();
+  auto data = folly::IOBuf::copyBuffer("actual stream data");
+  transport->addDataToStream(id, StreamBuffer(data->clone(), 0));
+
+  const auto sumBefore = conn.flowControlState.sumCurReadOffset;
+  ASSERT_TRUE(transport->read(id, 5).has_value());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + 5);
+  ASSERT_FALSE(transport->setStreamManualRead(id).hasError());
+  EXPECT_EQ(
+      transport->releaseManualReadFlowControl(id, 1).error(),
+      LocalErrorCode::INVALID_OPERATION);
+
+  ASSERT_TRUE(transport->read(id, 3).has_value());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + 5);
+  ASSERT_FALSE(transport->releaseManualReadFlowControl(id, 3).hasError());
+  EXPECT_EQ(conn.flowControlState.sumCurReadOffset, sumBefore + 8);
+  transport.reset();
+}
+
+// A reset on a stream that never opted in leaves it in automatic mode, and a
+// release after the reset is a no-op.
+TEST_F(QuicTransportImplTestBase, ResetLeavesAutoStreamOff) {
+  auto id = transport->createBidirectionalStream().value();
+  auto* stream = transport->getStream(id);
+  ASSERT_FALSE(
+      receiveRstStreamSMHandler(
+          *stream, RstStreamFrame(id, GenericApplicationErrorCode::NO_ERROR, 0))
+          .hasError());
+  EXPECT_FALSE(stream->flowControlState.manualRead);
+  ASSERT_FALSE(transport->releaseManualReadFlowControl(id, 1).hasError());
+  transport.reset();
+}
+
 // TODO The finest copypasta around. We need a better story for parameterizing
 // unidirectional vs. bidirectional.
 TEST_F(QuicTransportImplTestBase, UnidirectionalReadData) {
@@ -1830,6 +2226,51 @@ TEST_F(QuicTransportImplTestBase, ReadError) {
       readCb1, readError(stream1, IsError(LocalErrorCode::STREAM_CLOSED)));
   transport->addStreamReadError(stream1, LocalErrorCode::STREAM_CLOSED);
   transport->driveReadCallbacks();
+  transport.reset();
+}
+
+TEST_F(QuicTransportImplTestBase, ResetReadCallbackWhilePaused) {
+  auto id = transport->createBidirectionalStream().value();
+  StrictMock<MockReadCallback> readCb;
+  ASSERT_FALSE(transport->setReadCallback(id, &readCb).hasError());
+  ASSERT_FALSE(transport->pauseRead(id).hasError());
+
+  constexpr auto kError = GenericApplicationErrorCode::UNKNOWN;
+  transport->addStreamReset(RstStreamFrame(id, kError, 0));
+  bool delivered = false;
+  EXPECT_CALL(readCb, readError(id, IsError(kError))).WillOnce([&](auto, auto) {
+    delivered = true;
+  });
+  fEvb->loopOnce(EVLOOP_NONBLOCK);
+  EXPECT_TRUE(delivered);
+  EXPECT_FALSE(transport->readLooper()->isRunning());
+  transport.reset();
+}
+
+TEST_F(QuicTransportImplTestBase, ReliableResetReadCallbackWhilePaused) {
+  auto id = transport->createBidirectionalStream().value();
+  StrictMock<MockReadCallback> readCb;
+  ASSERT_FALSE(transport->setReadCallback(id, &readCb).hasError());
+  ASSERT_FALSE(transport->pauseRead(id).hasError());
+  constexpr size_t kReliableSize = 4;
+  transport->addDataToStream(
+      id, StreamBuffer(folly::IOBuf::copyBuffer("data"), 0));
+
+  constexpr auto kError = GenericApplicationErrorCode::UNKNOWN;
+  transport->addStreamReset(
+      RstStreamFrame(id, kError, kReliableSize, kReliableSize));
+  EXPECT_FALSE(transport->readLooper()->isRunning());
+  fEvb->loopOnce(EVLOOP_NONBLOCK);
+  EXPECT_FALSE(transport->readLooper()->isRunning());
+
+  ASSERT_FALSE(transport->read(id, kReliableSize).hasError());
+  bool delivered = false;
+  EXPECT_CALL(readCb, readError(id, IsError(kError))).WillOnce([&](auto, auto) {
+    delivered = true;
+  });
+  fEvb->loopOnce(EVLOOP_NONBLOCK);
+  EXPECT_TRUE(delivered);
+  EXPECT_FALSE(transport->readLooper()->isRunning());
   transport.reset();
 }
 
@@ -2400,6 +2841,105 @@ TEST_F(QuicTransportImplTestBase, DeliveryCallbackUnsetOne) {
   EXPECT_CALL(dcb2, onCanceled(_, _));
 
   transport->close(std::nullopt);
+}
+
+TEST_F(
+    QuicTransportImplTestBase,
+    LegacyAckReleasesPayloadBeforeDeliveryCallback) {
+  transport->transportConn->oneRttWriteCipher = test::createNoOpAead();
+  for (bool fin : {false, true}) {
+    SCOPED_TRACE(fin);
+    const auto streamId = transport->createBidirectionalStream().value();
+    auto* stream = transport->getStream(streamId);
+    ASSERT_FALSE(stream->usesUnifiedSendBuffer());
+    auto data = IOBuf::create(64 * 1024);
+    data->append(3);
+    memcpy(data->writableData(), "abc", 3);
+    ASSERT_FALSE(
+        transport->writeChain(streamId, std::move(data), fin).hasError());
+    transport->invokeWriteSocketData();
+    ASSERT_EQ(stream->retransmissionBuffer.size(), 1);
+
+    StrictMock<MockByteEventCallback> callback;
+    const uint64_t ackOffset = fin ? 3 : 2;
+    EXPECT_CALL(
+        callback, onByteEventRegistered(getAckMatcher(streamId, ackOffset)));
+    ASSERT_FALSE(
+        transport->registerDeliveryCallback(streamId, ackOffset, &callback)
+            .hasError());
+    EXPECT_CALL(callback, onByteEvent(getAckMatcher(streamId, ackOffset)))
+        .WillOnce(Invoke([&](ByteEvent) {
+          EXPECT_EQ(stream->writeBuffer.front(), nullptr);
+          EXPECT_EQ(stream->writeBufferStartOffset, 3);
+        }));
+
+    ASSERT_FALSE(
+        sendAckSMHandler(*stream, WriteStreamFrame(streamId, 0, 3, fin))
+            .hasError());
+    transport->invokeProcessCallbacksAfterNetworkData();
+    EXPECT_TRUE(stream->writeBuffer.empty());
+    EXPECT_EQ(stream->writeBuffer.front(), nullptr);
+    EXPECT_EQ(stream->writeBufferStartOffset, 3);
+  }
+}
+
+TEST_F(QuicTransportImplTestBase, LegacyAckPreservesUnackedSuffix) {
+  transport->transportConn->oneRttWriteCipher = test::createNoOpAead();
+  for (bool keepShared : {false, true}) {
+    SCOPED_TRACE(keepShared);
+    const auto streamId = transport->createBidirectionalStream().value();
+    auto* stream = transport->getStream(streamId);
+    ASSERT_FALSE(stream->usesUnifiedSendBuffer());
+    auto releases = std::make_shared<size_t>(0);
+    auto data = IOBuf::takeOwnership(
+        new uint8_t[64 * 1024],
+        64 * 1024,
+        3,
+        [](void* buffer, void* context) {
+          auto* counter = static_cast<std::shared_ptr<size_t>*>(context);
+          ++**counter;
+          delete counter;
+          delete[] static_cast<uint8_t*>(buffer);
+        },
+        new std::shared_ptr<size_t>(releases));
+    memcpy(data->writableData(), "abc", 3);
+    auto externalClone = keepShared ? data->clone() : nullptr;
+    ASSERT_FALSE(
+        transport->writeChain(streamId, std::move(data), false).hasError());
+    transport->invokeWriteSocketData();
+    ASSERT_FALSE(
+        transport->writeChain(streamId, IOBuf::copyBuffer("def"), false)
+            .hasError());
+    transport->invokeWriteSocketData();
+    ASSERT_EQ(stream->retransmissionBuffer.size(), 2);
+
+    const WriteStreamFrame first(streamId, 0, 3, false);
+    ASSERT_FALSE(sendAckSMHandler(*stream, first).hasError());
+    transport->invokeProcessCallbacksAfterNetworkData();
+    ASSERT_NE(stream->writeBuffer.front(), nullptr);
+    EXPECT_GT(stream->writeBuffer.front()->length(), 0);
+    EXPECT_EQ(stream->writeBuffer.front()->toString(), "def");
+    EXPECT_EQ(stream->writeBufferStartOffset, 3);
+    EXPECT_EQ(*releases, keepShared ? 0 : 1);
+    if (externalClone) {
+      EXPECT_EQ(externalClone->toString(), "abc");
+      externalClone.reset();
+      EXPECT_EQ(*releases, 1);
+    }
+
+    ASSERT_FALSE(sendAckSMHandler(*stream, first).hasError());
+    transport->invokeProcessCallbacksAfterNetworkData();
+    ASSERT_NE(stream->writeBuffer.front(), nullptr);
+    EXPECT_EQ(stream->writeBuffer.front()->toString(), "def");
+    EXPECT_EQ(stream->writeBufferStartOffset, 3);
+
+    ASSERT_FALSE(
+        sendAckSMHandler(*stream, WriteStreamFrame(streamId, 3, 3, false))
+            .hasError());
+    transport->invokeProcessCallbacksAfterNetworkData();
+    EXPECT_EQ(stream->writeBuffer.front(), nullptr);
+    EXPECT_EQ(stream->writeBufferStartOffset, 6);
+  }
 }
 
 TEST_F(
@@ -5065,6 +5605,139 @@ TEST_F(QuicTransportImplTestBase, GetConnectionStatsSmoke) {
   EXPECT_EQ(stats.clientConnectionId, "0a090807");
 }
 
+namespace {
+
+// Builds the stats in storage pre-filled with a poison pattern, so under clang
+// a field left uninitialized reads back as that pattern. The producer overload
+// only places the producer's local there through NRVO, and GCC's
+// -flifetime-dse may drop the poison stores.
+class PoisonedConnectionStats {
+ public:
+  PoisonedConnectionStats() {
+    std::memset(storage_, kPoison, sizeof(storage_));
+    stats_ = new (storage_) QuicConnectionStats;
+  }
+
+  template <typename Producer>
+  explicit PoisonedConnectionStats(Producer&& produce) {
+    std::memset(storage_, kPoison, sizeof(storage_));
+    stats_ = new (storage_) QuicConnectionStats(produce());
+  }
+
+  PoisonedConnectionStats(const PoisonedConnectionStats&) = delete;
+  PoisonedConnectionStats& operator=(const PoisonedConnectionStats&) = delete;
+
+  ~PoisonedConnectionStats() {
+    stats_->~QuicConnectionStats();
+  }
+
+  const QuicConnectionStats* operator->() const {
+    return stats_;
+  }
+
+  [[nodiscard]] std::array<uint8_t, sizeof(CongestionControllerStats)>
+  rawCongestionControllerStats() const {
+    std::array<uint8_t, sizeof(CongestionControllerStats)> raw{};
+    std::memcpy(raw.data(), &stats_->congestionControllerStats, sizeof(raw));
+    return raw;
+  }
+
+ private:
+  static constexpr uint8_t kPoison = 0xA5;
+
+  alignas(
+      QuicConnectionStats) unsigned char storage_[sizeof(QuicConnectionStats)];
+  QuicConnectionStats* stats_{nullptr};
+};
+
+} // namespace
+
+TEST(QuicConnectionStatsTest, DefaultConstructedReportsNoCongestionController) {
+  // A default-constructed value is what getConnectionsStats() returns for a
+  // transport without connection state.
+  PoisonedConnectionStats stats;
+  EXPECT_EQ(stats->congestionController, CongestionControlType::None);
+  EXPECT_EQ(stats->cwnd_bytes, 0);
+  EXPECT_THAT(stats.rawCongestionControllerStats(), Each(0));
+}
+
+TEST_F(QuicTransportImplTestBase, GetConnectionStatsAfterCloseReportsNone) {
+  // Closing drops the congestion controller, but the transport keeps its state
+  // (and stays in the server worker's connection map) until draining ends.
+  ASSERT_NE(transport->getState()->congestionController, nullptr);
+  transport->close(std::nullopt);
+  ASSERT_NE(transport->getState(), nullptr);
+  ASSERT_EQ(transport->getState()->congestionController, nullptr);
+
+  PoisonedConnectionStats stats(
+      [&] { return transport->getConnectionsStats(); });
+  EXPECT_EQ(stats->congestionController, CongestionControlType::None);
+  EXPECT_EQ(
+      congestionControlTypeToString(stats->congestionController),
+      kCongestionControlNoneStr);
+  EXPECT_EQ(stats->cwnd_bytes, 0);
+  EXPECT_THAT(stats.rawCongestionControllerStats(), Each(0));
+}
+
+TEST_F(QuicTransportImplTestBase, GetConnectionStatsReportsCopaStats) {
+  auto& conn = transport->getConnectionState();
+  for (bool useRttStanding : {true, false}) {
+    SCOPED_TRACE(useRttStanding);
+    const double deltaParam = useRttStanding ? 0.25 : 0.75;
+    conn.transportSettings.copaDeltaParam = deltaParam;
+    conn.transportSettings.copaUseRttStanding = useRttStanding;
+    // Installing a factory drops the current controller, so each iteration
+    // builds a fresh Copa from the settings above.
+    transport->setCongestionControllerFactory(
+        std::make_shared<DefaultCongestionControllerFactory>());
+    transport->setCongestionControl(CongestionControlType::Copa);
+
+    PoisonedConnectionStats stats(
+        [&] { return transport->getConnectionsStats(); });
+    EXPECT_EQ(stats->congestionController, CongestionControlType::Copa);
+    EXPECT_EQ(
+        stats->cwnd_bytes, conn.congestionController->getCongestionWindow());
+    EXPECT_EQ(
+        stats->congestionControllerStats.copaStats.deltaParam, deltaParam);
+    EXPECT_EQ(
+        stats->congestionControllerStats.copaStats.useRttStanding,
+        useRttStanding);
+  }
+}
+
+TEST_F(QuicTransportImplTestBase, GetConnectionStatsReportsBbrAndCubicStats) {
+  auto& conn = transport->getConnectionState();
+  // Without pacing, BBR silently falls back to Cubic.
+  conn.transportSettings.pacingEnabled = true;
+  transport->setCongestionControllerFactory(
+      std::make_shared<DefaultCongestionControllerFactory>());
+
+  transport->setCongestionControl(CongestionControlType::BBR);
+  {
+    PoisonedConnectionStats stats(
+        [&] { return transport->getConnectionsStats(); });
+    EXPECT_EQ(stats->congestionController, CongestionControlType::BBR);
+    EXPECT_EQ(
+        stats->cwnd_bytes, conn.congestionController->getCongestionWindow());
+    EXPECT_EQ(
+        stats->congestionControllerStats.bbrStats.state,
+        static_cast<uint8_t>(BbrCongestionController::BbrState::Startup));
+  }
+
+  transport->setCongestionControl(CongestionControlType::Cubic);
+  {
+    PoisonedConnectionStats stats(
+        [&] { return transport->getConnectionsStats(); });
+    EXPECT_EQ(stats->congestionController, CongestionControlType::Cubic);
+    EXPECT_EQ(
+        stats->cwnd_bytes, conn.congestionController->getCongestionWindow());
+    const auto& cubicStats = stats->congestionControllerStats.cubicStats;
+    EXPECT_EQ(cubicStats.state, static_cast<uint8_t>(CubicStates::Hystart));
+    EXPECT_EQ(cubicStats.ssthresh, Cubic::INIT_SSTHRESH);
+    EXPECT_EQ(cubicStats.lastLossTimeMs, 0);
+  }
+}
+
 TEST_F(QuicTransportImplTestBase, DatagramCallbackDatagramAvailable) {
   NiceMock<MockDatagramCallback> datagramCb;
   transport->enableDatagram();
@@ -5087,6 +5760,54 @@ TEST_F(QuicTransportImplTestBase, DatagramDisabledRemainsSoftDrop) {
   EXPECT_FALSE(
       transport->getConnectionState().localConnectionError.has_value());
   EXPECT_FALSE(transport->isClosed());
+}
+
+TEST_F(QuicTransportImplTestBase, DatagramMissingWireSizeFailsClosed) {
+  auto& conn = transport->getConnectionState();
+  conn.datagramState.maxReadFrameSize = 256;
+  DatagramFrame frame(1, folly::IOBuf::copyBuffer("d"));
+
+  auto result = handleDatagram(conn, frame, Clock::now());
+
+  ASSERT_TRUE(result.hasError());
+  EXPECT_EQ(result.error().code, TransportErrorCode::INTERNAL_ERROR);
+  EXPECT_TRUE(conn.datagramState.readBuffer.empty());
+}
+
+TEST_F(QuicTransportImplTestBase, DatagramWireSizeBoundaries) {
+  constexpr size_t kPayloadSize = 64;
+  auto& conn = transport->getConnectionState();
+  conn.datagramState.maxReadBufferSize = 1;
+
+  for (const bool hasLength : {false, true}) {
+    for (const size_t frameTypeSize : {1, 2, 4, 8}) {
+      SCOPED_TRACE(hasLength);
+      SCOPED_TRACE(frameTypeSize);
+      const auto lengthSize = hasLength ? 2 : 0;
+      const auto encodedSize = frameTypeSize + lengthSize + kPayloadSize;
+
+      conn.datagramState.maxReadFrameSize = encodedSize;
+      DatagramFrame exactFrame(
+          kPayloadSize,
+          encodedSize,
+          folly::IOBuf::copyBuffer(std::string(kPayloadSize, 'd')));
+      auto exactResult = handleDatagram(conn, exactFrame, Clock::now());
+      ASSERT_FALSE(exactResult.hasError());
+      ASSERT_EQ(conn.datagramState.readBuffer.size(), 1);
+      conn.datagramState.readBuffer.clear();
+
+      conn.datagramState.maxReadFrameSize = encodedSize - 1;
+      DatagramFrame oversizedFrame(
+          kPayloadSize,
+          encodedSize,
+          folly::IOBuf::copyBuffer(std::string(kPayloadSize, 'd')));
+      auto oversizedResult = handleDatagram(conn, oversizedFrame, Clock::now());
+      ASSERT_TRUE(oversizedResult.hasError());
+      EXPECT_EQ(
+          oversizedResult.error().code, TransportErrorCode::PROTOCOL_VIOLATION);
+      EXPECT_TRUE(conn.datagramState.readBuffer.empty());
+    }
+  }
 }
 
 TEST_F(QuicTransportImplTestBase, DatagramBelowAdvertisedSizeIsReadable) {

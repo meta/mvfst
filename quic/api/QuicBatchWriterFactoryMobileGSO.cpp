@@ -14,18 +14,10 @@ void BatchWriterDeleter::operator()(BatchWriter* batchWriter) {
   delete batchWriter;
 }
 
-BatchWriterPtr makeGsoBatchWriter(uint32_t batchSize) {
-  return BatchWriterPtr(new GSOPacketBatchWriter(batchSize));
-}
-
 BatchWriterPtr makeGsoInPlaceBatchWriter(
     uint32_t batchSize,
     QuicConnectionStateBase& conn) {
   return BatchWriterPtr(new GSOInplacePacketBatchWriter(conn, batchSize));
-}
-
-BatchWriterPtr makeSendmmsgGsoBatchWriter(uint32_t) {
-  return nullptr;
 }
 
 BatchWriterPtr makeSendmmsgInplaceGsoInplaceBatchWriter(
@@ -37,12 +29,11 @@ BatchWriterPtr makeSendmmsgInplaceGsoInplaceBatchWriter(
 BatchWriterPtr BatchWriterFactory::makeBatchWriter(
     const quic::QuicBatchingMode& batchingMode,
     uint32_t batchSize,
-    DataPathType dataPathType,
     QuicConnectionStateBase& conn,
     bool gsoSupported) {
   if (conn.batchWriterFactoryOverride) {
     auto batchWriter = conn.batchWriterFactoryOverride(
-        batchingMode, batchSize, dataPathType, conn, gsoSupported);
+        batchingMode, batchSize, conn, gsoSupported);
     if (batchWriter) {
       return batchWriter;
     }
@@ -51,9 +42,6 @@ BatchWriterPtr BatchWriterFactory::makeBatchWriter(
   switch (batchingMode) {
     case quic::QuicBatchingMode::BATCHING_MODE_GSO:
       if (gsoSupported) {
-        if (dataPathType == DataPathType::ChainedMemory) {
-          return makeGsoBatchWriter(batchSize);
-        }
         return makeGsoInPlaceBatchWriter(batchSize, conn);
       }
       // GSO unavailable on this device, fall through to single packet
@@ -63,10 +51,7 @@ BatchWriterPtr BatchWriterFactory::makeBatchWriter(
     case quic::QuicBatchingMode::BATCHING_MODE_SENDMMSG_GSO:
     default:
       // Default to single packet batching, ignoring batch size
-      if (dataPathType == DataPathType::ContinuousMemory) {
-        return BatchWriterPtr(new SinglePacketInplaceBatchWriter(conn));
-      }
-      return BatchWriterPtr(new SinglePacketBatchWriter());
+      return BatchWriterPtr(new SinglePacketInplaceBatchWriter(conn));
   }
 }
 

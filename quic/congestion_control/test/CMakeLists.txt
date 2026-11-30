@@ -14,8 +14,12 @@ quic_add_test(TARGET CongestionControllerTests
   BbrRttSamplerTest.cpp
   BbrTest.cpp
   Bbr2Test.cpp
+  Bbr3RateSamplerTest.cpp
+  Bbr3Test.cpp
+  C4Test.cpp
   CongestionControlFunctionsTest.cpp
   CopaTest.cpp
+  CubackTest.cpp
   CubicHystartTest.cpp
   CubicRecoveryTest.cpp
   CubicStateTest.cpp
@@ -28,7 +32,14 @@ quic_add_test(TARGET CongestionControllerTests
   Utils.cpp
   DEPENDS
   Folly::folly
+  mvfst_congestion_control_bbr3
+  mvfst_congestion_control_bbr3_rate_sampler
+  mvfst_congestion_control_c4
   mvfst_congestion_control_congestion_controller
+  mvfst_congestion_control_cuback
+  mvfst_congestion_control_ecn_l4s_tracker
+  mvfst_congestion_control_pacer
   mvfst_congestion_control_simulated_tbf
+  mvfst_state_state_functions
   mvfst_test_utils
 )

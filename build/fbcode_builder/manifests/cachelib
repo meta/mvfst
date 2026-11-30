@@ -5,7 +5,7 @@ shipit_project = cachelib
 shipit_fbcode_builder = true
 
 [git]
-repo_url = https://github.com/facebook/cachelib.git
+repo_url = https://github.com/meta/cachelib.git
 
 [build]
 builder = cmake
@@ -16,7 +16,8 @@ job_weight_mib = 3072
 zlib
 fizz
 fmt
-folly
+# Navy's device layer uses folly::AsyncIO.
+folly = libaio
 fbthrift
 googletest
 sparsemap

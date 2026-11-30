@@ -32,6 +32,7 @@ class MockQuicStats : public QuicTransportStatsCallback {
   MOCK_METHOD(void, onPacketForwarded, ());
   MOCK_METHOD(void, onForwardedPacketReceived, ());
   MOCK_METHOD(void, onForwardedPacketProcessed, ());
+  MOCK_METHOD(void, onPacketRoutedToLinkedWorker, ());
   MOCK_METHOD(void, onClientInitialReceived, (QuicVersion));
   MOCK_METHOD(void, onNewConnectionAttemptRejected, ());
   MOCK_METHOD(void, onConnectionRateLimited, ());
@@ -89,6 +90,8 @@ class MockQuicStats : public QuicTransportStatsCallback {
   MOCK_METHOD(void, onKeyUpdateAttemptReceived, ());
   MOCK_METHOD(void, onKeyUpdateAttemptSucceeded, ());
   MOCK_METHOD(void, onSconePacketSent, ());
+  MOCK_METHOD(void, onAckReceiveTimestampsReceived, (uint64_t, FrameType));
+  MOCK_METHOD(void, onTimestampFrameReceived, ());
   MOCK_METHOD(void, onBBR1ExitStartup, ());
   MOCK_METHOD(void, onBBR2ExitStartup, ());
 };

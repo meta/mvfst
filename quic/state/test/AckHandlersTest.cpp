@@ -24,8 +24,10 @@
 #include <quic/state/stream/StreamSendHandlers.h>
 #include <quic/state/stream/StreamStateFunctions.h>
 #include <quic/state/test/AckEventTestUtil.h>
+#include <quic/state/test/MockQuicStats.h>
 #include <quic/state/test/Mocks.h>
 
+#include <algorithm>
 #include <numeric>
 
 #include <array>
@@ -885,13 +887,10 @@ TEST_P(AckHandlersTest, TestAckMultipleSequentialBlocksLoss) {
 
   // 15 is lost, 16 is not, if we get an ack covering both both should be
   // cleared.
-  auto itr = std::find_if(
-      conn.outstandings.packets.begin(),
-      conn.outstandings.packets.end(),
-      [](auto& op) {
-        auto seqno = op.packet.header.getPacketSequenceNum();
-        return seqno == 15 || seqno == 16;
-      });
+  auto itr = std::ranges::find_if(conn.outstandings.packets, [](auto& op) {
+    auto seqno = op.packet.header.getPacketSequenceNum();
+    return seqno == 15 || seqno == 16;
+  });
   EXPECT_TRUE(itr != conn.outstandings.packets.end());
   EXPECT_TRUE(itr->declaredLost);
   EXPECT_EQ(itr->packet.header.getPacketSequenceNum(), 15);
@@ -914,13 +913,10 @@ TEST_P(AckHandlersTest, TestAckMultipleSequentialBlocksLoss) {
               -> quic::Expected<void, quic::QuicError> { return {}; },
           Clock::now())
           .hasError());
-  itr = std::find_if(
-      conn.outstandings.packets.begin(),
-      conn.outstandings.packets.end(),
-      [](auto& op) {
-        auto seqno = op.packet.header.getPacketSequenceNum();
-        return seqno == 15 || seqno == 16;
-      });
+  itr = std::ranges::find_if(conn.outstandings.packets, [](auto& op) {
+    auto seqno = op.packet.header.getPacketSequenceNum();
+    return seqno == 15 || seqno == 16;
+  });
   EXPECT_TRUE(itr == conn.outstandings.packets.end());
 
   // Duplicate ACK much later, should clear out declared lost.
@@ -1024,7 +1020,7 @@ TEST_P(AckHandlersTest, TestAckBlocksWithGaps) {
 
   StreamId start = 45;
   std::vector<StreamId> ids(45 - 33 + 1);
-  std::generate(ids.begin(), ids.end(), [&]() { return start--; });
+  std::ranges::generate(ids, [&]() { return start--; });
   EXPECT_TRUE(
       std::equal(
           streams.rbegin(),
@@ -1035,7 +1031,7 @@ TEST_P(AckHandlersTest, TestAckBlocksWithGaps) {
 
   start = 21;
   std::vector<StreamId> ids2(10);
-  std::generate(ids2.begin(), ids2.end(), [&]() { return start--; });
+  std::ranges::generate(ids2, [&]() { return start--; });
   EXPECT_TRUE(
       std::equal(
           streams.rbegin() + (45 - 33 + 1),
@@ -1054,21 +1050,11 @@ TEST_P(AckHandlersTest, TestAckBlocksWithGaps) {
       actualPacketNumbers.push_back(op.packet.header.getPacketSequenceNum());
     }
   }
-  EXPECT_TRUE(
-      std::equal(
-          actualPacketNumbers.begin(),
-          actualPacketNumbers.end(),
-          remainingPackets.begin(),
-          remainingPackets.end()));
+  EXPECT_TRUE(std::ranges::equal(actualPacketNumbers, remainingPackets));
 
   std::vector<PacketNum> actualLostPackets = {10, 11};
 
-  EXPECT_TRUE(
-      std::equal(
-          actualLostPackets.begin(),
-          actualLostPackets.end(),
-          lostPackets.begin(),
-          lostPackets.end()));
+  EXPECT_TRUE(std::ranges::equal(actualLostPackets, lostPackets));
 }
 
 TEST_P(AckHandlersTest, TestNonSequentialPacketNumbers) {
@@ -1166,7 +1152,7 @@ TEST_P(AckHandlersTest, TestNonSequentialPacketNumbers) {
 
   StreamId start = 20;
   std::vector<StreamId> ids(20 - 10 + 1);
-  std::generate(ids.begin(), ids.end(), [&]() { return start--; });
+  std::ranges::generate(ids, [&]() { return start--; });
   EXPECT_TRUE(
       std::equal(
           streams.rbegin() + 1,
@@ -1183,21 +1169,15 @@ TEST_P(AckHandlersTest, TestNonSequentialPacketNumbers) {
   }
 
   std::vector<PacketNum> actualPacketNumbers;
-  std::transform(
-      conn.outstandings.packets.begin(),
-      conn.outstandings.packets.end(),
+  std::ranges::transform(
+      conn.outstandings.packets,
       std::back_insert_iterator<decltype(actualPacketNumbers)>(
           actualPacketNumbers),
       [](const auto& packet) {
         return packet.packet.header.getPacketSequenceNum();
       });
 
-  EXPECT_TRUE(
-      std::equal(
-          actualPacketNumbers.begin(),
-          actualPacketNumbers.end(),
-          remainingPackets.begin(),
-          remainingPackets.end()));
+  EXPECT_TRUE(std::ranges::equal(actualPacketNumbers, remainingPackets));
 }
 
 TEST_P(AckHandlersTest, AckVisitorForAckTest) {
@@ -8410,7 +8390,6 @@ TEST_P(AckHandlersTest, ParseAckTimestampsWithNulloptLatestRecvdPacketNum) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-
     AckHandlersTests,
     AckHandlersTest,
     Values(
@@ -8834,10 +8813,8 @@ class AckEventFirstArrivalTest : public AckEventUndeliveredStreamFrameTest {
   const AckEvent::AckPacket& ackedPacket(
       const AckEvent& ack,
       PacketNum packetNum) {
-    const auto it = std::find_if(
-        ack.ackedPackets.begin(),
-        ack.ackedPackets.end(),
-        [packetNum](const auto& packet) {
+    const auto it =
+        std::ranges::find_if(ack.ackedPackets, [packetNum](const auto& packet) {
           return packet.packetNum == packetNum;
         });
     CHECK(it != ack.ackedPackets.end());
@@ -8917,6 +8894,58 @@ TEST_P(AckEventFirstArrivalTest, SameAckEqualTimestampsHaveUnknownOrder) {
       FirstArrival::Unknown, ackedPacket(ack, originalPacketNum_).firstArrival);
   EXPECT_EQ(
       FirstArrival::Unknown, ackedPacket(ack, clonePacketNum_).firstArrival);
+}
+
+class AckReceiveTimestampsStatsTest : public Test {
+ protected:
+  void SetUp() override {
+    conn_.statsCallback = &quicStats_;
+    setReceiveTimestampsConfig(conn_, 10);
+    emplacePackets(conn_, 10, startTime_, PacketNumberSpace::AppData);
+  }
+
+  quic::Expected<AckEvent, QuicError> processAck(const ReadAckFrame& frame) {
+    return processAckFrame(
+        conn_,
+        PacketNumberSpace::AppData,
+        frame,
+        [](auto&) -> quic::Expected<void, quic::QuicError> { return {}; },
+        [](const auto&, const auto&) -> quic::Expected<void, quic::QuicError> {
+          return {};
+        },
+        [](auto&, auto, auto&, bool) -> quic::Expected<void, quic::QuicError> {
+          return {};
+        },
+        startTime_ + 10ms);
+  }
+
+  NiceMock<MockQuicStats> quicStats_;
+  QuicServerConnectionState conn_{
+      FizzServerQuicHandshakeContext::Builder().build()};
+  const TimePoint startTime_{Clock::now()};
+};
+
+TEST_F(AckReceiveTimestampsStatsTest, ReportsTimestampsStoredFromAck) {
+  auto frame = makeDraft02AckFrame(
+      9,
+      {{.deltaLargestAcknowledged = 0,
+        .timestamp_delta_count = 3,
+        .deltas = {500, 10, 5}}});
+
+  EXPECT_CALL(
+      quicStats_,
+      onAckReceiveTimestampsReceived(
+          3, FrameType::ACK_RECEIVE_TIMESTAMPS_DRAFT_02));
+  ASSERT_FALSE(processAck(frame).hasError());
+}
+
+TEST_F(AckReceiveTimestampsStatsTest, DoesNotReportAckWithoutTimestamps) {
+  ReadAckFrame frame;
+  frame.largestAcked = 9;
+  frame.ackBlocks.emplace_back(0, 9);
+
+  EXPECT_CALL(quicStats_, onAckReceiveTimestampsReceived(_, _)).Times(0);
+  ASSERT_FALSE(processAck(frame).hasError());
 }
 
 } // namespace quic::test

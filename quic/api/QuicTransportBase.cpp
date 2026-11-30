@@ -21,6 +21,7 @@
 #include <quic/state/QuicStateFunctions.h>
 #include <quic/state/QuicStreamFunctions.h>
 #include <quic/state/QuicStreamUtilities.h>
+#include <algorithm>
 #include <memory>
 
 namespace {
@@ -450,11 +451,14 @@ void QuicTransportBase::schedulePingTimeout(
   scheduleTimeout(&pingTimeout_, timeout);
 }
 
-void QuicTransportBase::setAckRxTimestampsEnabled(bool enableAckRxTimestamps) {
-  if (!enableAckRxTimestamps) {
-    conn_->transportSettings.maybeAckReceiveTimestampsConfigSentToPeer =
-        std::nullopt;
-  }
+void QuicTransportBase::disableAckRxTimestamps() {
+  conn_->transportSettings.maybeAckReceiveTimestampsConfigSentToPeer =
+      std::nullopt;
+}
+
+void QuicTransportBase::disableTimestampFrameWriting() {
+  conn_->transportSettings.oneRttTimestampFrameWriteMode =
+      TimestampFrameWriteMode::Disabled;
 }
 
 void QuicTransportBase::setEarlyDataAppParamsHandler(
@@ -725,11 +729,12 @@ QuicTransportBase::updateReliableDeliveryCheckpoint(StreamId id) {
 quic::Expected<void, LocalErrorCode> QuicTransportBase::resetStreamReliably(
     StreamId id,
     ApplicationErrorCode errorCode) {
-  if (!conn_->transportSettings.advertisedReliableResetStreamSupport ||
-      !conn_->peerAdvertisedReliableStreamResetSupport) {
-    return quic::make_unexpected(LocalErrorCode::INVALID_OPERATION);
-  }
-  return resetStreamInternal(id, errorCode, true /* reliable */);
+  return resetStreamInternal(id, errorCode, isReliableResetSupported());
+}
+
+bool QuicTransportBase::isReliableResetSupported() const {
+  return conn_->transportSettings.advertisedReliableResetStreamSupport &&
+      conn_->peerAdvertisedReliableStreamResetSupport;
 }
 
 void QuicTransportBase::setCmsgs(const folly::SocketCmsgMap& options) {
@@ -806,10 +811,7 @@ void QuicTransportBase::invokePeekDataAndCallbacks() {
   std::vector<StreamId> peekableStreamsCopy;
   const auto& peekableStreams = conn_->streamManager->peekableStreams();
   peekableStreamsCopy.reserve(peekableStreams.size());
-  std::copy(
-      peekableStreams.begin(),
-      peekableStreams.end(),
-      std::back_inserter(peekableStreamsCopy));
+  std::ranges::copy(peekableStreams, std::back_inserter(peekableStreamsCopy));
   MVVLOG(10) << __func__
              << " peekableListCopy.size()=" << peekableStreamsCopy.size();
   for (StreamId streamId : peekableStreamsCopy) {

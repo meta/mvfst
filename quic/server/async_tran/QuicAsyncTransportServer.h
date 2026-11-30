@@ -23,13 +23,16 @@ class QuicAsyncTransportServer {
   explicit QuicAsyncTransportServer(
       QuicAsyncTransportAcceptor::AsyncTransportHook asyncTransportHook,
       quic::TransportSettings ts = quic::TransportSettings());
-  virtual ~QuicAsyncTransportServer() = default;
+  virtual ~QuicAsyncTransportServer();
 
   void setFizzContext(
       std::shared_ptr<const fizz::server::FizzServerContext> ctx);
 
+  // Zero uses the available CPU count.
+  // Capped at QuicServer::kMaxWorkers.
   void start(const quic::SocketAddress& address, size_t numThreads = 0);
 
+  // Borrows the EventBases, which must satisfy QuicServer::bind's contract.
   void start(
       const quic::SocketAddress& address,
       std::vector<folly::EventBase*> evbs);
@@ -44,6 +47,7 @@ class QuicAsyncTransportServer {
   void createAcceptors(std::vector<folly::EventBase*>& evbs);
 
   QuicAsyncTransportAcceptor::AsyncTransportHook asyncTransportHook_;
+  quic::TransportSettings transportSettings_;
   std::shared_ptr<quic::QuicServer> quicServer_;
   std::vector<std::unique_ptr<QuicAsyncTransportAcceptor>> acceptors_;
   std::vector<std::unique_ptr<folly::ScopedEventBaseThread>> workerEvbs_;

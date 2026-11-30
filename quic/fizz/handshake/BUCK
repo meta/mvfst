@@ -1,4 +1,4 @@
-load("@fbcode//quic:defs.bzl", "mvfst_cpp_library", "mvfst_fbcode_only")
+load("@fbsource//xplat/quic:defs.bzl", "mvfst_cpp_library", "mvfst_fbcode_only")
 
 oncall("traffic_protocols")
 
@@ -11,10 +11,10 @@ mvfst_cpp_library(
         "FizzBridge.h",
     ],
     exported_deps = [
-        "//fizz/crypto/aead:aead",
-        "//fizz/protocol:types",
-        "//quic:constants",
-        "//quic/handshake:aead",
+        "fbsource//xplat/fizz/crypto/aead:aead",
+        "fbsource//xplat/fizz/protocol:types",
+        "fbsource//xplat/quic:constants",
+        "fbsource//xplat/quic/handshake:aead",
     ],
 )
 
@@ -27,12 +27,12 @@ mvfst_cpp_library(
         "ContiguousAead.h",
     ],
     deps = [
-        "//fizz/crypto/aead:cryptoutil",
-        "//quic/common:mvfst_logging",
+        "fbsource//xplat/fizz/crypto/aead:cryptoutil",
+        "fbsource//xplat/quic/common:mvfst_logging",
     ],
     exported_deps = [
-        "//fizz/crypto/aead:aead",
-        "//quic/handshake:aead",
+        "fbsource//xplat/fizz/crypto/aead:aead",
+        "fbsource//xplat/quic/handshake:aead",
     ],
 )
 
@@ -50,9 +50,9 @@ mvfst_fbcode_only(
         "ovr_config//os:linux-x86_64",
     ],
     deps = [
+        "fbsource//xplat/folly:c_portability",
         ":contiguous_aead",
         ":fizz_bridge",
-        "//folly:c_portability",
     ] + select({
         "ovr_config//cpu:arm64": [
             "//xsec_crypto/haberdashery/bindings/c89/aead:aes128gcm_neoversev2",
@@ -66,8 +66,8 @@ mvfst_fbcode_only(
         ],
     }),
     exported_deps = [
-        "//fizz/crypto/aead:aead",
-        "//quic/handshake:aead",
+        "fbsource//xplat/fizz/crypto/aead:aead",
+        "fbsource//xplat/quic/handshake:aead",
     ],
 )
 
@@ -88,13 +88,13 @@ mvfst_cpp_library(
         "fbsource//xplat/fizz/constraints:profile[mnscrypto-only]": ["-DMVFST_MBED"],  # @fb-only
     }),
     deps = [
-        "//quic/common:mvfst_logging",
+        "fbsource//xplat/quic/common:mvfst_logging",
     ],
     exported_deps = [
-        "//quic/codec:packet_number_cipher",
+        "fbsource//xplat/quic/codec:packet_number_cipher",
     ] + select({
         "DEFAULT": ["fbsource//xplat/folly/ssl:openssl_ptr_types"],
-        "fbsource//xplat/fizz/constraints:profile[mnscrypto-only]": ["//quic/facebook/mbed:mbed_packetnum_cipher"],  # @fb-only
+        "fbsource//xplat/fizz/constraints:profile[mnscrypto-only]": ["fbsource//xplat/quic/facebook/mbed:mbed_packetnum_cipher"],  # @fb-only
     }),
 )
 
@@ -111,41 +111,45 @@ mvfst_cpp_library(
         "FizzTransportParameters.h",
         "QuicFizzFactory.h",
     ],
+    # The xsec crypto bridge only exists in fbcode (justknobs, xsec_crypto).
+    fbcode_only_deps = select({
+        "DEFAULT": [],
+        "ovr_config//runtime/constraints:fbcode": select({
+            "DEFAULT": [],  # @fb-only
+            "fbcode//quic:use_alt_crypto-enabled": ["fbsource//xplat/quic/facebook/handshake:xsec_ecb_packet_number_cipher"],  # @fb-only
+            "ovr_config//build_mode:arvr_mode[enabled]": [],  # @fb-only
+            "ovr_config//runtime/constraints:android-host-test": [],  # @fb-only
+        }),  # @fb-only
+    }),
+    fbcode_only_exported_deps = select({
+        "DEFAULT": [],
+        "ovr_config//runtime/constraints:fbcode": select({
+            "DEFAULT": [],  # @fb-only
+            "fbcode//quic:use_alt_crypto-enabled": ["fbsource//xplat/quic/facebook/handshake:xsec_crypto_bridge"],  # @fb-only
+            "ovr_config//build_mode:arvr_mode[enabled]": [],  # @fb-only
+            "ovr_config//runtime/constraints:android-host-test": [],  # @fb-only
+        }),  # @fb-only
+    }),
     preprocessor_flags = select({
         "DEFAULT": [],
         "fbsource//xplat/fizz/constraints:profile[mnscrypto-only]": ["-DMVFST_MBED"],  # @fb-only
     }),
     deps = [
+        "fbsource//xplat/fizz/crypto:crypto",
+        "fbsource//xplat/fizz/crypto:utils",
+        "fbsource//xplat/fizz/crypto/aead:aead",
+        "fbsource//xplat/quic/common:optional",
         ":fizz_bridge",  # @manual included via QUIC_DEFAULT_AEAD_HEADER macro
-        "//fizz/crypto:crypto",
-        "//fizz/crypto:utils",
-        "//fizz/crypto/aead:aead",
-        "//quic/common:optional",
-    ] + select({
-        "DEFAULT": [":fizz_packet_number_cipher"],
-        "ovr_config//runtime/constraints:fbcode": select({
-            "DEFAULT": [":fizz_packet_number_cipher"],  # @fb-only
-            "fbcode//quic:use_alt_crypto-enabled": ["fbcode//quic/facebook/handshake:xsec_ecb_packet_number_cipher"],  # @fb-only
-            "ovr_config//build_mode:arvr_mode[enabled]": [":fizz_packet_number_cipher"],  # @fb-only
-            "ovr_config//runtime/constraints:android-host-test": [":fizz_packet_number_cipher"],  # @fb-only
-        }),  # @fb-only
-    }),
+        ":fizz_packet_number_cipher",
+    ],
     exported_deps = [
-        "//fizz/protocol:default_factory",
-        "//fizz/record:record",
-        "//quic/common:buf_util",
-        "//quic/common:mvfst_logging",
-        "//quic/folly_utils:folly_utils",
-        "//quic/handshake:handshake",
-        "//quic/handshake:retry_integrity_tag_generator",
-        "//quic/handshake:transport_parameters",
-    ] + select({
-        "DEFAULT": [],
-        "ovr_config//runtime/constraints:fbcode": select({
-            "DEFAULT": [],  # @fb-only
-            "fbcode//quic:use_alt_crypto-enabled": ["fbcode//quic/facebook/handshake:xsec_crypto_bridge"],  # @fb-only
-            "ovr_config//build_mode:arvr_mode[enabled]": [],  # @fb-only
-            "ovr_config//runtime/constraints:android-host-test": [],  # @fb-only
-        }),  # @fb-only
-    }),
+        "fbsource//xplat/fizz/protocol:default_factory",
+        "fbsource//xplat/fizz/record:record",
+        "fbsource//xplat/quic/common:buf_util",
+        "fbsource//xplat/quic/common:mvfst_logging",
+        "fbsource//xplat/quic/folly_utils:folly_utils",
+        "fbsource//xplat/quic/handshake:handshake",
+        "fbsource//xplat/quic/handshake:retry_integrity_tag_generator",
+        "fbsource//xplat/quic/handshake:transport_parameters",
+    ],
 )

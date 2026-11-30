@@ -29,6 +29,7 @@
 #include <quic/state/stream/StreamSendHandlers.h>
 
 #include <algorithm>
+#include <limits>
 
 namespace quic {
 using namespace std::chrono_literals;
@@ -378,20 +379,12 @@ quic::Expected<void, QuicError> processClientInitialParams(
   }
   auto quicExperiment = quicExperimentResult.value();
 
-  auto reliableResetTpIter = findParameter(
-      clientParams.parameters,
-      static_cast<TransportParameterId>(
-          TransportParameterId::reliable_stream_reset));
-  if (reliableResetTpIter != clientParams.parameters.end()) {
-    if (!reliableResetTpIter->value->empty()) {
-      return quic::make_unexpected(QuicError(
-          TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
-          "Reliable reset transport parameter must be empty"));
-    }
-    conn.peerAdvertisedReliableStreamResetSupport = true;
-  } else {
-    conn.peerAdvertisedReliableStreamResetSupport = false;
+  auto reliableResetResult =
+      getReliableStreamResetParameter(clientParams.parameters);
+  if (reliableResetResult.hasError()) {
+    return quic::make_unexpected(reliableResetResult.error());
   }
+  conn.peerAdvertisedReliableStreamResetSupport = reliableResetResult.value();
 
   // validate that we didn't receive original connection ID, stateless
   // reset token, or preferred address.
@@ -498,7 +491,10 @@ quic::Expected<void, QuicError> processClientInitialParams(
           TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
           "max_datagram_frame_size too small"));
     }
-    conn.datagramState.maxWriteFrameSize = maxDatagramFrameSize.value();
+    conn.datagramState.maxWriteFrameSize =
+        static_cast<uint32_t>(std::min<uint64_t>(
+            maxDatagramFrameSize.value(),
+            std::numeric_limits<uint32_t>::max()));
   }
 
   // Default to max because we can probe PMTU now, and this will be the upper
@@ -525,8 +521,9 @@ quic::Expected<void, QuicError> processClientInitialParams(
   // Reset before populate so stale state can't leak into a reprocess path.
   conn.maybePeerReceiveTimestampsConfig = std::nullopt;
 
-  // Draft-02 wins when peer advertises a positive draft-02 max AND local can
-  // speak it; otherwise fall back to legacy. Selection keys on max>0 (not
+  // Draft-02 wins when peer advertises a positive draft-02 max AND local
+  // sends draft-02 (`sendDraft02AckReceiveTimestamps`); otherwise fall back
+  // to legacy. Selection keys on max>0 (not
   // mere presence): a draft-02 max of 0 means the peer is not requesting
   // draft-02 timestamps, so a peer advertising draft-02 max=0 alongside a
   // legacy max>0 must negotiate LegacyMvfst rather than DraftIetf02{max=0}
@@ -539,7 +536,7 @@ quic::Expected<void, QuicError> processClientInitialParams(
       conn.transportSettings.maxReceiveTimestampsPerAckStored;
   if (draft02MaxReceiveTimestampsPerAck.has_value() &&
       *draft02MaxReceiveTimestampsPerAck > 0 &&
-      conn.transportSettings.enableIetfAckReceiveTimestamps) {
+      conn.transportSettings.sendDraft02AckReceiveTimestamps) {
     conn.maybePeerReceiveTimestampsConfig = PeerReceiveTimestampsConfig{
         .version = AckReceiveTimestampsVersion::DraftIetf02,
         .maxReceiveTimestampsPerAck =
@@ -576,6 +573,8 @@ quic::Expected<void, QuicError> processClientInitialParams(
           kDefaultTimestampFrameTimestampExponent));
   if (conn.readCodec) {
     auto codecParams = conn.readCodec->getCodecParameters();
+    codecParams.peerAckDelayExponent =
+        static_cast<uint8_t>(conn.peerAckDelayExponent);
     codecParams.peerTimestampFrameTimestampExponent =
         conn.peerTimestampFrameState.sendExponent;
     conn.readCodec->setCodecParameters(std::move(codecParams));
@@ -1830,6 +1829,7 @@ quic::Expected<void, QuicError> onServerReadDataFromOpen(
         }
         case QuicFrame::Type::TimestampFrame:
           isNonProbingPacket = true;
+          QUIC_STATS(conn.statsCallback, onTimestampFrameReceived);
           break;
         case QuicFrame::Type::DatagramFrame: {
           DatagramFrame& frame = *quicFrame.asDatagramFrame();

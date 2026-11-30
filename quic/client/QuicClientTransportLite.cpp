@@ -8,6 +8,7 @@
 #include <quic/client/QuicClientTransportLite.h>
 #include <quic/common/MvfstLogging.h>
 
+#include <folly/lang/CheckedMath.h>
 #include <folly/portability/Sockets.h>
 #include <algorithm>
 
@@ -264,18 +265,12 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
   auto* sconePacket = parsedPacket.sconePacket();
   StatelessReset* statelessReset = parsedPacket.statelessReset();
   if (statelessReset) {
-    const auto& token = clientConn_->statelessResetToken;
-    if (statelessReset->token == token) {
-      MVVLOG(4) << "Received Stateless Reset " << *this;
-      conn_->peerConnectionError = QuicError(
-          QuicErrorCode(LocalErrorCode::CONNECTION_RESET),
-          toString(LocalErrorCode::CONNECTION_RESET));
-      return quic::make_unexpected(
-          QuicError(LocalErrorCode::NO_ERROR, "Stateless Reset Received"));
-    }
-    MVVLOG(4) << "Drop StatelessReset for bad connId or token " << *this;
-    // Don't treat this as a fatal error, just ignore the packet.
-    return {};
+    MVVLOG(4) << "Received Stateless Reset " << *this;
+    conn_->peerConnectionError = QuicError(
+        QuicErrorCode(LocalErrorCode::CONNECTION_RESET),
+        toString(LocalErrorCode::CONNECTION_RESET));
+    return quic::make_unexpected(
+        QuicError(LocalErrorCode::NO_ERROR, "Stateless Reset Received"));
   }
 
   RetryPacket* retryPacket = parsedPacket.retryPacket();
@@ -323,6 +318,7 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
 
     clientConn_ = tempConn.get();
     conn_.reset(tempConn.release());
+    conn_->pathManager->setPathValidationCallback(this);
 
     clientConn_->retryToken = retryPacket->header.getToken();
 
@@ -1046,6 +1042,12 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
                 "Rejection of zero rtt parameters unsupported"));
           }
         }
+      } else {
+        auto receiveTimestampsResult = processServerReceiveTimestampsParams(
+            *clientConn_, serverParams.value());
+        if (!receiveTimestampsResult.has_value()) {
+          return quic::make_unexpected(receiveTimestampsResult.error());
+        }
       }
       updateNegotiatedAckFeatures(*conn_);
 
@@ -1076,11 +1078,12 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
         }
       }
       if (clientConn_->statelessResetToken) {
-        conn_->readCodec->setStatelessResetToken(
-            clientConn_->statelessResetToken.value());
-        auto& cryptoFactory = handshakeLayer->getCryptoFactory();
-        conn_->readCodec->setCryptoEqual(
-            cryptoFactory.getCryptoEqualFunction());
+        for (auto& cidData : conn_->peerConnectionIds) {
+          if (cidData.sequenceNumber == kInitialConnectionIdSequenceNumber) {
+            cidData.token = clientConn_->statelessResetToken;
+          }
+        }
+        conn_->updateStatelessResetTokens();
       }
     }
 
@@ -1324,6 +1327,7 @@ QuicClientTransportLite::startCryptoHandshake() {
 
   auto handshakeLayer = clientConn_->clientHandshakeLayer;
   auto& cryptoFactory = handshakeLayer->getCryptoFactory();
+  conn_->readCodec->setCryptoEqual(cryptoFactory.getCryptoEqualFunction());
 
   auto version = conn_->originalVersion.value();
   auto initialWriteCipherResult = cryptoFactory.getClientInitialCipher(
@@ -1417,6 +1421,16 @@ bool QuicClientTransportLite::hasZeroRttWriteCipher() const {
   return clientConn_->zeroRttWriteCipher != nullptr;
 }
 
+void QuicClientTransportLite::flushPendingZeroRttData() {
+  if (closeState_ != CloseState::OPEN ||
+      clientConn_->transportSettings.isPriming ||
+      !clientConn_->zeroRttWriteCipher || conn_->oneRttWriteCipher ||
+      !writeLooper_->isLoopCallbackScheduled()) {
+    return;
+  }
+  pacedWriteDataToSocket();
+}
+
 std::shared_ptr<QuicTransportBaseLite> QuicClientTransportLite::sharedGuard() {
   return shared_from_this();
 }
@@ -1449,6 +1463,12 @@ void QuicClientTransportLite::errMessage(
             isTimeoutScheduled(happyEyeballsState.connAttemptDelayTimeout)) {
           happyEyeballsState.connAttemptDelayTimeout->timeoutExpired();
           cancelTimeout(happyEyeballsState.connAttemptDelayTimeout);
+        }
+        // Last, so the callback sees the transport after the switch to the
+        // second socket rather than partway through it.
+        if (happyEyeballsState.firstAddressFailureCallback) {
+          happyEyeballsState.firstAddressFailureCallback(
+              clientConn_->peerAddress);
         }
       } else if (
           cmsg.cmsg_level == SOL_IP &&
@@ -1861,6 +1881,18 @@ void QuicClientTransportLite::start(
     return;
   }
   conn_->currentPathId = addPathRes.value();
+
+  // Clients that keep the default settings never call setTransportSettings().
+  if (!conn_->bufAccessor) {
+    size_t capacity = 0;
+    MVCHECK(
+        folly::checked_mul(
+            &capacity,
+            static_cast<size_t>(kDefaultMaxUDPPayload),
+            static_cast<size_t>(conn_->transportSettings.maxBatchSize)),
+        "ContinuousMemory buffer capacity overflow");
+    createBufAccessor(capacity);
+  }
 
   auto handshakeResult = startCryptoHandshake();
   if (!handshakeResult.has_value()) {

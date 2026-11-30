@@ -242,6 +242,10 @@ struct QuicStreamLike {
       } else if (
           lastElement.offset + lastElement.data.chainLength() >=
           startingOffset) {
+        if (lastElement.offset + lastElement.data.chainLength() >
+            startingOffset) {
+          lastElement.eof = false;
+        }
         lastElement.data = lastElement.data.splitAtMost(
             size_t(startingOffset - lastElement.offset));
         return;
@@ -258,6 +262,9 @@ struct QuicStreamLike {
       if (offset >= startingOffset) {
         offsetsToRemove.insert(offset);
       } else if (offset + buf->data.chainLength() >= startingOffset) {
+        if (offset + buf->data.chainLength() > startingOffset) {
+          buf->eof = false;
+        }
         buf->data = buf->data.splitAtMost(size_t(startingOffset - offset));
       }
     }
@@ -397,7 +404,23 @@ struct QuicStreamState : public QuicStreamLike {
     // received yet). Set when we write a blocked data frame on the stream;
     // cleared when we receive a flow control update for the stream.
     bool pendingBlockedFrame{false};
+    // See QuicSocketLite::setStreamManualRead().
+    bool manualRead{false};
+    // Offset up to which receive credit has been released. Never exceeds
+    // deliveredReadOffset().
+    uint64_t releasedReadOffset{0};
   };
+
+  // Offset of the data delivered to the app, excluding the FIN byte.
+  [[nodiscard]] uint64_t deliveredReadOffset() const noexcept {
+    return finalReadOffset ? std::min(currentReadOffset, *finalReadOffset)
+                           : currentReadOffset;
+  }
+
+  // Bytes delivered to the app but not yet released for flow control.
+  [[nodiscard]] uint64_t unreleasedReadBytes() const noexcept {
+    return deliveredReadOffset() - flowControlState.releasedReadOffset;
+  }
 
   StreamFlowControlState flowControlState;
 

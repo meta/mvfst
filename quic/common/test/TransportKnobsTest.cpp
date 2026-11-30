@@ -11,7 +11,7 @@
 #include <chrono>
 #include <limits>
 
-#include <folly/Format.h>
+#include <fmt/format.h>
 #include <folly/portability/GTest.h>
 
 namespace quic::test {

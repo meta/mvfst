@@ -1,4 +1,4 @@
-load("@fbcode//quic:defs.bzl", "mvfst_cpp_library")
+load("@fbsource//xplat/quic:defs.bzl", "mvfst_cpp_library")
 
 oncall("traffic_protocols")
 
@@ -13,20 +13,20 @@ mvfst_cpp_library(
         "FizzServerQuicHandshakeContext.h",
     ],
     deps = [
+        "fbsource//xplat/fizz/protocol:protocol",
+        "fbsource//xplat/fizz/server:replay_cache",
+        "fbsource//xplat/quic:constants",
+        "fbsource//xplat/quic/common:mvfst_logging",
+        "fbsource//xplat/quic/fizz/handshake:fizz_bridge",
+        "fbsource//xplat/quic/server/state:server",
         ":handshake_app_token",
-        "//fizz/protocol:protocol",
-        "//fizz/server:replay_cache",
-        "//quic:constants",
-        "//quic/common:mvfst_logging",
-        "//quic/fizz/handshake:fizz_bridge",
-        "//quic/server/state:server",
     ],
     exported_deps = [
-        "//fizz/server:fizz_server_context",
-        "//fizz/server:protocol",
-        "//quic/common:circular_deque",
-        "//quic/fizz/handshake:fizz_handshake",
-        "//quic/server/handshake:server_handshake",
+        "fbsource//xplat/fizz/server:fizz_server_context",
+        "fbsource//xplat/fizz/server:protocol",
+        "fbsource//xplat/quic/common:circular_deque",
+        "fbsource//xplat/quic/fizz/handshake:fizz_handshake",
+        "fbsource//xplat/quic/server/handshake:server_handshake",
     ],
 )
 
@@ -39,13 +39,13 @@ mvfst_cpp_library(
         "AppToken.h",
     ],
     deps = [
-        "//fizz/server:protocol",
-        "//quic:constants",
-        "//quic/fizz/handshake:fizz_handshake",
+        "fbsource//xplat/fizz/server:protocol",
+        "fbsource//xplat/quic:constants",
+        "fbsource//xplat/quic/fizz/handshake:fizz_handshake",
     ],
     exported_deps = [
-        "//fizz/record:record",
-        "//quic/common:optional",
-        "//quic/server/handshake:app_token",
+        "fbsource//xplat/fizz/record:record",
+        "fbsource//xplat/quic/common:optional",
+        "fbsource//xplat/quic/server/handshake:app_token",
     ],
 )

@@ -52,7 +52,7 @@ struct CongestionControlConfig {
   // limited.
   bool leaveHeadroomForCwndLimited{false};
 
-  // Used by: Cubic, BBR2, and BBR2Modular
+  // Used by: Cubic, BBR2, BBR3, and Cuback
   // Allow a congestion controller to undo its congestion response when every
   // packet in a loss episode is explicitly acknowledged as spurious.
   bool enableSpuriousLossRecovery{true};
@@ -74,17 +74,17 @@ struct CongestionControlConfig {
   // Used by: BBR1
   Optional<AckFrequencyConfig> ackFrequencyConfig;
 
-  // Used by: BBR2
-  // Whether BBR2 should ignore inflightLongTerm when setting its cwnd.
+  // Used by: BBR2 and BBR3
+  // Whether to ignore inflightLongTerm when setting the cwnd.
   bool ignoreInflightLongTerm{false};
 
-  // Used by: BBR2
-  // Whether BBR2 should ignore its short term model
+  // Used by: BBR2 and BBR3
+  // Whether to ignore the short term model
   // (inflight/bandwidth ShortTerm).
   bool ignoreShortTerm{false};
 
-  // Used by: BBR2
-  // Whether BBR2 should check packet loss to exit startup
+  // Used by: BBR2 and BBR3
+  // Whether to check packet loss to exit startup
   bool exitStartupOnLoss{true};
 
   // Used by: BBR2
@@ -95,16 +95,16 @@ struct CongestionControlConfig {
   // Enabled cwnd modulation using loss recovery in ProbeBW/ProbeRTT states
   bool enableRecoveryInProbeStates{true};
 
-  // Used by: BBR2
-  // Whether BBR2 should enable reno coexistence.
+  // Used by: BBR2 and BBR3
+  // Whether to enable reno coexistence.
   bool enableRenoCoexistence{false};
 
-  // Used by: BBR2Modular
-  // Whether BBR2 should use precautionary bandwidth probing.
+  // Used by: BBR3
+  // Whether to use precautionary bandwidth probing.
   bool enablePrecautionaryBandwidthProbing{false};
 
-  // Used by: BBR2
-  // Whether BBR2 paces the initial congestion window.
+  // Used by: BBR2 and BBR3
+  // Whether to pace the initial congestion window.
   bool paceInitCwnd{false};
 
   // Used by: BBR2
@@ -346,9 +346,6 @@ struct TransportSettings {
   DurationRep timeReorderingThreshDividend{
       kDefaultTimeReorderingThreshDividend};
   DurationRep timeReorderingThreshDivisor{kDefaultTimeReorderingThreshDivisor};
-  // A temporary type to control DataPath write style. Will be gone after we
-  // are done with experiment.
-  DataPathType dataPathType{DataPathType::ChainedMemory};
   // Whether or not we should stop writing a packet after writing a single
   // stream frame to it.
   bool streamFramePerPacket{false};
@@ -445,8 +442,6 @@ struct TransportSettings {
   bool removeStreamAfterEomCallbackUnset{false};
   // Whether to include cwnd hint in new session tickets for 0-rtt
   bool includeCwndHintsInSessionTicket{false};
-  // Whether to use cwnd hints received in resumption tickets for 0-rtt
-  bool useCwndHintsInSessionTicket{false};
 
   // The default priority to instantiate streams with.
   PriorityQueue::Priority defaultPriority;
@@ -461,6 +456,9 @@ struct TransportSettings {
   // If structure is not initialized, ACK receive timestamps are
   // not requested from peer regardless of whether the peer
   // supports them.
+  //
+  // This endpoint sends receive timestamps to a peer that requests them only
+  // when this is set.
   Optional<AckReceiveTimestampsConfig>
       maybeAckReceiveTimestampsConfigSentToPeer;
 
@@ -473,19 +471,19 @@ struct TransportSettings {
 
   // When true, advertise the draft-ietf-quic-receive-ts-02 transport
   // parameters (TP 0x4ac07, 0x4ac26) whenever
-  // `maybeAckReceiveTimestampsConfigSentToPeer` is set, and accept incoming
-  // draft-02 ACK_RECEIVE_TIMESTAMPS frames.
+  // `maybeAckReceiveTimestampsConfigSentToPeer` is set, accept incoming
+  // draft-02 ACK_RECEIVE_TIMESTAMPS frames, and don't send legacy mvfst or
+  // ACK_EXTENDED receive timestamps. Accepting those is governed by
+  // `advertiseLegacyAckReceiveTimestamps`.
   bool enableIetfAckReceiveTimestamps{false};
   // When true, advertise the legacy mvfst receive-timestamps transport
   // parameters (ack_receive_timestamps_enabled = 0xff0a001 and friends).
   bool advertiseLegacyAckReceiveTimestamps{true};
-  // Per-direction send opt-out for draft-02 ACK_RECEIVE_TIMESTAMPS. When
-  // false, this endpoint will NOT send draft-02 frames even if the peer
-  // advertised the receive-timestamps TPs (draft-ietf-quic-receive-ts-02
-  // negotiation is one-way; the peer advertising governs the peer->us
-  // direction independently). Lets an operator say "we want timestamps from
-  // the peer but won't send any" without flipping the global enableIetf
-  // kill-switch.
+  // When true, send draft-02 ACK_RECEIVE_TIMESTAMPS frames instead of legacy
+  // ones to a peer that advertised the draft-02 receive-timestamps TPs, as
+  // long as `maybeAckReceiveTimestampsConfigSentToPeer` is set. Independent
+  // of `enableIetfAckReceiveTimestamps` (draft-ietf-quic-receive-ts-02
+  // negotiation is one-way).
   bool sendDraft02AckReceiveTimestamps{true};
   // Close the connection completely if a migration occurs during the handshake.
   bool closeIfMigrationDuringHandshake{true};

@@ -9,9 +9,7 @@
 #include <quic/server/QuicServer.h>
 
 #include <folly/Random.h>
-#include <folly/io/async/EventBaseManager.h>
 #include <folly/portability/GFlags.h>
-#include <folly/system/HardwareConcurrency.h>
 #include <quic/codec/DefaultConnectionIdAlgo.h>
 #include <quic/codec/QuicHeaderCodec.h>
 #include <quic/server/QuicReusePortUDPSocketFactory.h>
@@ -19,6 +17,8 @@
 #include <quic/server/QuicSharedUDPSocketFactory.h>
 #include <quic/server/SlidingWindowRateLimiter.h>
 #include <iterator>
+#include <stdexcept>
+#include <string>
 
 FOLLY_GFLAGS_DEFINE_int32(
     qs_conn_id_version,
@@ -28,21 +28,8 @@ FOLLY_GFLAGS_DEFINE_int32(
 namespace {
 using namespace quic;
 
-[[maybe_unused]] constexpr std::string_view kQuicServerNotInitialized =
-    "Quic server is not initialized. "
-    "Consider calling waitUntilInitialized() prior to: ";
-
-void checkRunningInThread(const std::thread::id expectedThreadId) {
-  MVCHECK(std::this_thread::get_id() == expectedThreadId);
-}
-
-// these two functions either delete the IOExecutor if we own it, or otherwise
-// no-op
-void ownedEvbDeleter(folly::IOExecutor* evb) {
-  std::default_delete<folly::IOExecutor>()(evb);
-}
-
-void unownedEvbDeleter(folly::IOExecutor*) {}
+[[maybe_unused]] constexpr std::string_view kQuicServerNotBound =
+    "Quic server is not bound. Consider calling bind() prior to: ";
 
 void validateHealthCheckToken(const std::string& healthCheckToken) {
   // Make sure the token satisfies the required properties, i.e. it is not a
@@ -57,10 +44,9 @@ void validateHealthCheckToken(const std::string& healthCheckToken) {
 //
 namespace quic {
 
-QuicServer::QuicServer(TransportSettings transportSettings)
+QuicServer::QuicServer(ServerOptions options)
     : transportSettings_(
-          validateTransportSettings(std::move(transportSettings))),
-      mainThreadId_(std::this_thread::get_id()) {
+          validateTransportSettings(std::move(options.transportSettings))) {
 #ifdef _WIN32
   listenerSocketFactory_ = std::make_unique<QuicReusePortUDPSocketFactory>(
       true /* reusePort*/, true /* reuseAddr */);
@@ -73,10 +59,6 @@ QuicServer::QuicServer(TransportSettings transportSettings)
     // cidVersion_ is V1 by default
     cidVersion_ = (ConnectionIdVersion)FLAGS_qs_conn_id_version;
   }
-}
-
-QuicServer::QuicServer(ServerOptions options)
-    : QuicServer(options.transportSettings) {
   supportedVersions_ = std::move(options.supportedVersions);
   socketOptions_ = std::move(options.socketOptions);
   bindOptions_ = options.bindOptions;
@@ -108,201 +90,102 @@ QuicServer::QuicServer(ServerOptions options)
   transportSettingsOverrideFn_ = std::move(options.transportSettingsOverrideFn);
 }
 
-void QuicServer::setQuicServerTransportFactory(
-    std::unique_ptr<QuicServerTransportFactory> factory) {
-  checkRunningInThread(mainThreadId_);
-  transportFactory_ = std::move(factory);
-}
-
-void QuicServer::setQuicUDPSocketFactory(
-    std::unique_ptr<QuicUDPSocketFactory> factory) {
-  checkRunningInThread(mainThreadId_);
-  socketFactory_ = std::move(factory);
-}
-
-void QuicServer::setListenerSocketFactory(
-    std::unique_ptr<QuicUDPSocketFactory> factory) {
-  checkRunningInThread(mainThreadId_);
-  listenerSocketFactory_ = std::move(factory);
-}
-
-void QuicServer::setCongestionControllerFactory(
-    std::shared_ptr<CongestionControllerFactory> ccFactory) {
-  checkRunningInThread(mainThreadId_);
-  MVCHECK(!initialized_, kQuicServerNotInitialized << __func__);
-  MVCHECK(ccFactory);
-  ccFactory_ = std::move(ccFactory);
-}
-
-void QuicServer::setBatchWriterFactoryOverride(
-    quic::BatchWriterFactoryOverride override) {
-  checkRunningInThread(mainThreadId_);
-  MVCHECK(!initialized_, kQuicServerNotInitialized << __func__);
-  batchWriterFactoryOverride_ = std::move(override);
-}
-
-const quic::BatchWriterFactoryOverride&
-QuicServer::getBatchWriterFactoryOverride() const noexcept {
-  return batchWriterFactoryOverride_;
-}
-
 void QuicServer::forEachListenerSocket(
     folly::FunctionRef<void(const folly::AsyncUDPSocket*)> fn) const {
-  for (const auto& worker : workers_) {
-    const auto* sock = worker->getListenerSocket();
-    if (sock != nullptr) {
-      fn(sock);
-    }
+  if (phase_ == State::Stopped) {
+    return;
   }
-}
-
-void QuicServer::setRateLimit(
-    std::function<uint64_t()> count,
-    std::chrono::seconds window) {
-  checkRunningInThread(mainThreadId_);
-  rateLimit_ = quic::make_optional<RateLimit>(std::move(count), window);
-}
-
-void QuicServer::setUnfinishedHandshakeLimit(std::function<int()> limitFn) {
-  checkRunningInThread(mainThreadId_);
-  unfinishedHandshakeLimitFn_ = std::move(limitFn);
-}
-
-void QuicServer::setSupportedVersion(const std::vector<QuicVersion>& versions) {
-  checkRunningInThread(mainThreadId_);
-  supportedVersions_ = versions;
-}
-
-void QuicServer::setProcessId(ProcessId id) noexcept {
-  checkRunningInThread(mainThreadId_);
-  processId_ = id;
+  const auto peers = runState_.peers;
+  std::exception_ptr failure;
+  for (const auto& peer : peers) {
+    if (peer.evb == nullptr || peer.target == nullptr) {
+      continue;
+    }
+    peer.evb->runImmediatelyOrRunInEventBaseThreadAndWait(
+        [target = peer.target, fn, &failure] {
+          try {
+            auto* worker = target->worker;
+            if (worker == nullptr || worker->isStopping()) {
+              return;
+            }
+            if (const auto* sock = worker->getListenerSocket()) {
+              fn(sock);
+            }
+          } catch (...) {
+            if (!failure) {
+              failure = std::current_exception();
+            }
+          }
+        });
+  }
+  if (failure) {
+    std::rethrow_exception(failure);
+  }
 }
 
 ProcessId QuicServer::getProcessId() const noexcept {
   return processId_;
 }
 
-bool QuicServer::isInitialized() const noexcept {
-  return initialized_;
-}
-
-size_t QuicServer::numWorkersToCreate(
-    size_t maxWorkers,
-    size_t numCpu) noexcept {
-  if (maxWorkers == 0) {
-    maxWorkers = numCpu;
-  }
-  return std::min(
-      {numCpu,
-       maxWorkers,
-       static_cast<size_t>(std::numeric_limits<uint8_t>::max())});
-}
-
-void QuicServer::start(const quic::SocketAddress& address, size_t maxWorkers) {
-  checkRunningInThread(mainThreadId_);
-  MVCHECK(ctx_, "Must set a TLS context for the Quic server");
-  MVCHECK_LE(
-      maxWorkers,
-      std::numeric_limits<uint8_t>::max(),
-      "Quic server doesn't support more than "
-          << (int)std::numeric_limits<uint8_t>::max() << " workers");
-  auto const backendDetails = getEventBaseBackendDetails();
-  backendSupportsMultishotCallback_ = backendDetails.supportsRecvmsgMultishot;
-  const size_t numCpu = folly::available_concurrency();
-  auto numWorkers = numWorkersToCreate(maxWorkers, numCpu);
-  if (maxWorkers == 0 && numWorkers < numCpu) {
-    MVLOG_WARNING << "Starting " << numWorkers
-                  << " quic workers on a host with " << numCpu
-                  << " cpus; Quic server doesn't support more workers";
-  }
-
-  // ::start() is the api for QuicServer to construct and own the EventBases the
-  // QuicServerWorkers are running on
-  std::vector<MaybeOwnedEvbPtr> ownedEvbs;
-  ownedEvbs.reserve(numWorkers);
-  for (size_t i = 0; i < numWorkers; ++i) {
-    auto scopedEvb = std::make_unique<folly::ScopedEventBaseThread>(
-        folly::EventBase::Options().setBackendFactory(backendDetails.factory),
-        nullptr,
-        "");
-
-    ownedEvbs.push_back({scopedEvb.release(), ownedEvbDeleter});
-  }
-  initializeImpl(address, std::move(ownedEvbs), true /* useDefaultTransport */);
-  start();
-}
-
-void QuicServer::initialize(
+void QuicServer::bind(
     const quic::SocketAddress& address,
     const std::vector<folly::EventBase*>& evbs,
-    bool useDefaultTransport) {
-  checkRunningInThread(mainThreadId_);
-
-  // transform evbs to std::vector<MaybeOwnedEvbPtr> with no ownership
-  std::vector<MaybeOwnedEvbPtr> unownedEvbs;
-  unownedEvbs.reserve(evbs.size());
-
-  for (auto* evb : evbs) {
-    unownedEvbs.push_back(
-        {static_cast<folly::IOExecutor*>(evb), unownedEvbDeleter});
-  }
-
-  initializeImpl(address, std::move(unownedEvbs), useDefaultTransport);
+    const std::vector<int>& inheritedFds) {
+  bindImpl(address, evbs, inheritedFds);
 }
 
-void QuicServer::initializeImpl(
+void QuicServer::bindImpl(
     const quic::SocketAddress& address,
-    std::vector<MaybeOwnedEvbPtr> evbs,
-    bool useDefaultTransport) {
-  checkRunningInThread(mainThreadId_);
+    const std::vector<folly::EventBase*>& evbs,
+    const std::vector<int>& inheritedFds) {
+  MVCHECK(phase_ == State::Created, "QuicServer::bind requires Created state");
+  if (evbs.size() > kMaxWorkers) {
+    throw std::invalid_argument(
+        "Quic Server does not support more than " +
+        std::to_string(kMaxWorkers) + " workers");
+  }
   MVCHECK(!evbs.empty());
-  MVCHECK_LE(
-      evbs.size(),
-      std::numeric_limits<uint16_t>::max(),
-      "Quic Server does not support more than "
-          << std::numeric_limits<uint16_t>::max() << " workers");
-  MVCHECK(shutdown_);
-  shutdown_ = false;
+  {
+    folly::F14FastSet<folly::EventBase*> seen;
+    for (auto* evb : evbs) {
+      MVCHECK(evb, "QuicServer::bind requires non-null EventBases");
+      MVCHECK(
+          seen.insert(evb).second,
+          "QuicServer::bind requires distinct EventBases");
+    }
+  }
+  if (runState_.stopRequested()) {
+    shutdown(runState_.latchedStopReason());
+    throw std::runtime_error(
+        "QuicServer::bind called after shutdown was requested");
+  }
+  listeningFDs_ = inheritedFds;
 
-  // it the connid algo factory is not set, use default impl
+  // if the connid algo factory is not set, use default impl
   if (!connIdAlgoFactory_) {
     connIdAlgoFactory_ = std::make_unique<DefaultConnectionIdAlgoFactory>();
   }
 
-  if (!ccFactory_) {
-    ccFactory_ = std::make_shared<ServerCongestionControllerFactory>();
+  workerEvbs_ = evbs;
+  try {
+    createWorkers();
+    bindWorkersToSocket(address);
+  } catch (...) {
+    shutdown(LocalErrorCode::INTERNAL_ERROR);
+    throw;
   }
-
-  workerEvbs_.swap(evbs);
-
-  initializeWorkers(useDefaultTransport);
-  bindWorkersToSocket(address);
+  phase_ = State::Bound;
 }
 
-void QuicServer::initializeWorkers(bool useDefaultTransport) {
+void QuicServer::createWorkers() {
   MVVLOG(4) << "Initializing workers";
   MVCHECK(workers_.empty());
-  // iterate in the order of insertion in vector
-  auto workerEvbs = workerEvbs_.rlock();
   runState_.peers.clear();
-  runState_.peers.reserve(workerEvbs->size());
-  for (size_t i = 0; i < workerEvbs->size(); ++i) {
+  runState_.peers.reserve(workerEvbs_.size());
+  for (auto* evb : workerEvbs_) {
     runState_.peers.push_back(
         WorkerEndpoint{
-            .evb = (*workerEvbs)[i]->getEventBase(),
-            .target = std::make_shared<DispatchTarget>()});
-  }
-  for (size_t i = 0; i < workerEvbs->size(); ++i) {
-    auto worker = newWorkerWithoutSocket(i);
-    if (useDefaultTransport) {
-      MVCHECK(transportFactory_, "Transport factory is not set");
-      worker->setTransportFactory(transportFactory_.get());
-      worker->setFizzContext(ctx_);
-    }
-    worker->setWorkerId(i);
-    workers_.push_back(std::move(worker));
-    evbToWorkers_.emplace(
-        (*workerEvbs)[i]->getEventBase(), workers_.back().get());
+            .evb = evb, .target = std::make_shared<DispatchTarget>()});
   }
 }
 
@@ -323,12 +206,18 @@ std::unique_ptr<QuicServerWorker> QuicServer::newWorkerWithoutSocket(
   }
   if (transportStatsFactory_) {
     auto statsCallback = transportStatsFactory_->make();
-    MVCHECK(statsCallback);
+    if (!statsCallback) {
+      throw std::runtime_error(
+          "QuicServer transport stats factory returned null");
+    }
     worker->setTransportStatsCallback(std::move(statsCallback));
   }
-  worker->setConnectionIdAlgo(connIdAlgoFactory_->make());
-  worker->setCongestionControllerFactory(ccFactory_);
-  worker->setBatchWriterFactoryOverride(batchWriterFactoryOverride_);
+  auto connIdAlgo = connIdAlgoFactory_->make();
+  if (!connIdAlgo) {
+    throw std::runtime_error(
+        "QuicServer connection id algo factory returned null");
+  }
+  worker->setConnectionIdAlgo(std::move(connIdAlgo));
   if (rateLimit_) {
     worker->setRateLimiter(
         std::make_unique<SlidingWindowRateLimiter>(
@@ -336,86 +225,164 @@ std::unique_ptr<QuicServerWorker> QuicServer::newWorkerWithoutSocket(
   }
   worker->setUnfinishedHandshakeLimit(unfinishedHandshakeLimitFn_);
   worker->setTransportSettingsOverrideFn(transportSettingsOverrideFn_);
-  worker->setShouldRegisterKnobParamHandlerFn(
-      shouldRegisterKnobParamHandlerFn_);
-  worker->setQuicExperimentHandlerFn(quicExperimentHandlerFn_);
   return worker;
 }
 
 void QuicServer::bindWorkersToSocket(const quic::SocketAddress& address) {
-  auto workerEvbs = workerEvbs_.rlock();
-  auto numWorkers = workerEvbs->size();
-  MVCHECK(!initialized_);
   boundAddress_ = address;
-  for (size_t i = 0; i < numWorkers; ++i) {
-    auto* workerEvb = (*workerEvbs)[i]->getEventBase();
+  std::exception_ptr failure;
+  for (size_t i = 0; i < workerEvbs_.size(); ++i) {
+    auto* workerEvb = workerEvbs_[i];
+    // Synchronous: `this` outlives the call. The AndWait boundary is
+    // noexcept, so capture failures and rethrow below; bindImpl rolls back.
     workerEvb->runImmediatelyOrRunInEventBaseThreadAndWait(
-        [self = this->shared_from_this(),
-         workerEvb,
-         numWorkers,
-         processId = processId_,
-         idx = i] {
-          std::lock_guard<std::mutex> guard(self->startMutex_);
-          if (self->shutdown_) {
+        [this, workerEvb, processId = processId_, idx = i, &failure] {
+          std::scoped_lock guard(startMutex_);
+          if (failure) {
             return;
           }
-          auto workerSocket = self->listenerSocketFactory_->make(workerEvb, -1);
-          auto it = self->evbToWorkers_.find(workerEvb);
-          MVCHECK(it != self->evbToWorkers_.end());
-          auto worker = it->second;
-          int takeoverOverFd = -1;
-          if (self->listeningFDs_.size() > idx) {
-            takeoverOverFd = self->listeningFDs_[idx];
-          }
-          worker->setSocketOptions(&self->socketOptions_);
-          // dup the takenover socket on only one worker and bind the rest
-          if (takeoverOverFd >= 0) {
-            workerSocket->setFD(
-                folly::NetworkSocket::fromFd(::dup(takeoverOverFd)),
-                // set ownership to OWNS to allow ::close()'ing of of the fd
-                // when this server goes away
-                FollyAsyncUDPSocketAlias::FDOwnership::OWNS);
-            worker->setSocket(std::move(workerSocket));
-            if (idx == 0) {
-              self->boundAddress_ = worker->getAddress();
+          try {
+            if (runState_.stopRequested()) {
+              throw std::runtime_error(
+                  "QuicServer bind aborted: shutdown was requested");
             }
-            MVVLOG(4) << "Set up dup()'ed fd for address="
-                      << self->boundAddress_
-                      << " on workerId=" << (int)worker->getWorkerId();
-            worker->applyAllSocketOptions();
-          } else {
-            MVVLOG(4) << "No valid takenover fd found for address="
-                      << self->boundAddress_ << ". binding on worker=" << worker
-                      << " workerId=" << (int)worker->getWorkerId()
-                      << " processId=" << (int)processId;
-            worker->setSocket(std::move(workerSocket));
-            worker->bind(self->boundAddress_, self->bindOptions_);
-            if (idx == 0) {
-              self->boundAddress_ = worker->getAddress();
+            auto worker = newWorkerWithoutSocket(idx);
+            worker->setWorkerId(static_cast<uint8_t>(idx));
+            auto workerSocket = listenerSocketFactory_->make(workerEvb, -1);
+            int takeoverOverFd = -1;
+            if (listeningFDs_.size() > idx) {
+              takeoverOverFd = listeningFDs_[idx];
             }
-          }
-          self->runState_.peers[idx].target->worker = worker;
-          if (idx == (numWorkers - 1)) {
-            MVVLOG(4) << "Initialized all workers in the eventbase";
-            self->initialized_ = true;
-            folly::call_once(
-                self->startDone_, [self]() { self->startDoneBaton_.post(); });
+            worker->setSocketOptions(&socketOptions_);
+            // dup the takenover socket on only one worker and bind the rest
+            if (takeoverOverFd >= 0) {
+              workerSocket->setFD(
+                  folly::NetworkSocket::fromFd(::dup(takeoverOverFd)),
+                  // set ownership to OWNS to allow ::close()'ing of of the fd
+                  // when this server goes away
+                  FollyAsyncUDPSocketAlias::FDOwnership::OWNS);
+              worker->setSocket(std::move(workerSocket));
+              if (idx == 0) {
+                boundAddress_ = worker->getAddress();
+              }
+              MVVLOG(4) << "Set up dup()'ed fd for address=" << boundAddress_
+                        << " on workerId=" << (int)worker->getWorkerId();
+              worker->applyAllSocketOptions();
+            } else {
+              MVVLOG(4) << "No valid takenover fd found for address="
+                        << boundAddress_
+                        << ". binding on worker=" << worker.get()
+                        << " workerId=" << (int)worker->getWorkerId()
+                        << " processId=" << (int)processId;
+              worker->setSocket(std::move(workerSocket));
+              worker->bind(boundAddress_, bindOptions_);
+              if (idx == 0) {
+                boundAddress_ = worker->getAddress();
+              }
+            }
+            auto* workerPtr = worker.get();
+            evbToWorkers_.emplace(workerEvb, workerPtr);
+            workers_.push_back(std::move(worker));
+            runState_.peers[idx].target->worker = workerPtr;
+          } catch (...) {
+            if (!failure) {
+              failure = std::current_exception();
+            }
           }
         });
+    if (failure) {
+      break;
+    }
+    if (runState_.stopRequested()) {
+      failure = std::make_exception_ptr(
+          std::runtime_error(
+              "QuicServer bind aborted: shutdown was requested"));
+      break;
+    }
+  }
+  if (failure) {
+    std::rethrow_exception(failure);
+  }
+  if (runState_.stopRequested()) {
+    throw std::runtime_error("QuicServer bind aborted: shutdown was requested");
   }
 }
 
 void QuicServer::start() {
-  checkRunningInThread(mainThreadId_);
-  MVCHECK(initialized_, kQuicServerNotInitialized << __func__);
-  for (auto& worker : workers_) {
-    worker->getEventBase()->runInEventBaseThread(
-        [&worker] { worker->start(); });
+  if (phase_ == State::Running) {
+    return;
   }
+  MVCHECK(
+      phase_ == State::Bound || phase_ == State::Paused,
+      kQuicServerNotBound << __func__);
+  std::exception_ptr failure;
+  if (runState_.stopRequested()) {
+    failure = std::make_exception_ptr(
+        std::runtime_error(
+            "QuicServer::start called after shutdown was requested"));
+  }
+  if (!failure && phase_ == State::Bound) {
+    for (auto& worker : workers_) {
+      worker->getEventBase()->runImmediatelyOrRunInEventBaseThreadAndWait([&] {
+        try {
+          worker->prepareForStart();
+        } catch (...) {
+          if (!failure) {
+            failure = std::current_exception();
+          }
+        }
+      });
+      if (failure) {
+        break;
+      }
+      if (runState_.stopRequested()) {
+        failure = std::make_exception_ptr(
+            std::runtime_error(
+                "QuicServer::start aborted: shutdown was requested"));
+        break;
+      }
+    }
+  }
+  if (!failure && runState_.stopRequested()) {
+    failure = std::make_exception_ptr(
+        std::runtime_error(
+            "QuicServer::start aborted: shutdown was requested"));
+  }
+  if (!failure) {
+    for (auto& worker : workers_) {
+      worker->getEventBase()->runImmediatelyOrRunInEventBaseThreadAndWait([&] {
+        try {
+          worker->start();
+        } catch (...) {
+          if (!failure) {
+            failure = std::current_exception();
+          }
+        }
+      });
+      if (failure) {
+        break;
+      }
+      if (runState_.stopRequested()) {
+        failure = std::make_exception_ptr(
+            std::runtime_error(
+                "QuicServer::start aborted: shutdown was requested"));
+        break;
+      }
+    }
+  }
+  if (failure) {
+    shutdown(LocalErrorCode::INTERNAL_ERROR);
+    std::rethrow_exception(failure);
+  }
+  if (runState_.stopRequested()) {
+    shutdown(LocalErrorCode::INTERNAL_ERROR);
+    throw std::runtime_error(
+        "QuicServer::start aborted: shutdown was requested");
+  }
+  phase_ = State::Running;
 }
 
 quic::Expected<void, QuicError> QuicServer::enableZeroCopy() {
-  checkRunningInThread(mainThreadId_);
   if (workers_.empty()) {
     return quic::make_unexpected(QuicError(
         QuicErrorCode(TransportErrorCode::INTERNAL_ERROR),
@@ -440,9 +407,8 @@ quic::Expected<void, QuicError> QuicServer::enableZeroCopy() {
 void QuicServer::allowBeingTakenOver(const quic::SocketAddress& addr) {
   // synchronously bind workers to takeover handler port.
   // This method should not be called from a worker
-  checkRunningInThread(mainThreadId_);
   MVCHECK(!workers_.empty());
-  MVCHECK(!shutdown_);
+  MVCHECK(!runState_.stopRequested());
 
   // this function shouldn't be called from worker's thread
   for ([[maybe_unused]] auto& worker : workers_) {
@@ -453,17 +419,40 @@ void QuicServer::allowBeingTakenOver(const quic::SocketAddress& addr) {
   }
   // TODO workers_ (vector) is not protected against concurrent modifications
   auto numWorkers = workers_.size();
+  std::exception_ptr failure;
   for (size_t i = 0; i < numWorkers; ++i) {
     auto workerEvb = workers_[i]->getEventBase();
     workerEvb->runInEventBaseThreadAndWait([&] {
-      std::lock_guard<std::mutex> guard(startMutex_);
-      MVCHECK(initialized_);
-      auto localListenSocket = listenerSocketFactory_->make(workerEvb, -1);
-      auto it = evbToWorkers_.find(workerEvb);
-      MVCHECK(it != evbToWorkers_.end());
-      auto worker = it->second;
-      worker->allowBeingTakenOver(std::move(localListenSocket), addr);
+      std::scoped_lock guard(startMutex_);
+      if (failure) {
+        return;
+      }
+      try {
+        auto it = evbToWorkers_.find(workerEvb);
+        MVCHECK(it != evbToWorkers_.end());
+        auto worker = it->second;
+        if (worker->isStopping()) {
+          throw std::runtime_error(
+              "QuicServer takeover setup on a stopping worker");
+        }
+        auto localListenSocket = listenerSocketFactory_->make(workerEvb, -1);
+        worker->allowBeingTakenOver(std::move(localListenSocket), addr);
+      } catch (...) {
+        if (!failure) {
+          failure = std::current_exception();
+        }
+      }
     });
+    if (failure) {
+      break;
+    }
+  }
+  if (failure) {
+    for (auto& worker : workers_) {
+      worker->getEventBase()->runInEventBaseThreadAndWait(
+          [&] { worker->resetTakeoverHandler(); });
+    }
+    std::rethrow_exception(failure);
   }
   MVVLOG(4) << "Bind all workers in the eventbase to takeover handler port";
   takeoverHandlerInitialized_ = true;
@@ -471,11 +460,10 @@ void QuicServer::allowBeingTakenOver(const quic::SocketAddress& addr) {
 
 quic::SocketAddress QuicServer::overrideTakeoverHandlerAddress(
     const quic::SocketAddress& addr) {
-  checkRunningInThread(mainThreadId_);
   // synchronously bind workers to takeover handler port.
   // This method should not be called from a worker
   MVCHECK(!workers_.empty());
-  MVCHECK(!shutdown_);
+  MVCHECK(!runState_.stopRequested());
   MVCHECK(takeoverHandlerInitialized_, "TakeoverHanders are not initialized. ");
 
   // this function shouldn't be called from worker's thread
@@ -486,22 +474,43 @@ quic::SocketAddress QuicServer::overrideTakeoverHandlerAddress(
         !worker->getEventBase()->isInEventBaseThread());
   }
   quic::SocketAddress boundAddress;
+  std::exception_ptr failure;
   for (auto& worker : workers_) {
     worker->getEventBase()->runInEventBaseThreadAndWait([&] {
-      std::lock_guard<std::mutex> guard(startMutex_);
-      MVCHECK(initialized_);
-      auto workerEvb = worker->getEventBase();
-      auto localListenSocket = listenerSocketFactory_->make(workerEvb, -1);
-      boundAddress = worker->overrideTakeoverHandlerAddress(
-          std::move(localListenSocket), addr);
+      std::scoped_lock guard(startMutex_);
+      if (failure) {
+        return;
+      }
+      try {
+        if (worker->isStopping()) {
+          throw std::runtime_error(
+              "QuicServer takeover setup on a stopping worker");
+        }
+        auto workerEvb = worker->getEventBase();
+        auto localListenSocket = listenerSocketFactory_->make(workerEvb, -1);
+        boundAddress = worker->overrideTakeoverHandlerAddress(
+            std::move(localListenSocket), addr);
+      } catch (...) {
+        if (!failure) {
+          failure = std::current_exception();
+        }
+      }
     });
+    if (failure) {
+      break;
+    }
+  }
+  if (failure) {
+    std::rethrow_exception(failure);
   }
   return boundAddress;
 }
 
 void QuicServer::pauseRead() {
-  checkRunningInThread(mainThreadId_);
   runOnAllWorkersSync([&](auto worker) mutable { worker->pauseRead(); });
+  if (phase_ == State::Running) {
+    phase_ = State::Paused;
+  }
 }
 
 void QuicServer::requestShutdown(LocalErrorCode error) {
@@ -518,154 +527,86 @@ QuicServer::findWorkerForEvb(folly::EventBase* evb) {
   return nullptr;
 }
 
-void QuicServer::waitUntilInitialized() {
-  if (shutdown_ || initialized_) {
-    return;
-  }
-  for (auto& worker : workers_) {
-    MVCHECK(!worker->getEventBase()->isInEventBaseThread());
-  }
-  // block until all workers have been initialized or shutdown completed
-  startDoneBaton_.wait();
-  MVCHECK(initialized_ || shutdown_);
-}
-
 QuicServer::~QuicServer() {
   shutdown(LocalErrorCode::SHUTTING_DOWN);
 }
 
 void QuicServer::shutdown(LocalErrorCode error) {
-  if (shutdown_) {
+  if (phase_ == State::Stopped) {
     return;
   }
   runState_.latchStop(error);
-  shutdown_ = true;
   auto reason = runState_.latchedStopReason(error);
-  for (auto& worker : workers_) {
-    worker->getEventBase()->runImmediatelyOrRunInEventBaseThreadAndWait(
+  if (phase_ == State::Created && workers_.empty()) {
+    evbToWorkers_.clear();
+    runState_.peers.clear();
+    phase_ = State::Stopped;
+    return;
+  }
+  for (size_t i = 0; i < workers_.size(); ++i) {
+    auto& worker = workers_[i];
+    workerEvbs_[i]->runImmediatelyOrRunInEventBaseThreadAndWait(
         [&] { worker->stopLocal(reason); });
     // protecting the erase in map with the mutex since
     // the erase could potentially affect concurrent accesses from other threads
-    std::lock_guard<std::mutex> guard(startMutex_);
-    evbToWorkers_.erase(worker->getEventBase());
+    std::scoped_lock guard(startMutex_);
+    evbToWorkers_.erase(workerEvbs_[i]);
   }
-  folly::call_once(startDone_, [this]() { this->startDoneBaton_.post(); });
-}
-
-bool QuicServer::hasShutdown() const noexcept {
-  return shutdown_;
-}
-
-void QuicServer::runOnAllWorkers(
-    const std::function<void(QuicServerWorker*)>& func) {
-  std::lock_guard<std::mutex> guard(startMutex_);
-  if (shutdown_) {
-    return;
+  for (size_t i = 0; i < workers_.size(); ++i) {
+    auto& worker = workers_[i];
+    workerEvbs_[i]->runImmediatelyOrRunInEventBaseThreadAndWait(
+        [&worker] { worker.reset(); });
   }
-  for (auto& worker : workers_) {
-    worker->getEventBase()->runInEventBaseThread(
-        [&worker, self = this->shared_from_this(), func]() mutable {
-          if (self->shutdown_) {
-            return;
-          }
-          func(worker.get());
-        });
-  }
+  workers_.clear();
+  evbToWorkers_.clear();
+  runState_.peers.clear();
+  phase_ = State::Stopped;
 }
 
 void QuicServer::runOnAllWorkersSync(
     const std::function<void(QuicServerWorker*)>& func) {
-  std::lock_guard<std::mutex> guard(startMutex_);
-  if (shutdown_) {
-    return;
+  std::vector<WorkerEndpoint> peers;
+  {
+    std::scoped_lock guard(startMutex_);
+    if (runState_.stopRequested()) {
+      return;
+    }
+    peers = runState_.peers;
   }
-  for (auto& worker : workers_) {
-    worker->getEventBase()->runImmediatelyOrRunInEventBaseThreadAndWait(
-        [&worker, self = this->shared_from_this(), func]() mutable {
-          if (self->shutdown_) {
+  for (const auto& peer : peers) {
+    if (peer.evb == nullptr || peer.target == nullptr) {
+      continue;
+    }
+    peer.evb->runImmediatelyOrRunInEventBaseThreadAndWait(
+        [target = peer.target, this, &func] {
+          auto* worker = target->worker;
+          if (worker == nullptr || worker->isStopping() ||
+              runState_.stopRequested()) {
             return;
           }
-          func(worker.get());
+          func(worker);
         });
   }
 }
 
 void QuicServer::setHostId(uint32_t hostId) noexcept {
-  // TODO(damlaj): T205141168; lift commmented checkRunningInThread check below
-  // checkRunningInThread(mainThreadId_);
   if (hostId_ == hostId) {
     MVLOG_WARNING << "HostId is already set to " << hostId;
     return;
   }
   hostId_ = hostId;
   MVVLOG(4) << "Setting hostId to " << hostId_ << " for quic server ";
-  if (initialized_) {
+  if (!workers_.empty()) {
     runOnAllWorkersSync(
         [hostId](auto worker) mutable { worker->setHostId(hostId); });
   }
 }
 
-void QuicServer::setConnectionIdVersion(
-    ConnectionIdVersion cidVersion) noexcept {
-  checkRunningInThread(mainThreadId_);
-  MVCHECK(!initialized_, kQuicServerNotInitialized << __func__);
-  if (FLAGS_qs_conn_id_version) {
-    MVLOG_ERROR << "Connection Id Version has been set to " << (int)cidVersion_
-                << " by --qs_conn_id_version from the command line.";
-  } else {
-    cidVersion_ = cidVersion;
-  }
-}
-
-void QuicServer::setTransportSettingsOverrideFn(
-    TransportSettingsOverrideFn fn) {
-  checkRunningInThread(mainThreadId_);
-  MVCHECK(!initialized_, kQuicServerNotInitialized << __func__);
-  transportSettingsOverrideFn_ = std::move(fn);
-}
-
-void QuicServer::setShouldRegisterKnobParamHandlerFn(
-    ShouldRegisterKnobParamHandlerFn fn) {
-  checkRunningInThread(mainThreadId_);
-  MVCHECK(!initialized_, kQuicServerNotInitialized << __func__);
-  shouldRegisterKnobParamHandlerFn_ = std::move(fn);
-}
-
-void QuicServer::setQuicExperimentHandlerFn(QuicExperimentHandlerFn fn) {
-  checkRunningInThread(mainThreadId_);
-  MVCHECK(!initialized_, kQuicServerNotInitialized << __func__);
-  quicExperimentHandlerFn_ = std::move(fn);
-}
-
 void QuicServer::setHealthCheckToken(const std::string& healthCheckToken) {
-  checkRunningInThread(mainThreadId_);
   validateHealthCheckToken(healthCheckToken);
   healthCheckToken_ = healthCheckToken;
-  runOnAllWorkers([healthCheckToken](auto worker) mutable {
+  runOnAllWorkersSync([healthCheckToken](auto worker) mutable {
     worker->setHealthCheckToken(healthCheckToken);
-  });
-}
-
-void QuicServer::setFizzContext(
-    std::shared_ptr<const fizz::server::FizzServerContext> ctx) {
-  checkRunningInThread(mainThreadId_);
-  ctx_ = ctx;
-  runOnAllWorkers([ctx](auto worker) mutable { worker->setFizzContext(ctx); });
-}
-
-void QuicServer::setFizzContext(
-    folly::EventBase* evb,
-    std::shared_ptr<const fizz::server::FizzServerContext> ctx) {
-  MVCHECK(evb);
-  MVCHECK(ctx);
-  evb->runImmediatelyOrRunInEventBaseThreadAndWait([&] {
-    std::lock_guard<std::mutex> guard(startMutex_);
-    if (shutdown_) {
-      return;
-    }
-    auto it = evbToWorkers_.find(evb);
-    MVCHECK(it != evbToWorkers_.end());
-    it->second->setFizzContext(ctx);
   });
 }
 
@@ -676,7 +617,7 @@ const TransportSettings& QuicServer::getTransportSettings() const noexcept {
 void QuicServer::rejectNewConnections(
     std::function<bool(const quic::SocketAddress&)> rejectFn) {
   rejectNewConnections_ = rejectFn;
-  runOnAllWorkers([rejectFn](auto worker) mutable {
+  runOnAllWorkersSync([rejectFn](auto worker) mutable {
     worker->rejectNewConnections(rejectFn);
   });
 }
@@ -684,23 +625,21 @@ void QuicServer::rejectNewConnections(
 void QuicServer::setPrimingEnabledCallback(
     std::function<bool()> isPrimingEnabled) {
   isPrimingEnabled_ = isPrimingEnabled;
-  runOnAllWorkers([isPrimingEnabled](auto worker) mutable {
+  runOnAllWorkersSync([isPrimingEnabled](auto worker) mutable {
     worker->setPrimingEnabledCallback(isPrimingEnabled);
   });
 }
 
 void QuicServer::blockListedSrcPort(
     std::function<bool(uint16_t)> isBlockListedSrcPort) {
-  checkRunningInThread(mainThreadId_);
   isBlockListedSrcPort_ = isBlockListedSrcPort;
-  runOnAllWorkers([isBlockListedSrcPort](auto worker) mutable {
+  runOnAllWorkersSync([isBlockListedSrcPort](auto worker) mutable {
     worker->setIsBlockListedSrcPort(isBlockListedSrcPort);
   });
 }
 
 void QuicServer::startPacketForwarding(const quic::SocketAddress& destAddr) {
-  checkRunningInThread(mainThreadId_);
-  if (initialized_) {
+  if (!workers_.empty()) {
     runOnAllWorkersSync([destAddr](auto worker) mutable {
       worker->startPacketForwarding(destAddr);
     });
@@ -708,51 +647,62 @@ void QuicServer::startPacketForwarding(const quic::SocketAddress& destAddr) {
 }
 
 void QuicServer::stopPacketForwarding(std::chrono::milliseconds delay) {
-  checkRunningInThread(mainThreadId_);
-  std::lock_guard<std::mutex> guard(startMutex_);
-  if (!initialized_ || shutdown_) {
+  if (workers_.empty() || runState_.stopRequested()) {
     return;
   }
-  for (auto& worker : workers_) {
-    worker->getEventBase()->runInEventBaseThreadAndWait(
-        [&worker, self = this->shared_from_this(), delay]() mutable {
-          if (self->shutdown_) {
-            return;
-          }
-          worker->getEventBase()->runAfterDelay(
-              [&worker, self]() mutable {
-                if (worker && !self->shutdown_) {
-                  worker->stopPacketForwarding();
-                }
-              },
-              delay.count());
-        });
+  runOnAllWorkersSync(
+      [delay](auto worker) { worker->stopPacketForwardingAfter(delay); });
+}
+
+bool QuicServer::setPredecessor(QuicServer& predecessor) {
+  if (&predecessor == this || phase_ == State::Stopped ||
+      predecessor.phase_ == State::Stopped || runState_.stopRequested() ||
+      predecessor.runState_.stopRequested() ||
+      workers_.size() != predecessor.workers_.size()) {
+    return false;
   }
-}
-
-void QuicServer::setTransportStatsCallbackFactory(
-    std::unique_ptr<QuicTransportStatsCallbackFactory> statsFactory) {
-  checkRunningInThread(mainThreadId_);
-  MVCHECK(statsFactory);
-  transportStatsFactory_ = std::move(statsFactory);
-}
-
-void QuicServer::setConnectionIdAlgoFactory(
-    std::unique_ptr<ConnectionIdAlgoFactory> connIdAlgoFactory) {
-  checkRunningInThread(mainThreadId_);
-  MVCHECK(!initialized_);
-  MVCHECK(connIdAlgoFactory);
-  connIdAlgoFactory_ = std::move(connIdAlgoFactory);
+  MVCHECK(phase_ != State::Created, kQuicServerNotBound << __func__);
+  MVCHECK(
+      predecessor.phase_ != State::Created, kQuicServerNotBound << __func__);
+  if (getAddress() != predecessor.getAddress()) {
+    return false;
+  }
+  for (size_t i = 0; i < predecessor.workers_.size(); ++i) {
+    if (workers_[i]->getEventBase() !=
+        predecessor.workers_[i]->getEventBase()) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < predecessor.workers_.size(); ++i) {
+    auto* worker = workers_[i].get();
+    auto* predecessorWorker = predecessor.workers_[i].get();
+    bool linked = false;
+    worker->getEventBase()->runImmediatelyOrRunInEventBaseThreadAndWait(
+        [&] { linked = worker->setPredecessor(predecessorWorker); });
+    if (!linked) {
+      for (size_t j = 0; j < i; ++j) {
+        auto* linkedWorker = workers_[j].get();
+        linkedWorker->getEventBase()
+            ->runImmediatelyOrRunInEventBaseThreadAndWait(
+                [linkedWorker] { linkedWorker->unlinkFromChain(); });
+      }
+      return false;
+    }
+  }
+  return true;
 }
 
 void QuicServer::addTransportFactory(
     folly::EventBase* evb,
     QuicServerTransportFactory* acceptor) {
+  if (phase_ == State::Stopped) {
+    return;
+  }
   MVCHECK(evb);
   MVCHECK(acceptor);
   evb->runImmediatelyOrRunInEventBaseThreadAndWait([&] {
-    std::lock_guard<std::mutex> guard(startMutex_);
-    if (shutdown_) {
+    std::scoped_lock guard(startMutex_);
+    if (runState_.stopRequested()) {
       return;
     }
     auto it = evbToWorkers_.find(evb);
@@ -764,31 +714,57 @@ void QuicServer::addTransportFactory(
   });
 }
 
-const quic::SocketAddress& QuicServer::getAddress() const {
-  MVCHECK(initialized_, kQuicServerNotInitialized << __func__);
+quic::SocketAddress QuicServer::getAddress() const {
+  MVCHECK(phase_ != State::Created, kQuicServerNotBound << __func__);
   return boundAddress_;
 }
 
-void QuicServer::setListeningFDs(const std::vector<int>& fds) {
-  checkRunningInThread(mainThreadId_);
-  std::lock_guard<std::mutex> guard(startMutex_);
-  listeningFDs_ = fds;
-}
-
 int QuicServer::getListeningSocketFD() const {
-  MVCHECK(initialized_, kQuicServerNotInitialized << __func__);
-  return workers_[0]->getFD();
+  if (phase_ == State::Stopped || stopping()) {
+    return -1;
+  }
+  const auto peers = runState_.peers;
+  if (peers.empty()) {
+    return -1;
+  }
+  const auto& peer = peers[0];
+  if (peer.evb == nullptr || peer.target == nullptr) {
+    return -1;
+  }
+  int fd = -1;
+  peer.evb->runImmediatelyOrRunInEventBaseThreadAndWait(
+      [target = peer.target, &fd] {
+        auto* worker = target->worker;
+        if (worker == nullptr || worker->isStopping()) {
+          return;
+        }
+        fd = worker->getFD();
+      });
+  return fd;
 }
 
 std::vector<int> QuicServer::getAllListeningSocketFDs() const noexcept {
-  checkRunningInThread(mainThreadId_);
-  MVCHECK(initialized_, kQuicServerNotInitialized << __func__);
-  std::vector<int> sockets(workers_.size());
-  for (const auto& worker : workers_) {
-    if (worker->getFD() != -1) {
-      MVCHECK_LT(worker->getWorkerId(), workers_.size());
-      sockets.at(worker->getWorkerId()) = worker->getFD();
+  if (phase_ == State::Stopped || stopping()) {
+    return {};
+  }
+  const auto peers = runState_.peers;
+  std::vector<int> sockets(peers.size(), -1);
+  for (const auto& peer : peers) {
+    if (peer.evb == nullptr || peer.target == nullptr) {
+      continue;
     }
+    peer.evb->runImmediatelyOrRunInEventBaseThreadAndWait(
+        [target = peer.target, &sockets] {
+          auto* worker = target->worker;
+          if (worker == nullptr || worker->isStopping()) {
+            return;
+          }
+          const int fd = worker->getFD();
+          const size_t workerId = worker->getWorkerId();
+          if (fd != -1 && workerId < sockets.size()) {
+            sockets[workerId] = fd;
+          }
+        });
   }
   return sockets;
 }
@@ -801,21 +777,51 @@ void QuicServer::getAllConnectionsStats(
 
 TakeoverProtocolVersion QuicServer::getTakeoverProtocolVersion()
     const noexcept {
+  if (phase_ == State::Stopped || stopping() || workers_.empty() ||
+      !workers_[0]) {
+    return TakeoverProtocolVersion::V0;
+  }
   return workers_[0]->getTakeoverProtocolVersion();
 }
 
 int QuicServer::getTakeoverHandlerSocketFD() const {
-  checkRunningInThread(mainThreadId_);
+  if (phase_ == State::Stopped || stopping()) {
+    return -1;
+  }
   MVCHECK(takeoverHandlerInitialized_, "TakeoverHanders are not initialized. ");
-  return workers_[0]->getTakeoverHandlerSocketFD();
+  const auto peers = runState_.peers;
+  if (peers.empty()) {
+    return -1;
+  }
+  const auto& peer = peers[0];
+  if (peer.evb == nullptr || peer.target == nullptr) {
+    return -1;
+  }
+  int fd = -1;
+  peer.evb->runImmediatelyOrRunInEventBaseThreadAndWait(
+      [target = peer.target, &fd] {
+        auto* worker = target->worker;
+        if (worker == nullptr || worker->isStopping()) {
+          return;
+        }
+        fd = worker->getTakeoverHandlerSocketFD();
+      });
+  return fd;
 }
 
 std::vector<folly::EventBase*> QuicServer::getWorkerEvbs() const noexcept {
-  checkRunningInThread(mainThreadId_);
-  MVCHECK(initialized_, kQuicServerNotInitialized << __func__);
+  if (phase_ == State::Stopped) {
+    return {};
+  }
+  MVCHECK(phase_ != State::Created, kQuicServerNotBound << __func__);
   std::vector<folly::EventBase*> ebvs;
   for (const auto& worker : workers_) {
-    ebvs.push_back(worker->getEventBase());
+    if (worker == nullptr) {
+      continue;
+    }
+    if (auto* evb = worker->getEventBase()) {
+      ebvs.push_back(evb);
+    }
   }
   return ebvs;
 }
@@ -823,12 +829,15 @@ std::vector<folly::EventBase*> QuicServer::getWorkerEvbs() const noexcept {
 bool QuicServer::addAcceptObserver(
     folly::EventBase* evb,
     AcceptObserver* observer) {
-  MVCHECK(initialized_, kQuicServerNotInitialized << __func__);
+  if (phase_ == State::Stopped) {
+    return false;
+  }
+  MVCHECK(phase_ != State::Created, kQuicServerNotBound << __func__);
   MVCHECK(evb);
   bool success = false;
   evb->runImmediatelyOrRunInEventBaseThreadAndWait([&] {
-    std::lock_guard<std::mutex> guard(startMutex_);
-    if (shutdown_) {
+    std::scoped_lock guard(startMutex_);
+    if (runState_.stopRequested()) {
       return;
     }
     auto it = evbToWorkers_.find(evb);
@@ -847,12 +856,15 @@ bool QuicServer::addAcceptObserver(
 bool QuicServer::removeAcceptObserver(
     folly::EventBase* evb,
     AcceptObserver* observer) {
-  MVCHECK(initialized_, kQuicServerNotInitialized << __func__);
+  if (phase_ == State::Stopped) {
+    return false;
+  }
+  MVCHECK(phase_ != State::Created, kQuicServerNotBound << __func__);
   MVCHECK(evb);
   bool success = false;
   evb->runImmediatelyOrRunInEventBaseThreadAndWait([&] {
-    std::lock_guard<std::mutex> guard(startMutex_);
-    if (shutdown_) {
+    std::scoped_lock guard(startMutex_);
+    if (runState_.stopRequested()) {
       return;
     }
     auto it = evbToWorkers_.find(evb);
@@ -865,22 +877,6 @@ bool QuicServer::removeAcceptObserver(
     }
   });
   return success;
-}
-
-void QuicServer::setSocketOptions(
-    const folly::SocketOptionMap& options) noexcept {
-  checkRunningInThread(mainThreadId_);
-  socketOptions_ = options;
-}
-
-/**
- * Sets whether the underlying socket should set the IPV6_ONLY socket option
- * or not. If set to false, IPv4-mapped IPv6 addresses will be enabled on the
- * socket.
- */
-void QuicServer::setBindV6Only(bool bindV6Only) {
-  checkRunningInThread(mainThreadId_);
-  bindOptions_.bindV6Only = bindV6Only;
 }
 
 // STATIC
