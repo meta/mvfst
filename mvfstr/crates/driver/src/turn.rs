@@ -3408,11 +3408,6 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             .borrow_mut()
             .marks
             .push(Mark::Accept(incoming.remote_address()));
-        let info = ConnInfo {
-            remote: incoming.remote_address(),
-            local_ip: incoming.local_ip(),
-            version: incoming.version(),
-        };
         if self.sched.borrow().quiesce.is_some() {
             return self.endpoint.borrow_mut().refuse(
                 now,
@@ -3420,10 +3415,21 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 TransportErrorCode::CONNECTION_REFUSED,
             );
         }
+        // Reserved before the application decides, so that it knows the connection's TLS host ID.
+        let key = self.slab.borrow_mut().reserve();
+        let info = ConnInfo {
+            remote: incoming.remote_address(),
+            local_ip: incoming.local_ip(),
+            version: incoming.version(),
+            tls_id: tls_id(key),
+        };
         let mut options = ConnOptions::default();
         let decision = catch_unwind(AssertUnwindSafe(|| {
             self.app.borrow_mut().accept(&info, &mut options)
         }));
+        if !matches!(decision, Ok(Ok(_))) {
+            self.slab.borrow_mut().cancel(key);
+        }
         let session = match decision {
             Ok(Ok(session)) => session,
             Ok(Err(Refusal::Refuse)) => {
@@ -3453,7 +3459,6 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             steering.accepted(transport);
         }
         let paces = transport.pacing();
-        let key = self.slab.borrow_mut().reserve();
         let mut rng = SecureRng(server.config.tls().secure_random());
         let mut inputs = Inputs {
             now,

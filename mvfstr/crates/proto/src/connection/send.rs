@@ -924,6 +924,11 @@ impl<P: Prioritizer> Connection<P> {
                 phases.on_sealed(packet.pn);
             }
             self.stats.sent_packets += 1;
+            // CONNECTION_CLOSE packets do not count, as mvfst's numHandshakeBytesSent leaves
+            // out its close writes.
+            if packet.space != Space::Data && self.state == State::Open {
+                self.stats.handshake_sent_bytes += u64::from(size);
+            }
             ack_eliciting |= packet.ack_eliciting;
             handshake_sent |= packet.space == Space::Handshake;
             challenge |= packet.packet.challenge;

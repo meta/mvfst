@@ -254,6 +254,8 @@ struct TlsScene {
     clients: Vec<Rc<Probe>>,
     /// The client connections' handles, in connect order.
     conns: Vec<ConnHandle>,
+    /// The TLS host ID the server's application saw for each connection it accepted.
+    tls_ids: Rc<RefCell<Vec<TlsConnId>>>,
     lab: Lab,
 }
 
@@ -283,6 +285,7 @@ impl TlsScene {
             probes.borrow_mut().push(probe);
             session
         });
+        let tls_ids = Rc::clone(&app.tls_ids);
         let options = MemOptions {
             net: Some(lab.net.clone()),
             ..MemOptions::default()
@@ -337,6 +340,7 @@ impl TlsScene {
             accepted,
             clients: Vec::new(),
             conns: Vec::new(),
+            tls_ids,
             lab,
         }
     }
@@ -421,6 +425,28 @@ impl TlsScene {
         }
         self.lab.settle_except(Some(self.server_task));
     }
+}
+
+#[test]
+fn the_application_sees_at_accept_the_id_the_host_starts_each_handshake_with() {
+    let mut scene = TlsScene::new(Hosted::Server, None);
+    let first = scene.connect();
+    let second = scene.connect();
+    scene
+        .lab
+        .run_until(|| first.connected.get() && second.connected.get());
+    let starts: Vec<TlsConnId> = scene
+        .host
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Handle(conn, Input::Start) => Some(conn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 2, "two handshakes start");
+    assert_ne!(starts[0], starts[1], "each connection has its own ID");
+    assert_eq!(*scene.tls_ids.borrow(), starts);
 }
 
 #[test]

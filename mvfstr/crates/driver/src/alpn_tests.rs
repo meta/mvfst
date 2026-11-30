@@ -33,6 +33,7 @@ use mvfstr_proto::Initiator;
 use mvfstr_proto::ServerConfig;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
+use mvfstr_proto::TlsConnId;
 use mvfstr_proto::TransportErrorCode;
 use mvfstr_proto::Version;
 use mvfstr_proto::testing::Pair;
@@ -506,6 +507,7 @@ fn info() -> ConnInfo {
         remote: SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 50_000)),
         local_ip: None,
         version: Version::V1,
+        tls_id: TlsConnId(0),
     }
 }
 

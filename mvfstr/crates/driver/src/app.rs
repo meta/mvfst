@@ -22,6 +22,7 @@ use mvfstr_proto::ConnEvent;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
+use mvfstr_proto::TlsConnId;
 use mvfstr_proto::TransportErrorCode;
 use mvfstr_proto::Version;
 
@@ -38,6 +39,9 @@ pub struct ConnInfo {
     pub local_ip: Option<IpAddr>,
     /// The QUIC version the client offered.
     pub version: Version,
+    /// The ID the connection's inputs carry at the driver's TLS host, for an application whose
+    /// sessions share state with the host.
+    pub tls_id: TlsConnId,
 }
 
 /// How the application turns down a connection attempt.

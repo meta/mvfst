@@ -1828,4 +1828,7 @@ pub struct ConnStats {
     pub tx_inconsistent: u64,
     /// ACK frames received, in every packet number space.
     pub acks_received: u64,
+    /// Bytes sent in Initial and Handshake packets before the connection closed, mvfst's
+    /// `numHandshakeBytesSent`.
+    pub handshake_sent_bytes: u64,
 }

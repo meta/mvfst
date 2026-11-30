@@ -468,6 +468,53 @@ fn the_handshake_completes_for_client_and_server() {
 }
 
 #[test]
+fn handshake_bytes_count_the_initial_and_handshake_packets_sent_and_no_others() {
+    let (epoch, mut pair) = handshake(Setup::default().pair());
+    let id = pair.server.conn_mut().open_stream(Dir::Bi, ORDER).unwrap();
+    pair.server
+        .conn_mut()
+        .stream(id)
+        .unwrap()
+        .send(&mut Bytes::from(vec![7; 4000]))
+        .unwrap();
+    pair.run(epoch + LIMIT);
+    let mut handshake = 0;
+    let mut one_rtt = 0;
+    for (_, datagram) in &pair.server.sent {
+        for (ty, packet) in packets_to(&datagram.data, 8) {
+            if ty == PacketType::OneRtt {
+                one_rtt += packet.len();
+            } else {
+                handshake += packet.len();
+            }
+        }
+    }
+    assert!(one_rtt > 4000, "the stream's bytes went in 1-RTT packets");
+    assert_eq!(
+        pair.server.conn().stats().handshake_sent_bytes,
+        handshake as u64
+    );
+}
+
+// mvfst writes its CONNECTION_CLOSE outside the writes that add to numHandshakeBytesSent.
+#[test]
+fn handshake_bytes_leave_out_the_close_of_a_failed_handshake() {
+    let setup = Setup {
+        client_alpn: &[b"hq-interop"],
+        ..Setup::default()
+    };
+    let (epoch, mut pair) = start(setup.pair());
+    pair.run_until(epoch + LIMIT, |pair| {
+        pair.server.has_event(&ConnEvent::Drained)
+    });
+    assert!(
+        !pair.server.sent.is_empty(),
+        "the server sent its CONNECTION_CLOSE"
+    );
+    assert_eq!(pair.server.conn().stats().handshake_sent_bytes, 0);
+}
+
+#[test]
 fn a_handshake_failure_closes_both_sides_with_the_tls_alert() {
     let setup = Setup {
         client_alpn: &[b"hq-interop"],

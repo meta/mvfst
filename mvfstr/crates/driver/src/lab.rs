@@ -58,6 +58,7 @@ use mvfstr_proto::SlotId;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
 use mvfstr_proto::Tick;
+use mvfstr_proto::TlsConnId;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::TxClass;
 use mvfstr_proto::TxMeta;
@@ -1391,6 +1392,8 @@ pub(crate) struct LabApp {
     pub(crate) accepted: Rc<Cell<usize>>,
     /// How the application turns down every attempt instead of accepting it, if set.
     pub(crate) refusal: Option<Refusal>,
+    /// The TLS host ID of each attempt, accepted or refused, in order.
+    pub(crate) tls_ids: Rc<RefCell<Vec<TlsConnId>>>,
 }
 
 impl LabApp {
@@ -1404,6 +1407,7 @@ impl LabApp {
             accept_costs: Vec::new(),
             accepted: Rc::default(),
             refusal: None,
+            tls_ids: Rc::default(),
         }
     }
 
@@ -1416,7 +1420,8 @@ impl LabApp {
 impl QuicApplication for LabApp {
     type Session = Bulk;
 
-    fn accept(&mut self, _info: &ConnInfo, options: &mut ConnOptions) -> Result<Bulk, Refusal> {
+    fn accept(&mut self, info: &ConnInfo, options: &mut ConnOptions) -> Result<Bulk, Refusal> {
+        self.tls_ids.borrow_mut().push(info.tls_id);
         let n = self.accepted.get();
         let cost = self
             .accept_costs
