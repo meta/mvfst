@@ -22,6 +22,7 @@ use crate::transmit::admission::Class;
 #[derive(Debug, Default)]
 pub(crate) struct PingSource {
     pending: bool,
+    acked: bool,
 }
 
 impl PingSource {
@@ -39,6 +40,16 @@ impl PingSource {
     /// Records that a packet carrying the PING was sealed.
     pub(crate) fn on_sealed(&mut self) {
         self.pending = false;
+    }
+
+    /// Records that the peer acknowledged a packet carrying a PING, this source's or a probe's.
+    pub(crate) fn on_acked(&mut self) {
+        self.acked = true;
+    }
+
+    /// Returns whether a PING was acknowledged since the last call.
+    pub(crate) fn take_acked(&mut self) -> bool {
+        std::mem::take(&mut self.acked)
     }
 }
 

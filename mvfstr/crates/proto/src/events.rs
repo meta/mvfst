@@ -80,6 +80,9 @@ pub enum ConnEvent {
     DatagramsReadable,
     /// The connection does not have an open stream or a packet in flight.
     Quiet,
+    /// The peer acknowledged a packet that carried a PING, the application's from
+    /// [`Connection::ping`](crate::Connection::ping) or a probe's.
+    PingAcked,
     /// The connection closed and does not carry streams or data any more. `Drained` follows once
     /// the closing or draining period ends.
     Closed {

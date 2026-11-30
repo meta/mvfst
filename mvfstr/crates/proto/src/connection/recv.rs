@@ -959,6 +959,9 @@ impl<P: Prioritizer> Connection<P> {
         {
             phases.on_acked(largest, ack_time);
         }
+        if self.sources.ping.take_acked() {
+            self.push_event(ConnEvent::PingAcked);
+        }
         Ok(())
     }
 

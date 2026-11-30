@@ -561,6 +561,7 @@ impl<P: Prioritizer> Sources<P> {
                     let slot = usize::try_from(key).unwrap_or(usize::MAX);
                     self.path.on_lost(kind, slot, value.to_be_bytes());
                 }
+                (SourceId::Ping, SentFrame::Ping) if delivered => self.ping.on_acked(),
                 // PING is never retransmitted.
                 _ => {}
             }

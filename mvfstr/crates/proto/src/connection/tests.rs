@@ -1119,6 +1119,25 @@ fn a_transport_close_carries_its_code_to_the_peer() {
 }
 
 #[test]
+fn the_acknowledgment_of_a_ping_is_reported_once() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let pinged_at = pair.now;
+    pair.server.conn_mut().ping();
+    assert!(pair.run_until(pinged_at + LIMIT, |pair| {
+        pair.server.has_event(&ConnEvent::PingAcked)
+    }));
+    pair.run(pair.now + LIMIT);
+    let acked = pair
+        .server
+        .events
+        .iter()
+        .filter(|event| **event == ConnEvent::PingAcked)
+        .count();
+    assert_eq!(acked, 1);
+    assert!(!pair.client.has_event(&ConnEvent::PingAcked));
+}
+
+#[test]
 fn a_closing_endpoint_answers_packets_with_its_close() {
     let (_, mut pair) = handshake(Setup::default().pair());
     let closed_at = pair.now;
