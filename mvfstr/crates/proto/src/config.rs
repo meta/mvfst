@@ -452,6 +452,7 @@ pub struct TransportConfig {
     datagram_recv_queue: usize,
     stream_ack_progress: bool,
     peer_stream_priority: (u8, bool),
+    hold_stop_sending_reset: bool,
 }
 
 /// The largest transport parameter id RFC 9000 defines, retry_source_connection_id.
@@ -500,6 +501,7 @@ impl Default for TransportConfig {
             datagram_recv_queue: 1024,
             stream_ack_progress: false,
             peer_stream_priority: (3, false),
+            hold_stop_sending_reset: false,
         }
     }
 }
@@ -699,6 +701,12 @@ impl TransportConfig {
     /// 7, and whether they are incremental.
     pub fn peer_stream_priority(&self) -> (u8, bool) {
         self.peer_stream_priority
+    }
+
+    /// Returns whether the RESET_STREAM that answers a peer's STOP_SENDING waits for the
+    /// application's reset, which gives it its code.
+    pub fn hold_stop_sending_reset(&self) -> bool {
+        self.hold_stop_sending_reset
     }
 }
 
@@ -948,6 +956,17 @@ impl TransportConfigBuilder {
     /// incremental.
     pub fn peer_stream_priority(mut self, urgency: u8, incremental: bool) -> Self {
         self.config.peer_stream_priority = (urgency, incremental);
+        self
+    }
+
+    /// Sets whether the RESET_STREAM that answers a peer's STOP_SENDING waits for the
+    /// application's reset. Either way the STOP_SENDING resets the send half at once: it takes no
+    /// more bytes, its staged bytes are dropped and the application hears `Stopped`. When `hold`
+    /// is set, the frame goes once the application resets the stream, with the application's code
+    /// in place of the peer's, as mvfst sends it; the application must then reset every stopped
+    /// stream, or the stream never ends. Default off: the frame goes at once with the peer's code.
+    pub fn hold_stop_sending_reset(mut self, hold: bool) -> Self {
+        self.config.hold_stop_sending_reset = hold;
         self
     }
 
@@ -1567,6 +1586,7 @@ mod tests {
         assert_eq!(config.datagram_size(), DatagramSize::Fixed(1200));
         // RFC 9218's default urgency, 3, and not incremental.
         assert_eq!(config.peer_stream_priority(), (3, false));
+        assert!(!config.hold_stop_sending_reset());
     }
 
     #[test]
@@ -1607,6 +1627,7 @@ mod tests {
                 cap: 1452,
             })
             .peer_stream_priority(5, true)
+            .hold_stop_sending_reset(true)
             .build()
             .unwrap();
         assert_eq!(config.max_data(), 3 << 20);
@@ -1639,6 +1660,7 @@ mod tests {
             }
         );
         assert_eq!(config.peer_stream_priority(), (5, true));
+        assert!(config.hold_stop_sending_reset());
     }
 
     #[test]

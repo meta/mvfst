@@ -200,6 +200,9 @@ struct Stream<D> {
     stop_code: Option<AppCode>,
     /// The code of the peer's STOP_SENDING, once it arrived.
     peer_stop: Option<AppCode>,
+    /// Whether the RESET_STREAM of a send half the peer's STOP_SENDING reset waits for the
+    /// application's reset, set by [`StreamGuard::hold_reset`].
+    reset_held: bool,
     /// Whether the producer returned `Pending`, or the stream is new, and has not been woken since.
     producer_pending: bool,
     /// Whether the `Closed` edge was delivered.
@@ -923,6 +926,7 @@ impl<D> Entry<D> {
                 owed: Owed::default(),
                 stop_code: None,
                 peer_stop: None,
+                reset_held: false,
                 producer_pending: true,
                 closed_delivered: false,
                 data,
@@ -1144,6 +1148,30 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
         Transition::Moved
     }
 
+    /// Holds the RESET_STREAM that [`on_stop_sending`](Self::on_stop_sending) just owed until
+    /// [`release_reset`](Self::release_reset) gives it the application's code.
+    pub(crate) fn hold_reset(&mut self) {
+        let stream = self.stream_mut();
+        if stream.owed.0 & Owed::RESET_STREAM.0 != 0 {
+            stream.owed.0 &= !Owed::RESET_STREAM.0;
+            stream.reset_held = true;
+        }
+    }
+
+    /// Owes the RESET_STREAM a STOP_SENDING holds, with `code` in place of the peer's. Returns
+    /// whether one was held.
+    pub(crate) fn release_reset(&mut self, code: AppCode) -> bool {
+        let stream = self.stream_mut();
+        if !std::mem::take(&mut stream.reset_held) {
+            return false;
+        }
+        if let Some(SendState::ResetSent { code: held, .. }) = stream.halves.send.as_mut() {
+            *held = code;
+        }
+        stream.owed.0 |= Owed::RESET_STREAM.0;
+        true
+    }
+
     /// Delivers the stream's next readiness edge, in the order opened, readable, finished,
     /// reset, stopped, writable, credit raised, progress, and last closed. While coalescing is on,
     /// delivering opened, readable or finished takes the stream's other pending ones of the three
@@ -1262,6 +1290,7 @@ impl<'a, D> StreamRef<'a, D> {
             s.owed,
             s.stop_code,
             s.peer_stop,
+            s.reset_held,
             s.producer_pending,
             s.closed_delivered,
         )

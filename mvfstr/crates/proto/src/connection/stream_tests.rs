@@ -1421,6 +1421,154 @@ fn a_stop_sending_resets_a_send_half_in_each_state_that_may_still_send() {
     );
 }
 
+/// Returns the RESET_STREAM frames in `sent`.
+fn resets_in(sent: &[Sent]) -> Vec<Sent> {
+    sent.iter()
+        .copied()
+        .filter(|f| matches!(f, Sent::ResetStream { .. }))
+        .collect()
+}
+
+#[test]
+fn a_held_stop_sending_resets_the_send_half_and_waits_for_the_applications_code() {
+    let setup = Setup {
+        client_transport: config(|c| c.hold_stop_sending_reset(true)),
+        server_transport: config(|c| c.max_data(10_000)),
+        ..Setup::default()
+    };
+    let (_, mut pair) = handshake(setup.pair());
+    let conn = pair.client.conn_mut();
+    let data_recvd = conn.open_stream(Dir::Uni, ORDER).unwrap();
+    let mut stream = conn.stream(data_recvd).unwrap();
+    stream.send(&mut Bytes::from(pattern(2_000))).unwrap();
+    stream.finish().unwrap();
+    pair.run(pair.now + RTT);
+    assert_eq!(
+        send_state(&pair.client, data_recvd),
+        Some(SendState::DataRecvd)
+    );
+    let conn = pair.client.conn_mut();
+    let [data_sent, send] = [(); 2].map(|()| conn.open_stream(Dir::Uni, ORDER).unwrap());
+    let mut stream = conn.stream(data_sent).unwrap();
+    stream.send(&mut Bytes::from(pattern(1_000))).unwrap();
+    stream.finish().unwrap();
+    let mut stream = conn.stream(send).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from(pattern(10_000))), Ok(10_000));
+    // What the connection credit allows goes out unacknowledged; 3,000 bytes stay staged.
+    pair.step();
+    assert_eq!(
+        send_state(&pair.client, data_sent),
+        Some(SendState::DataSent)
+    );
+    assert_eq!(pair.client.conn().sources.streams.staged, 3_000);
+    let from = pair.client.sent.len();
+    let stops = [send, data_sent, data_recvd].map(|id| Frame::StopSending {
+        id,
+        error_code: varint(7),
+    });
+    to_client(&mut pair, &stops);
+    let code = AppCode::from_u32(7);
+    let held = |final_size| Some(SendState::ResetSent { code, final_size });
+    for (id, state) in [
+        (send, held(7_000)),
+        (data_sent, held(1_000)),
+        (data_recvd, Some(SendState::DataRecvd)),
+    ] {
+        assert_eq!(send_state(&pair.client, id), state, "{id}");
+        let stream = pair.client.conn().sources.streams.streams.get(id).unwrap();
+        assert!(!stream.owed().contains(Owed::RESET_STREAM), "{id}");
+    }
+    assert_eq!(
+        free(&pair),
+        pair.client.conn().staging_budget(),
+        "the staged bytes and their credit are gone"
+    );
+    let edges = edges(pair.client.conn_mut());
+    for id in [send, data_sent] {
+        assert!(
+            edges.contains(&(id, StreamReady::Stopped { code })),
+            "{id}: {edges:?}"
+        );
+    }
+    pair.step();
+    assert_eq!(resets_in(&sent_frames(&pair.client, from)), []);
+    let cancelled = AppCode::from_u32(0x10c);
+    let conn = pair.client.conn_mut();
+    for id in [send, data_sent] {
+        let mut stream = conn.stream(id).unwrap();
+        assert_eq!(stream.reset(cancelled), Ok(()), "{id}");
+        assert_eq!(stream.reset(cancelled), Err(SendError::Ended), "{id}: once");
+    }
+    pair.step();
+    let sent = sent_frames(&pair.client, from);
+    for (id, final_size) in [(send, 7_000), (data_sent, 1_000)] {
+        let frame = Sent::ResetStream {
+            id,
+            code: 0x10c,
+            final_size,
+        };
+        assert_eq!(count(&sent, frame), 1, "{id}: {sent:?}");
+    }
+    assert_eq!(resets_in(&sent).len(), 2, "{sent:?}");
+}
+
+#[test]
+fn a_lost_reset_stream_held_for_the_application_goes_again_with_its_code() {
+    // The server stops the client's stream with code 7 and the client's application resets it
+    // with 0x10c, with the client's datagrams `dropped` lost.
+    let round = |dropped: Vec<usize>| {
+        let mut config = Setup {
+            client_transport: config(|c| c.hold_stop_sending_reset(true)),
+            ..Setup::default()
+        }
+        .pair();
+        config.to_server.loss = Loss::Drop(dropped);
+        let (_, mut pair) = handshake(config);
+        let (mut client, mut server) = (App::default(), App::default());
+        let a = pair.client.conn_mut().open_stream(Dir::Bi, ORDER).unwrap();
+        client.write(a, pattern(3_000), false);
+        let until = pair.now + RTT;
+        run_apps(&mut pair, until, &mut client, &mut server);
+        assert_eq!(server.data[&a].len(), 3_000);
+        let from = pair.client.sent.len();
+        let mut stream = pair.server.conn_mut().stream(a).unwrap();
+        assert_eq!(stream.stop_sending(AppCode::from_u32(7)), Ok(()));
+        let until = pair.now + RTT;
+        run_apps(&mut pair, until, &mut client, &mut server);
+        let code = AppCode::from_u32(7);
+        assert_eq!(client.edges_of(a), [StreamReady::Stopped { code }]);
+        assert_eq!(resets_in(&sent_frames(&pair.client, from)), []);
+        let mut stream = pair.client.conn_mut().stream(a).unwrap();
+        assert_eq!(stream.reset(AppCode::from_u32(0x10c)), Ok(()));
+        let until = pair.now + 10 * RTT;
+        run_apps(&mut pair, until, &mut client, &mut server);
+        (pair, server, a, from)
+    };
+    let frame = |id| Sent::ResetStream {
+        id,
+        code: 0x10c,
+        final_size: 3_000,
+    };
+    let (probe, _, a, from) = round(Vec::new());
+    assert_eq!(count(&sent_frames(&probe.client, from), frame(a)), 1);
+    let lost = datagram_with(&probe.client, from, frame(a));
+    let (pair, server, a, from) = round(vec![lost]);
+    assert!(
+        pair.client.conn().stats().lost_packets > 0,
+        "the loss was detected"
+    );
+    let sent = sent_frames(&pair.client, from);
+    assert_eq!(count(&sent, frame(a)), 2, "{sent:?}");
+    assert_eq!(resets_in(&sent).len(), 2, "{sent:?}");
+    assert_eq!(
+        server.edges_of(a).last(),
+        Some(&StreamReady::Reset {
+            code: AppCode::from_u32(0x10c),
+            final_size: 3_000
+        })
+    );
+}
+
 /// A sender that hands the server client 1-RTT packets built by hand, numbered from `pn`. The
 /// pair must not run afterwards: the client never sent these packet numbers.
 struct ToServer {

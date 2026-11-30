@@ -365,6 +365,9 @@ pub(crate) struct StreamState<P: Prioritizer = MvfstOrder> {
     /// Growths of the acknowledged prefixes of send halves not yet polled; only a client with
     /// `stream_ack_progress` on has them.
     acked: Option<AckedProgress>,
+    /// Whether the RESET_STREAM that answers a peer's STOP_SENDING waits for the application's
+    /// reset ([`TransportConfig::hold_stop_sending_reset`]).
+    hold_stop_sending_reset: bool,
 }
 
 /// Growths of acknowledged prefixes in the order they happened, one entry per stream with the
@@ -455,6 +458,7 @@ impl<P: Prioritizer> StreamState<P> {
             reaped_sizes: VecDeque::new(),
             acked: (side == Side::Client && config.stream_ack_progress())
                 .then(AckedProgress::default),
+            hold_stop_sending_reset: config.hold_stop_sending_reset(),
         }
     }
 
@@ -836,11 +840,15 @@ impl<P: Prioritizer> StreamState<P> {
     }
 
     /// Abandons stream `id`'s send half with RESET_STREAM carrying `code` and the bytes sent so
-    /// far as the final size; staged and lost bytes are dropped.
+    /// far as the final size; staged and lost bytes are dropped. A send half the peer's
+    /// STOP_SENDING reset while its RESET_STREAM is held owes the frame now, with `code`.
     pub(crate) fn reset(&mut self, id: StreamId, code: AppCode) -> Result<(), SendError> {
         let Some(mut stream) = self.streams.stream(id) else {
             return Err(SendError::Ended);
         };
+        if stream.release_reset(code) {
+            return Ok(());
+        }
         let resettable = stream
             .view()
             .send_state()
@@ -1264,7 +1272,8 @@ impl<P: Prioritizer> StreamState<P> {
     /// Takes a STOP_SENDING for stream `id` with the peer's `code`: the send half resets with the
     /// peer's code at once, queueing RESET_STREAM whatever the application does, as RFC 9000
     /// requires until the FIN is sent, the armed credit value is dropped, and the application
-    /// gets `Stopped`.
+    /// gets `Stopped`. With [`TransportConfig::hold_stop_sending_reset`] the frame waits for the
+    /// application's reset.
     pub(crate) fn on_stop_sending(&mut self, id: StreamId, code: AppCode) -> Result<(), ConnError> {
         let config = self.config;
         let Some(mut stream) = self
@@ -1289,9 +1298,13 @@ impl<P: Prioritizer> StreamState<P> {
         else {
             return Ok(());
         };
-        if stream.on_stop_sending(code, final_size) == Transition::Moved
-            && let Some(send) = stream.data_mut().send.as_mut()
-        {
+        if stream.on_stop_sending(code, final_size) == Transition::Moved {
+            if resets && self.hold_stop_sending_reset {
+                stream.hold_reset();
+            }
+            let Some(send) = stream.data_mut().send.as_mut() else {
+                return Ok(());
+            };
             send.credit_armed = NO_LIMIT;
             if resets {
                 let unsent = send.buf.staged();
