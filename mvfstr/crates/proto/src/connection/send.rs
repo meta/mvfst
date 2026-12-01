@@ -26,6 +26,9 @@
 //! space joins only if the packets ahead of it took all the CRYPTO data of the earlier spaces,
 //! since a client cannot open such a packet until it has processed that data, and may drop it
 //! (RFC 9001).
+//!
+//! A server configured to hold at its write keys builds nothing from their install until the
+//! application releases it, unless it closes first.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -194,6 +197,16 @@ impl<P: Prioritizer> Connection<P> {
         sink: &mut S,
         sealer: &mut Z,
     ) -> TxOutcome {
+        if self.write_keys_held() {
+            return TxOutcome {
+                datagrams: 0,
+                bytes: 0,
+                stop: Stop::Idle,
+                pacing_at: None,
+                ahead: None,
+                due: false,
+            };
+        }
         // A connection configured without pacing never paces, so its attempts run an instance whose
         // pacing checks fold away at compile time.
         if self.config.pacing() {
@@ -378,6 +391,13 @@ impl<P: Prioritizer> Connection<P> {
     /// table's verdict, the start the attempt would take, and the stop it would report once the
     /// remaining candidates may not start.
     pub(super) fn explain(&self, lim: &TxLimits) -> TxExplain {
+        if self.write_keys_held() {
+            return TxExplain {
+                stop: Stop::Idle,
+                pacing_at: None,
+                detail: "held from the write keys until the application releases it\n".to_owned(),
+            };
+        }
         let mut detail = String::new();
         let joins = JoinLimits {
             skipped: Skipped::default(),

@@ -422,6 +422,8 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     buffered: BufferedPackets,
     /// Whether keys or handshake progress may have made buffered packets processable.
     replay_due: bool,
+    /// Whether the sends wait for the application's release, from the write keys' install.
+    write_keys_held: bool,
     /// TLS output, reused during the handshake.
     tls_out: Vec<u8>,
     /// The sent-frame records of the packets being built, one list per space, reused.
@@ -616,6 +618,7 @@ impl<P: Prioritizer> Connection<P> {
             reported_tokens: [None; 2],
             buffered: BufferedPackets::new(setup.pool),
             replay_due: false,
+            write_keys_held: false,
             tls_out: Vec::new(),
             sent_frames: Default::default(),
             tx_seq: 0,
@@ -967,6 +970,19 @@ impl<P: Prioritizer> Connection<P> {
         if self.state == State::Open {
             self.sources.ping.queue();
         }
+    }
+
+    /// Releases the sends a server configured with
+    /// [`hold_at_write_keys`](crate::config::TransportConfigBuilder::hold_at_write_keys) holds
+    /// from its write keys.
+    pub fn release_write_keys_hold(&mut self) {
+        self.write_keys_held = false;
+    }
+
+    /// Returns whether the sends wait for that release: from the write keys' install until the
+    /// release or a close.
+    pub fn write_keys_held(&self) -> bool {
+        self.write_keys_held && self.state == State::Open
     }
 
     /// Takes the next connection event, if any.

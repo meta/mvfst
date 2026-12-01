@@ -44,6 +44,7 @@ use super::PeerParams;
 use super::State;
 use super::stream_tests::App;
 use super::stream_tests::ORDER;
+use super::stream_tests::config;
 use super::stream_tests::pattern;
 use super::stream_tests::run_apps;
 use crate::AckPolicy;
@@ -2000,6 +2001,75 @@ fn a_server_sends_no_handshake_packet_ahead_of_the_end_of_its_server_hello() {
         PacketType::Initial,
         PacketType::Handshake,
     );
+}
+
+/// A setup whose server holds its sends from its write keys until the application releases them.
+fn held_server() -> Setup {
+    Setup {
+        server_transport: config(|c| c.hold_at_write_keys(true)),
+        ..Setup::default()
+    }
+}
+
+#[test]
+fn a_server_held_at_its_write_keys_sends_nothing_until_released() {
+    let (epoch, mut pair) = start(held_server().pair());
+    // Past the client's first probe: the server reads both of its Initials and answers neither.
+    pair.run(epoch + Duration::from_secs(2));
+    assert!(pair.server.has_event(&ConnEvent::WriteKeysReady));
+    assert!(pair.client.sent.len() > 1, "the client probed");
+    assert_eq!(pair.server.sent.len(), 0);
+    assert!(pair.server.conn().write_keys_held());
+    let explain = pair.server.conn().explain_transmit(&pair.limits());
+    assert_eq!(explain.stop, Stop::Idle);
+    assert!(explain.detail.contains("held"), "{}", explain.detail);
+    let released = pair.now;
+    pair.server.conn_mut().release_write_keys_hold();
+    assert!(!pair.server.conn().write_keys_held());
+    assert!(pair.handshake(released + LIMIT));
+    // The flight leaves at the release, whole.
+    let (at, first) = &pair.server.sent[0];
+    assert_eq!(*at, released);
+    assert_eq!(
+        packet_types(&first.data)[..2],
+        [PacketType::Initial, PacketType::Handshake]
+    );
+}
+
+#[test]
+fn a_held_server_that_closes_sends_its_close_without_its_flight() {
+    let Accepted {
+        now, mut server, ..
+    } = accepted(&held_server());
+    assert_eq!(server.poll_event(), Some(ConnEvent::WriteKeysReady));
+    server.close(
+        now,
+        AppCode(VarInt::from_u32(7)),
+        Bytes::from_static(b"refused"),
+    );
+    let mut sink = VecSink::new(1500);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    assert_eq!(outcome.datagrams, 1);
+    let opened = open_own(&server, &sink.take().remove(0).data);
+    assert!(!opened.is_empty());
+    for (ty, plaintext) in &opened {
+        assert!(holds_close(plaintext), "a {ty:?} packet without the CLOSE");
+        assert!(
+            !Frames::new(plaintext)
+                .map(Result::unwrap)
+                .any(|frame| matches!(frame, Frame::Crypto { .. })),
+            "a {ty:?} packet with CRYPTO"
+        );
+    }
+}
+
+#[test]
+fn a_client_does_not_hold_at_its_write_keys() {
+    let setup = Setup {
+        client_transport: config(|c| c.hold_at_write_keys(true)),
+        ..Setup::default()
+    };
+    handshake(setup.pair());
 }
 
 #[test]

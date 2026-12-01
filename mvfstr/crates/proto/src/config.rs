@@ -455,6 +455,7 @@ pub struct TransportConfig {
     hold_stop_sending_reset: bool,
     streams_available_on_every_rise: bool,
     reset_after_end: bool,
+    hold_at_write_keys: bool,
 }
 
 /// The largest transport parameter id RFC 9000 defines, retry_source_connection_id.
@@ -506,6 +507,7 @@ impl Default for TransportConfig {
             hold_stop_sending_reset: false,
             streams_available_on_every_rise: false,
             reset_after_end: false,
+            hold_at_write_keys: false,
         }
     }
 }
@@ -723,6 +725,12 @@ impl TransportConfig {
     /// receive half's delivery with a reset.
     pub fn reset_after_end(&self) -> bool {
         self.reset_after_end
+    }
+
+    /// Returns whether a server holds its sends from the install of its 1-RTT write keys until
+    /// the application releases them.
+    pub fn hold_at_write_keys(&self) -> bool {
+        self.hold_at_write_keys
     }
 }
 
@@ -1003,6 +1011,20 @@ impl TransportConfigBuilder {
     /// frame is checked against the final size and dropped, as RFC 9000 allows.
     pub fn reset_after_end(mut self, after_end: bool) -> Self {
         self.config.reset_after_end = after_end;
+        self
+    }
+
+    /// Sets whether a server holds every send from the install of its 1-RTT write keys, when it
+    /// reports [`ConnEvent::WriteKeysReady`](crate::ConnEvent::WriteKeysReady), until the
+    /// application calls
+    /// [`Connection::release_write_keys_hold`](crate::Connection::release_write_keys_hold), as
+    /// mvfst tells its application that the transport is ready before its first write loop. What
+    /// the application does on the event, such as the streams it opens and what it writes on
+    /// them, then leaves with the server's first flight, and a close it decides on leaves without
+    /// the flight: a close ends the hold. A client ignores it. Default off: the flight leaves in
+    /// the transmit attempt after the install.
+    pub fn hold_at_write_keys(mut self, hold: bool) -> Self {
+        self.config.hold_at_write_keys = hold;
         self
     }
 
@@ -1625,6 +1647,7 @@ mod tests {
         assert!(!config.hold_stop_sending_reset());
         assert!(!config.streams_available_on_every_rise());
         assert!(!config.reset_after_end());
+        assert!(!config.hold_at_write_keys());
     }
 
     #[test]
@@ -1668,6 +1691,7 @@ mod tests {
             .hold_stop_sending_reset(true)
             .streams_available_on_every_rise(true)
             .reset_after_end(true)
+            .hold_at_write_keys(true)
             .build()
             .unwrap();
         assert_eq!(config.max_data(), 3 << 20);
@@ -1703,6 +1727,7 @@ mod tests {
         assert!(config.hold_stop_sending_reset());
         assert!(config.streams_available_on_every_rise());
         assert!(config.reset_after_end());
+        assert!(config.hold_at_write_keys());
     }
 
     #[test]

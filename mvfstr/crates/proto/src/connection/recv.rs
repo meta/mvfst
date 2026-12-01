@@ -1169,6 +1169,8 @@ impl<P: Prioritizer> Connection<P> {
                     self.key_phases = Some(KeyPhases::new(update, &keys));
                     self.spaces[Space::Data.index()].keys = Some(keys);
                     self.replay_due = true;
+                    self.write_keys_held =
+                        self.side == Side::Server && self.config.hold_at_write_keys();
                     self.push_event(ConnEvent::WriteKeysReady);
                 }
                 Some(KeyChange::ZeroRtt(_)) | None => {}

@@ -49,6 +49,10 @@ pub enum ConnEvent {
     /// The 1-RTT write keys are installed, so 1-RTT packets can be sent: for a server once it
     /// has written its handshake flight, before the client's Finished; for a client on rustls just
     /// before `Connected`, and for an External client with the step that carries its 1-RTT secrets.
+    /// A server configured with
+    /// [`hold_at_write_keys`](crate::config::TransportConfigBuilder::hold_at_write_keys) sends
+    /// nothing from here until
+    /// [`release_write_keys_hold`](crate::Connection::release_write_keys_hold).
     WriteKeysReady,
     /// A client resuming a session that allows early data holds 0-RTT keys: streams open and
     /// carry data before the handshake completes, within the limits the server remembered with
