@@ -19,11 +19,13 @@ namespace quic {
 
 // The congestion avoidance parameters that stay fixed until the next
 // congestion event. Windows are in bytes and the bandwidth in bytes per second.
+// abe is set when the epoch began with the ABE reduction (RFC 8511).
 struct CubackEpoch {
   double wMax{0};
   double cwndPrior{0};
   double cwndEpoch{0};
   double bandwidth{0};
+  bool abe{false};
 };
 
 // Bytes that have to be acknowledged, counted from the start of the epoch, for
@@ -38,7 +40,8 @@ cubackIncreaseBytes(const CubackEpoch& epoch, double w, double smss);
 // Cuback, as specified in draft-kazuho-ccwg-cuback-01: CUBIC (RFC 9438) whose
 // congestion avoidance is driven by acknowledged bytes. Slow start is HyStart++
 // (RFC 9406). On an L4S path, its response to CE marks follows Prague
-// (draft-briscoe-iccrg-prague-congestion-control-04).
+// (draft-briscoe-iccrg-prague-congestion-control-04). On other paths, a CE mark
+// outside slow start reduces cwnd by the ABE factor (RFC 8511).
 class Cuback : public CongestionController {
  public:
   enum class State : uint8_t {
@@ -97,7 +100,7 @@ class Cuback : public CongestionController {
   void onAck(const AckEvent& ack);
   void finishL4sSlowStartExit();
   void restartL4sWeight(const AckEvent& ack);
-  void onCongestionEvent(std::string_view trigger);
+  void onCongestionEvent(std::string_view trigger, bool ce);
   void onPersistentCongestion();
 
   void onSlowStartAck(const AckEvent& ack, uint64_t ackedBytes, bool grow);

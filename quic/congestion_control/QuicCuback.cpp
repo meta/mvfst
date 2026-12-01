@@ -22,6 +22,12 @@ namespace {
 
 constexpr double kBetaCubic = 0.7;
 constexpr double kAlphaCubic = 3 * (1 - kBetaCubic) / (1 + kBetaCubic);
+// ABE reduces CUBIC by 0.85 and Reno by 0.8 on a CE mark. The Reno-friendly
+// curve of an ABE epoch matches Reno with ABE.
+constexpr double kBetaAbe = 0.85;
+constexpr double kBetaRenoAbe = 0.8;
+constexpr double kAlphaAbe =
+    (1 + kBetaRenoAbe) * (1 - kBetaAbe) / ((1 - kBetaRenoAbe) * (1 + kBetaAbe));
 // In segments per second cubed.
 constexpr double kCubicC = 0.4;
 
@@ -51,12 +57,13 @@ constexpr auto kSsthreshTrigger = "ssthresh";
 constexpr auto kRecoveryEndTrigger = "recovery end";
 constexpr auto kSpuriousLossTrigger = "spurious loss";
 
-// The Reno-friendly curve uses alpha_cubic below cwnd_prior and 1 above it.
+// The Reno-friendly curve uses alpha below cwnd_prior and 1 above it.
 double renoAckedBytes(const CubackEpoch& epoch, double w, double smss) {
+  const double alpha = epoch.abe ? kAlphaAbe : kAlphaCubic;
   const double knee = std::max(epoch.cwndPrior, epoch.cwndEpoch);
   const double belowKnee = std::min(w, knee);
   double bytes = (belowKnee - epoch.cwndEpoch) *
-      (belowKnee + epoch.cwndEpoch - smss) / (2 * kAlphaCubic * smss);
+      (belowKnee + epoch.cwndEpoch - smss) / (2 * alpha * smss);
   if (w > knee) {
     bytes += (w - knee) * (w + knee - smss) / (2 * smss);
   }
@@ -249,7 +256,7 @@ void Cuback::onEcnCounts(const AckEvent& ack) {
       conn_.ecnState == ECNState::ValidatedL4S;
   if (ecnValidated && ack.largestAckedPacket >= recoveryEndPacketNum_) {
     undo_.reset();
-    onCongestionEvent(kEcnTrigger);
+    onCongestionEvent(kEcnTrigger, /* ce= */ true);
   }
 }
 
@@ -310,7 +317,7 @@ void Cuback::onLoss(const LossEvent& loss) {
   if (loss.largestLostPacketNum &&
       *loss.largestLostPacketNum >= recoveryEndPacketNum_) {
     auto undo = undoState(loss);
-    onCongestionEvent(kCongestionPacketLoss);
+    onCongestionEvent(kCongestionPacketLoss, /* ce= */ false);
     undo_ = std::move(undo);
   } else if (undo_) {
     undo_->lostPackets += loss.lostPackets;
@@ -370,18 +377,21 @@ void Cuback::restartL4sWeight(const AckEvent& ack) {
   l4sRestartPending_ = false;
 }
 
-void Cuback::onCongestionEvent(std::string_view trigger) {
+void Cuback::onCongestionEvent(std::string_view trigger, bool ce) {
   l4sExitCwndBytes_.reset();
+  // RFC 8511 does not recommend ABE in slow start.
+  const bool abe = ce && !isSlowStart(state_);
+  const double beta = abe ? kBetaAbe : kBetaCubic;
   const auto cwnd = static_cast<double>(cwndBytes_);
   // Fast convergence: a flow that peaks below its last W_max lowers W_max. In
   // an L4S epoch, the marks hold cwnd in place, and W_max is stale.
-  epoch_.wMax =
-      cwnd < epoch_.wMax && !l4sEpoch_ ? cwnd * (1 + kBetaCubic) / 2 : cwnd;
+  epoch_.wMax = cwnd < epoch_.wMax && !l4sEpoch_ ? cwnd * (1 + beta) / 2 : cwnd;
   l4sEpoch_ = false;
   epoch_.cwndPrior = cwnd;
   epoch_.bandwidth = bandwidth(cwndBytes_);
+  epoch_.abe = abe;
   ssthreshBytes_ = boundedCwnd(
-      static_cast<uint64_t>(cwnd * kBetaCubic),
+      static_cast<uint64_t>(cwnd * beta),
       conn_.udpSendPacketLen,
       conn_.transportSettings.maxCwndInMss,
       conn_.transportSettings.minCwndInMss);
@@ -499,6 +509,7 @@ void Cuback::enterCongestionAvoidance(std::string_view trigger) {
   epoch_.wMax = static_cast<double>(cwndBytes_);
   epoch_.cwndEpoch = static_cast<double>(cwndBytes_);
   epoch_.bandwidth = bandwidth(cwndBytes_);
+  epoch_.abe = false;
   pendingBytes_ = 0;
   increaseBytes_.reset();
   setState(State::CongestionAvoidance, trigger);

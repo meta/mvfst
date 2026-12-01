@@ -33,6 +33,10 @@ using State = Cuback::State;
 constexpr uint64_t kPacketSize = 1000;
 constexpr double kBeta = 0.7;
 constexpr double kAlpha = 3 * (1 - kBeta) / (1 + kBeta);
+// ABE reduces CUBIC by 0.85 and Reno by 0.8 on a CE mark.
+constexpr double kBetaAbe = 0.85;
+constexpr double kAlphaAbe =
+    (1 + 0.8) * (1 - kBetaAbe) / ((1 - 0.8) * (1 + kBetaAbe));
 
 // The cwnd after `bytes` more are acknowledged in congestion avoidance, from
 // the draft's pseudocode: each increase of one segment consumes D(cwnd).
@@ -134,6 +138,16 @@ TEST(CubackCurveTest, OverstatedBandwidthFallsBackToRenoFriendly) {
     EXPECT_NEAR(cubackIncreaseBytes(epoch, w, 1), w / kAlpha, 1e-6) << w;
   }
   EXPECT_NEAR(cubackIncreaseBytes(epoch, 1200, 1), 1200, 1e-6);
+}
+
+TEST(CubackCurveTest, AbeEpochIsFriendlyToRenoWithAbe) {
+  const CubackEpoch epoch{
+      .wMax = 1000,
+      .cwndPrior = 1000,
+      .cwndEpoch = 850,
+      .bandwidth = 1e12,
+      .abe = true};
+  EXPECT_NEAR(cubackIncreaseBytes(epoch, 900, 1), 900 / kAlphaAbe, 1e-6);
 }
 
 TEST(CubackCurveTest, RenoFriendlyAlphaSwitchesAtCwndPrior) {
@@ -756,13 +770,49 @@ TEST_F(CubackTest, EcnCeIsACongestionEventOncePerRecovery) {
   ack(cuback, {inFlight[1]});
   EXPECT_EQ(cuback.getCongestionWindow(), reduced);
 
+  // Outside slow start, the reduction is the ABE one.
   const auto afterEvent = send(cuback);
   ack(cuback, {afterEvent});
   conn_->ackStates.appDataAckState.ecnCECountEchoed = 3;
   ack(cuback, {send(cuback)});
   EXPECT_EQ(cuback.getState(), State::Recovery);
   EXPECT_EQ(
-      cuback.getCongestionWindow(), static_cast<uint64_t>(reduced * kBeta));
+      cuback.getCongestionWindow(), static_cast<uint64_t>(reduced * kBetaAbe));
+}
+
+TEST_F(CubackTest, EcnCeInCongestionAvoidanceStartsAnAbeEpoch) {
+  conn_->ecnState = ECNState::ValidatedECN;
+  Cuback cuback(*conn_);
+  reduceAt(cuback, 50 * kPacketSize);
+  endRecovery(cuback);
+  const auto flight = fillCwnd(cuback);
+  const auto cwnd = cuback.getCongestionWindow();
+  conn_->ackStates.appDataAckState.ecnCECountEchoed = 1;
+  ack(cuback, {flight[0]});
+  ASSERT_EQ(cuback.getState(), State::Recovery);
+  const auto reduced = cuback.getCongestionWindow();
+  EXPECT_EQ(
+      reduced, static_cast<uint64_t>(static_cast<double>(cwnd) * kBetaAbe));
+  EXPECT_EQ(ssthresh(cuback), reduced);
+
+  // The mark comes before cwnd is back to the W_max of the loss, so fast
+  // convergence lowers W_max by the ABE factor.
+  const CubackEpoch epoch{
+      .wMax = static_cast<double>(cwnd) * (1 + kBetaAbe) / 2,
+      .cwndPrior = static_cast<double>(cwnd),
+      .cwndEpoch = static_cast<double>(reduced),
+      .bandwidth = static_cast<double>(cwnd) * 1e6 /
+          static_cast<double>(conn_->lossState.srtt.count()),
+      .abe = true};
+  auto acked = endRecovery(cuback);
+  for (int i = 0; i < 20; i++) {
+    for (const auto packetNum : fillCwnd(cuback)) {
+      ack(cuback, {packetNum});
+      acked += kPacketSize;
+    }
+  }
+  EXPECT_EQ(
+      cuback.getCongestionWindow(), cwndAfterAcking(epoch, reduced, acked));
 }
 
 TEST_F(CubackTest, EcnCeIsIgnoredBeforeValidation) {
