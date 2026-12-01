@@ -89,6 +89,9 @@ struct Times {
 #[derive(Clone, Copy, Debug)]
 struct StartCand {
     path: PathId,
+    /// The peer connection ID that every packet of the datagram carries, since RFC 9000 does not
+    /// let packets with different connection IDs share a datagram.
+    dcid: ConnectionId,
     source: SourceId,
     space: Space,
     cand: Candidate,
@@ -439,9 +442,12 @@ impl<P: Prioritizer> Connection<P> {
         for space in Space::ALL {
             // A discarded space is skipped, as its keys are gone, and so is a space whose packets
             // on `path` would lack a peer connection ID.
-            if self.spaces[space.index()].discarded || self.header_dcid(space, path).is_none() {
+            if self.spaces[space.index()].discarded {
                 continue;
             }
+            let Some(dcid) = self.header_dcid(space, path) else {
+                continue;
+            };
             let times = Times { now, release: now };
             let cx = self.send_cx(times, space, path, &mut scratch);
             for id in SourceId::ORDER {
@@ -451,7 +457,7 @@ impl<P: Prioritizer> Connection<P> {
                 let Some(cand) = self.sources.candidate(id, &cx) else {
                     continue;
                 };
-                let gate = self.start_gate(space, path, cand, joins);
+                let gate = self.start_gate(space, path, dcid.len(), cand, joins);
                 let verdict = may_start(cand.class, &gate);
                 if let Some(detail) = detail.as_deref_mut() {
                     let _ = writeln!(detail, "{space:?} {id:?} {cand:?}: {verdict:?}");
@@ -461,6 +467,7 @@ impl<P: Prioritizer> Connection<P> {
                         paced |= cand.class.is_paced();
                         start.get_or_insert(StartCand {
                             path,
+                            dcid,
                             source: id,
                             space,
                             cand,
@@ -575,14 +582,21 @@ impl<P: Prioritizer> Connection<P> {
         }
     }
 
-    /// Returns the gate `cand` in `space` must pass to start a datagram on `path`: the datagram is
-    /// charged 1,200 bytes, the least a padded datagram takes, if `cand` forces padding, else the
-    /// packet `cand` needs.
-    fn start_gate(&self, space: Space, path: PathId, cand: Candidate, joins: JoinLimits) -> Gate {
+    /// Returns the gate `cand` in `space` must pass to start a datagram on `path` with a peer
+    /// connection ID of `dcid_len` bytes: the datagram is charged 1,200 bytes, the least a padded
+    /// datagram takes, if `cand` forces padding, else the packet `cand` needs.
+    fn start_gate(
+        &self,
+        space: Space,
+        path: PathId,
+        dcid_len: usize,
+        cand: Candidate,
+        joins: JoinLimits,
+    ) -> Gate {
         let datagram_size = if full_size(self.side, space, cand.class) {
             u64::from(MIN_DATAGRAM)
         } else {
-            self.packet_room(space, path, cand.min_len) as u64
+            self.room_with_dcid(space, dcid_len, cand.min_len) as u64
         };
         Gate {
             datagram_size,
@@ -649,10 +663,16 @@ impl<P: Prioritizer> Connection<P> {
     /// packet number and Length field: header protection samples 16 bytes from 4 bytes past the
     /// packet number's start, and the AEAD tag follows the payload.
     pub(super) fn packet_room(&self, space: Space, path: PathId, payload: usize) -> usize {
-        let dcid = self.dcid_of(path).map_or(0, |cid| cid.len());
+        let dcid_len = self.dcid_of(path).map_or(0, |cid| cid.len());
+        self.room_with_dcid(space, dcid_len, payload)
+    }
+
+    /// Returns the room as `packet_room` does, for a packet whose peer connection ID is `dcid_len`
+    /// bytes long.
+    fn room_with_dcid(&self, space: Space, dcid_len: usize, payload: usize) -> usize {
         // Type, version, both connection IDs with their lengths and a Length field of up to 4
         // bytes.
-        let long = || 1 + 4 + 1 + dcid + 1 + self.local_cid.len() + 4;
+        let long = || 1 + 4 + 1 + dcid_len + 1 + self.local_cid.len() + 4;
         let pn_offset = match space {
             // An Initial packet's long header also holds the token with its length.
             Space::Initial => {
@@ -663,7 +683,7 @@ impl<P: Prioritizer> Connection<P> {
             Space::Handshake => long(),
             // A 0-RTT packet's long header is laid out as a Handshake packet's.
             Space::Data if self.zero_rtt_write_keys().is_some() => long(),
-            Space::Data => 1 + dcid,
+            Space::Data => 1 + dcid_len,
         };
         (pn_offset + 4 + TAG_LEN).saturating_add(payload.max(1))
     }
@@ -686,12 +706,13 @@ impl<P: Prioritizer> Connection<P> {
         room: u64,
     ) -> [Option<usize>; 3] {
         let mut plan = [None; 3];
-        let first = self.packet_room(start.space, start.path, start.cand.min_len);
+        let dcid_len = start.dcid.len();
+        let first = self.room_with_dcid(start.space, dcid_len, start.cand.min_len);
         plan[start.space.index()] = Some(first);
         let mut left = room.saturating_sub(first as u64);
         let mut scratch = Vec::new();
         for space in Space::ALL.into_iter().filter(|&space| space > start.space) {
-            if !self.can_seal(space) || self.header_dcid(space, start.path).is_none() {
+            if !self.can_seal(space) {
                 continue;
             }
             let cx = self.send_cx(times, space, start.path, &mut scratch);
@@ -705,7 +726,7 @@ impl<P: Prioritizer> Connection<P> {
                 })
                 .filter_map(|id| self.sources.candidate(id, &cx))
                 .filter(|cand| may_join(cand.class, &gate, probe))
-                .map(|cand| self.packet_room(space, start.path, cand.min_len))
+                .map(|cand| self.room_with_dcid(space, dcid_len, cand.min_len))
                 .min();
             if let Some(need) = smallest
                 && need as u64 <= left
@@ -762,9 +783,7 @@ impl<P: Prioritizer> Connection<P> {
             let sent = self.recovery.space(space);
             let pn = sent.next_pn();
             let pn_len = packet_number_len(pn, sent.largest_acked());
-            let Some(header) = self.header_spec(space, start.path) else {
-                continue;
-            };
+            let header = self.header_spec(space, start.dcid);
             let gate = self.join_gate(space, room as u64, joins);
             let side = self.side;
             let admit = move |class: Class| {
@@ -1043,11 +1062,9 @@ impl<P: Prioritizer> Connection<P> {
         }
     }
 
-    /// Returns the header of a packet in `space` on `path`, if the path has a peer connection ID
-    /// to put in it.
-    fn header_spec(&self, space: Space, path: PathId) -> Option<HeaderSpec<'_>> {
-        let dcid = self.header_dcid(space, path)?;
-        Some(match space {
+    /// Returns the header of a packet in `space` that carries the peer connection ID `dcid`.
+    fn header_spec(&self, space: Space, dcid: ConnectionId) -> HeaderSpec<'_> {
+        match space {
             Space::Initial => HeaderSpec::Initial {
                 version: self.version,
                 dcid,
@@ -1070,7 +1087,7 @@ impl<P: Prioritizer> Connection<P> {
                 spin: false,
                 key_phase: self.key_phases.as_ref().is_some_and(|phases| phases.phase),
             },
-        })
+        }
     }
 
     /// Returns a hash of the state a later attempt reads, to check that an empty attempt does
@@ -1179,11 +1196,15 @@ mod tests {
     use mvfstr_wire::Frames;
 
     use super::*;
+    use crate::InlineSealer;
+    use crate::TransportConfig;
+    use crate::cid::lookups;
     use crate::connection::stream_tests::ORDER;
     use crate::connection::stream_tests::pattern;
     use crate::connection::tests::LIMIT;
     use crate::connection::tests::handshake;
     use crate::connection::tests::open_own_one_rtt;
+    use crate::testing::VecSink;
     use crate::testing::fixtures::Setup;
 
     #[test]
@@ -1230,6 +1251,50 @@ mod tests {
             0,
             "a source was offered a packet without room in it"
         );
+    }
+
+    #[test]
+    fn a_bulk_send_looks_up_the_peer_connection_id_at_most_twice_per_datagram() {
+        // An initial window of 64 datagrams lets one attempt send all 32 KiB.
+        let transport = TransportConfig::builder()
+            .initial_window(64)
+            .build()
+            .unwrap();
+        let (_, mut pair) = handshake(Setup::default().transport(transport).pair());
+        let limits = TxLimits {
+            max_segments: u16::MAX,
+            ..pair.limits()
+        };
+        let server = pair.server.conn_mut();
+        let id = server.open_stream(Dir::Uni, ORDER).unwrap();
+        let len = 32 * 1024;
+        let mut bulk = Bytes::from(pattern(len));
+        assert_eq!(server.stream(id).unwrap().send(&mut bulk), Ok(len));
+        let mut sink = VecSink::new(1500);
+        let mut attempt = |server: &mut Connection| {
+            lookups::reset();
+            let out = server.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+            (out, lookups::read())
+        };
+        let (burst, in_burst) = attempt(server);
+        // An attempt that does not find anything to send makes only the lookups of the scan that
+        // ends every attempt.
+        let (idle, in_idle) = attempt(server);
+        assert_eq!((burst.stop, idle.datagrams), (Stop::Idle, 0));
+        // 32 KiB take at least 28 datagrams of 1,200 bytes.
+        assert!(burst.datagrams >= 28, "only {} datagrams", burst.datagrams);
+        let for_datagrams = in_burst - in_idle;
+        assert!(
+            for_datagrams <= 2 * u64::from(burst.datagrams),
+            "{for_datagrams} lookups of the peer's connection ID for {} datagrams, and \
+             {in_idle} for the scan that ends the attempt",
+            burst.datagrams
+        );
+        // Each datagram carries the current path's peer ID.
+        let dcid = server.remote_cid();
+        for datagram in sink.take() {
+            assert_eq!(&datagram.data[1..=dcid.len()], dcid.as_slice());
+        }
     }
 
     #[test]

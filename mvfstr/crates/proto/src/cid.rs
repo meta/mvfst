@@ -499,12 +499,16 @@ impl PeerCids {
 
     /// Returns the ID the path of `slot` sends with.
     fn entry_of(&self, slot: usize) -> Option<&PeerCid> {
+        #[cfg(test)]
+        lookups::count();
         let seq = self.seq_of(slot)?;
         self.active.iter().find(|peer| peer.seq == seq)
     }
 
     /// Records that a datagram went out on the path of `slot` with its ID.
     pub(crate) fn on_sent(&mut self, slot: usize) {
+        #[cfg(test)]
+        lookups::count();
         let seq = self.seq_of(slot);
         if let Some(peer) = self.active.iter_mut().find(|peer| Some(peer.seq) == seq) {
             peer.used = true;
@@ -849,6 +853,32 @@ impl PeerCids {
             .iter()
             .find(|(_, delivery)| *delivery == Delivery::Pending)
             .map(|(seq, _)| *seq)
+    }
+}
+
+/// Counts the searches of the peer's IDs for the ID a path sends with, kept per thread in tests:
+/// a test resets the count, runs an operation and reads how many searches it made.
+#[cfg(test)]
+pub(crate) mod lookups {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Sets the count of this thread to zero.
+    pub(crate) fn reset() {
+        COUNT.set(0);
+    }
+
+    /// Returns the count of this thread.
+    pub(crate) fn read() -> u64 {
+        COUNT.get()
+    }
+
+    /// Counts one search on this thread.
+    pub(super) fn count() {
+        COUNT.set(COUNT.get() + 1);
     }
 }
 
