@@ -678,7 +678,10 @@ impl<P: Prioritizer> Connection<P> {
             received.ack_eliciting |= kind.is_ack_eliciting();
             received.probing &= kind.is_probing();
             match frame {
-                Frame::Padding { .. } | Frame::Ping => {}
+                Frame::Padding { .. } => {}
+                // mvfst tells the application of every PING it reads, in any space
+                // (ServerStateMachine.cpp's notifyPingReceived).
+                Frame::Ping => self.push_event(ConnEvent::PingReceived),
                 Frame::Ack(ack) => self.recv_ack(ack_time, space, &ack)?,
                 Frame::Crypto { offset, data } => self.recv_crypto(space, offset, data)?,
                 Frame::HandshakeDone => self.recv_handshake_done()?,

@@ -132,8 +132,12 @@ fn endpoint_events(conn: &mut Connection) -> Vec<EndpointEvent> {
     std::iter::from_fn(|| conn.poll_endpoint_event()).collect()
 }
 
+/// The events `conn` reported, less the `PingReceived` of the PINGs these tests send to make a
+/// packet non-probing.
 fn events(conn: &mut Connection) -> Vec<ConnEvent> {
-    std::iter::from_fn(|| conn.poll_event()).collect()
+    std::iter::from_fn(|| conn.poll_event())
+        .filter(|event| *event != ConnEvent::PingReceived)
+        .collect()
 }
 
 /// Returns whether `conn` reported a stateless reset since its events were last read.

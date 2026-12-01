@@ -83,6 +83,9 @@ pub enum ConnEvent {
     /// The peer acknowledged a packet that carried a PING, the application's from
     /// [`Connection::ping`](crate::Connection::ping) or a probe's.
     PingAcked,
+    /// The peer sent a PING, in a packet of any number space: an application keepalive or
+    /// a probe. PINGs that arrive before the event is polled share it.
+    PingReceived,
     /// The connection closed and does not carry streams or data any more. `Drained` follows once
     /// the closing or draining period ends.
     Closed {

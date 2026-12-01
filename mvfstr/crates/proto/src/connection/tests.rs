@@ -1139,6 +1139,36 @@ fn the_acknowledgment_of_a_ping_is_reported_once() {
     assert!(!pair.client.has_event(&ConnEvent::PingAcked));
 }
 
+/// The `PingReceived` events `peer` reported.
+fn pings_received(peer: &Peer) -> usize {
+    peer.events
+        .iter()
+        .filter(|event| **event == ConnEvent::PingReceived)
+        .count()
+}
+
+#[test]
+fn a_peers_pings_are_reported_once_per_receive_batch() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    // Two PINGs in two datagrams that arrive in one batch.
+    let sent = pair.client.sent.len();
+    pair.client.conn_mut().ping();
+    pair.step();
+    pair.client.conn_mut().ping();
+    pair.step();
+    assert_eq!(pair.client.sent.len(), sent + 2, "a datagram for each PING");
+    let pinged_at = pair.now;
+    assert!(pair.run_until(pinged_at + LIMIT, |pair| pings_received(&pair.server) > 0));
+    assert_eq!(pings_received(&pair.server), 1, "one event for the batch");
+
+    pair.client.conn_mut().ping();
+    let pinged_at = pair.now;
+    assert!(pair.run_until(pinged_at + LIMIT, |pair| pings_received(&pair.server) > 1));
+    pair.run(pair.now + LIMIT);
+    assert_eq!(pings_received(&pair.server), 2, "one more for a later PING");
+    assert_eq!(pings_received(&pair.client), 0, "the server sent none");
+}
+
 #[test]
 fn a_closing_endpoint_answers_packets_with_its_close() {
     let (_, mut pair) = handshake(Setup::default().pair());
