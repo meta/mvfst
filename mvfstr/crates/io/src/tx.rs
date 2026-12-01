@@ -83,6 +83,15 @@ const EXPIRY_NS: u64 = 1_000_000_000;
 /// SCM_TSTAMP_SND, `ee_info` of a timestamp taken as the datagram leaves for the device.
 const SCM_TSTAMP_SND: u32 = 0;
 
+/// The address a socket bound to `local` sends from without being told, in canonical form: the
+/// address it is bound to when that is unicast. On a socket bound to the unspecified address, a
+/// multicast address or the broadcast address, routing picks the source.
+pub(crate) fn bound_source(local: SocketAddr) -> Option<IpAddr> {
+    let ip = local.ip().to_canonical();
+    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    (!ip.is_unspecified() && !ip.is_multicast() && !broadcast).then_some(ip)
+}
+
 /// How the transmit half is sized, from [`MmsgOptions`](crate::MmsgOptions).
 pub(crate) struct TxConfig {
     pub(crate) slots: u32,
@@ -91,6 +100,8 @@ pub(crate) struct TxConfig {
     pub(crate) batch: usize,
     pub(crate) connected: bool,
     pub(crate) ipv6: bool,
+    /// The address the socket sends from without being told, from [`bound_source`].
+    pub(crate) bound_ip: Option<IpAddr>,
     /// Whether the socket has kernel release and reports TX timestamps, so the backend samples
     /// how late messages leave.
     pub(crate) sample_tx: bool,
@@ -202,6 +213,9 @@ pub(crate) struct Tx {
     gso_refusals: u8,
     connected: bool,
     ipv6: bool,
+    /// The address the socket sends from without being told: a message from it needs no control
+    /// message to pick its source.
+    bound_ip: Option<IpAddr>,
     batch: usize,
     urgent_slots: usize,
     max_unsent: usize,
@@ -210,14 +224,24 @@ pub(crate) struct Tx {
     pool: Box<[u8]>,
     /// The datagram length in each slot that holds one.
     lens: Box<[u16]>,
+    /// Where in `pool` the datagram of each slot that holds one starts: at the slot's start, or
+    /// where the datagram of the slot before ends when both are in one run, so that a run's
+    /// datagrams lie back to back.
+    starts: Box<[usize]>,
+    /// The free slots, the next to lend last. Slots given back together keep the order of their
+    /// datagrams, the first of them to be lent first, so that a run built on them takes slots that
+    /// follow each other and its datagrams lie back to back.
     free: Vec<u32>,
     /// The slot lent by `next_segment`, until `end_segment`.
     lent: Option<Lent>,
     /// The slots of the open run, ended but not yet closed by `end_run`.
     open: Vec<u32>,
     queue: VecDeque<Msg>,
-    /// The slots of the queued messages, in queue order.
+    /// The slots of the queued messages, in queue order, after `held` slots of messages that
+    /// left the queue but whose run's datagrams still queued may lie in them.
     queued: VecDeque<u32>,
+    /// The slots at the front of `queued` that wait to go back.
+    held: usize,
     reports: Vec<(ConnKey, TxReport)>,
     blocked: bool,
     /// Urgent slots each connection took since the backend began refusing it data.
@@ -228,6 +252,8 @@ pub(crate) struct Tx {
     // Scratch for building one `sendmmsg` call; the headers point into the other three.
     hdrs: Vec<libc::mmsghdr>,
     iovs: Vec<libc::iovec>,
+    /// The iovecs of each message of the call.
+    msg_iovs: Vec<usize>,
     names: Vec<SockAddr>,
     control: Vec<CmsgSpace>,
     counters: TxCounters,
@@ -266,7 +292,7 @@ pub(crate) struct Tx {
     /// for a send it refuses with EMSGSIZE, which that send's report already covers. TX timestamp
     /// reports are not errors and do not count.
     pub(crate) icmp_errors: u64,
-    /// Errors that the next calls fail with, without reaching the kernel.
+    /// Errors that the next calls fail with, without reaching the kernel; 0 lets a call reach it.
     #[cfg(test)]
     injected: VecDeque<i32>,
     /// The clock reads `send` made, for tests that count them.
@@ -283,6 +309,13 @@ pub(crate) struct Tx {
     /// The SCM_TXTIME stamp of each message of each call that reached the kernel.
     #[cfg(test)]
     stamps_sent: Vec<Vec<Option<u64>>>,
+    /// The iovecs of each message of each call that reached the kernel.
+    #[cfg(test)]
+    iovecs_sent: Vec<Vec<usize>>,
+    /// The level and type of the control messages of each message of each call that reached the
+    /// kernel.
+    #[cfg(test)]
+    cmsgs_sent: Vec<Vec<Vec<(c_int, c_int)>>>,
 }
 
 impl Tx {
@@ -295,17 +328,20 @@ impl Tx {
             caps,
             connected: config.connected,
             ipv6: config.ipv6,
+            bound_ip: config.bound_ip,
             batch: config.batch,
             urgent_slots: usize::from(config.urgent_slots),
             max_unsent: config.max_unsent as usize,
             slot_size,
             pool: vec![0; slots * slot_size].into_boxed_slice(),
             lens: vec![0; slots].into_boxed_slice(),
+            starts: vec![0; slots].into_boxed_slice(),
             free: (0..config.slots).rev().collect(),
             lent: None,
             open: Vec::with_capacity(slots),
             queue: VecDeque::with_capacity(slots),
             queued: VecDeque::with_capacity(slots),
+            held: 0,
             reports: Vec::new(),
             blocked: false,
             urgent_taken: Vec::new(),
@@ -313,6 +349,7 @@ impl Tx {
             unsent: 0,
             hdrs: Vec::with_capacity(config.batch),
             iovs: Vec::with_capacity(slots),
+            msg_iovs: Vec::with_capacity(config.batch),
             names: Vec::with_capacity(config.batch),
             control: vec![CmsgSpace::default(); config.batch],
             counters: TxCounters::default(),
@@ -341,6 +378,10 @@ impl Tx {
             errqueue_reads: 0,
             #[cfg(test)]
             stamps_sent: Vec::new(),
+            #[cfg(test)]
+            iovecs_sent: Vec::new(),
+            #[cfg(test)]
+            cmsgs_sent: Vec::new(),
         }
     }
 
@@ -367,7 +408,7 @@ impl Tx {
 
     /// Returns the datagrams of the queued messages, saturating at `u32::MAX`.
     pub(crate) fn queued_datagrams(&self) -> u32 {
-        u32::try_from(self.queued.len()).unwrap_or(u32::MAX)
+        u32::try_from(self.queued.len() - self.held).unwrap_or(u32::MAX)
     }
 
     /// Sends every queued message it can. Returns the datagrams handed to the kernel.
@@ -398,9 +439,13 @@ impl Tx {
                     {
                         self.counters.multi_connection_calls += 1;
                     }
+                    let mut slots = 0;
                     for _ in 0..accepted {
-                        sent += self.retire_front(Retire::Flushed);
+                        let (segments, datagrams) = self.retire_front(Retire::Flushed);
+                        slots += segments;
+                        sent += datagrams;
                     }
+                    self.give_back(slots);
                     if self.settle.flags != 0 {
                         self.settle_call(accepted);
                     }
@@ -433,10 +478,11 @@ impl Tx {
                         // `sendmmsg` reports an error only for the first message it was given.
                         e => {
                             self.settle.flags &= !REFUSED;
-                            self.retire_front(match did_not_leave(&e) {
+                            let (segments, _) = self.retire_front(match did_not_leave(&e) {
                                 Some(reason) => Retire::Dropped(reason),
                                 None => Retire::Unknown,
                             });
+                            self.give_back(segments);
                         }
                     }
                 }
@@ -511,7 +557,9 @@ impl Tx {
     /// Sends the `n` messages `prepare` built in one call.
     fn sendmmsg(&mut self, fd: BorrowedFd<'_>, n: usize) -> io::Result<usize> {
         #[cfg(test)]
-        if let Some(errno) = self.injected.pop_front() {
+        if let Some(errno) = self.injected.pop_front()
+            && errno != 0
+        {
             return Err(io::Error::from_raw_os_error(errno));
         }
         #[cfg(test)]
@@ -523,6 +571,25 @@ impl Tx {
                     Decoder::new(&control.0[..hdr.msg_hdr.msg_controllen])
                         .find(|&(level, ty, _)| (level, ty) == (libc::SOL_SOCKET, sys::SCM_TXTIME))
                         .map(|(_, _, data)| u64::from_ne_bytes(data.try_into().unwrap()))
+                })
+                .collect(),
+        );
+        #[cfg(test)]
+        self.iovecs_sent.push(
+            self.hdrs[..n]
+                .iter()
+                .map(|hdr| hdr.msg_hdr.msg_iovlen)
+                .collect(),
+        );
+        #[cfg(test)]
+        self.cmsgs_sent.push(
+            self.control
+                .iter()
+                .zip(&self.hdrs[..n])
+                .map(|(control, hdr)| {
+                    Decoder::new(&control.0[..hdr.msg_hdr.msg_controllen])
+                        .map(|(level, ty, _)| (level, ty))
+                        .collect()
                 })
                 .collect(),
         );
@@ -788,7 +855,16 @@ impl Tx {
             }
         }
         self.lent = Some(Lent { slot, len, counted });
-        let start = slot as usize * self.slot_size;
+        // A segment in the slot after the open run's last starts where that one's datagram ends.
+        // It still ends inside its own slot: no datagram is longer than a slot, so the run's
+        // datagrams before it fill no more than their own slots.
+        let start = match self.open.last() {
+            Some(&last) if last + 1 == slot => {
+                self.starts[last as usize] + usize::from(self.lens[last as usize])
+            }
+            _ => slot as usize * self.slot_size,
+        };
+        self.starts[slot as usize] = start;
         Some((
             SlotId(slot),
             &mut self.pool[start..start + usize::from(len)],
@@ -847,7 +923,7 @@ impl Tx {
                 "a sink was dropped with an open run of {} segments",
                 self.open.len()
             );
-            self.free.append(&mut self.open);
+            self.free.extend(self.open.drain(..).rev());
         }
     }
 
@@ -873,7 +949,7 @@ impl Tx {
             for &slot in &self.open {
                 self.unsent -= usize::from(self.lens[slot as usize]);
             }
-            self.free.append(&mut self.open);
+            self.free.extend(self.open.drain(..).rev());
             self.report(
                 conn,
                 TxReport::Dropped {
@@ -943,7 +1019,7 @@ impl Tx {
                 .pop_front()
                 .expect("should hold the messages to split");
             for i in 0..msg.segments {
-                let len = self.lens[self.queued[slots] as usize];
+                let len = self.lens[self.queued[self.held + slots] as usize];
                 let start = msg.tx.start + u64::from(i);
                 self.queue.push_back(Msg {
                     segment_size: len,
@@ -979,19 +1055,30 @@ impl Tx {
     fn prepare(&mut self) -> usize {
         let n = self.queue.len().min(self.batch);
         self.iovs.clear();
+        self.msg_iovs.clear();
         self.names.clear();
         self.hdrs.clear();
         // The iovecs and names are complete before any header points into them; neither
-        // reallocates, since their capacities are the pool's slots and the batch.
-        let mut slots = self.queued.iter();
+        // reallocates, since their capacities are the pool's slots and the batch. Each stretch of
+        // a message's datagrams that lie back to back takes one iovec, so the kernel copies a
+        // GSO send's payload in a few long copies rather than one short copy per datagram.
+        let mut slots = self.queued.range(self.held..);
         for msg in self.queue.iter().take(n) {
+            let first = self.iovs.len();
+            let mut end = usize::MAX;
             for &slot in slots.by_ref().take(usize::from(msg.segments)) {
-                let start = slot as usize * self.slot_size;
-                self.iovs.push(libc::iovec {
-                    iov_base: self.pool[start..].as_mut_ptr().cast(),
-                    iov_len: usize::from(self.lens[slot as usize]),
-                });
+                let start = self.starts[slot as usize];
+                let len = usize::from(self.lens[slot as usize]);
+                match self.iovs.last_mut() {
+                    Some(last) if start == end => last.iov_len += len,
+                    _ => self.iovs.push(libc::iovec {
+                        iov_base: self.pool[start..].as_mut_ptr().cast(),
+                        iov_len: len,
+                    }),
+                }
+                end = start + len;
             }
+            self.msg_iovs.push(self.iovs.len() - first);
             if !self.connected {
                 self.names.push(SockAddr::from(msg.dst));
             }
@@ -1004,9 +1091,15 @@ impl Tx {
                 hdr.msg_hdr.msg_namelen = name.len();
             }
             hdr.msg_hdr.msg_iov = self.iovs[iov..].as_mut_ptr();
-            hdr.msg_hdr.msg_iovlen = usize::from(msg.segments) as _;
-            iov += usize::from(msg.segments);
-            let len = encode_cmsgs(&mut control.0, msg, self.ipv6, &mut self.settle);
+            hdr.msg_hdr.msg_iovlen = self.msg_iovs[i] as _;
+            iov += self.msg_iovs[i];
+            let len = encode_cmsgs(
+                &mut control.0,
+                msg,
+                self.ipv6,
+                self.bound_ip,
+                &mut self.settle,
+            );
             if len > 0 {
                 hdr.msg_hdr.msg_control = control.0.as_mut_ptr().cast();
                 hdr.msg_hdr.msg_controllen = len as _;
@@ -1016,18 +1109,16 @@ impl Tx {
         n
     }
 
-    /// Retires the front message, frees its slots and reports what became of it; returns the
-    /// datagrams handed to the kernel.
-    fn retire_front(&mut self, how: Retire) -> u32 {
+    /// Retires the front message and reports what became of it, leaving its slots in `queued` for
+    /// [`Tx::give_back`]; returns its segments and the datagrams handed to the kernel.
+    fn retire_front(&mut self, how: Retire) -> (usize, u32) {
         let Some(msg) = self.queue.pop_front() else {
-            return 0;
+            return (0, 0);
         };
-        self.free
-            .extend(self.queued.drain(..usize::from(msg.segments)));
         if Some(msg.conn) == self.sink_conn {
             self.unsent -= msg.bytes as usize;
         }
-        match how {
+        let sent = match how {
             Retire::Flushed => {
                 self.report(msg.conn, TxReport::Flushed { tx: msg.tx });
                 u32::from(msg.segments)
@@ -1037,7 +1128,33 @@ impl Tx {
                 0
             }
             Retire::Unknown => 0,
+        };
+        (usize::from(msg.segments), sent)
+    }
+
+    /// Gives back the slots of the `slots` segments just retired and those held before, the first
+    /// of them to be lent first. A datagram of a run may lie partly in the slots of the run's
+    /// datagrams before it, so the slots of the first queued message's run before that message
+    /// that its datagrams may reach stay held until it leaves the queue.
+    fn give_back(&mut self, slots: usize) {
+        let retired = self.held + slots;
+        let mut back = retired;
+        if let Some(&queued) = self.queued.get(retired) {
+            let reach = self.starts[queued as usize];
+            let mut next = queued;
+            while back > 0 {
+                let slot = self.queued[back - 1];
+                let end = self.starts[slot as usize] + usize::from(self.lens[slot as usize]);
+                let same_run = next == slot + 1 && self.starts[next as usize] == end;
+                if !same_run || (slot as usize + 1) * self.slot_size <= reach {
+                    break;
+                }
+                back -= 1;
+                next = slot;
+            }
         }
+        self.free.extend(self.queued.drain(..back).rev());
+        self.held = retired - back;
     }
 }
 
@@ -1165,9 +1282,15 @@ fn messages_per_call_bucket(messages: usize) -> usize {
 }
 
 /// Writes a message's control data: UDP_SEGMENT for a GSO send, its TOS byte, its source
-/// address and its release, counting it toward the TX timestamp samples of `settle`. Returns the
-/// length.
-fn encode_cmsgs(buf: &mut [u8], msg: &Msg, ipv6_socket: bool, settle: &mut Settle) -> usize {
+/// address unless it is `bound_ip`, and its release, counting it toward the TX timestamp samples
+/// of `settle`. Returns the length.
+fn encode_cmsgs(
+    buf: &mut [u8],
+    msg: &Msg,
+    ipv6_socket: bool,
+    bound_ip: Option<IpAddr>,
+    settle: &mut Settle,
+) -> usize {
     let mut enc = Encoder::new(buf);
     if msg.segments > 1 {
         enc.push(
@@ -1189,7 +1312,9 @@ fn encode_cmsgs(buf: &mut [u8], msg: &Msg, ipv6_socket: bool, settle: &mut Settl
             enc.push(libc::IPPROTO_IPV6, libc::IPV6_TCLASS, &tos);
         }
     }
-    if let Some(src) = msg.src_ip {
+    if let Some(src) = msg.src_ip
+        && Some(src.to_canonical()) != bound_ip
+    {
         push_source(&mut enc, ipv4_path, src);
     }
     // One stamp covers the whole GSO send, as one release covers the run.
@@ -1267,12 +1392,17 @@ mod tests {
     use std::net::UdpSocket;
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixDatagram;
+    use std::panic;
+    use std::panic::AssertUnwindSafe;
     use std::time::Duration;
     use std::time::Instant;
 
     use mvfstr_proto::ClockEpoch;
     use mvfstr_proto::PathId;
+    use socket2::Domain;
     use socket2::SockRef;
+    use socket2::Socket;
+    use socket2::Type;
 
     use super::*;
 
@@ -1294,9 +1424,19 @@ mod tests {
         }
     }
 
-    fn decoded(msg: &Msg, ipv6_socket: bool) -> Vec<(c_int, c_int, Vec<u8>)> {
+    fn decoded(
+        msg: &Msg,
+        ipv6_socket: bool,
+        bound_ip: Option<IpAddr>,
+    ) -> Vec<(c_int, c_int, Vec<u8>)> {
         let mut space = CmsgSpace::default();
-        let len = encode_cmsgs(&mut space.0, msg, ipv6_socket, &mut Settle::new(false));
+        let len = encode_cmsgs(
+            &mut space.0,
+            msg,
+            ipv6_socket,
+            bound_ip,
+            &mut Settle::new(false),
+        );
         Decoder::new(&space.0[..len])
             .map(|(level, ty, data)| (level, ty, data.to_vec()))
             .collect()
@@ -1322,7 +1462,11 @@ mod tests {
         );
         // IPv6 with every control message is the largest set a message carries.
         for (ipv6_socket, dst, src, tos, pktinfo) in [v4, v6] {
-            let stamped = decoded(&gso_msg(dst, src, Release::At(Tick(tick))), ipv6_socket);
+            let stamped = decoded(
+                &gso_msg(dst, src, Release::At(Tick(tick))),
+                ipv6_socket,
+                None,
+            );
             let kinds: Vec<(c_int, c_int)> = stamped.iter().map(|&(l, t, _)| (l, t)).collect();
             assert_eq!(
                 kinds,
@@ -1336,9 +1480,96 @@ mod tests {
             );
             assert_eq!(stamped[3].2, tick.to_ne_bytes(), "a u64 of nanoseconds");
 
-            let asap = decoded(&gso_msg(dst, src, Release::Asap), ipv6_socket);
+            let asap = decoded(&gso_msg(dst, src, Release::Asap), ipv6_socket, None);
             assert_eq!(asap, stamped[..3], "Asap adds no stamp: {dst}");
         }
+    }
+
+    #[test]
+    fn a_socket_sends_without_being_told_only_from_the_unicast_address_it_is_bound_to() {
+        let at = |ip: IpAddr| bound_source(SocketAddr::new(ip, 6666));
+        let v4 = Ipv4Addr::new(10, 77, 1, 1);
+        let v6 = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        assert_eq!(at(v4.into()), Some(v4.into()));
+        assert_eq!(at(v6.into()), Some(v6.into()));
+        assert_eq!(
+            at(Ipv6Addr::LOCALHOST.into()),
+            Some(Ipv6Addr::LOCALHOST.into())
+        );
+        assert_eq!(
+            at(v4.to_ipv6_mapped().into()),
+            Some(v4.into()),
+            "a mapped address"
+        );
+        // The kernel picks the source of a socket bound to these by routing.
+        for ip in [
+            IpAddr::from(Ipv4Addr::UNSPECIFIED),
+            Ipv6Addr::UNSPECIFIED.into(),
+            Ipv4Addr::UNSPECIFIED.to_ipv6_mapped().into(),
+            Ipv4Addr::BROADCAST.into(),
+            Ipv4Addr::BROADCAST.to_ipv6_mapped().into(),
+            Ipv4Addr::new(239, 1, 1, 1).into(),
+            Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1).into(),
+        ] {
+            assert_eq!(at(ip), None, "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_message_from_the_address_the_socket_is_bound_to_does_not_pick_its_source() {
+        let peer = Ipv4Addr::new(10, 77, 2, 2);
+        let v4_dst = SocketAddr::from((peer, 6666));
+        let mapped_dst = SocketAddr::from((peer.to_ipv6_mapped(), 6666));
+        let v4_src = Ipv4Addr::new(10, 77, 1, 1);
+        let v6_dst = SocketAddr::from((Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2), 6666));
+        let v6_src = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        let pktinfo = |kinds: &[(c_int, c_int, Vec<u8>)]| {
+            kinds
+                .iter()
+                .filter(|&&(level, ty, _)| {
+                    (level, ty) == (libc::IPPROTO_IP, libc::IP_PKTINFO)
+                        || (level, ty) == (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO)
+                })
+                .count()
+        };
+        // (socket, destination, source of the message, address the socket is bound to)
+        let cases = [
+            (false, v4_dst, IpAddr::V4(v4_src), Some(IpAddr::V4(v4_src))),
+            (true, v6_dst, IpAddr::V6(v6_src), Some(IpAddr::V6(v6_src))),
+            // A dual-stack socket bound to a mapped address keeps it in canonical form.
+            (
+                true,
+                mapped_dst,
+                IpAddr::V6(v4_src.to_ipv6_mapped()),
+                Some(IpAddr::V4(v4_src)),
+            ),
+            (
+                true,
+                mapped_dst,
+                IpAddr::V4(v4_src),
+                Some(IpAddr::V4(v4_src)),
+            ),
+        ];
+        for (ipv6_socket, dst, src, bound) in cases {
+            let msg = gso_msg(dst, src, Release::Asap);
+            assert_eq!(
+                pktinfo(&decoded(&msg, ipv6_socket, bound)),
+                0,
+                "{src} bound to {bound:?}"
+            );
+            assert_eq!(
+                pktinfo(&decoded(&msg, ipv6_socket, None)),
+                1,
+                "{src} on a wildcard socket"
+            );
+        }
+        let other = Some(IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 3)));
+        let msg = gso_msg(v6_dst, IpAddr::V6(v6_src), Release::Asap);
+        assert_eq!(
+            pktinfo(&decoded(&msg, true, other)),
+            1,
+            "a socket bound elsewhere"
+        );
     }
 
     #[test]
@@ -1353,7 +1584,7 @@ mod tests {
         // One byte short of the 112 bytes the full IPv6 set takes: an unstamped run would leave
         // at once, ahead of the connection's runs still waiting in fq.
         let mut buf = [0u8; 111];
-        encode_cmsgs(&mut buf, &msg, true, &mut Settle::new(false));
+        encode_cmsgs(&mut buf, &msg, true, None, &mut Settle::new(false));
     }
 
     #[test]
@@ -1374,7 +1605,7 @@ mod tests {
                 };
                 let mut space = CmsgSpace::default();
                 let msg = gso_msg(dst, src, release);
-                let len = encode_cmsgs(&mut space.0, &msg, false, &mut settle);
+                let len = encode_cmsgs(&mut space.0, &msg, false, None, &mut settle);
                 let requests: Vec<Vec<u8>> = Decoder::new(&space.0[..len])
                     .filter(|&(level, ty, _)| {
                         (level, ty) == (libc::SOL_SOCKET, libc::SO_TIMESTAMPING)
@@ -1410,6 +1641,7 @@ mod tests {
                 batch: 64,
                 connected: false,
                 ipv6: false,
+                bound_ip: None,
                 sample_tx: false,
             },
         )
@@ -1432,7 +1664,7 @@ mod tests {
 
     /// Queues one sealed run of datagrams of `lens` bytes to `dst`, sent as soon as possible.
     fn queue_run(tx: &mut Tx, fd: BorrowedFd<'_>, conn: ConnKey, dst: SocketAddr, lens: &[u16]) {
-        queue_released(tx, fd, conn, dst, lens, Release::Asap);
+        queue_run_with(tx, fd, conn, dst, None, TxClass::Data, lens, Release::Asap);
     }
 
     /// Queues one sealed run of datagrams of `lens` bytes to `dst`, with `release`.
@@ -1444,9 +1676,38 @@ mod tests {
         lens: &[u16],
         release: Release,
     ) {
+        queue_run_with(tx, fd, conn, dst, None, TxClass::Data, lens, release);
+    }
+
+    /// Queues a run as [`queue_run`] does, from `src_ip` and of `class`.
+    fn queue_run_as(
+        tx: &mut Tx,
+        fd: BorrowedFd<'_>,
+        conn: ConnKey,
+        dst: SocketAddr,
+        src_ip: Option<IpAddr>,
+        class: TxClass,
+        lens: &[u16],
+    ) {
+        queue_run_with(tx, fd, conn, dst, src_ip, class, lens, Release::Asap);
+    }
+
+    /// Queues one sealed run of datagrams of `lens` bytes to `dst`, from `src_ip`, of `class` and
+    /// with `release`.
+    #[allow(clippy::too_many_arguments)]
+    fn queue_run_with(
+        tx: &mut Tx,
+        fd: BorrowedFd<'_>,
+        conn: ConnKey,
+        dst: SocketAddr,
+        src_ip: Option<IpAddr>,
+        class: TxClass,
+        lens: &[u16],
+        release: Release,
+    ) {
         tx.begin_sink(conn);
         for (i, &len) in lens.iter().enumerate() {
-            let (_, slot) = tx.lend(fd, conn, len, TxClass::Data).expect("a slot");
+            let (_, slot) = tx.lend(fd, conn, len, class).expect("a slot");
             slot.fill(i as u8);
             tx.end_segment(conn, len);
         }
@@ -1456,12 +1717,12 @@ mod tests {
             TxMeta {
                 path: PathId(0),
                 dst,
-                src_ip: None,
+                src_ip,
                 tos: 0,
                 segment_size: lens[0],
                 segments: lens.len() as u16,
                 release,
-                class: TxClass::Data,
+                class,
                 tx: TxSeqRange {
                     start: 0,
                     end: lens.len() as u64,
@@ -1486,6 +1747,7 @@ mod tests {
                 batch,
                 connected,
                 ipv6: false,
+                bound_ip: None,
                 sample_tx: false,
             },
         )
@@ -1700,6 +1962,499 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
+    fn a_gso_send_refused_after_part_of_its_run_left_goes_again_as_datagrams_of_their_own_lengths()
+    {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let fd = socket.as_fd();
+        let mut tx = tx(2, ReleaseSupport::None);
+        tx.batch = 1;
+        let conn = ConnKey {
+            index: 5,
+            generation: 1,
+        };
+        // A run of two GSO sends in slots 0 to 3, the second ending at its short datagram. The
+        // kernel takes the first and refuses the second, then blocks before the second's first
+        // datagram goes alone.
+        tx.injected.extend([0, libc::EIO, libc::EAGAIN]);
+        queue_run(
+            &mut tx,
+            fd,
+            conn,
+            peer.local_addr().unwrap(),
+            &[1452, 1452, 1452, 700],
+        );
+        assert_eq!(
+            tx.held, 1,
+            "slot 1 stays held: the second send's datagrams lie back to back after it"
+        );
+        assert_eq!(
+            tx.queued_datagrams(),
+            2,
+            "slot 1's datagram left with the first send: only the refused send's two are queued"
+        );
+        let waiting: Vec<(u16, u16, u32)> = tx
+            .queue
+            .iter()
+            .map(|msg| (msg.segments, msg.segment_size, msg.bytes))
+            .collect();
+        assert_eq!(
+            waiting,
+            [(1, 1452, 1452), (1, 700, 700)],
+            "the refused send waits as one message per datagram, each of its own length"
+        );
+
+        assert_eq!(tx.send(fd), 2);
+        assert_eq!(
+            tx.unsent, 0,
+            "the connection has no bytes left unsent once they leave"
+        );
+        assert_eq!(
+            received(&peer, 4),
+            [vec![0; 1452], vec![1; 1452], vec![2; 1452], vec![3; 700]]
+        );
+    }
+
+    /// Returns the next `count` datagrams `peer` receives.
+    fn received(peer: &UdpSocket, count: usize) -> Vec<Vec<u8>> {
+        let mut buf = [0; 2048];
+        (0..count)
+            .map(|_| {
+                let len = peer.recv(&mut buf).expect("a datagram");
+                buf[..len].to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_gso_send_reaches_the_kernel_as_one_iovec_of_back_to_back_datagrams() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let fd = socket.as_fd();
+        let mut tx = tx(64, ReleaseSupport::None);
+        let conn = ConnKey {
+            index: 5,
+            generation: 1,
+        };
+        queue_run(
+            &mut tx,
+            fd,
+            conn,
+            peer.local_addr().unwrap(),
+            &[1452, 1452, 1452, 700],
+        );
+        assert_eq!(tx.send(fd), 4);
+
+        assert_eq!(
+            tx.iovecs_sent,
+            [[1]],
+            "one call with one message, whose four datagrams lie in one iovec"
+        );
+        assert_eq!(
+            received(&peer, 4),
+            [vec![0; 1452], vec![1; 1452], vec![2; 1452], vec![3; 700]],
+            "the kernel cuts the iovec back into the datagrams the sink built"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_run_from_the_address_its_socket_is_bound_to_reaches_the_kernel_without_a_source() {
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let conn = ConnKey {
+            index: 5,
+            generation: 1,
+        };
+        let gso = (libc::SOL_UDP, libc::UDP_SEGMENT);
+        let pktinfo = (libc::IPPROTO_IP, libc::IP_PKTINFO);
+        let mut buf = [0; 2048];
+        for (bind, kinds) in [
+            (Ipv4Addr::LOCALHOST, vec![gso]),
+            (Ipv4Addr::UNSPECIFIED, vec![gso, pktinfo]),
+        ] {
+            let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+            socket.bind(&SocketAddr::from((bind, 0)).into()).unwrap();
+            let (mut tx, _) =
+                crate::mmsg::ready(&socket, &crate::MmsgOptions::default(), false).unwrap();
+            let fd = socket.as_fd();
+            let src = Some(IpAddr::from(Ipv4Addr::LOCALHOST));
+            let dst = peer.local_addr().unwrap();
+            queue_run_as(&mut tx, fd, conn, dst, src, TxClass::Data, &[1200, 1200]);
+            assert_eq!(tx.send(fd), 2);
+
+            assert_eq!(tx.cmsgs_sent, [[kinds]], "a socket bound to {bind}");
+            for _ in 0..2 {
+                let (_, from) = peer.recv_from(&mut buf).expect("a datagram");
+                assert_eq!(from.ip(), Ipv4Addr::LOCALHOST, "a socket bound to {bind}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn runs_built_after_earlier_sends_freed_their_slots_still_reach_the_kernel_as_one_iovec() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let fd = socket.as_fd();
+        let mut tx = tx(64, ReleaseSupport::None);
+        let conn = ConnKey {
+            index: 5,
+            generation: 1,
+        };
+        let dst = peer.local_addr().unwrap();
+        for _ in 0..3 {
+            queue_run(&mut tx, fd, conn, dst, &[1452, 1452, 1452, 700]);
+            assert_eq!(tx.send(fd), 4);
+            assert_eq!(
+                received(&peer, 4),
+                [vec![0; 1452], vec![1; 1452], vec![2; 1452], vec![3; 700]]
+            );
+        }
+        // Two connections' runs in one call, then one run again on the slots both freed.
+        let other = ConnKey {
+            index: 6,
+            generation: 1,
+        };
+        queue_run(&mut tx, fd, conn, dst, &[1200, 1200]);
+        queue_run(&mut tx, fd, other, dst, &[1452, 1452, 1452]);
+        assert_eq!(tx.send(fd), 5);
+        assert_eq!(
+            received(&peer, 5),
+            [
+                vec![0; 1200],
+                vec![1; 1200],
+                vec![0; 1452],
+                vec![1; 1452],
+                vec![2; 1452]
+            ]
+        );
+        queue_run(&mut tx, fd, conn, dst, &[1452, 1452, 1452, 700]);
+        assert_eq!(tx.send(fd), 4);
+        assert_eq!(
+            received(&peer, 4),
+            [vec![0; 1452], vec![1; 1452], vec![2; 1452], vec![3; 700]]
+        );
+
+        assert_eq!(
+            tx.iovecs_sent,
+            [vec![1], vec![1], vec![1], vec![1, 1], vec![1]],
+            "each message one iovec, call after call"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_run_whose_slots_do_not_follow_each_other_still_reaches_the_peer_byte_for_byte() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let fd = socket.as_fd();
+        let mut tx = tx(64, ReleaseSupport::None);
+        // 16 slots, 4 of them urgent.
+        tx.free = (0..16).rev().collect();
+        let conn = ConnKey {
+            index: 5,
+            generation: 1,
+        };
+        let dst = peer.local_addr().unwrap();
+        queue_run(&mut tx, fd, conn, dst, &[1452; 8]);
+        // The second run takes slots 8 to 11, finds the rest of the data slots in use, flushes
+        // the first, and goes on in slots 0 to 3.
+        queue_run(&mut tx, fd, conn, dst, &[1452; 8]);
+        assert_eq!(tx.send(fd), 8);
+
+        let run: Vec<Vec<u8>> = (0..8).map(|i| vec![i; 1452]).collect();
+        assert_eq!(received(&peer, 8), run, "the first run");
+        assert_eq!(received(&peer, 8), run, "the second run");
+        assert_eq!(
+            tx.iovecs_sent,
+            [[1], [2]],
+            "the second run's GSO send takes one iovec per stretch of consecutive slots"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_run_built_on_the_slots_of_a_dropped_run_still_reaches_the_kernel_as_one_iovec() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let fd = socket.as_fd();
+        let mut tx = tx(64, ReleaseSupport::None);
+        let conn = ConnKey {
+            index: 5,
+            generation: 1,
+        };
+        let dst = peer.local_addr().unwrap();
+        let lens = [1452, 1452, 1452, 700];
+
+        // A run the connection never seals.
+        tx.begin_sink(conn);
+        for len in lens {
+            tx.lend(fd, conn, len, TxClass::Data).expect("a slot");
+            tx.end_segment(conn, len);
+        }
+        tx.end_run(
+            fd,
+            conn,
+            TxMeta {
+                path: PathId(0),
+                dst,
+                src_ip: None,
+                tos: 0,
+                segment_size: lens[0],
+                segments: lens.len() as u16,
+                release: Release::Asap,
+                class: TxClass::Data,
+                tx: TxSeqRange {
+                    start: 0,
+                    end: lens.len() as u64,
+                },
+                sealed: false,
+            },
+        );
+        tx.end_sink(conn);
+        queue_run(&mut tx, fd, conn, dst, &lens);
+        assert_eq!(tx.send(fd), 4);
+
+        // A sink dropped with its run open, as the connection's thread panics.
+        let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut sink = MmsgSink::new(&mut tx, fd, conn);
+            for len in lens {
+                sink.next_segment(len, TxClass::Data).expect("a slot");
+                sink.end_segment(len);
+            }
+            panic!("the connection panics with its run open");
+        }));
+        assert!(unwound.is_err(), "the sink was dropped while unwinding");
+        queue_run(&mut tx, fd, conn, dst, &lens);
+        assert_eq!(tx.send(fd), 4);
+
+        let run = [vec![0; 1452], vec![1; 1452], vec![2; 1452], vec![3; 700]];
+        assert_eq!(received(&peer, 4), run, "after the run never sealed");
+        assert_eq!(received(&peer, 4), run, "after the sink dropped");
+        assert_eq!(
+            tx.iovecs_sent,
+            [[1], [1]],
+            "each run built on the dropped run's slots takes them in order, as one iovec"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn datagrams_still_queued_keep_their_bytes_when_the_slots_of_their_runs_sent_part_go_again() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let fd = socket.as_fd();
+        let mut tx = tx(64, ReleaseSupport::None);
+        tx.batch = 1;
+        let dst = peer.local_addr().unwrap();
+        let (data, urgent) = (
+            ConnKey {
+                index: 5,
+                generation: 1,
+            },
+            ConnKey {
+                index: 6,
+                generation: 1,
+            },
+        );
+        // A run of two GSO sends, the first ending at its short datagram, in slots 0 to 4. The
+        // kernel takes the first and then blocks: the second, whose datagrams lie back to back
+        // after the first's from byte 3,604 on, waits.
+        tx.injected.extend([0, libc::EAGAIN]);
+        queue_run(&mut tx, fd, data, dst, &[1452, 1452, 700, 1452, 1452]);
+        assert_eq!(tx.queue.len(), 1, "the second send waits");
+        // Urgent datagrams still queue while the socket blocks, in slots the first send freed.
+        queue_run_as(&mut tx, fd, urgent, dst, None, TxClass::Urgent, &[1452; 3]);
+        assert_eq!(tx.send(fd), 5);
+
+        // Each datagram as its stretches of equal bytes: the byte and how many.
+        let stretches: Vec<Vec<(u8, usize)>> = received(&peer, 8)
+            .iter()
+            .map(|datagram| {
+                datagram
+                    .chunk_by(|a, b| a == b)
+                    .map(|run| (run[0], run.len()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            stretches,
+            [
+                [(0, 1452)],
+                [(1, 1452)],
+                [(2, 700)],
+                [(3, 1452)],
+                [(4, 1452)],
+                [(0, 1452)],
+                [(1, 1452)],
+                [(2, 1452)],
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn every_datagram_reaches_the_peer_byte_for_byte_whatever_the_kernel_takes_of_each_call() {
+        /// Queues a run of datagrams of `lens` bytes, each numbered from `id` on and kept in
+        /// `sent`.
+        #[allow(clippy::too_many_arguments)]
+        fn queue(
+            tx: &mut Tx,
+            fd: BorrowedFd<'_>,
+            conn: ConnKey,
+            dst: SocketAddr,
+            class: TxClass,
+            lens: &[u16],
+            id: &mut u32,
+            sent: &mut Vec<Vec<u8>>,
+        ) {
+            tx.begin_sink(conn);
+            for &len in lens {
+                let (_, slot) = tx.lend(fd, conn, len, class).expect("a slot");
+                slot.fill(*id as u8);
+                slot[..4].copy_from_slice(&id.to_le_bytes());
+                sent.push(slot.to_vec());
+                *id += 1;
+                tx.end_segment(conn, len);
+            }
+            tx.end_run(
+                fd,
+                conn,
+                TxMeta {
+                    path: PathId(0),
+                    dst,
+                    src_ip: None,
+                    tos: 0,
+                    segment_size: lens[0],
+                    segments: lens.len() as u16,
+                    release: Release::Asap,
+                    class,
+                    tx: TxSeqRange {
+                        start: 0,
+                        end: lens.len() as u64,
+                    },
+                    sealed: true,
+                },
+            );
+            tx.end_sink(conn);
+        }
+
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        // Four segments per GSO send, so that calls of one or two messages end inside runs.
+        let mut tx = tx(4, ReleaseSupport::None);
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut id = 0;
+        let mut buf = [0; 2048];
+        let sizes = [1000, 1200, 1452, 1500];
+        for round in 0..300 {
+            tx.batch = 1 + random(2) as usize;
+            // The kernel takes every call; or takes one and then blocks; or refuses a GSO send,
+            // takes the first of its datagrams sent alone and then blocks.
+            let scenario = random(if tx.max_segments > 1 { 3 } else { 2 });
+            tx.injected.extend(match scenario {
+                0 => &[][..],
+                1 => &[0, libc::EAGAIN][..],
+                _ => &[libc::EIO, 0, libc::EAGAIN][..],
+            });
+            let size = sizes[random(4) as usize];
+            let lens: Vec<u16> = (0..5 + random(8))
+                .map(|i| {
+                    if i >= 2 && random(6) == 0 {
+                        100 + random(u64::from(size) - 100) as u16
+                    } else {
+                        size
+                    }
+                })
+                .collect();
+            let mut sent = Vec::new();
+            let data = ConnKey {
+                index: 1,
+                generation: 1,
+            };
+            queue(
+                &mut tx,
+                fd,
+                data,
+                dst,
+                TxClass::Data,
+                &lens,
+                &mut id,
+                &mut sent,
+            );
+            if !tx.injected.is_empty() {
+                tx.send(fd);
+            }
+            // Urgent datagrams queue while the socket blocks, in slots that calls freed.
+            if tx.blocked {
+                let urgent = ConnKey {
+                    index: 2 + round,
+                    generation: 1,
+                };
+                let lens = vec![sizes[random(4) as usize]; 1 + random(4) as usize];
+                queue(
+                    &mut tx,
+                    fd,
+                    urgent,
+                    dst,
+                    TxClass::Urgent,
+                    &lens,
+                    &mut id,
+                    &mut sent,
+                );
+            }
+            // The socket is writable again. Errors left for calls the round did not make, as its
+            // run left in fewer calls, must not fall on the next round's.
+            tx.injected.clear();
+            tx.send(fd);
+            assert!(tx.queue.is_empty(), "round {round}: the queue drains");
+
+            for (i, want) in sent.iter().enumerate() {
+                let len = peer.recv(&mut buf).expect("a datagram");
+                let got = &buf[..len];
+                assert!(
+                    got == want.as_slice(),
+                    "round {round}, datagram {i}: {len} bytes numbered {}, {} sent numbered {}",
+                    u32::from_le_bytes(got[..4].try_into().unwrap()),
+                    want.len(),
+                    u32::from_le_bytes(want[..4].try_into().unwrap()),
+                );
+            }
+            assert_eq!(
+                (tx.free.len(), tx.held),
+                (64, 0),
+                "round {round}: every slot is back"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn an_interrupted_call_counts_as_other_and_goes_again() {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1870,6 +2625,7 @@ mod tests {
                 batch: 64,
                 connected: false,
                 ipv6: false,
+                bound_ip: None,
                 sample_tx: true,
             },
         )

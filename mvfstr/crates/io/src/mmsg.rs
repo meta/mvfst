@@ -44,6 +44,7 @@ use crate::socket;
 use crate::tx::MmsgSink;
 use crate::tx::Tx;
 use crate::tx::TxConfig;
+use crate::tx::bound_source;
 
 /// The longest [`MmsgOptions::txtime_horizon`].
 const MAX_TXTIME_HORIZON: Duration = Duration::from_secs(1);
@@ -362,13 +363,15 @@ pub(crate) fn ready(
         // Without TX timestamps the backend only does not sample how late messages leave.
         sampling = sample_tx && socket::tx_timestamps(socket, options.socket.rx_timestamps).is_ok();
     }
+    let local = socket.local_addr()?;
     let config = TxConfig {
         slots: options.tx_slots,
         urgent_slots: options.urgent_slots,
         max_unsent: options.max_unsent,
         batch: usize::from(options.tx_batch),
         connected: socket.peer_addr().is_ok(),
-        ipv6: socket.local_addr()?.is_ipv6(),
+        ipv6: local.is_ipv6(),
+        bound_ip: local.as_socket().and_then(bound_source),
         sample_tx: sampling,
     };
     Ok((

@@ -724,6 +724,7 @@ mod tests {
             batch: 1,
             connected: false,
             ipv6: false,
+            bound_ip: None,
             sample_tx: false,
         };
         Tx::new(caps, config)
