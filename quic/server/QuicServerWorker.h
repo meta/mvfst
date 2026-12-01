@@ -80,6 +80,12 @@ class QuicServerWorker : public FollyAsyncUDPSocketAlias::ReadCallback,
                          public folly::HHWheelTimer::Callback {
  public:
   static int getUnfinishedHandshakeCount();
+  // Counts a handshake that runs outside the workers, such as an mvfstr
+  // server's in the same process, in the count above until the matching
+  // removeExternalUnfinishedHandshake(), so that one unfinished-handshake
+  // limit spans both.
+  static void addExternalUnfinishedHandshake();
+  static void removeExternalUnfinishedHandshake();
 
   using TransportSettingsOverrideFn =
       std::function<void(quic::TransportSettings&)>;

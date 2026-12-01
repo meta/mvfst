@@ -68,6 +68,14 @@ int QuicServerWorker::getUnfinishedHandshakeCount() {
   return globalUnfinishedHandshakes.load(std::memory_order_relaxed);
 }
 
+void QuicServerWorker::addExternalUnfinishedHandshake() {
+  globalUnfinishedHandshakes++;
+}
+
+void QuicServerWorker::removeExternalUnfinishedHandshake() {
+  MVCHECK_GE(--globalUnfinishedHandshakes, 0);
+}
+
 void RunState::requestStop(LocalErrorCode reason) {
   if (!latchStop(reason)) {
     return;
