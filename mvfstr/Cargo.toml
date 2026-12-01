@@ -72,7 +72,6 @@ wrong_self_convention = { level = "allow" }
 [workspace.lints.rust]
 bare_trait_objects = { level = "warn" }
 dangling_pointers_from_temporaries = { level = "deny" }
-dependency_on_unit_never_type_fallback = { level = "deny" }
 ellipsis_inclusive_range_patterns = { level = "warn" }
 incomplete_features = { level = "deny" }
 mismatched_lifetime_syntaxes = { level = "allow" }
