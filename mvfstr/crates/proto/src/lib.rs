@@ -99,6 +99,7 @@ pub use endpoint::Endpoint;
 pub use endpoint::Incoming;
 pub use endpoint::Inputs;
 pub use endpoint::MVFST_INVALID;
+pub use endpoint::NewConnectionGate;
 pub use endpoint::Random;
 pub use endpoint::Route;
 pub use endpoint::RxDropReason;

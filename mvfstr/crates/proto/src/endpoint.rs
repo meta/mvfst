@@ -45,6 +45,7 @@ use mvfstr_tls::TlsError;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Frame;
 use mvfstr_wire::Header;
+use mvfstr_wire::HeaderError;
 use mvfstr_wire::HeaderSpec;
 use mvfstr_wire::PacketType;
 use mvfstr_wire::PacketWriter;
@@ -200,6 +201,13 @@ impl SrcPortState {
     fn count_drop(&self) {
         self.drops.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Decides whether a server turns new connections away, as the `rejectNewConnections` callback of
+/// an mvfst server does. See [`Endpoint::set_new_connection_gate`].
+pub trait NewConnectionGate: Send {
+    /// Returns whether to refuse a new connection from `client`.
+    fn rejects(&self, client: SocketAddr) -> bool;
 }
 
 /// A handle, from [`Endpoint::src_port_drops`], to the count of datagrams an endpoint dropped for
@@ -395,6 +403,8 @@ pub struct Endpoint<P: Prioritizer = MvfstOrder> {
     /// The same list and the drop count, shared with the server connections, which check the list
     /// when their peer moves.
     shared_src_ports: Arc<SrcPortState>,
+    /// What decides whether to turn a new connection away, asked about each client Initial.
+    gate: Option<Box<dyn NewConnectionGate>>,
     /// How many host IDs the endpoint truncated to 24 bits.
     host_id_truncations: u64,
     /// Spare buffers for the packets its connections keep until their keys arrive.
@@ -479,6 +489,7 @@ impl<P: Prioritizer> Endpoint<P> {
             release_horizon: Duration::ZERO,
             src_ports: None,
             shared_src_ports: Arc::default(),
+            gate: None,
             pool: DatagramPool::default(),
             pages: PagePool::new(),
             _plug: PhantomData,
@@ -489,10 +500,38 @@ impl<P: Prioritizer> Endpoint<P> {
     /// packet.
     pub fn route(&mut self, now: Instant, meta: &RxMeta, datagram: &[u8]) -> Route {
         let header = Header::parse(datagram, self.config.local_cid_len());
-        if let Ok(header) = &header
-            && let Ok(dcid) = ConnectionId::new(header.dcid())
-            && let Some(&key) = self.routes.get(&dcid)
+        // A short header has no version. mvfst asks the gate about long headers only, so a 1-RTT
+        // packet for a known connection pays nothing for it.
+        if let Ok(Header::Protected(h)) = &header
+            && h.version().is_none()
+            && let Some(key) = self.routed(h.dcid())
         {
+            return Route::Existing(key);
+        }
+        self.route_rest(now, meta, datagram, header)
+    }
+
+    /// Routes what [`route`](Self::route) leaves: long headers, datagrams that do not parse, and
+    /// short headers for no known connection ID. Kept cold and out of line, so that the 1-RTT hit
+    /// path spills and reloads nothing for it.
+    #[cold]
+    #[inline(never)]
+    fn route_rest(
+        &mut self,
+        now: Instant,
+        meta: &RxMeta,
+        datagram: &[u8],
+        header: Result<Header<'_>, HeaderError>,
+    ) -> Route {
+        if let Ok(header) = &header
+            && header.version().is_some()
+            && let Some(key) = self.routed(header.dcid())
+        {
+            // mvfst asks about each client Initial before it routes one, so the rest of a
+            // ClientHello that arrives once the gate turns clients away is refused too.
+            if let Some(refusal) = self.gate_initial(meta, datagram, header) {
+                return refusal;
+            }
             return Route::Existing(key);
         }
         // A stateless reset need not parse with our ID length; the connection confirms it.
@@ -516,7 +555,11 @@ impl<P: Prioritizer> Endpoint<P> {
                     return Route::Drop(RxDropReason::NotListening);
                 };
                 let version = h.version().unwrap_or(Version::NEGOTIATION);
-                if !server.versions().contains(&version) {
+                let takes = server.versions().contains(&version);
+                if let Some(refusal) = self.gate_initial(meta, datagram, &header) {
+                    return refusal;
+                }
+                if !takes {
                     return self.negotiate(now, meta, datagram.len(), h.dcid(), h.scid());
                 }
                 // A server drops an Initial in a datagram under 1,200 bytes, as RFC 9000 requires.
@@ -541,6 +584,9 @@ impl<P: Prioritizer> Endpoint<P> {
                 })
             }
             Header::UnsupportedVersion(h) => {
+                if let Some(refusal) = self.gate_initial(meta, datagram, &header) {
+                    return refusal;
+                }
                 self.negotiate(now, meta, datagram.len(), h.dcid(), h.scid())
             }
             Header::Protected(h)
@@ -563,6 +609,13 @@ impl<P: Prioritizer> Endpoint<P> {
         }
     }
 
+    /// Returns the connection that `dcid` routes to, if any.
+    #[inline]
+    fn routed(&self, dcid: &[u8]) -> Option<ConnKey> {
+        let dcid = ConnectionId::new(dcid).ok()?;
+        self.routes.get(&dcid).copied()
+    }
+
     /// Answers the health check token, a datagram that is not a QUIC packet, with "OK", and drops
     /// anything else that does not parse. The answer is no longer than the token, so it does not
     /// need a rate limit.
@@ -576,6 +629,44 @@ impl<P: Prioritizer> Endpoint<P> {
             kind: StatelessKind::HealthCheck,
             datagram: Bytes::from_static(HEALTH_CHECK_ANSWER),
         })
+    }
+
+    /// Turns away a client Initial from a client the new connection gate refuses, as mvfst servers
+    /// do when told to reject new connections. mvfst takes a long header with version 1's Initial
+    /// type bits as a client Initial in any version but Version Negotiation's, and asks about each
+    /// before it routes it, whether or not it is for a connection the server knows. Returns `None`
+    /// to let the packet through.
+    #[inline]
+    fn gate_initial(&self, meta: &RxMeta, datagram: &[u8], header: &Header<'_>) -> Option<Route> {
+        let (dcid, scid) = match header {
+            Header::Protected(h) if h.ty() == PacketType::Initial => (h.dcid(), h.scid()),
+            Header::UnsupportedVersion(h)
+                if datagram.first().is_some_and(|first| first & 0x30 == 0) =>
+            {
+                (h.dcid(), h.scid())
+            }
+            _ => return None,
+        };
+        self.ask_gate(meta, datagram.len(), dcid, scid)
+    }
+
+    /// Asks the new connection gate about a client Initial, and answers one from a client it
+    /// refuses with Version Negotiation that lists only [`MVFST_INVALID`]. As mvfst servers do, it
+    /// answers every one, without the stateless reply rate limit: the answer is smaller than the
+    /// Initial, so it cannot amplify, and a client left unanswered would keep trying. Returns
+    /// `None` to let the Initial through: one in a datagram under 1,200 bytes, which starts no
+    /// connection, is not checked.
+    fn ask_gate(&self, meta: &RxMeta, len: usize, dcid: &[u8], scid: &[u8]) -> Option<Route> {
+        let gate = self.gate.as_ref()?;
+        if len < usize::from(MIN_DATAGRAM) || !gate.rejects(meta.src) {
+            return None;
+        }
+        Some(
+            match version_negotiation(meta, dcid, scid, &[MVFST_INVALID]) {
+                Some(reply) => Route::Stateless(reply),
+                None => Route::Drop(RxDropReason::Malformed),
+            },
+        )
     }
 
     /// Answers a long-header packet of a version this server does not accept with Version
@@ -649,6 +740,17 @@ impl<P: Prioritizer> Endpoint<P> {
     pub fn set_src_port_blocklist(&mut self, blocklist: Option<Arc<SrcPortBlocklist>>) {
         self.shared_src_ports.set(blocklist.clone());
         self.src_ports = blocklist;
+    }
+
+    /// Replaces what decides whether the server turns a new connection away; `None`, the default,
+    /// turns none away. As mvfst servers do, it is asked about each client Initial in a datagram of
+    /// 1,200 bytes or more, also one for a connection the endpoint knows, such as the rest of a
+    /// ClientHello, and a client it refuses hears Version Negotiation that lists only
+    /// [`MVFST_INVALID`]. A packet of any other type is never asked about. It is meant for an
+    /// endpoint that only serves: on one that also connects, the Initials of the servers it
+    /// connects to would be asked about too.
+    pub fn set_new_connection_gate(&mut self, gate: Option<Box<dyn NewConnectionGate>>) {
+        self.gate = gate;
     }
 
     /// Returns a handle whose [`SrcPortDrops::get`] reads the count of datagrams dropped for their
@@ -840,8 +942,9 @@ impl<P: Prioritizer> Endpoint<P> {
         })
     }
 
-    /// Refuses an Initial with Version Negotiation that lists only [`MVFST_INVALID`], so the client
-    /// does not find a version in common and gives up. Subject to the stateless reply rate limit.
+    /// Refuses an Initial as mvfst servers refuse new connections when told to: with Version
+    /// Negotiation that lists only [`MVFST_INVALID`], so the client finds no version in common and
+    /// gives up. Subject to the stateless reply rate limit.
     pub fn refuse_by_negotiation(
         &mut self,
         now: Instant,
@@ -855,6 +958,26 @@ impl<P: Prioritizer> Endpoint<P> {
             &incoming.dcid,
             &incoming.scid,
             &[MVFST_INVALID],
+        )
+    }
+
+    /// Turns an Initial away as mvfst servers answer a connection they cannot make: with Version
+    /// Negotiation that lists the versions this server takes. A client that offered one of them
+    /// discards it (RFC 9000) and keeps trying. Subject to the stateless reply rate limit.
+    pub fn shed_by_negotiation(
+        &mut self,
+        now: Instant,
+        incoming: Incoming,
+    ) -> Option<StatelessReply> {
+        if !self.limiter.allow(now) {
+            return None;
+        }
+        let server = self.server.as_ref()?;
+        version_negotiation(
+            &incoming.meta,
+            &incoming.dcid,
+            &incoming.scid,
+            server.versions(),
         )
     }
 
@@ -1053,6 +1176,12 @@ mod tests {
                 ConnOptions::default(),
             )
             .unwrap();
+        let datagram = next_datagram(&mut conn, now);
+        (conn, datagram)
+    }
+
+    /// Returns the next datagram `conn` sends at `now`.
+    fn next_datagram(conn: &mut Connection, now: Instant) -> Vec<u8> {
         let mut sink = VecSink::new(1500);
         let limits = TxLimits {
             now,
@@ -1062,8 +1191,7 @@ mod tests {
             epoch: None,
         };
         conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
-        let datagram = sink.take().remove(0).data;
-        (conn, datagram)
+        sink.take().remove(0).data
     }
 
     /// Returns a version 1 Initial of `len` bytes with a Destination Connection ID of `dcid_len`
@@ -2067,6 +2195,53 @@ mod tests {
     }
 
     #[test]
+    fn a_shed_by_negotiation_lists_the_servers_versions_which_the_client_discards() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (mut conn, datagram) = client(&setup, now);
+        let Ok(Header::Protected(initial)) = Header::parse(&datagram, 8) else {
+            panic!("not an Initial");
+        };
+        let (client_dcid, client_scid) = (initial.dcid().to_vec(), initial.scid().to_vec());
+        let incoming = incoming(endpoint.route(now, &meta(now), &datagram));
+        let reply = endpoint
+            .shed_by_negotiation(now, incoming)
+            .expect("an answer");
+        assert_eq!(reply.kind(), StatelessKind::VersionNegotiation);
+        assert_eq!(reply.dst(), client_addr());
+        assert_eq!(reply.src_ip(), Some(server_addr().ip()));
+        let Ok(Header::VersionNegotiation(vn)) = Header::parse(reply.datagram(), 8) else {
+            panic!("not a Version Negotiation packet");
+        };
+        assert_eq!(vn.dcid(), &client_scid[..]);
+        assert_eq!(vn.scid(), &client_dcid[..]);
+        assert_eq!(
+            vn.versions().collect::<Vec<_>>(),
+            setup.pair().server.versions()
+        );
+
+        let mut data = reply.datagram().to_vec();
+        let server_meta = RxMeta {
+            src: server_addr(),
+            dst_ip: None,
+            ..meta(now)
+        };
+        conn.recv_batch(
+            now,
+            &mut [RxDatagram {
+                meta: &server_meta,
+                data: &mut data,
+            }],
+        );
+        assert_eq!(
+            conn.poll_event(),
+            None,
+            "the client's version is listed, so it keeps its attempt"
+        );
+    }
+
+    #[test]
     fn refusals_by_negotiation_share_the_stateless_reply_rate_limit() {
         let now = test_epoch();
         let mut endpoint = server(&Setup::default());
@@ -2085,6 +2260,259 @@ mod tests {
         ));
         let later = now + Duration::from_millis(1);
         assert!(refuse(&mut endpoint, later).is_some(), "a token refilled");
+    }
+
+    #[test]
+    fn sheds_by_negotiation_share_the_stateless_reply_rate_limit() {
+        let now = test_epoch();
+        let mut endpoint = server(&Setup::default());
+        let trigger = initial(1200, 8);
+        let shed = |endpoint: &mut Endpoint, at: Instant| {
+            let incoming = incoming(endpoint.route(at, &meta(at), &trigger));
+            endpoint.shed_by_negotiation(at, incoming)
+        };
+        for _ in 0..ReplyLimiter::BURST {
+            assert!(shed(&mut endpoint, now).is_some());
+        }
+        assert!(shed(&mut endpoint, now).is_none(), "the burst is spent");
+        assert!(matches!(
+            endpoint.route(now, &meta(now), &unknown_version(1200)),
+            Route::Drop(RxDropReason::RateLimited)
+        ));
+        let later = now + Duration::from_millis(1);
+        assert!(shed(&mut endpoint, later).is_some(), "a token refilled");
+    }
+
+    /// A new connection gate that refuses every client or none, and notes whom it is asked about.
+    struct Gate {
+        refuse: bool,
+        asked: Arc<Mutex<Vec<SocketAddr>>>,
+    }
+
+    impl NewConnectionGate for Gate {
+        fn rejects(&self, client: SocketAddr) -> bool {
+            self.asked.lock().unwrap().push(client);
+            self.refuse
+        }
+    }
+
+    /// Returns a server endpoint whose gate refuses every client if `refuse` holds, and the
+    /// clients the gate is asked about.
+    fn gated(setup: &Setup, refuse: bool) -> (Endpoint, Arc<Mutex<Vec<SocketAddr>>>) {
+        let mut endpoint = server(setup);
+        let asked = Arc::default();
+        endpoint.set_new_connection_gate(Some(Box::new(Gate {
+            refuse,
+            asked: Arc::clone(&asked),
+        })));
+        (endpoint, asked)
+    }
+
+    #[test]
+    fn a_client_the_gate_refuses_hears_negotiation_listing_only_the_invalid_version() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let (mut endpoint, asked) = gated(&setup, true);
+        let (mut conn, datagram) = client(&setup, now);
+        let Ok(Header::Protected(initial)) = Header::parse(&datagram, 8) else {
+            panic!("not an Initial");
+        };
+        let (client_dcid, client_scid) = (initial.dcid().to_vec(), initial.scid().to_vec());
+        let refusal = reply(endpoint.route(now, &meta(now), &datagram));
+        assert_eq!(*asked.lock().unwrap(), [client_addr()]);
+        assert_eq!(refusal.kind(), StatelessKind::VersionNegotiation);
+        assert_eq!(refusal.dst(), client_addr());
+        assert_eq!(refusal.src_ip(), Some(server_addr().ip()));
+        let Ok(Header::VersionNegotiation(vn)) = Header::parse(refusal.datagram(), 8) else {
+            panic!("not a Version Negotiation packet");
+        };
+        assert_eq!(vn.dcid(), &client_scid[..]);
+        assert_eq!(vn.scid(), &client_dcid[..]);
+        assert_eq!(vn.versions().collect::<Vec<_>>(), [MVFST_INVALID]);
+
+        let mut data = refusal.datagram().to_vec();
+        let server_meta = RxMeta {
+            src: server_addr(),
+            dst_ip: None,
+            ..meta(now)
+        };
+        conn.recv_batch(
+            now,
+            &mut [RxDatagram {
+                meta: &server_meta,
+                data: &mut data,
+            }],
+        );
+        assert_eq!(
+            conn.poll_event(),
+            Some(ConnEvent::Closed {
+                reason: CloseReason::NoCommonVersion,
+                initiator: Initiator::Peer,
+            })
+        );
+    }
+
+    #[test]
+    fn an_initial_from_a_client_the_gate_lets_in_is_offered_for_acceptance() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let (mut endpoint, asked) = gated(&setup, false);
+        let (_, datagram) = client(&setup, now);
+        incoming(endpoint.route(now, &meta(now), &datagram));
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [client_addr()],
+            "the gate was asked"
+        );
+    }
+
+    #[test]
+    fn an_initial_too_short_to_start_a_connection_is_dropped_before_the_gate_is_asked() {
+        let now = test_epoch();
+        let (mut endpoint, asked) = gated(&Setup::default(), true);
+        let route = endpoint.route(now, &meta(now), &initial(1199, 8));
+        assert!(
+            matches!(route, Route::Drop(RxDropReason::ShortInitial)),
+            "{route:?}"
+        );
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    /// Returns the versions the Version Negotiation packet `reply` carries lists.
+    fn negotiated(reply: &StatelessReply) -> Vec<Version> {
+        let Ok(Header::VersionNegotiation(vn)) = Header::parse(reply.datagram(), 8) else {
+            panic!("not a Version Negotiation packet: {reply:?}");
+        };
+        vn.versions().collect()
+    }
+
+    #[test]
+    fn a_refused_client_offering_a_version_the_server_leaves_out_hears_only_the_invalid_one() {
+        let now = test_epoch();
+        let (mut endpoint, asked) = gated(&Setup::default(), true);
+        let unknown = reply(endpoint.route(now, &meta(now), &unknown_version(1200)));
+        assert_eq!(negotiated(&unknown), [MVFST_INVALID]);
+        let mvfst = Setup {
+            client_versions: vec![Version::MVFST],
+            ..Setup::default()
+        };
+        let (_, datagram) = client(&mvfst, now);
+        let left_out = reply(endpoint.route(now, &meta(now), &datagram));
+        assert_eq!(negotiated(&left_out), [MVFST_INVALID]);
+        assert_eq!(*asked.lock().unwrap(), [client_addr(), client_addr()]);
+    }
+
+    #[test]
+    fn an_unknown_versions_long_header_without_initial_type_bits_is_negotiated_unasked() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let (mut endpoint, asked) = gated(&setup, true);
+        let mut not_initial = unknown_version(1200);
+        // The type bits that are Handshake's in version 1.
+        not_initial[0] |= 0x20;
+        let answer = reply(endpoint.route(now, &meta(now), &not_initial));
+        assert_eq!(negotiated(&answer), setup.pair().server.versions());
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn refusals_by_the_gate_are_not_rate_limited() {
+        let now = test_epoch();
+        let (mut endpoint, asked) = gated(&Setup::default(), true);
+        let trigger = initial(1200, 8);
+        let refusals = 2 * ReplyLimiter::BURST;
+        for _ in 0..refusals {
+            let refusal = reply(endpoint.route(now, &meta(now), &trigger));
+            assert_eq!(negotiated(&refusal), [MVFST_INVALID]);
+        }
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            usize::try_from(refusals).unwrap()
+        );
+        // Nor do they spend the budget of the replies that are limited.
+        let reset = reply(endpoint.route(now, &meta(now), &short_header([1; 8], 100)));
+        assert_eq!(reset.kind(), StatelessKind::Reset);
+    }
+
+    #[cfg(feature = "aws-lc-rs")]
+    #[test]
+    fn the_rest_of_a_client_hello_is_refused_once_the_gate_turns_clients_away() {
+        let now = test_epoch();
+        // A post-quantum ClientHello takes two Initials.
+        let setup = Setup {
+            pq: true,
+            ..Setup::default()
+        };
+        let (mut endpoint, admitted) = gated(&setup, false);
+        let (mut conn, first) = client(&setup, now);
+        let second = next_datagram(&mut conn, now);
+        let incoming = incoming(endpoint.route(now, &meta(now), &first));
+        let mut rng = TestRng::new(2);
+        let mut cx = Inputs {
+            now,
+            unix_now: unix_now(),
+            rng: &mut rng,
+        };
+        endpoint
+            .accept(
+                &mut cx,
+                KEY,
+                incoming,
+                &setup.pair().server,
+                ConnOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(admitted.lock().unwrap().len(), 1);
+        let asked = Arc::default();
+        endpoint.set_new_connection_gate(Some(Box::new(Gate {
+            refuse: true,
+            asked: Arc::clone(&asked),
+        })));
+        let route = endpoint.route(now, &meta(now), &second);
+        let Route::Stateless(refusal) = route else {
+            panic!("the second Initial is refused, not routed: {route:?}");
+        };
+        assert_eq!(negotiated(&refusal), [MVFST_INVALID]);
+        assert_eq!(*asked.lock().unwrap(), [client_addr()]);
+    }
+
+    #[test]
+    fn the_gate_is_not_asked_about_one_rtt_packets_or_blocked_ports() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let (mut endpoint, admitted) = gated(&setup, false);
+        let (_, datagram) = client(&setup, now);
+        let Ok(Header::Protected(first)) = Header::parse(&datagram, 8) else {
+            panic!("not an Initial");
+        };
+        let one_rtt = short_header(first.dcid().try_into().unwrap(), 100);
+        let incoming = incoming(endpoint.route(now, &meta(now), &datagram));
+        let mut rng = TestRng::new(2);
+        let mut cx = Inputs {
+            now,
+            unix_now: unix_now(),
+            rng: &mut rng,
+        };
+        let config = setup.pair().server;
+        endpoint
+            .accept(&mut cx, KEY, incoming, &config, ConnOptions::default())
+            .unwrap();
+        assert_eq!(admitted.lock().unwrap().len(), 1);
+        let asked = Arc::default();
+        endpoint.set_new_connection_gate(Some(Box::new(Gate {
+            refuse: true,
+            asked: Arc::clone(&asked),
+        })));
+        assert!(matches!(
+            endpoint.route(now, &meta(now), &one_rtt),
+            Route::Existing(KEY)
+        ));
+        endpoint.set_src_port_blocklist(Some(Arc::new(SrcPortBlocklist::new(1024, []))));
+        assert!(matches!(
+            endpoint.route(now, &from_port(now, 80), &initial(1200, 8)),
+            Route::Drop(RxDropReason::InvalidSrcPort)
+        ));
+        assert!(asked.lock().unwrap().is_empty());
     }
 
     #[test]

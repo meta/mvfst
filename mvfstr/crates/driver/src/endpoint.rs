@@ -30,6 +30,7 @@ use mvfstr_proto::ConnOptions;
 use mvfstr_proto::ConnectError;
 use mvfstr_proto::Endpoint;
 use mvfstr_proto::EndpointConfig;
+use mvfstr_proto::NewConnectionGate;
 use mvfstr_proto::ServerConfig;
 use mvfstr_proto::SrcPortBlocklist;
 use mvfstr_proto::TlsHost;
@@ -378,6 +379,15 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
     pub fn set_src_port_blocklist(&self, blocklist: Option<Arc<SrcPortBlocklist>>) {
         if let Some(core) = self.core.upgrade() {
             core.set_src_port_blocklist(blocklist);
+        }
+    }
+
+    /// Replaces what decides whether the driver's endpoint turns a new connection away, as
+    /// [`Endpoint::set_new_connection_gate`] describes; the next connection attempt is checked
+    /// with it. Does nothing once the driver has stopped.
+    pub fn set_new_connection_gate(&self, gate: Option<Box<dyn NewConnectionGate>>) {
+        if let Some(core) = self.core.upgrade() {
+            core.set_new_connection_gate(gate);
         }
     }
 

@@ -55,9 +55,13 @@ pub enum Refusal {
     /// Drop the Initial silently.
     Ignore,
     /// Answer with Version Negotiation that lists only
-    /// [`MVFST_INVALID`](mvfstr_proto::MVFST_INVALID), so the client does not find a version in
-    /// common and gives up.
+    /// [`MVFST_INVALID`](mvfstr_proto::MVFST_INVALID), as mvfst servers refuse new connections
+    /// when told to: the client finds no version in common and gives up.
     VersionNegotiation,
+    /// Answer with Version Negotiation that lists the server's versions, as mvfst servers answer
+    /// a connection they cannot make: a client that offered one of them discards it (RFC 9000)
+    /// and keeps trying.
+    Shed,
 }
 
 /// The application of one endpoint driver: it decides which connections to accept and creates
@@ -297,7 +301,7 @@ impl<A: QuicApplication, B: QuicApplication> Pending<A, B> {
         match routed {
             Some(Ok(state)) => return state,
             Some(Err(Refusal::Ignore)) => conn.abort(),
-            Some(Err(Refusal::Refuse | Refusal::VersionNegotiation)) => {
+            Some(Err(Refusal::Refuse | Refusal::VersionNegotiation | Refusal::Shed)) => {
                 refuse(conn, "the application refused the connection")
             }
             None => refuse(

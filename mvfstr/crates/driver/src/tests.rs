@@ -63,6 +63,7 @@ use mvfstr_proto::EndpointConfig;
 use mvfstr_proto::Initiator;
 use mvfstr_proto::InlineSealer;
 use mvfstr_proto::Inputs;
+use mvfstr_proto::NewConnectionGate;
 use mvfstr_proto::PathEvent;
 use mvfstr_proto::SendOrder;
 use mvfstr_proto::ServerConfig;
@@ -73,6 +74,7 @@ use mvfstr_proto::TransportConfig;
 use mvfstr_proto::TxLimits;
 use mvfstr_proto::TxReport;
 use mvfstr_proto::TxSeqRange;
+use mvfstr_proto::Version;
 use mvfstr_proto::datagram::datagram_frame_len;
 use mvfstr_proto::testing::TestRng;
 use mvfstr_proto::testing::VecSink;
@@ -1765,6 +1767,77 @@ fn a_connection_attempt_refused_by_version_negotiation_finds_no_common_version()
     let harness = Harness::new();
     let (tx, rx) = mpsc::channel();
     let addr = harness.serve(|| App::<Recorder>::new(|_| Err(Refusal::VersionNegotiation)));
+    let _conn = harness.connect(addr, move || Recorder {
+        name: "client",
+        reports: tx,
+    });
+    await_reports(
+        &rx,
+        vec![Report::Event(
+            "client",
+            ConnEvent::Closed {
+                reason: CloseReason::NoCommonVersion,
+                initiator: Initiator::Peer,
+            },
+        )],
+    );
+    harness.shutdown();
+}
+
+#[test]
+fn a_shed_connection_attempt_hears_version_negotiation_listing_the_servers_versions() {
+    let harness = Harness::new();
+    let addr = harness.serve(|| App::<Recorder>::new(|_| Err(Refusal::Shed)));
+    let (_client, initial) = client_initial(&harness, addr, |_| true);
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a socket");
+    peer.set_read_timeout(Some(WAIT)).expect("a read timeout");
+    peer.send_to(&initial, addr).expect("the Initial goes out");
+    let mut reply = [0; 1500];
+    let (len, from) = peer
+        .recv_from(&mut reply)
+        .expect("a Version Negotiation packet comes back");
+    assert_eq!(from, addr);
+    let reply = &reply[..len];
+    assert_eq!(reply[0] & 0x80, 0x80, "a long header");
+    assert_eq!(reply[1..5], [0; 4], "version 0");
+    let dcid_len = usize::from(reply[5]);
+    let scid_len = usize::from(reply[6 + dcid_len]);
+    let versions: Vec<Version> = reply[7 + dcid_len + scid_len..]
+        .chunks(4)
+        .map(|version| Version(u32::from_be_bytes(version.try_into().expect("four bytes"))))
+        .collect();
+    assert_eq!(versions, harness.server_config.versions());
+    harness.shutdown();
+}
+
+/// A new connection gate that refuses every client.
+struct RefuseAll;
+
+impl NewConnectionGate for RefuseAll {
+    fn rejects(&self, _client: SocketAddr) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_client_the_new_connection_gate_refuses_finds_no_common_version() {
+    let harness = Harness::new();
+    let (tx, rx) = mpsc::channel();
+    let addr = harness.serve(|| App::<Recorder>::new(|_| Err(Refusal::Refuse)));
+    let (done, applied) = mpsc::channel();
+    harness
+        .server
+        .handle()
+        .submit(move |_| {
+            with_handle::<Recorder, _>(|handle| {
+                handle.set_new_connection_gate(Some(Box::new(RefuseAll)));
+            });
+            let _ = done.send(());
+        })
+        .expect("the server worker takes commands");
+    applied
+        .recv_timeout(WAIT)
+        .expect("the server worker answers");
     let _conn = harness.connect(addr, move || Recorder {
         name: "client",
         reports: tx,

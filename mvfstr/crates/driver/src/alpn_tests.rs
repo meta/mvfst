@@ -874,7 +874,7 @@ fn a_connection_whose_alpn_is_not_routed_closes_with_connection_refused() {
 
 #[test]
 fn a_connection_its_application_refuses_closes_with_connection_refused() {
-    for refusal in [Refusal::Refuse, Refusal::VersionNegotiation] {
+    for refusal in [Refusal::Refuse, Refusal::VersionNegotiation, Refusal::Shed] {
         let mut pair = handshaken_pair_offering(&[H3, MOQT], &[MOQT]);
         let calls = Calls::default();
         let mut moqt = Fake::new("moqt", &calls);

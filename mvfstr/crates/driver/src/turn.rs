@@ -53,6 +53,7 @@ use mvfstr_proto::EndpointEvent;
 use mvfstr_proto::Incoming;
 use mvfstr_proto::InlineSealer;
 use mvfstr_proto::Inputs;
+use mvfstr_proto::NewConnectionGate;
 use mvfstr_proto::PathId;
 use mvfstr_proto::Random;
 use mvfstr_proto::Release;
@@ -1415,6 +1416,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// Replaces the source ports the endpoint refuses.
     pub(crate) fn set_src_port_blocklist(&self, blocklist: Option<Arc<SrcPortBlocklist>>) {
         self.endpoint.borrow_mut().set_src_port_blocklist(blocklist);
+    }
+
+    /// Replaces what decides whether the endpoint turns a new connection away.
+    pub(crate) fn set_new_connection_gate(&self, gate: Option<Box<dyn NewConnectionGate>>) {
+        self.endpoint.borrow_mut().set_new_connection_gate(gate);
     }
 
     /// Returns where the counters are kept once the driver has ended.
@@ -3446,6 +3452,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     .endpoint
                     .borrow_mut()
                     .refuse_by_negotiation(now, incoming);
+            }
+            Ok(Err(Refusal::Shed)) => {
+                return self
+                    .endpoint
+                    .borrow_mut()
+                    .shed_by_negotiation(now, incoming);
             }
             Err(payload) => {
                 self.contain(ContainedPanicScope::Connection, "accept", payload);
