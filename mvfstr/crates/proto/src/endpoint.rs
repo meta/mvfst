@@ -785,7 +785,10 @@ impl<P: Prioritizer> Endpoint<P> {
             self.count_initial(datagram);
         }
         let Ok(header) = header else {
-            return self.health_check(meta, datagram);
+            return match self.health_check(meta, datagram) {
+                Route::Drop(RxDropReason::Malformed) => self.unparsed(datagram),
+                route => route,
+            };
         };
         match header {
             Header::Protected(h) if h.ty() == PacketType::Initial => {
@@ -887,6 +890,31 @@ impl<P: Prioritizer> Endpoint<P> {
             kind: StatelessKind::HealthCheck,
             datagram: Bytes::from_static(HEALTH_CHECK_ANSWER),
         })
+    }
+
+    /// Names the drop of a datagram that does not parse and is not the health check token. mvfst
+    /// routes a short header by its connection ID once it holds the whole ID, so one too short to
+    /// open, or with the fixed bit clear, is for an unknown connection or another worker's when no
+    /// connection has that ID; it gets no reset. Anything else is malformed.
+    fn unparsed(&self, datagram: &[u8]) -> Route {
+        let cid_len = self.config.local_cid_len();
+        let Some(dcid) = datagram
+            .get(1..=cid_len)
+            .filter(|_| datagram[0] & 0x80 == 0)
+        else {
+            return Route::Drop(RxDropReason::Malformed);
+        };
+        if self
+            .cids
+            .worker_of(dcid)
+            .is_some_and(|worker| worker != self.config.worker().0)
+        {
+            Route::Drop(RxDropReason::OtherWorker)
+        } else if self.routed(dcid).is_some() {
+            Route::Drop(RxDropReason::Malformed)
+        } else {
+            Route::Drop(RxDropReason::UnknownConnection)
+        }
     }
 
     /// Turns away a client Initial from a client the new connection gate refuses, as mvfst servers
@@ -1935,6 +1963,33 @@ mod tests {
             second.datagram()[1..27],
             "the bytes before the token are unpredictable"
         );
+    }
+
+    #[test]
+    fn a_short_header_too_short_to_open_for_an_unknown_connection_id_is_an_unknown_connection() {
+        let now = test_epoch();
+        let mut endpoint = worker(2, 4);
+        // mvfst routes a short header by its connection ID once it holds the whole ID; one too
+        // short for a header protection sample gets no reset.
+        for len in [9, 28] {
+            let route = endpoint.route(now, &meta(now), &short_header([6; 8], len));
+            assert!(
+                matches!(route, Route::Drop(RxDropReason::UnknownConnection)),
+                "{len}: {route:?}"
+            );
+        }
+        let route = endpoint.route(now, &meta(now), &short_header([7; 8], 28));
+        assert!(
+            matches!(route, Route::Drop(RxDropReason::OtherWorker)),
+            "{route:?}"
+        );
+        let route = endpoint.route(now, &meta(now), &short_header([6; 8], 8));
+        assert!(
+            matches!(route, Route::Drop(RxDropReason::Malformed)),
+            "without the whole connection ID: {route:?}"
+        );
+        let counters = endpoint.take_counters();
+        assert_eq!((counters.unknown_connection, counters.malformed), (2, 1));
     }
 
     #[test]

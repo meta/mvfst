@@ -579,6 +579,10 @@ impl<P: Prioritizer> Sources<P> {
     /// Clears the state of `space` when its keys are discarded.
     pub(crate) fn discard(&mut self, space: Space, max_ack_ranges: usize) {
         self.ack[space.index()] = AckSource::new(space, max_ack_ranges);
+        crate::connection::add(
+            &mut self.streams.streams.counters.retransmissions,
+            self.crypto[space.index()].take_retransmissions(),
+        );
         self.crypto[space.index()] = CryptoSource::new(space);
         self.close.discard(space);
     }
@@ -1152,6 +1156,12 @@ mod tests {
 
     /// Writes every candidate of `source` into one 1-RTT packet; returns their records.
     fn write_all<S: FrameSource>(source: &mut S) -> Vec<SentFrame> {
+        write_all_probing(source, 0)
+    }
+
+    /// Writes every candidate of `source` into one 1-RTT packet with `probes_due` probes due;
+    /// returns their records.
+    fn write_all_probing<S: FrameSource>(source: &mut S, probes_due: u8) -> Vec<SentFrame> {
         let mut sent = Vec::new();
         let mut buf = vec![0; 1_200];
         let header = HeaderSpec::OneRtt {
@@ -1165,7 +1175,7 @@ mod tests {
             release: test_epoch(),
             space: Space::Data,
             path: crate::PathId(0),
-            probes_due: 0,
+            probes_due,
             ack_delay_exponent: 3,
             packet: PacketCx::default(),
             sent: &mut sent,
@@ -1503,6 +1513,34 @@ mod tests {
         assert!(!requeue(&mut sources, &[frame(0, 100)]), "acknowledged");
         assert!(requeue(&mut sources, &[frame(0, 300)]), "100..300");
         assert!(!requeue(&mut sources, &[frame(100, 200)]), "lost already");
+    }
+
+    #[test]
+    fn lost_crypto_bytes_sent_again_count_as_a_retransmission_outside_a_probe() {
+        let mut sources = sources(server_streams(TransportParameters::default()));
+        let crypto = &mut sources.crypto[Space::Handshake.index()];
+        crypto.push(Bytes::from(vec![7; 300])).unwrap();
+        write_all(crypto);
+        assert_eq!(crypto.take_retransmissions(), 0, "new bytes");
+        assert!(crypto.on_lost(0, 300));
+        write_all_probing(crypto, 1);
+        assert_eq!(crypto.take_retransmissions(), 0, "in a probe");
+        assert!(crypto.on_lost(0, 300));
+        write_all(crypto);
+        assert_eq!(crypto.take_retransmissions(), 1, "outside a probe");
+        assert_eq!(crypto.take_retransmissions(), 0, "taken");
+    }
+
+    #[test]
+    fn crypto_retransmissions_outlive_their_discarded_space() {
+        let mut sources = sources(server_streams(TransportParameters::default()));
+        let crypto = &mut sources.crypto[Space::Handshake.index()];
+        crypto.push(Bytes::from(vec![7; 300])).unwrap();
+        write_all(crypto);
+        assert!(crypto.on_lost(0, 300));
+        write_all(crypto);
+        sources.discard(Space::Handshake, 32);
+        assert_eq!(sources.streams.streams.counters.retransmissions, 1);
     }
 
     #[test]

@@ -20,6 +20,9 @@ use mvfstr_wire::VarInt;
 
 use super::stream_tests::App;
 use super::stream_tests::ORDER;
+use super::stream_tests::RTT;
+use super::stream_tests::config;
+use super::stream_tests::pattern;
 use super::stream_tests::run_apps;
 use super::tests::Forge;
 use super::tests::client_addr;
@@ -27,6 +30,7 @@ use super::tests::deliver;
 use super::tests::handshake;
 use super::tests::limits;
 use super::tests::server_addr;
+use crate::AppCode;
 use crate::ConnCounters;
 use crate::PacketDrop;
 use crate::RecvSummary;
@@ -137,6 +141,27 @@ fn a_packet_number_gap_counts_out_of_order() {
     assert_eq!(server.take_counters().out_of_order, 0, "in order");
     assert_eq!(deliver(server, now, client_addr(), past_gap).packets, 1);
     assert_eq!(server.take_counters().out_of_order, 1, "past a gap");
+}
+
+#[test]
+fn a_connection_has_counts_from_its_first_count_until_they_are_taken() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let now = pair.now;
+    let client = pair.client.conn();
+    let pn = client.recovery.space(Space::Data).next_pn();
+    let past_gap = Forge::of(client, Space::Data, pn + 1, &[Frame::Ping]).seal(client);
+    let server = pair.server.conn_mut();
+    server.take_counters();
+    assert!(!server.has_counts());
+    // The packet's space counts it out of order, and the streams count the stream.
+    assert_eq!(deliver(server, now, client_addr(), past_gap).packets, 1);
+    assert!(server.has_counts(), "a packet out of order");
+    server.take_counters();
+    assert!(!server.has_counts());
+    server.open_stream(Dir::Uni, ORDER).unwrap();
+    assert!(server.has_counts(), "a stream opened");
+    assert_eq!(server.take_counters().streams_opened, 1);
+    assert!(!server.has_counts());
 }
 
 /// Returns a pair past the handshake, run until every packet in flight is acknowledged.
@@ -283,6 +308,30 @@ fn stream_bytes_a_probe_carries_again_do_not_count_as_retransmissions() {
     ack_to_server(&mut pair, at + Duration::from_millis(1), 0, first..=last);
     counted.retransmissions += pair.server.conn_mut().take_counters().retransmissions;
     assert_eq!(counted.retransmissions, 0);
+}
+
+#[test]
+fn crypto_bytes_sent_again_after_a_loss_count_as_a_retransmission() {
+    let mut pair = settled();
+    let now = pair.now;
+    let server = pair.server.conn_mut();
+    server.sources.crypto[Space::Data.index()]
+        .push(Bytes::from(vec![7; 100]))
+        .unwrap();
+    let first = server_ping(&mut pair, now);
+    server_ping(&mut pair, now);
+    server_ping(&mut pair, now);
+    let last = server_ping(&mut pair, now);
+    assert_eq!(last, first + 3);
+    pair.server.conn_mut().take_counters();
+    // The first packet, which carried the CRYPTO bytes, is three below the packet acknowledged.
+    let later = now + Duration::from_millis(1);
+    ack_to_server(&mut pair, later, 0, last..=last);
+    let server = pair.server.conn_mut();
+    let mut sink = VecSink::new(1500);
+    server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer);
+    let counters = server.take_counters();
+    assert_eq!((counters.lost, counters.retransmissions), (1, 1));
 }
 
 /// Returns the streams `counters` counted as opened and as closed.
@@ -446,6 +495,96 @@ fn the_peer_opening_up_to_its_stream_limit_counts_a_saturation_once() {
             "{dir:?}: a stream the last one opened implicitly"
         );
     }
+}
+
+/// Returns the codes and counts of the RESET_STREAM frames that `counters` holds.
+fn local_resets(counters: &ConnCounters) -> Vec<(u64, u32)> {
+    counters
+        .local_resets
+        .iter()
+        .map(|(code, count)| (code.0.into_inner(), count))
+        .collect()
+}
+
+#[test]
+fn a_reset_the_application_sends_counts_under_its_code_once() {
+    let mut pair = settled();
+    let server = pair.server.conn_mut();
+    server.take_counters();
+    let code = AppCode::from_u32(0x10c);
+    let id = server.open_stream(Dir::Uni, ORDER).unwrap();
+    assert_eq!(server.stream(id).unwrap().reset(code), Ok(()));
+    assert!(
+        server.stream(id).unwrap().reset(code).is_err(),
+        "a reset send half does not reset again"
+    );
+    assert_eq!(local_resets(&server.take_counters()), [(0x10c, 1)]);
+}
+
+/// Has the client of `pair` send 3,000 bytes on a new bidirectional stream and the server answer
+/// with STOP_SENDING carrying 5, after the counters of both are taken; returns the stream.
+fn stopped_by_the_server(pair: &mut Pair) -> StreamId {
+    let (mut client, mut server) = (App::default(), App::default());
+    let id = pair.client.conn_mut().open_stream(Dir::Bi, ORDER).unwrap();
+    client.write(id, pattern(3_000), false);
+    let until = pair.now + RTT;
+    run_apps(pair, until, &mut client, &mut server);
+    pair.client.conn_mut().take_counters();
+    pair.server.conn_mut().take_counters();
+    let mut stream = pair.server.conn_mut().stream(id).unwrap();
+    assert_eq!(stream.stop_sending(AppCode::from_u32(5)), Ok(()));
+    let until = pair.now + RTT;
+    run_apps(pair, until, &mut client, &mut server);
+    id
+}
+
+#[test]
+fn a_reset_that_answers_the_peer_s_stop_sending_counts_under_the_peer_s_code() {
+    let mut pair = settled();
+    stopped_by_the_server(&mut pair);
+    assert_eq!(
+        local_resets(&pair.client.conn_mut().take_counters()),
+        [(5, 1)]
+    );
+    assert_eq!(
+        local_resets(&pair.server.conn_mut().take_counters()),
+        [],
+        "the server only asked for it"
+    );
+}
+
+#[test]
+fn a_held_reset_counts_once_under_the_application_s_code() {
+    let setup = Setup {
+        client_transport: config(|c| c.hold_stop_sending_reset(true)),
+        ..Setup::default()
+    };
+    let (_, mut pair) = handshake(setup.pair());
+    let id = stopped_by_the_server(&mut pair);
+    let client = pair.client.conn_mut();
+    assert_eq!(
+        local_resets(&client.take_counters()),
+        [],
+        "the reset waits for the application"
+    );
+    assert_eq!(
+        client.stream(id).unwrap().reset(AppCode::from_u32(9)),
+        Ok(())
+    );
+    assert_eq!(local_resets(&client.take_counters()), [(9, 1)]);
+}
+
+#[test]
+fn reset_codes_past_the_capacity_count_as_overflow() {
+    let mut codes = super::ResetCodes::default();
+    let capacity = super::ResetCodes::CAPACITY as u32;
+    for code in 0..capacity + 2 {
+        codes.add(AppCode::from_u32(code));
+    }
+    codes.add(AppCode::from_u32(0));
+    assert_eq!(codes.iter().next(), Some((AppCode::from_u32(0), 2)));
+    assert_eq!(codes.iter().count(), super::ResetCodes::CAPACITY);
+    assert_eq!(codes.overflow(), 2);
 }
 
 /// A microbenchmark of the in-order 1-RTT receive path: each iteration hands the client a

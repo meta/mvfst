@@ -45,6 +45,7 @@ use crate::EndpointDriver;
 use crate::EndpointHandle;
 use crate::EndpointStats;
 use crate::PollOutcome;
+use crate::StatsDelta;
 use crate::Steering;
 use crate::UnitKind;
 use crate::WorkBudget;
@@ -2985,6 +2986,59 @@ fn a_quiesce_at_ten_thousand_connections_closes_every_one_walking_at_most_1_024_
         "walked per turn: {walked:?}"
     );
     assert_eq!(walked.iter().sum::<usize>(), 2 * CONNECTIONS, "{walked:?}");
+}
+
+#[test]
+fn under_a_budget_that_stops_every_poll_each_count_reaches_the_take_after_its_period() {
+    let budget = WorkBudget::per_poll(SLICE);
+    let mut scene = Scene::new(ServerPlan {
+        budget: Some(budget),
+        len: Some(1 << 20),
+        ..ServerPlan::default()
+    });
+    scene.establish(3);
+    scene.lab.net.set_costs(Costs {
+        attempt: us(1_500),
+        ..Costs::default()
+    });
+    for probe in scene.servers() {
+        probe.poke(u64::MAX);
+        probe.open_streams(1);
+    }
+    // The first poll stops in its first transmit phase, and every poll after it skips that phase
+    // and stops in its second, so no turn finishes its phases. Once each connection has had an
+    // attempt, each has bytes in flight that the client, which does not run, never acknowledges.
+    assert_eq!(stop(&scene.poll_server()), Some(Phase::FirstTransmit));
+    for _ in 0..2 {
+        assert_eq!(stop(&scene.poll_server()), Some(Phase::SecondTransmit));
+    }
+    let opened = || {
+        let mut delta = StatsDelta::default();
+        scene.server.take_stats(&mut delta);
+        delta.counters.conn.streams_opened
+    };
+    // A first period of polls lets the streams opened so far reach a take.
+    opened();
+    let mut taken = Vec::new();
+    for period in 0..6 {
+        for poll in 0..6 {
+            // Each session opens a stream in a poll after its connection's first touch in the
+            // period, so no harvest is due when the stream opens.
+            if (1..5).contains(&period) && poll == 2 {
+                for probe in scene.servers() {
+                    probe.open_streams(1);
+                }
+            }
+            let marks = scene.poll_server();
+            assert_eq!(stop(&marks), Some(Phase::SecondTransmit), "{marks:?}");
+        }
+        taken.push(opened());
+    }
+    assert_eq!(
+        taken[1..],
+        [0, 3, 3, 3, 3],
+        "the streams each period opens reach the take after the one that ends it"
+    );
 }
 
 /// Returns, for each unit mark in `marks`, how many marks that match `walked` came between it and

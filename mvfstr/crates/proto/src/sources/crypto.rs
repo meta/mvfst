@@ -21,6 +21,7 @@ use mvfstr_wire::VarInt;
 use super::Adapter;
 use super::FrameSource;
 use super::SendCx;
+use crate::connection::bump;
 use crate::recovery::Space;
 use crate::recovery::sent::ControlKind;
 use crate::recovery::sent::SentFrame;
@@ -59,6 +60,8 @@ pub(crate) struct CryptoSource {
     level: Space,
     send: SendBuffer,
     handshake_done: HandshakeDone,
+    /// CRYPTO frames outside probes that carried bytes declared lost, since the last take.
+    retransmissions: u32,
 }
 
 impl CryptoSource {
@@ -68,7 +71,14 @@ impl CryptoSource {
             level,
             send: SendBuffer::new(),
             handshake_done: HandshakeDone::Idle,
+            retransmissions: 0,
         }
+    }
+
+    /// Returns the CRYPTO frames outside probes that carried bytes declared lost since the last
+    /// call, as mvfst counts its loss-buffer CRYPTO writes, and starts counting from zero again.
+    pub(crate) fn take_retransmissions(&mut self) -> u32 {
+        std::mem::take(&mut self.retransmissions)
     }
 
     /// Queues CRYPTO bytes TLS wrote at this level.
@@ -202,6 +212,10 @@ impl FrameSource for CryptoSource {
                     len: u16::try_from(emitted.len).unwrap_or(u16::MAX),
                 });
                 cx.packet.crypto = true;
+                // As for STREAM frames, bytes a probe sends again do not count.
+                if emitted.retransmit && cx.probes_due == 0 {
+                    bump(&mut self.retransmissions);
+                }
             }
             CryptoCand::HandshakeDone => {
                 w.frame(&Frame::HandshakeDone).map_err(|_| Full)?;

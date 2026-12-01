@@ -35,7 +35,9 @@ use std::time::Instant;
 use bytes::Bytes;
 use mvfstr_io::Backend;
 use mvfstr_io::FlushOutcome;
+use mvfstr_io::IoSamples;
 use mvfstr_io::ReleaseSupport;
+use mvfstr_io::Reservoir;
 use mvfstr_io::RxBackend;
 use mvfstr_io::TxBackend;
 use mvfstr_io::TxCaps;
@@ -480,6 +482,9 @@ pub(crate) struct MemBackend {
     runs: Vec<(ConnKey, TxMeta, Vec<Vec<u8>>)>,
     reports: Vec<(ConnKey, TxReport)>,
     batch: Vec<(RxMeta, Vec<u8>)>,
+    /// Samples for [`Backend::stats`]: the datagrams of each receive and of each flush.
+    rx_samples: Reservoir,
+    tx_samples: Reservoir,
 }
 
 impl MemBackend {
@@ -520,6 +525,8 @@ impl MemBackend {
             runs: Vec::new(),
             reports: Vec::new(),
             batch: Vec::new(),
+            rx_samples: Reservoir::new(16),
+            tx_samples: Reservoir::new(16),
         })
     }
 }
@@ -651,6 +658,9 @@ impl TxBackend for MemBackend {
             ended: self.net.now(),
             runs: sent,
         });
+        if datagrams > 0 {
+            self.tx_samples.offer(i64::from(datagrams));
+        }
         FlushOutcome {
             datagrams,
             blocked: self.port.blocked.get(),
@@ -716,6 +726,7 @@ impl MemBackend {
             self.net.log(NetEvent::GroRuns(self.addr, gro_runs));
         }
         self.net.log(NetEvent::Recv(self.addr, datagrams));
+        self.rx_samples.offer(datagrams as i64);
         Some(datagrams)
     }
 
@@ -805,6 +816,13 @@ impl Backend for MemBackend {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.addr)
+    }
+
+    fn stats(&mut self) -> Option<IoSamples<'_>> {
+        Some(IoSamples {
+            rx_delay_us: &mut self.rx_samples,
+            txtime_lateness_us: &mut self.tx_samples,
+        })
     }
 }
 

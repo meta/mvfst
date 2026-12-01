@@ -28,6 +28,7 @@ use mvfstr_proto::StreamMut;
 use mvfstr_proto::datagram::datagram_frame_len;
 use roxygen_runtime::worker::SubmitError;
 
+use crate::stats::CloseCode;
 use crate::wake;
 use crate::wake::Close;
 use crate::wake::ConnWake;
@@ -384,6 +385,16 @@ impl ConnHandle {
     /// Closes the connection with an application CONNECTION_CLOSE. The first close wins: later
     /// ones succeed but do not change the connection.
     pub fn close(&self, code: AppCode, reason: Bytes) -> Result<(), SubmitError> {
+        self.close_with(CloseCode::Application(code.0.into_inner()), reason)
+    }
+
+    /// Closes the connection as mvfst closes one with proxygen's `QuicError` `code` (see
+    /// [`CloseCode`]), and counts the close under `code` in the driver's stats if the connection
+    /// was still open. The first close wins: a later one succeeds, and changes the connection
+    /// only if it is a CONNECTION_RESET or CONNECTION_ABANDONED close that the driver takes after
+    /// the first, which ends the closing period at once as mvfst's `closeNow` does. The close is
+    /// counted once, under the first code.
+    pub fn close_with(&self, code: CloseCode, reason: Bytes) -> Result<(), SubmitError> {
         self.wake.submit(Close { code, reason })
     }
 }
@@ -613,7 +624,10 @@ mod tests {
         let Some(Close { code, reason }) = wake.take_close() else {
             panic!("the close is pending");
         };
-        assert_eq!((code, &reason[..]), (AppCode::from_u32(5), &b"bye"[..]));
+        assert_eq!(
+            (code, &reason[..]),
+            (CloseCode::Application(5), &b"bye"[..])
+        );
 
         wake.close();
         assert_eq!(handle.wake(), Err(SubmitError::Closed));

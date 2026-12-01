@@ -8,6 +8,7 @@
 //! The endpoint driver and its builder.
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
@@ -43,8 +44,10 @@ use crate::ConnHandle;
 use crate::HostTimers;
 use crate::QuicApplication;
 use crate::RxProbe;
+use crate::StatsDelta;
 use crate::Steering;
 use crate::WorkBudget;
+use crate::stats::Collector;
 #[cfg(test)]
 use crate::timers::Kind;
 use crate::turn::Core;
@@ -303,6 +306,7 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
         Ok(EndpointHandle {
             core: Rc::downgrade(&core),
             last: core.last_stats(),
+            stats: core.shared_stats(),
         })
     }
 }
@@ -324,6 +328,8 @@ pub struct EndpointHandle<A: QuicApplication, B: Backend> {
     core: Weak<Core<A, B>>,
     /// The driver's counters as it ended.
     last: Rc<Cell<EndpointStats>>,
+    /// The QUIC stats, which outlive the driver for the last take.
+    stats: Rc<RefCell<Collector>>,
 }
 
 impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
@@ -415,6 +421,17 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
                 waiting_longest: Duration::ZERO,
                 ..self.last.get()
             }),
+        }
+    }
+
+    /// Moves the QUIC stats counted since the last take into `delta`, whose vectors are cleared
+    /// first and keep their allocations: the counters, as mvfst's QUIC stats count them, and the
+    /// samples of each connection and of the server socket. Once the driver has ended, the first
+    /// take returns what it counted last, and later takes return zeroes.
+    pub fn take_stats(&self, delta: &mut StatsDelta) {
+        match self.core.upgrade() {
+            Some(core) => core.take_stats(delta),
+            None => self.stats.borrow_mut().take(delta),
         }
     }
 

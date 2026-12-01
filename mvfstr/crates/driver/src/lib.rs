@@ -41,6 +41,9 @@ mod lab;
 #[cfg(test)]
 mod receive_tests;
 mod slab;
+mod stats;
+#[cfg(test)]
+mod stats_tests;
 mod steer;
 #[cfg(test)]
 mod test_support;
@@ -75,6 +78,11 @@ pub use endpoint::EndpointDriver;
 pub use endpoint::EndpointDriverBuilder;
 pub use endpoint::EndpointHandle;
 pub use roxygen_runtime::worker::SubmitError;
+pub use stats::CloseCode;
+pub use stats::CodeCounts;
+pub use stats::ConnTotals;
+pub use stats::StatsBlock;
+pub use stats::StatsDelta;
 pub use steer::Steering;
 pub use timers::FineTimer;
 pub use timers::HostTimers;

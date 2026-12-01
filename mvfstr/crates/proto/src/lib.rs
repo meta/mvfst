@@ -89,6 +89,7 @@ pub use connection::PullReady;
 pub use connection::RawTransportParams;
 pub use connection::RawTransportParamsIter;
 pub use connection::Readiness;
+pub use connection::ResetCodes;
 pub use connection::TlsDeliverError;
 pub use connection::TlsInfo;
 pub use datagram::DatagramError;

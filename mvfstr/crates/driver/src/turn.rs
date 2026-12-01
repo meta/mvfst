@@ -103,6 +103,10 @@ use crate::UnitKind;
 use crate::WorkBudget;
 use crate::budget::FlushCost;
 use crate::slab::Slab;
+use crate::stats::CloseCode;
+use crate::stats::Collector;
+use crate::stats::ConnMarks;
+use crate::stats::StatsDelta;
 use crate::steer::Member;
 use crate::steer::Steer;
 use crate::steer::handoff_lifetime;
@@ -343,6 +347,10 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     src_port_drops: SrcPortDrops,
     /// The counters as the driver ends, for its handles to read afterwards.
     last: Rc<Cell<EndpointStats>>,
+    /// The QUIC stats, which the driver's handles take, also after it ends.
+    stats: Rc<RefCell<Collector>>,
+    /// The tick of the host's wheel, past which a pacing wake served late counts as pacer lag.
+    wheel_tick: Duration,
     /// Set by [`EndpointHandle::abort`](crate::EndpointHandle::abort): the next turn ends the
     /// driver.
     aborted: Cell<bool>,
@@ -639,6 +647,8 @@ struct Entry<S, B> {
     datagram_waker: Option<Waker>,
     /// The datagram producer's waker has fired and the producer has not returned `Pending` since.
     datagrams_ready: bool,
+    /// What the stats keep of the connection.
+    marks: ConnMarks,
 }
 
 /// The queues of the turn.
@@ -1040,6 +1050,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             )
         });
         let src_port_drops = endpoint.src_port_drops();
+        let wheel_tick = timers.wheel_tick();
         Self {
             worker: worker.clone(),
             shared,
@@ -1105,6 +1116,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             last_reading: Cell::new(None),
             src_port_drops,
             last: Rc::default(),
+            stats: Rc::default(),
+            wheel_tick,
             aborted: Cell::new(false),
             pull_ids: RefCell::new(Vec::new()),
             rx_scratch: RefCell::default(),
@@ -1401,16 +1414,74 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// Adds the transmit counters a socket kept since they were last taken.
     fn add_tx_counters(&self, counted: TxCounters) {
         let mut total = self.tx_counters.get();
-        total.calls += counted.calls;
-        total.messages += counted.messages;
-        total.multi_connection_calls += counted.multi_connection_calls;
-        total.gso_retries += counted.gso_retries;
-        total.gso_disabled += counted.gso_disabled;
-        add_buckets(&mut total.release_lateness, counted.release_lateness);
-        add_buckets(&mut total.messages_per_call, counted.messages_per_call);
+        crate::stats::add_tx(&mut total, &counted);
         total.tx_enobufs += counted.tx_enobufs;
         total.tx_partial += counted.tx_partial;
         self.tx_counters.set(total);
+    }
+
+    /// Moves the QUIC stats counted since the last take into `delta`: the driver's and its
+    /// connections', its endpoint's counters, and its server socket's samples, which the take
+    /// clears.
+    pub(crate) fn take_stats(&self, delta: &mut StatsDelta) {
+        let mut stats = self.stats.borrow_mut();
+        self.fold_stats(&mut stats);
+        self.harvest_idle(&mut stats);
+        stats.take(delta);
+        // The endpoint and the socket stay borrowed only inside their own calls, and a call from
+        // inside one of them finds its counts or samples at the next take.
+        if let Some(server) = &self.server
+            && let Ok(mut socket) = server.socket.try_borrow_mut()
+            && let Some(samples) = socket.stats()
+        {
+            delta
+                .rx_delay_us
+                .extend_from_slice(samples.rx_delay_us.samples());
+            samples.rx_delay_us.clear();
+            delta
+                .txtime_lateness_us
+                .extend_from_slice(samples.txtime_lateness_us.samples());
+            samples.txtime_lateness_us.clear();
+        }
+    }
+
+    /// Harvests the connections that hold counts no touch has harvested since before the last
+    /// take, as many as a take may, so that a connection gone idle reports them by this take or,
+    /// while more wait, a later one. One lent to its session, as when the take comes from a session
+    /// callback, waits for the next take.
+    fn harvest_idle(&self, stats: &mut Collector) {
+        let Ok(slab) = self.slab.try_borrow() else {
+            return;
+        };
+        stats.for_each_idle(|stats, index| {
+            let Some(slot) = slab.slot(index) else {
+                return;
+            };
+            let Some(mut slot) = slot.try_borrow_mut() else {
+                return;
+            };
+            if let Some(entry) = slot.occupied() {
+                stats.harvest_idle(index, &mut entry.marks, &mut entry.conn);
+            }
+        });
+    }
+
+    /// Adds to the stats what the endpoint and the driver's cumulative counters counted since the
+    /// last call.
+    fn fold_stats(&self, stats: &mut Collector) {
+        if let Ok(mut endpoint) = self.endpoint.try_borrow_mut() {
+            stats.fold_endpoint(endpoint.take_counters());
+        }
+        stats.fold_driver(
+            self.tx_counters.get(),
+            self.src_port_drops.get(),
+            self.dropped_initials.get(),
+        );
+    }
+
+    /// Returns the QUIC stats, for the driver's handles.
+    pub(crate) fn shared_stats(&self) -> Rc<RefCell<Collector>> {
+        Rc::clone(&self.stats)
     }
 
     /// Replaces the source ports the endpoint refuses.
@@ -1448,13 +1519,15 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         options: ConnOptions,
         session: A::Session,
     ) -> Result<ConnHandle, DriverConnectError> {
-        let paces = options
+        let transport = options
             .transport
             .as_ref()
-            .unwrap_or_else(|| config.transport())
-            .pacing();
+            .unwrap_or_else(|| config.transport());
+        let paces = transport.pacing();
+        let controller = transport.congestion_control();
         match self.create_client(remote, server_name, &config, options) {
             Ok((key, conn, socket)) => {
+                self.stats.borrow_mut().new_connection(controller);
                 let hosted = matches!(config.tls(), ClientTls::External);
                 let wake = self.insert(key, conn, session, Some(socket), paces, hosted);
                 // The call may come from outside the driver's own poll.
@@ -1793,11 +1866,24 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             let Some(key) = self.slab.borrow().key_at(index) else {
                 continue;
             };
-            let Some(entry) = self.slab.borrow_mut().remove(key) else {
+            let Some(mut entry) = self.slab.borrow_mut().remove(key) else {
                 continue;
             };
+            self.tear(key, &mut entry, CloseCode::SHUTTING_DOWN);
             entry.wake.close();
             self.drop_guarded(entry);
+        }
+    }
+
+    /// Harvests a connection torn down without draining into the stats, counting a close with
+    /// `code` if it was open. A panic in the connection is contained and not counted again.
+    fn tear(&self, key: ConnKey, entry: &mut Entry<A::Session, B>, code: CloseCode) {
+        let mut stats = self.stats.borrow_mut();
+        let torn = catch_unwind(AssertUnwindSafe(|| {
+            stats.tear(key.index, &mut entry.marks, &mut entry.conn, code);
+        }));
+        if let Err(payload) = torn {
+            discard_panic(payload);
         }
     }
 
@@ -1960,7 +2046,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         self.endpoint
             .borrow_mut()
             .handle_event(key, EndpointEvent::Drained);
-        let Some(entry) = self.slab.borrow_mut().remove(key) else {
+        let Some(mut entry) = self.slab.borrow_mut().remove(key) else {
             return;
         };
         // The connection's own record of the host's state may be torn by the panic.
@@ -1977,6 +2063,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             .timers
             .set(entry.pacing_kind, key.index, entry.pacing, None);
         drop(sched);
+        self.tear(key, &mut entry, CloseCode::INTERNAL_ERROR);
         entry.wake.close();
         self.drop_guarded(entry);
     }
@@ -2071,9 +2158,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     fn serve_pacing(&self, kind: Kind, now: Instant) {
         #[cfg(test)]
         let due = self.sched.borrow().timers.next(kind);
-        let Some(index) = self.sched.borrow_mut().timers.pop_due(kind, now) else {
+        let Some((at, index)) = self.sched.borrow_mut().timers.pop_due_entry(kind, now) else {
             return;
         };
+        self.stats
+            .borrow_mut()
+            .pacing_served(at, now, self.wheel_tick);
         #[cfg(test)]
         if let Some(due) = due {
             self.record.borrow_mut().wake(index, due, now, false, false);
@@ -2104,7 +2194,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             }
             if bits & wake::CMD != 0 {
                 if let Some(Close { code, reason }) = entry.wake.take_close() {
-                    entry.conn.close(now, code, reason);
+                    entry.marks.host_close(code);
+                    code.close(&mut entry.conn, now, reason);
                 }
                 self.mark_dirty(key, entry);
                 self.queue_app(key, entry);
@@ -2167,21 +2258,50 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             pull_work,
             datagram_waker,
             datagrams_ready,
+            marks,
             ..
         } = entry;
-        if deliver(conn, session, wake, stream_wakers, now, &mut dirty) {
+        let stats = &*self.stats;
+        if deliver(
+            conn,
+            session,
+            wake,
+            stream_wakers,
+            now,
+            &mut dirty,
+            stats,
+            marks,
+        ) {
             return true;
         }
         if mem::take(quiesce_due) {
             session.on_quiesce(&mut Conn::new(conn, now, wake, &mut dirty));
-            if deliver(conn, session, wake, stream_wakers, now, &mut dirty) {
+            if deliver(
+                conn,
+                session,
+                wake,
+                stream_wakers,
+                now,
+                &mut dirty,
+                stats,
+                marks,
+            ) {
                 return true;
             }
         }
         if mem::take(app_due) {
             let mut cx = Context::from_waker(app_waker);
             let _ = session.poll_session(&mut cx, &mut Conn::new(conn, now, wake, &mut dirty));
-            if deliver(conn, session, wake, stream_wakers, now, &mut dirty) {
+            if deliver(
+                conn,
+                session,
+                wake,
+                stream_wakers,
+                now,
+                &mut dirty,
+                stats,
+                marks,
+            ) {
                 return true;
             }
         }
@@ -2316,7 +2436,16 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 sched.app_next.push(key);
             }
         }
-        if deliver(conn, session, wake, stream_wakers, now, &mut dirty) {
+        if deliver(
+            conn,
+            session,
+            wake,
+            stream_wakers,
+            now,
+            &mut dirty,
+            stats,
+            marks,
+        ) {
             return true;
         }
         // A `Closed` edge that reaps a stream can make MAX_STREAMS due without a mutable access
@@ -2325,6 +2454,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         if dirty {
             self.mark_dirty(key, entry);
         }
+        self.stats
+            .borrow_mut()
+            .visit(key.index, &mut entry.marks, &mut entry.conn);
         self.resync(key, entry);
         false
     }
@@ -2346,6 +2478,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         self.endpoint
             .borrow_mut()
             .handle_event(key, EndpointEvent::Drained);
+        self.stats
+            .borrow_mut()
+            .retire(key.index, &mut entry.marks, &mut entry.conn);
         let mut sched = self.sched.borrow_mut();
         sched
             .timers
@@ -2584,6 +2719,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 // Read once per attempt, off the per-packet path.
                 let sent = entry.conn.sent_packets() - sent_before;
                 self.sent_packets.set(self.sent_packets.get() + sent);
+                self.stats.borrow_mut().attempt(sent, &outcome);
                 self.sent_datagrams
                     .set(self.sent_datagrams.get() + u64::from(outcome.datagrams));
                 if release {
@@ -2838,9 +2974,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// a transmit phase whose queue is `queue`.
     #[cfg_attr(not(test), expect(unused_variables, reason = "only tests read it"))]
     fn take_pacing_wake(&self, due: Instant, at: Instant, queue: &SlotQueue) -> Take {
-        let Some(index) = self.sched.borrow_mut().timers.pop_due_pacing(at) else {
+        let Some((due_at, index)) = self.sched.borrow_mut().timers.pop_due_pacing_entry(at) else {
             return Take::Nothing;
         };
+        self.stats
+            .borrow_mut()
+            .pacing_served(due_at, at, self.wheel_tick);
         self.phase_pacing_wakes
             .set(self.phase_pacing_wakes.get() + 1);
         let mut counts = self.pacing_wake_lateness.get();
@@ -3025,7 +3164,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
         let mut socket = server.socket.borrow_mut();
         for reply in &replies {
-            send_stateless(&mut *socket, reply);
+            if send_stateless(&mut *socket, reply) {
+                self.stats
+                    .borrow_mut()
+                    .stateless_sent(reply.kind(), reply.datagram().len());
+            }
         }
         drop(socket);
         self.flush_server(self.clock(), cx);
@@ -3218,10 +3361,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             let mut peaks = self.waiting_peaks.get();
             peaks.longest = peaks.longest.max(waited);
             self.waiting_peaks.set(peaks);
-            let route = self
-                .endpoint
-                .borrow_mut()
-                .route(now, &waiting.meta, &waiting.datagram);
+            // Routed again, so that its Initial is not counted twice.
+            let route =
+                self.endpoint
+                    .borrow_mut()
+                    .route_again(now, &waiting.meta, &waiting.datagram);
             match route {
                 Route::Existing(key) => {
                     self.with_entry(key, "receive", |entry| {
@@ -3231,6 +3375,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                         };
                         let summary = entry.conn.recv_batch(now, &mut [datagram]);
                         self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
+                        self.stats.borrow_mut().summary(&summary);
                         self.after_receive(key, entry, summary.tls_due);
                     });
                 }
@@ -3309,6 +3454,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         let mut at = start;
         let mut incoming = None;
         let mut more = false;
+        let (mut received, mut bytes) = (0, 0);
         #[cfg(test)]
         let mut walked = 0;
         'buffers: for (meta, buffer) in socket.buffers().skip(start.buffers) {
@@ -3325,6 +3471,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 }
                 at.handled += 1;
                 at.within += 1;
+                received += 1;
+                bytes += datagram.len();
                 match endpoint.route(now, meta, datagram) {
                     Route::Existing(key) => routed.push((key, at.handled, meta, datagram)),
                     Route::Accept(new) => {
@@ -3339,7 +3487,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     }
                     Route::Stateless(reply) => replies.push(reply),
                     Route::Drop(RxDropReason::UnknownConnection) => {
-                        self.steer(now, meta, datagram, false);
+                        if self.steer(now, meta, datagram, false) {
+                            self.stats.borrow_mut().steered_unknown();
+                        }
                     }
                     Route::Drop(_) => {}
                 }
@@ -3348,6 +3498,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             at.within = 0;
         }
         drop(endpoint);
+        self.stats.borrow_mut().received(received, bytes);
         by_connection(&mut routed);
         let mut datagrams: Vec<RxDatagram<'_>> = recycle(mem::take(&mut scratch.datagrams));
         for group in routed.chunk_by_mut(|a, b| a.0 == b.0) {
@@ -3361,6 +3512,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             self.with_entry(key, "receive", |entry| {
                 let summary = entry.conn.recv_batch(now, &mut datagrams);
                 self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
+                self.stats.borrow_mut().summary(&summary);
                 self.after_receive(key, entry, summary.tls_due);
             });
         }
@@ -3415,6 +3567,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             .marks
             .push(Mark::Accept(incoming.remote_address()));
         if self.sched.borrow().quiesce.is_some() {
+            self.stats.borrow_mut().refused();
             return self.endpoint.borrow_mut().refuse(
                 now,
                 incoming,
@@ -3436,6 +3589,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }));
         if !matches!(decision, Ok(Ok(_))) {
             self.slab.borrow_mut().cancel(key);
+            if matches!(decision, Ok(Err(_))) {
+                self.stats.borrow_mut().refused();
+            }
         }
         let session = match decision {
             Ok(Ok(session)) => session,
@@ -3472,6 +3628,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             steering.accepted(transport);
         }
         let paces = transport.pacing();
+        let controller = transport.congestion_control();
         let mut rng = SecureRng(server.config.tls().secure_random());
         let mut inputs = Inputs {
             now,
@@ -3488,6 +3645,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }));
         match created {
             Ok(Ok(conn)) => {
+                self.stats.borrow_mut().new_connection(controller);
                 let hosted = matches!(server.config.tls(), ServerTls::External);
                 self.insert(key, conn, session, None, paces, hosted);
                 return None;
@@ -3568,8 +3726,14 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 start: start.handled,
                 end: at.handled,
             });
-            tls_due = conn.recv_batch(now, &mut datagrams).tls_due;
+            let bytes = datagrams.iter().map(|d| d.data.len()).sum();
+            let summary = conn.recv_batch(now, &mut datagrams);
+            tls_due = summary.tls_due;
             self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
+            let mut stats = self.stats.borrow_mut();
+            stats.received(datagrams.len(), bytes);
+            stats.summary(&summary);
+            drop(stats);
             spare = recycle(datagrams);
             received = true;
             if more {
@@ -3641,6 +3805,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             }
             self.endpoint.borrow_mut().handle_event(key, event);
         }
+        self.stats
+            .borrow_mut()
+            .sample(key.index, &mut entry.marks, &mut entry.conn);
         self.resync(key, entry);
     }
 
@@ -3905,7 +4072,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             pull_work: 0,
             datagram_waker: None,
             datagrams_ready: false,
+            marks: ConnMarks::default(),
         };
+        self.stats.borrow_mut().grow(key.index);
         self.slab.borrow_mut().insert(key, entry);
         wake
     }
@@ -3983,11 +4152,20 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
 impl<A: QuicApplication, B: Backend> Drop for Core<A, B> {
     fn drop(&mut self) {
         self.last.set(self.stats());
+        // What the driver counted stays for the endpoint handle's last take.
+        let stats = Rc::clone(&self.stats);
+        let mut stats = stats.borrow_mut();
+        self.fold_stats(&mut stats);
+        stats.clear_samples();
     }
 }
 
 /// Hands the session the connection's events and stream readiness edges until both run out or the
 /// session has received `Drained`, the last event; returns whether it has.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of one connection's entry, borrowed apart from its session"
+)]
 fn deliver<S: QuicSession>(
     conn: &mut Connection,
     session: &mut S,
@@ -3995,17 +4173,24 @@ fn deliver<S: QuicSession>(
     stream_wakers: &mut HashMap<StreamId, Waker>,
     now: Instant,
     dirty: &mut bool,
+    stats: &RefCell<Collector>,
+    marks: &mut ConnMarks,
 ) -> bool {
     loop {
         if let Some(event) = conn.poll_event() {
             let drained = event == ConnEvent::Drained;
+            stats.borrow_mut().observe(marks, &event);
             session.on_event(&mut Conn::new(conn, now, wake, dirty), event);
             if drained {
                 return true;
             }
         } else if let Some((id, ready)) = conn.readiness().next() {
-            if ready == StreamReady::Closed {
-                stream_wakers.remove(&id);
+            match ready {
+                StreamReady::Closed => {
+                    stream_wakers.remove(&id);
+                }
+                StreamReady::Reset { code, .. } => stats.borrow_mut().stream_reset(code),
+                _ => {}
             }
             session.on_stream(&mut Conn::new(conn, now, wake, dirty), id, ready);
         } else {
@@ -4014,19 +4199,19 @@ fn deliver<S: QuicSession>(
     }
 }
 
-/// Queues a stateless reply on `socket` as a one-datagram run.
-fn send_stateless<B: Backend>(socket: &mut B, reply: &StatelessReply) {
+/// Queues a stateless reply on `socket` as a one-datagram run; returns whether it was queued.
+fn send_stateless<B: Backend>(socket: &mut B, reply: &StatelessReply) -> bool {
     let data = reply.datagram();
     let Ok(len) = u16::try_from(data.len()) else {
-        return;
+        return false;
     };
     let mut sink = socket.sink(STATELESS);
     let Some((_, slot)) = sink.next_segment(len, TxClass::Urgent) else {
-        return;
+        return false;
     };
     if slot.len() < data.len() {
         sink.end_segment(0);
-        return;
+        return false;
     }
     slot[..data.len()].copy_from_slice(data);
     sink.end_segment(len);
@@ -4042,6 +4227,7 @@ fn send_stateless<B: Backend>(socket: &mut B, reply: &StatelessReply) {
         tx: TxSeqRange { start: 0, end: 1 },
         sealed: true,
     });
+    true
 }
 
 /// Makes one transmit attempt of `conn` into `backend`.
@@ -4426,7 +4612,7 @@ mod tests {
 
     /// The bytes an [`Entry`] holds besides its connection and its session, in a build without
     /// debug assertions. Both of those are inline, and the test subtracts their sizes.
-    const ENTRY_OWN: usize = 192;
+    const ENTRY_OWN: usize = 224;
 
     #[test]
     fn an_entry_keeps_the_own_socket_wakers_in_the_socket_box() {

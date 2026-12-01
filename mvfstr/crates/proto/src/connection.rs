@@ -1239,14 +1239,32 @@ impl<P: Prioritizer> Connection<P> {
         self.stats.sent_packets
     }
 
+    /// Returns whether the connection has counted anything since its counters were last taken.
+    pub fn has_counts(&mut self) -> bool {
+        self.gather_counters();
+        self.counters != ConnCounters::default()
+    }
+
     /// Returns the events counted since the last call, and starts counting from zero again.
     pub fn take_counters(&mut self) -> ConnCounters {
+        self.gather_counters();
+        std::mem::take(&mut self.counters)
+    }
+
+    /// Moves what the packet number spaces, the CRYPTO sources and the streams counted into the
+    /// connection's counters.
+    fn gather_counters(&mut self) {
         for ack in &mut self.sources.ack {
             add(&mut self.counters.out_of_order, ack.take_out_of_order());
         }
+        for crypto in &mut self.sources.crypto {
+            add(
+                &mut self.counters.retransmissions,
+                crypto.take_retransmissions(),
+            );
+        }
         self.counters
             .add_streams(std::mem::take(&mut self.sources.streams.streams.counters));
-        std::mem::take(&mut self.counters)
     }
 
     /// Paces at the congestion controller's rate for the current window and RTT. An unpaced
@@ -1892,9 +1910,9 @@ pub struct ConnCounters {
     pub persistent_congestion: u32,
     /// Probe timeouts (`pto`).
     pub ptos: u32,
-    /// STREAM frames that carried bytes or a FIN declared lost (`packet_retransmission`). A frame
-    /// in a probe packet does not count. mvfst does count a probe's frame whose bytes loss
-    /// detection declared lost.
+    /// STREAM and CRYPTO frames that carried bytes or a FIN declared lost
+    /// (`packet_retransmission`). A frame in a probe packet does not count. mvfst does count a
+    /// probe's frame whose bytes loss detection declared lost.
     pub retransmissions: u32,
     /// MAX_DATA frames written (`conn_flow_control_update`).
     pub conn_flow_updates: u32,
@@ -1952,6 +1970,65 @@ pub struct ConnCounters {
     /// Instrumentation records skipped because their buffer was full. Not counted, as a
     /// connection does not write instrumentation records.
     pub tap_overflows: u32,
+    /// RESET_STREAM frames this endpoint chose to send, by code: the application's resets, and
+    /// those that answer the peer's STOP_SENDING without waiting for the application
+    /// (`stream_reset_reason_*`, as mvfst counts its `resetStream` calls).
+    pub local_resets: ResetCodes,
+}
+
+/// Counts by application error code: up to [`CAPACITY`](Self::CAPACITY) codes in the order they
+/// first came, and one count of the events whose codes came after them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetCodes {
+    codes: [AppCode; Self::CAPACITY],
+    counts: [u32; Self::CAPACITY],
+    len: u8,
+    overflow: u32,
+}
+
+impl ResetCodes {
+    /// The most codes counted apart.
+    pub const CAPACITY: usize = 4;
+
+    /// Returns each code counted apart with its count, in the order the codes first came.
+    pub fn iter(&self) -> impl Iterator<Item = (AppCode, u32)> + '_ {
+        let len = usize::from(self.len);
+        self.codes[..len]
+            .iter()
+            .copied()
+            .zip(self.counts[..len].iter().copied())
+    }
+
+    /// Returns the count of the events whose codes came after [`CAPACITY`](Self::CAPACITY)
+    /// others.
+    pub fn overflow(&self) -> u32 {
+        self.overflow
+    }
+
+    /// Counts one event with `code`.
+    fn add(&mut self, code: AppCode) {
+        let len = usize::from(self.len);
+        if let Some(index) = self.codes[..len].iter().position(|&c| c == code) {
+            bump(&mut self.counts[index]);
+        } else if len < Self::CAPACITY {
+            self.codes[len] = code;
+            self.counts[len] = 1;
+            self.len += 1;
+        } else {
+            bump(&mut self.overflow);
+        }
+    }
+}
+
+impl Default for ResetCodes {
+    fn default() -> Self {
+        Self {
+            codes: [AppCode(VarInt::ZERO); Self::CAPACITY],
+            counts: [0; Self::CAPACITY],
+            len: 0,
+            overflow: 0,
+        }
+    }
 }
 
 impl ConnCounters {

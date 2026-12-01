@@ -71,7 +71,9 @@ impl<P: Prioritizer> Connection<P> {
 
     /// Abandons stream `id`'s send half with RESET_STREAM carrying `code`.
     pub(crate) fn stream_reset(&mut self, id: StreamId, code: AppCode) -> Result<(), SendError> {
-        self.sources.streams.reset(id, code)
+        self.sources.streams.reset(id, code)?;
+        self.counters.local_resets.add(code);
+        Ok(())
     }
 
     /// Requests that the peer stop sending on stream `id` with `code`, and drops its ingress.

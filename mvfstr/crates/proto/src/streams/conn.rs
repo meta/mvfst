@@ -1319,8 +1319,12 @@ impl<P: Prioritizer> StreamState<P> {
     /// peer's code at once, queueing RESET_STREAM whatever the application does, as RFC 9000
     /// requires until the FIN is sent, the armed credit value is dropped, and the application
     /// gets `Stopped`. With [`TransportConfig::hold_stop_sending_reset`] the frame waits for the
-    /// application's reset.
-    pub(crate) fn on_stop_sending(&mut self, id: StreamId, code: AppCode) -> Result<(), ConnError> {
+    /// application's reset. Returns whether it queued a RESET_STREAM.
+    pub(crate) fn on_stop_sending(
+        &mut self,
+        id: StreamId,
+        code: AppCode,
+    ) -> Result<bool, ConnError> {
         let config = self.config;
         let Some(mut stream) = self
             .streams
@@ -1329,7 +1333,7 @@ impl<P: Prioritizer> StreamState<P> {
             })
             .map_err(|code| ConnError::new(code, "STOP_SENDING for a stream not open here"))?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let resets = stream
             .view()
@@ -1342,26 +1346,28 @@ impl<P: Prioritizer> StreamState<P> {
             .as_ref()
             .map(|send| send.buf.sent_end())
         else {
-            return Ok(());
+            return Ok(false);
         };
-        if stream.on_stop_sending(code, final_size) == Transition::Moved {
-            if resets && self.hold_stop_sending_reset {
-                stream.hold_reset();
-            }
-            let Some(send) = stream.data_mut().send.as_mut() else {
-                return Ok(());
-            };
-            send.credit_armed = NO_LIMIT;
-            if resets {
-                let unsent = send.buf.staged();
-                send.buf.reset();
-                let was_blocked = std::mem::take(&mut send.push_blocked);
-                drop(stream);
-                self.drop_staged(unsent);
-                self.push_blocked -= u32::from(was_blocked);
-            }
+        if stream.on_stop_sending(code, final_size) != Transition::Moved {
+            return Ok(false);
         }
-        Ok(())
+        if resets && self.hold_stop_sending_reset {
+            stream.hold_reset();
+        }
+        let Some(send) = stream.data_mut().send.as_mut() else {
+            return Ok(false);
+        };
+        send.credit_armed = NO_LIMIT;
+        if !resets {
+            return Ok(false);
+        }
+        let unsent = send.buf.staged();
+        send.buf.reset();
+        let was_blocked = std::mem::take(&mut send.push_blocked);
+        drop(stream);
+        self.drop_staged(unsent);
+        self.push_blocked -= u32::from(was_blocked);
+        Ok(!self.hold_stop_sending_reset)
     }
 
     /// Takes the peer's MAX_DATA; the streams waiting for connection credit never left the
@@ -2278,7 +2284,9 @@ mod tests {
     fn a_carried_allowance_keeps_the_send_parts_errors() {
         const BUDGET: u64 = 1 << 20;
         const CODE: AppCode = AppCode::from_u32(7);
-        let stop = |s: &mut StreamState, id| s.on_stop_sending(id, CODE).unwrap();
+        let stop = |s: &mut StreamState, id| {
+            s.on_stop_sending(id, CODE).unwrap();
+        };
         let finish = |s: &mut StreamState, id| s.finish(id).unwrap();
         let none = |_: &mut StreamState, _: StreamId| {};
         let cases: [(&str, u32, &dyn Fn(&mut StreamState, StreamId), usize, _); 4] = [

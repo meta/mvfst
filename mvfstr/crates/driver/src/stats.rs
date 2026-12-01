@@ -1,0 +1,1566 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! The driver's QUIC stats, for the names of mvfst's `QuicTransportStatsCallback`: what its
+//! connections, its endpoint and its server socket counted, handed over by
+//! [`EndpointHandle::take_stats`](crate::EndpointHandle::take_stats).
+//!
+//! The driver counts in one [`StatsBlock`]. A connection's [`ConnCounters`] are harvested into it
+//! inside the unit of work that touches it: by transport work that is its first touch since the
+//! last take or empties its bytes in flight; at the end of its session's turn when that is its
+//! first touch since the last take, or leaves it holding counts and no bytes in flight, which takes
+//! the streams the turn reaps after the acknowledgment that emptied them; and when it is freed or
+//! torn down. Any other touch marks the connection in a bit set if it may hold counts: with bytes
+//! in flight, without looking, since the acknowledgment that empties them harvests it; without
+//! bytes in flight, if it holds counts. A take harvests up to [`IDLE_HARVESTS`] of the marked
+//! connections that no touch has harvested since the take before, from the slot where the last
+//! take stopped. So a count reaches the next take if a harvest of its connection follows it before
+//! then. Otherwise it reaches the take after: the connection's first touch after the next take
+//! harvests it, and if no touch comes before the take after, that take does, or a later one while
+//! more than [`IDLE_HARVESTS`] connections wait, one take later for each [`IDLE_HARVESTS`] of them.
+//! Each touch that transport work makes also writes the connection's smoothed RTT and bytes in
+//! flight into a dense side array indexed by slot, which a take reads whole, 8 bytes a connection,
+//! for the samples.
+
+use std::time::Instant;
+
+use bytes::Bytes;
+use mvfstr_io::SendError;
+use mvfstr_io::TxCounters;
+use mvfstr_proto::AppCode;
+use mvfstr_proto::CloseReason;
+use mvfstr_proto::CongestionControl;
+use mvfstr_proto::ConnCounters;
+use mvfstr_proto::ConnEvent;
+use mvfstr_proto::Connection;
+use mvfstr_proto::EndpointCounters;
+use mvfstr_proto::INITIAL_VERSIONS;
+use mvfstr_proto::Initiator;
+use mvfstr_proto::PacketDrop;
+use mvfstr_proto::RecvSummary;
+use mvfstr_proto::ResetCodes;
+use mvfstr_proto::Side;
+use mvfstr_proto::StatelessKind;
+use mvfstr_proto::Stop;
+use mvfstr_proto::TransportErrorCode;
+use mvfstr_proto::TxOutcome;
+use mvfstr_proto::VarInt;
+
+use crate::turn::add_buckets;
+
+/// The code of a connection's close as mvfst's `QuicErrorCode` carries it: what a close is counted
+/// under, and what a host's close command asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CloseCode {
+    /// A transport error code (`TransportErrorCode`).
+    Transport(u64),
+    /// An application error code (`ApplicationErrorCode`).
+    Application(u64),
+    /// One of mvfst's local error codes (`LocalErrorCode`).
+    Local(u64),
+}
+
+impl CloseCode {
+    /// `LocalErrorCode::SHUTTING_DOWN`, which mvfst's worker closes its connections with as it
+    /// shuts down.
+    pub const SHUTTING_DOWN: CloseCode = CloseCode::Local(0x4000_0005);
+    /// `LocalErrorCode::INTERNAL_ERROR`.
+    pub const INTERNAL_ERROR: CloseCode = CloseCode::Local(0x4000_000e);
+    /// `LocalErrorCode::CONNECTION_RESET`: a stateless reset ended the connection.
+    pub const CONNECTION_RESET: CloseCode = CloseCode::Local(0x4000_0014);
+    /// `LocalErrorCode::IDLE_TIMEOUT`.
+    pub const IDLE_TIMEOUT: CloseCode = CloseCode::Local(0x4000_0015);
+    /// `LocalErrorCode::CONNECTION_ABANDONED`, which mvfst closes with once its probe timeouts run
+    /// out.
+    pub const CONNECTION_ABANDONED: CloseCode = CloseCode::Local(0x4000_0019);
+    /// `LocalErrorCode::NEW_VERSION_NEGOTIATED`, which an mvfst client closes with when the
+    /// server's Version Negotiation lists no version it offered.
+    pub const NEW_VERSION_NEGOTIATED: CloseCode = CloseCode::Local(0x4000_000a);
+
+    /// Returns the code mvfst reports a connection's `Closed` event under: the code of the
+    /// CONNECTION_CLOSE sent or received, or for a close without one, the local error mvfst
+    /// closes with in the same case.
+    pub fn of_close(reason: &CloseReason, initiator: Initiator) -> CloseCode {
+        match reason {
+            CloseReason::Transport { code, .. } => CloseCode::Transport(code.into_inner()).folded(),
+            CloseReason::Application { code, .. } => CloseCode::Application(code.0.into_inner()),
+            CloseReason::NoCommonVersion => CloseCode::NEW_VERSION_NEGOTIATED,
+            CloseReason::Silent => match initiator {
+                Initiator::IdleTimeout => CloseCode::IDLE_TIMEOUT,
+                Initiator::StatelessReset => CloseCode::CONNECTION_RESET,
+                Initiator::PtoLimit => CloseCode::CONNECTION_ABANDONED,
+                Initiator::Internal => CloseCode::INTERNAL_ERROR,
+                Initiator::Local | Initiator::Peer => CloseCode::SHUTTING_DOWN,
+            },
+        }
+    }
+
+    /// Closes `conn` as mvfst closes a connection with this code: with a CONNECTION_CLOSE that
+    /// carries an application or transport code; at once and without sending for a stateless
+    /// reset or an abandoned connection; and with an INTERNAL_ERROR CONNECTION_CLOSE for any
+    /// other local code.
+    pub(crate) fn close(self, conn: &mut Connection, now: Instant, reason: Bytes) {
+        match self {
+            CloseCode::Application(code) => conn.close(now, AppCode(varint(code)), reason),
+            CloseCode::Transport(code) => {
+                conn.close_transport(now, TransportErrorCode::new(varint(code)), reason);
+            }
+            CloseCode::CONNECTION_RESET | CloseCode::CONNECTION_ABANDONED => conn.abort(),
+            CloseCode::Local(_) => {
+                conn.close_transport(now, TransportErrorCode::INTERNAL_ERROR, reason);
+            }
+        }
+    }
+
+    /// Returns the code a close with this code counts under: CRYPTO_ERROR for each code of its
+    /// range, which a TLS alert maps into, and this code otherwise.
+    fn folded(self) -> CloseCode {
+        match self {
+            CloseCode::Transport(CRYPTO_ERROR..=CRYPTO_ERROR_MAX) => {
+                CloseCode::Transport(CRYPTO_ERROR)
+            }
+            code => code,
+        }
+    }
+
+    /// Returns whether a close the host asked for with this code is the one `reason` and
+    /// `initiator` describe, as [`close`](Self::close) makes it.
+    fn caused(self, reason: &CloseReason, initiator: Initiator) -> bool {
+        if initiator != Initiator::Local {
+            return false;
+        }
+        match (self, reason) {
+            (CloseCode::Application(code), CloseReason::Application { code: sent, .. }) => {
+                varint(code) == sent.0
+            }
+            (CloseCode::Transport(code), CloseReason::Transport { code: sent, .. }) => {
+                TransportErrorCode::new(varint(code)) == *sent
+            }
+            (
+                CloseCode::CONNECTION_RESET | CloseCode::CONNECTION_ABANDONED,
+                CloseReason::Silent,
+            ) => true,
+            (CloseCode::Local(_), CloseReason::Transport { code, .. }) => {
+                *code == TransportErrorCode::INTERNAL_ERROR
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `TransportErrorCode::CRYPTO_ERROR`, the first of the range a TLS alert maps into.
+const CRYPTO_ERROR: u64 = 0x100;
+/// The last code of that range.
+const CRYPTO_ERROR_MAX: u64 = 0x1ff;
+
+/// Returns `code` as a variable-length integer, the largest one if it does not fit.
+fn varint(code: u64) -> VarInt {
+    VarInt::from_u64(code).unwrap_or(VarInt::MAX)
+}
+
+/// Counts by [`CloseCode`]: up to [`CAPACITY`](Self::CAPACITY) codes in the order they first
+/// came, and one count of the events whose codes came after them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeCounts {
+    codes: [CloseCode; Self::CAPACITY],
+    counts: [u64; Self::CAPACITY],
+    len: usize,
+    overflow: u64,
+}
+
+impl CodeCounts {
+    /// The most codes counted apart.
+    pub const CAPACITY: usize = 48;
+
+    /// Returns each code counted apart with its count, in the order the codes first came.
+    pub fn iter(&self) -> impl Iterator<Item = (CloseCode, u64)> + '_ {
+        self.codes[..self.len]
+            .iter()
+            .copied()
+            .zip(self.counts[..self.len].iter().copied())
+    }
+
+    /// Returns the count of `code` if it is counted apart, and 0 otherwise.
+    pub fn get(&self, code: CloseCode) -> u64 {
+        self.iter()
+            .find(|&(counted, _)| counted == code)
+            .map_or(0, |(_, count)| count)
+    }
+
+    /// Returns the count of the events whose codes came after [`CAPACITY`](Self::CAPACITY)
+    /// others.
+    pub fn overflow(&self) -> u64 {
+        self.overflow
+    }
+
+    /// Returns the count of every event, the overflow included.
+    pub fn total(&self) -> u64 {
+        self.counts[..self.len].iter().sum::<u64>() + self.overflow
+    }
+
+    /// Counts one event with `code`.
+    fn add(&mut self, code: CloseCode) {
+        self.add_n(code, 1);
+    }
+
+    /// Counts `n` events with `code`.
+    fn add_n(&mut self, code: CloseCode, n: u64) {
+        if let Some(index) = self.codes[..self.len].iter().position(|&c| c == code) {
+            self.counts[index] += n;
+        } else if self.len < Self::CAPACITY {
+            self.codes[self.len] = code;
+            self.counts[self.len] = n;
+            self.len += 1;
+        } else {
+            self.overflow += n;
+        }
+    }
+}
+
+impl Default for CodeCounts {
+    fn default() -> Self {
+        Self {
+            codes: [CloseCode::Transport(0); Self::CAPACITY],
+            counts: [0; Self::CAPACITY],
+            len: 0,
+            overflow: 0,
+        }
+    }
+}
+
+/// Declares [`ConnTotals`] with one `u64` field per [`ConnCounters`] field but the replayed
+/// packets, their drops and the connection's own resets, which [`StatsBlock`] counts with the
+/// others.
+macro_rules! conn_totals {
+    ($($(#[$doc:meta])* $field:ident,)*) => {
+        /// The [`ConnCounters`] of the driver's connections, summed. The replayed packets, their
+        /// drops and the connections' own resets are counted in [`StatsBlock::packets_processed`],
+        /// [`StatsBlock::drops`] and [`StatsBlock::stream_resets`].
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub struct ConnTotals {
+            $($(#[$doc])* pub $field: u64,)*
+        }
+
+        impl ConnTotals {
+            /// Adds `counters`, and returns the ones counted apart: their replayed packets, the
+            /// drops among them, and their own resets.
+            fn add(&mut self, counters: ConnCounters) -> (u32, [u16; PacketDrop::COUNT], ResetCodes) {
+                // Every field is named, so that a field added to `ConnCounters` is added here.
+                let ConnCounters {
+                    replayed_packets,
+                    drops,
+                    local_resets,
+                    $($field,)*
+                } = counters;
+                $(self.$field += u64::from($field);)*
+                (replayed_packets, drops, local_resets)
+            }
+        }
+    };
+}
+
+conn_totals! {
+    /// `duplicate_packet_received`.
+    duplicates,
+    /// `out_of_order_packet_received`.
+    out_of_order,
+    /// `packet_loss`.
+    lost,
+    /// `packet_loss_by_timeout`.
+    lost_by_time,
+    /// `packet_loss_by_reordering_threshold`.
+    lost_by_reorder,
+    /// `packet_spurious_loss`.
+    spurious_losses,
+    /// `persistent_congestion`.
+    persistent_congestion,
+    /// `pto`.
+    ptos,
+    /// `packet_retransmission`.
+    retransmissions,
+    /// `conn_flow_control_update`.
+    conn_flow_updates,
+    /// `stream_flow_control_update`.
+    stream_flow_updates,
+    /// `conn_flow_control_blocked`.
+    conn_flow_blocked,
+    /// `stream_flow_control_blocked`.
+    stream_flow_blocked,
+    /// `streams_opened`, and `streams_open` with [`streams_closed`](Self::streams_closed).
+    streams_opened,
+    /// `streams_open` with [`streams_opened`](Self::streams_opened).
+    streams_closed,
+    /// `peer_max_bidi_streams_limit_saturated`.
+    bidi_limit_saturated,
+    /// `peer_max_uni_streams_limit_saturated`.
+    uni_limit_saturated,
+    /// `key_update_attempt_initiated`.
+    key_updates_initiated,
+    /// `key_update_attempt_received`.
+    key_updates_received,
+    /// `key_update_attempt_succeeded`.
+    key_updates_succeeded,
+    /// `path_added`.
+    paths_added,
+    /// `path_validation_success`.
+    path_validations_succeeded,
+    /// `path_validation_failure`.
+    path_validations_failed,
+    /// `connection_migration`.
+    migrations,
+    /// `zero_rtt_accepted`.
+    zero_rtt_accepted,
+    /// `zero_rtt_rejected`.
+    zero_rtt_rejected,
+    /// `new_token_issued`.
+    new_tokens_issued,
+    /// `ack_receive_timestamps_received_legacy`.
+    ack_timestamps_legacy,
+    /// `ack_receive_timestamps_received_ack_extended`.
+    ack_timestamps_extended,
+    /// `ack_receive_timestamps_received_draft`.
+    ack_timestamps_draft,
+    /// Instrumentation records skipped because their buffer was full.
+    tap_overflows,
+}
+
+/// What one endpoint driver counted, for mvfst's QUIC stats; the name each field feeds is in its
+/// description. The counts are those since the last take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StatsBlock {
+    /// UDP datagrams read from the driver's sockets, each segment of a GRO buffer counted
+    /// (`packet_received`, `quic.packet_received`).
+    pub datagrams_received: u64,
+    /// The bytes of those datagrams (`bytes_read`).
+    pub bytes_received: u64,
+    /// Packets the connections processed: those of their receive batches, those a TLS host's step
+    /// replayed, and those of each new connection's first datagram (`packet_processed`).
+    pub packets_processed: u64,
+    /// Packets and datagrams dropped for an mvfst `PacketDropReason` named after a
+    /// [`PacketDrop`], at its [`index`](PacketDrop::index) (`packet_drop_reason_<R>`): the
+    /// connections' drops, and the endpoint's malformed long headers (`PARSE_ERROR_LONG_HEADER`),
+    /// unsupported versions (`INVALID_PACKET_VERSION`), Initials in datagrams under 1,200 bytes
+    /// (`INVALID_PACKET_SIZE`, as mvfst drops them) and datagrams from blocked source ports
+    /// (`INVALID_SRC_PORT`, counted once). [`PacketDrop::IntegrityLimit`] has no mvfst reason and
+    /// feeds `quic_mvfstr_integrity_limit_drop` instead.
+    pub drops: [u64; PacketDrop::COUNT],
+    /// Datagrams for unknown connections that no other worker took, stateless resets included
+    /// (`packet_drop_reason_CONNECTION_NOT_FOUND`).
+    pub connection_not_found: u64,
+    /// Initials that came to an endpoint that does not serve
+    /// (`packet_drop_reason_WORKER_NOT_INITIALIZED`).
+    pub worker_not_initialized: u64,
+    /// Initials dropped because too many waited for a later turn or for another worker
+    /// (`packet_drop_reason_CANNOT_MAKE_TRANSPORT`).
+    pub cannot_make_transport: u64,
+    /// Client Initials by the version at the same index of [`INITIAL_VERSIONS`]
+    /// (`received_client_initial_<VERSION>`).
+    pub initials: [u64; INITIAL_VERSIONS.len()],
+    /// Client Initials of other versions not reserved for negotiation
+    /// (`received_client_initial_unknown`).
+    pub initials_unknown: u64,
+    /// Client Initials of versions reserved for negotiation, which count only in the total
+    /// (`received_client_initial`).
+    pub initials_reserved: u64,
+    /// Packets sent: the connections', and the stateless replies but the answers to the health
+    /// check token, which mvfst does not count (`packet_sent`).
+    pub packets_sent: u64,
+    /// The bytes of the datagrams of those packets (`bytes_written`).
+    pub bytes_sent: u64,
+    /// Transmit attempts the congestion window stopped (`cwnd_blocked`).
+    pub cwnd_blocked: u64,
+    /// Transmit attempts the anti-amplification limit stopped (`conns_amplification_limited`).
+    pub amplification_limited: u64,
+    /// Failed `sendmmsg` calls by errno, indexed by [`SendError`]
+    /// (`udp_socket_write_error_<TYPE>`, and their sum `udp_socket_write_errors`).
+    pub send_errors: [u64; SendError::ALL.len()],
+    /// Sampled messages that left more than 100 µs before their kernel release
+    /// (`quic_mvfstr_txtime_early`).
+    pub txtime_early: u64,
+    /// Sampled messages that left more than 1 ms after their kernel release
+    /// (`quic_mvfstr_txtime_held`).
+    pub txtime_held: u64,
+    /// Sockets that stopped sampling TX timestamps for good.
+    pub txtime_sampling_stopped: u64,
+    /// Stateless resets built (`stateless_reset`).
+    pub stateless_resets: u64,
+    /// Version Negotiation packets built.
+    pub version_negotiations: u64,
+    /// Initial CONNECTION_CLOSE refusals built.
+    pub refusals: u64,
+    /// Answers to the health check token built.
+    pub health_checks: u64,
+    /// Stateless replies the rate limit refused (`quic_mvfstr_stateless_reply_rate_limited`).
+    pub replies_rate_limited: u64,
+    /// Short headers for connection IDs of another worker (`quic_mvfstr_forwarded_out`).
+    pub forwarded_out: u64,
+    /// Client Initials the new connection gate turned away (`new_connection_attempts_rejected`).
+    pub gate_refusals: u64,
+    /// Connection attempts the application or a quiesce refused, ignored or shed
+    /// (`new_connection_attempts_rejected`).
+    pub accept_refusals: u64,
+    /// Connections that completed their handshake (`onNewConnection`; `active_connections` with
+    /// [`closes`](Self::closes)).
+    pub connections_opened: u64,
+    /// The closes of connections that completed their handshake, by code, the CRYPTO_ERROR range
+    /// folded into CRYPTO_ERROR (`connection_close_reason_<R>`, one `onConnectionClose` each).
+    pub closes: CodeCounts,
+    /// RESET_STREAM frames by application code, those the peer sent and those the connections
+    /// chose to send, as mvfst counts both (`stream_reset_reason_<R>`).
+    pub stream_resets: CodeCounts,
+    /// Server connections that ended without completing their handshake
+    /// (`server_unfinished_handshakes`).
+    pub unfinished_handshakes: u64,
+    /// Server connections that ended without sending a byte, except those closed with
+    /// `CONNECTION_ABANDONED` (`conn_close_zero_bytes_written`).
+    pub zero_byte_closes: u64,
+    /// New connections by congestion controller: NewReno, Cubic and BBR3 (`cc_type_<name>`).
+    pub congestion_controllers: [u64; 3],
+    /// Pacing wakes served more than a tick of the host's wheel after they came due.
+    pub pacer_lag: u64,
+    /// The connections' own counters.
+    pub conn: ConnTotals,
+}
+
+/// The stats one take hands over: the counters, and the samples as reused vectors, which a take
+/// empties and refills without allocating once they have grown.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct StatsDelta {
+    /// What the driver counted since the last take.
+    pub counters: StatsBlock,
+    /// The smoothed RTT in whole milliseconds of each connection whose handshake is confirmed, as
+    /// of its last touch (`quic_server_rtt`).
+    pub rtt_ms: Vec<u32>,
+    /// The bytes in flight of each connection with bytes in flight, as of its last touch
+    /// (`quic_server_inflight_bytes`).
+    pub inflight_bytes: Vec<u32>,
+    /// The server socket's sampled receive delays in µs (`quic_rx_delay_us`).
+    pub rx_delay_us: Vec<i64>,
+    /// The server socket's sampled kernel release lateness in µs, negative for early
+    /// (`quic_mvfstr_txtime_lateness_us`).
+    pub txtime_lateness_us: Vec<i64>,
+}
+
+/// One connection's entry in the side array.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    /// The smoothed RTT in whole milliseconds, or [`NO_RTT`] before the handshake is confirmed or
+    /// for a free slot.
+    rtt_ms: u32,
+    /// The bytes in flight.
+    inflight: u32,
+}
+
+/// The RTT of a slot without one.
+const NO_RTT: u32 = u32::MAX;
+
+/// The most connections a take harvests because no touch has, so that the take's cost stays
+/// bounded however many connections went idle with counts left; the rest wait for later takes.
+pub(crate) const IDLE_HARVESTS: usize = 32;
+
+/// A free slot's entry.
+const FREE: Sample = Sample {
+    rtt_ms: NO_RTT,
+    inflight: 0,
+};
+
+/// Returns `rtt` in whole milliseconds, as mvfst's `quic_server_rtt` truncates it.
+fn rtt_ms(rtt: std::time::Duration) -> u32 {
+    u32::try_from(rtt.as_millis()).map_or(NO_RTT - 1, |ms| ms.min(NO_RTT - 1))
+}
+
+/// What the stats keep of one connection.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ConnMarks {
+    /// The take epoch the connection was last harvested in.
+    epoch: u32,
+    /// Its handshake completed.
+    connected: bool,
+    /// Its handshake is confirmed.
+    confirmed: bool,
+    /// Its `Closed` event has been counted.
+    closed: bool,
+    /// It closed with `CONNECTION_ABANDONED`.
+    abandoned: bool,
+    /// Its handshake was confirmed after its last sample.
+    resample: bool,
+    /// The code of the host's close command, which a local close it caused is counted under.
+    host_close: Option<CloseCode>,
+}
+
+impl ConnMarks {
+    /// Notes the close the host asked for. The first close command closes the connection, so the
+    /// first one's code is kept; a later CONNECTION_RESET or CONNECTION_ABANDONED command only
+    /// ends the closing period at once.
+    pub(crate) fn host_close(&mut self, code: CloseCode) {
+        self.host_close.get_or_insert(code);
+    }
+}
+
+/// The driver's stats state: the block it counts in, the side array, and what it needs to turn
+/// the cumulative counts of its endpoint, sockets and driver into those since the last take.
+#[derive(Debug, Default)]
+pub(crate) struct Collector {
+    block: StatsBlock,
+    side: Vec<Sample>,
+    /// One bit per slot, set while the connection may hold counts that no harvest took because a
+    /// touch after its last harvest did not harvest it.
+    unharvested: Vec<u64>,
+    /// The bits of `unharvested` as the last take left them.
+    carried: Vec<u64>,
+    /// The slot where the next take's scan for idle connections to harvest starts.
+    cursor: usize,
+    /// The connections a take harvested because no touch had, for tests.
+    #[cfg(test)]
+    pub(crate) idle_harvests: u64,
+    /// Bumped by each take; a connection last harvested in an older epoch is harvested at its next
+    /// touch.
+    epoch: u32,
+    /// `UnknownConnection` drops another worker took, which the endpoint's counters include.
+    steered_unknown: u64,
+    /// The driver's cumulative counts as of the last fold.
+    seen_tx: TxCounters,
+    seen_src_port_drops: u64,
+    seen_dropped_initials: u64,
+}
+
+impl Collector {
+    /// Makes room in the side array for the connection in slot `index`.
+    pub(crate) fn grow(&mut self, index: u32) {
+        let index = index as usize;
+        if index >= self.side.len() {
+            self.side.resize(index + 1, FREE);
+        }
+        let words = index / 64 + 1;
+        if words > self.unharvested.len() {
+            self.unharvested.resize(words, 0);
+            self.carried.resize(words, 0);
+        }
+    }
+
+    /// Notes a touch of the connection in slot `index` by transport work, and writes its sample.
+    pub(crate) fn sample(&mut self, index: u32, marks: &mut ConnMarks, conn: &mut Connection) {
+        let Some(slot) = self.side.get_mut(index as usize) else {
+            return;
+        };
+        let stats = conn.stats();
+        let inflight = u32::try_from(stats.bytes_in_flight).unwrap_or(u32::MAX);
+        // A connection whose bytes in flight fall to zero has likely finished a burst of work, so
+        // its counts reach the next take even if it is not touched again before it.
+        let due = marks.epoch != self.epoch || (inflight == 0 && slot.inflight != 0);
+        slot.inflight = inflight;
+        if marks.confirmed {
+            slot.rtt_ms = rtt_ms(stats.smoothed_rtt);
+        }
+        // A connection with bytes in flight is marked without looking, since the acknowledgment
+        // that empties them harvests it.
+        if due {
+            self.harvest(index, marks, conn);
+        } else if inflight != 0 || conn.has_counts() {
+            self.mark_unharvested(index);
+        }
+    }
+
+    /// Notes the end of a visit of the connection in slot `index` by its session's turn, which
+    /// writes its sample only if its handshake was confirmed after its last one. A visit may count,
+    /// as the streams it opens, resets or reaps, and one that leaves the connection with no bytes
+    /// in flight may be its last touch for a while, since no acknowledgment is on its way, so it
+    /// harvests the connection then if it holds counts, as when the harvest is due.
+    pub(crate) fn visit(&mut self, index: u32, marks: &mut ConnMarks, conn: &mut Connection) {
+        let stats = conn.stats();
+        let inflight = u32::try_from(stats.bytes_in_flight).unwrap_or(u32::MAX);
+        if std::mem::take(&mut marks.resample)
+            && let Some(slot) = self.side.get_mut(index as usize)
+        {
+            slot.inflight = inflight;
+            slot.rtt_ms = rtt_ms(stats.smoothed_rtt);
+        }
+        if marks.epoch != self.epoch {
+            self.harvest(index, marks, conn);
+        } else if inflight != 0 {
+            self.mark_unharvested(index);
+        } else if conn.has_counts() {
+            self.harvest(index, marks, conn);
+        }
+    }
+
+    /// Calls `harvest` with the slot of each connection that may hold counts no harvest took and
+    /// that no touch has harvested since the take before the last, for
+    /// [`harvest_idle`](Self::harvest_idle) before this take, at most [`IDLE_HARVESTS`] of them,
+    /// from the slot where the last call stopped. A connection gone idle with counts left reports
+    /// them by the take after the next, or later while more than that many wait, and a busy one is
+    /// left to the harvest at its first touch after each take.
+    pub(crate) fn for_each_idle(&mut self, mut harvest: impl FnMut(&mut Self, u32)) {
+        let words = self.unharvested.len();
+        if words == 0 {
+            return;
+        }
+        let start = self.cursor % (words * 64);
+        let (first, shift) = (start / 64, start % 64);
+        let mut left = IDLE_HARVESTS;
+        // The scan starts at the slot where the last one stopped and wraps around to the slots
+        // before it, so that a connection left by one take is not passed over again by the next.
+        for step in 0..=words {
+            let word = (first + step) % words;
+            let mut bits = self.unharvested[word] & self.carried[word];
+            if step == 0 {
+                bits &= !0 << shift;
+            } else if step == words {
+                bits &= !(!0 << shift);
+            }
+            while bits != 0 {
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                if left == 0 {
+                    self.cursor = index;
+                    return;
+                }
+                left -= 1;
+                bits &= bits - 1;
+                #[cfg(test)]
+                {
+                    self.idle_harvests += 1;
+                }
+                harvest(self, index as u32);
+            }
+        }
+    }
+
+    /// Harvests the connection in slot `index`, which [`for_each_idle`](Self::for_each_idle)
+    /// named.
+    pub(crate) fn harvest_idle(
+        &mut self,
+        index: u32,
+        marks: &mut ConnMarks,
+        conn: &mut Connection,
+    ) {
+        self.harvest(index, marks, conn);
+    }
+
+    /// Adds the counters of the connection in slot `index` since its last harvest.
+    fn harvest(&mut self, index: u32, marks: &mut ConnMarks, conn: &mut Connection) {
+        self.harvested(index, marks);
+        self.add_conn(conn.take_counters());
+    }
+
+    /// Notes that the connection in slot `index` has just been harvested.
+    fn harvested(&mut self, index: u32, marks: &mut ConnMarks) {
+        marks.epoch = self.epoch;
+        let (word, bit) = bit_of(index);
+        if let (Some(unharvested), Some(carried)) =
+            (self.unharvested.get_mut(word), self.carried.get_mut(word))
+        {
+            *unharvested &= !bit;
+            *carried &= !bit;
+        }
+    }
+
+    /// Marks every slot as holding counts no harvest took, for the timing harness's worst case.
+    #[cfg(test)]
+    pub(crate) fn mark_every_slot(&mut self) {
+        for index in 0..self.side.len() as u32 {
+            self.mark_unharvested(index);
+        }
+    }
+
+    /// Notes that the connection in slot `index` may hold counts that no harvest took.
+    fn mark_unharvested(&mut self, index: u32) {
+        let (word, bit) = bit_of(index);
+        if let Some(unharvested) = self.unharvested.get_mut(word) {
+            *unharvested |= bit;
+        }
+    }
+
+    /// Adds the counters harvested from a connection.
+    fn add_conn(&mut self, counters: ConnCounters) {
+        let (replayed, drops, local_resets) = self.block.conn.add(counters);
+        self.block.packets_processed += u64::from(replayed);
+        add_drops(&mut self.block.drops, drops.map(u32::from));
+        let resets = &mut self.block.stream_resets;
+        for (code, count) in local_resets.iter() {
+            resets.add_n(
+                CloseCode::Application(code.0.into_inner()),
+                u64::from(count),
+            );
+        }
+        resets.overflow += u64::from(local_resets.overflow());
+    }
+
+    /// Notes a connection event the session is handed.
+    pub(crate) fn observe(&mut self, marks: &mut ConnMarks, event: &ConnEvent) {
+        match event {
+            ConnEvent::Connected => {
+                marks.connected = true;
+                self.block.connections_opened += 1;
+            }
+            ConnEvent::Confirmed => {
+                marks.confirmed = true;
+                marks.resample = true;
+            }
+            ConnEvent::Closed { reason, initiator } => {
+                let code = match marks.host_close {
+                    Some(host) if host.caused(reason, *initiator) => host.folded(),
+                    _ => CloseCode::of_close(reason, *initiator),
+                };
+                marks.abandoned = code == CloseCode::CONNECTION_ABANDONED;
+                // mvfst reports a close only for a connection it reported as new.
+                if marks.connected && !marks.closed {
+                    self.block.closes.add(code);
+                }
+                marks.closed = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Counts a RESET_STREAM from the peer.
+    pub(crate) fn stream_reset(&mut self, code: AppCode) {
+        self.block
+            .stream_resets
+            .add(CloseCode::Application(code.0.into_inner()));
+    }
+
+    /// Harvests a connection whose slot is freed, and counts how it ended.
+    pub(crate) fn retire(&mut self, index: u32, marks: &mut ConnMarks, conn: &mut Connection) {
+        if let Some(slot) = self.side.get_mut(index as usize) {
+            *slot = FREE;
+        }
+        self.harvest(index, marks, conn);
+        if conn.side() == Side::Server {
+            if !marks.connected {
+                self.block.unfinished_handshakes += 1;
+            }
+            // As mvfst, a connection abandoned after its probes ran out is not counted.
+            if conn.stats().sent_bytes == 0 && !marks.abandoned {
+                self.block.zero_byte_closes += 1;
+            }
+        }
+    }
+
+    /// Harvests a connection torn down without draining, as [`retire`](Self::retire) does after
+    /// noting the events its session was not handed, counting a close with `code` if it was open,
+    /// and aborting it, which counts its live streams closed.
+    pub(crate) fn tear(
+        &mut self,
+        index: u32,
+        marks: &mut ConnMarks,
+        conn: &mut Connection,
+        code: CloseCode,
+    ) {
+        if let Some(slot) = self.side.get_mut(index as usize) {
+            *slot = FREE;
+        }
+        while let Some(event) = conn.poll_event() {
+            self.observe(marks, &event);
+        }
+        if !marks.closed {
+            if marks.connected {
+                self.block.closes.add(code);
+            }
+            marks.closed = true;
+            marks.abandoned = code == CloseCode::CONNECTION_ABANDONED;
+        }
+        conn.abort();
+        self.retire(index, marks, conn);
+    }
+
+    /// Counts datagrams read from a socket and their bytes.
+    pub(crate) fn received(&mut self, datagrams: usize, bytes: usize) {
+        self.block.datagrams_received += datagrams as u64;
+        self.block.bytes_received += bytes as u64;
+    }
+
+    /// Counts what a receive batch processed and dropped.
+    pub(crate) fn summary(&mut self, summary: &RecvSummary) {
+        self.block.packets_processed += u64::from(summary.packets);
+        if summary.drops != [0; PacketDrop::COUNT] {
+            add_drops(&mut self.block.drops, summary.drops.map(u32::from));
+        }
+    }
+
+    /// Counts what a transmit attempt sent, `packets` packets, and why it stopped.
+    pub(crate) fn attempt(&mut self, packets: u64, outcome: &TxOutcome) {
+        self.block.packets_sent += packets;
+        self.block.bytes_sent += u64::from(outcome.bytes);
+        match outcome.stop {
+            Stop::Cwnd => self.block.cwnd_blocked += 1,
+            Stop::Amplification => self.block.amplification_limited += 1,
+            _ => {}
+        }
+    }
+
+    /// Counts a stateless reply of kind `kind` and `bytes` bytes queued on the server socket.
+    pub(crate) fn stateless_sent(&mut self, kind: StatelessKind, bytes: usize) {
+        // mvfst writes the answer to the health check token without counting it.
+        if kind == StatelessKind::HealthCheck {
+            return;
+        }
+        self.block.packets_sent += 1;
+        self.block.bytes_sent += bytes as u64;
+    }
+
+    /// Counts an `UnknownConnection` drop that another worker took.
+    pub(crate) fn steered_unknown(&mut self) {
+        self.steered_unknown += 1;
+    }
+
+    /// Counts a connection attempt the application or a quiesce turned away.
+    pub(crate) fn refused(&mut self) {
+        self.block.accept_refusals += 1;
+    }
+
+    /// Counts a new connection with congestion controller `cc`.
+    pub(crate) fn new_connection(&mut self, cc: CongestionControl) {
+        let index = match cc {
+            CongestionControl::NewReno => 0,
+            CongestionControl::Cubic => 1,
+            CongestionControl::Bbr3 => 2,
+        };
+        self.block.congestion_controllers[index] += 1;
+    }
+
+    /// Counts a pacing wake due at `due` and served at `at` if it was more than `tick` late.
+    pub(crate) fn pacing_served(&mut self, due: Instant, at: Instant, tick: std::time::Duration) {
+        if at.saturating_duration_since(due) > tick {
+            self.block.pacer_lag += 1;
+        }
+    }
+
+    /// Adds the endpoint's counters, taken since the last call.
+    pub(crate) fn fold_endpoint(&mut self, counters: EndpointCounters) {
+        // Every field is named, so that a field added to `EndpointCounters` is added here, and
+        // those the endpoint does not count yet are bound to `_` until it does.
+        let EndpointCounters {
+            initials,
+            initials_unknown,
+            initials_reserved,
+            malformed,
+            unknown_connection,
+            short_initial,
+            unsupported_version,
+            not_listening,
+            other_worker,
+            version_negotiations,
+            stateless_resets,
+            refusals,
+            health_checks,
+            replies_rate_limited,
+            gate_refusals,
+            accept_packets,
+            accept_drops,
+            wrong_host: _,
+            unknown_cid_version: _,
+            cannot_forward: _,
+            conns_rate_limited: _,
+            new_tokens_received: _,
+            token_decrypt_failures: _,
+            zero_rtt_buffered: _,
+            zero_rtt_buffered_pruned: _,
+            routed_to_linked_worker: _,
+        } = counters;
+        let steered = std::mem::take(&mut self.steered_unknown);
+        let block = &mut self.block;
+        for (total, &count) in block.initials.iter_mut().zip(&initials) {
+            *total += u64::from(count);
+        }
+        block.initials_unknown += u64::from(initials_unknown);
+        block.initials_reserved += u64::from(initials_reserved);
+        block.drops[PacketDrop::ParseErrorLongHeader.index()] += u64::from(malformed);
+        // mvfst counts CONNECTION_NOT_FOUND for each short header it answers with a reset.
+        block.connection_not_found +=
+            u64::from(unknown_connection).saturating_sub(steered) + u64::from(stateless_resets);
+        block.drops[PacketDrop::InvalidPacketSize.index()] += u64::from(short_initial);
+        block.drops[PacketDrop::InvalidPacketVersion.index()] += u64::from(unsupported_version);
+        block.worker_not_initialized += u64::from(not_listening);
+        block.forwarded_out += u64::from(other_worker);
+        block.version_negotiations += u64::from(version_negotiations);
+        block.stateless_resets += u64::from(stateless_resets);
+        block.refusals += u64::from(refusals);
+        block.health_checks += u64::from(health_checks);
+        block.replies_rate_limited += u64::from(replies_rate_limited);
+        block.gate_refusals += u64::from(gate_refusals);
+        block.packets_processed += u64::from(accept_packets);
+        add_drops(&mut block.drops, accept_drops);
+    }
+
+    /// Adds what the driver's cumulative counts gained since the last call: the server and own
+    /// sockets' transmit counters, the source port drops and the Initials dropped while waiting.
+    pub(crate) fn fold_driver(
+        &mut self,
+        tx: TxCounters,
+        src_port_drops: u64,
+        dropped_initials: u64,
+    ) {
+        let seen = &self.seen_tx;
+        let block = &mut self.block;
+        for ((total, &now), &before) in block
+            .send_errors
+            .iter_mut()
+            .zip(&tx.send_errors)
+            .zip(&seen.send_errors)
+        {
+            *total += now.saturating_sub(before);
+        }
+        block.txtime_early += tx.txtime_early.saturating_sub(seen.txtime_early);
+        block.txtime_held += tx.txtime_held.saturating_sub(seen.txtime_held);
+        block.txtime_sampling_stopped += tx
+            .txtime_sampling_stopped
+            .saturating_sub(seen.txtime_sampling_stopped);
+        block.drops[PacketDrop::InvalidSrcPort.index()] +=
+            src_port_drops.saturating_sub(self.seen_src_port_drops);
+        block.cannot_make_transport += dropped_initials.saturating_sub(self.seen_dropped_initials);
+        self.seen_tx = tx;
+        self.seen_src_port_drops = src_port_drops;
+        self.seen_dropped_initials = dropped_initials;
+    }
+
+    /// Hands the counts since the last take and the side array's samples to `delta`, and starts
+    /// counting from zero again.
+    pub(crate) fn take(&mut self, delta: &mut StatsDelta) {
+        delta.counters = std::mem::take(&mut self.block);
+        self.epoch = self.epoch.wrapping_add(1);
+        self.carried.copy_from_slice(&self.unharvested);
+        delta.inflight_bytes.clear();
+        delta.rx_delay_us.clear();
+        delta.txtime_lateness_us.clear();
+        // Every RTT is written at the next place and kept by moving past it, so that the sweep
+        // neither branches on it nor updates the vector's length per connection.
+        delta.rtt_ms.resize(self.side.len(), 0);
+        let rtt = delta.rtt_ms.as_mut_slice();
+        let mut kept = 0;
+        for sample in &self.side {
+            if let Some(place) = rtt.get_mut(kept) {
+                *place = sample.rtt_ms;
+            }
+            kept += usize::from(sample.rtt_ms != NO_RTT);
+            if sample.inflight > 0 {
+                delta.inflight_bytes.push(sample.inflight);
+            }
+        }
+        delta.rtt_ms.truncate(kept);
+    }
+
+    /// Frees the side array's entries and the harvest marks once the driver has ended.
+    pub(crate) fn clear_samples(&mut self) {
+        self.side.clear();
+        self.unharvested.clear();
+        self.carried.clear();
+    }
+}
+
+/// Adds per-reason drops to `total`, but those of [`PacketDrop::InvalidSrcPort`], which the
+/// driver takes from its source port drops so that each blocked datagram counts once.
+fn add_drops(total: &mut [u64; PacketDrop::COUNT], drops: [u32; PacketDrop::COUNT]) {
+    for (reason, (total, count)) in PacketDrop::ALL.iter().zip(total.iter_mut().zip(drops)) {
+        if *reason != PacketDrop::InvalidSrcPort {
+            *total += u64::from(count);
+        }
+    }
+}
+
+/// Returns the word and the bit of slot `index` in a bit set of slots.
+fn bit_of(index: u32) -> (usize, u64) {
+    (index as usize / 64, 1 << (index % 64))
+}
+
+/// Adds the transmit counters `counted` to `total`.
+pub(crate) fn add_tx(total: &mut TxCounters, counted: &TxCounters) {
+    total.calls += counted.calls;
+    total.messages += counted.messages;
+    total.multi_connection_calls += counted.multi_connection_calls;
+    total.gso_retries += counted.gso_retries;
+    total.gso_disabled += counted.gso_disabled;
+    add_buckets(&mut total.release_lateness, counted.release_lateness);
+    add_buckets(&mut total.messages_per_call, counted.messages_per_call);
+    for (total, count) in total.send_errors.iter_mut().zip(counted.send_errors) {
+        *total += count;
+    }
+    total.txtime_early += counted.txtime_early;
+    total.txtime_held += counted.txtime_held;
+    total.txtime_sampling_stopped += counted.txtime_sampling_stopped;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use mvfstr_proto::Dir;
+    use mvfstr_proto::testing::Pair;
+
+    use super::*;
+    use crate::test_support::ORDER;
+    use crate::test_support::handshaken_pair;
+
+    /// Returns what `collector` counted, taken.
+    fn take(collector: &mut Collector) -> StatsBlock {
+        let mut delta = StatsDelta::default();
+        collector.take(&mut delta);
+        delta.counters
+    }
+
+    #[test]
+    fn closes_count_under_the_codes_mvfst_closes_with() {
+        let transport = |code| {
+            let reason = CloseReason::Transport {
+                code: TransportErrorCode::new(VarInt::from_u32(code)),
+                frame_type: None,
+                reason: Bytes::new(),
+            };
+            CloseCode::of_close(&reason, Initiator::Peer)
+        };
+        assert_eq!(transport(0x1), CloseCode::Transport(0x1));
+        assert_eq!(transport(0xff), CloseCode::Transport(0xff));
+        // The CRYPTO_ERROR range folds into CRYPTO_ERROR.
+        assert_eq!(transport(0x100), CloseCode::Transport(0x100));
+        assert_eq!(transport(0x178), CloseCode::Transport(0x100));
+        assert_eq!(transport(0x1ff), CloseCode::Transport(0x100));
+        assert_eq!(transport(0x200), CloseCode::Transport(0x200));
+        let silent = |initiator| CloseCode::of_close(&CloseReason::Silent, initiator);
+        assert_eq!(silent(Initiator::IdleTimeout), CloseCode::IDLE_TIMEOUT);
+        assert_eq!(
+            silent(Initiator::StatelessReset),
+            CloseCode::CONNECTION_RESET
+        );
+        assert_eq!(silent(Initiator::PtoLimit), CloseCode::CONNECTION_ABANDONED);
+        assert_eq!(silent(Initiator::Internal), CloseCode::INTERNAL_ERROR);
+        assert_eq!(silent(Initiator::Local), CloseCode::SHUTTING_DOWN);
+        assert_eq!(
+            CloseCode::of_close(&CloseReason::NoCommonVersion, Initiator::Local),
+            CloseCode::Local(0x4000_000a),
+            "NEW_VERSION_NEGOTIATED"
+        );
+    }
+
+    #[test]
+    fn a_host_close_in_the_crypto_error_range_counts_as_crypto_error() {
+        let mut collector = Collector::default();
+        let mut marks = ConnMarks {
+            connected: true,
+            ..ConnMarks::default()
+        };
+        marks.host_close(CloseCode::Transport(0x178));
+        let reason = CloseReason::Transport {
+            code: TransportErrorCode::new(VarInt::from_u32(0x178)),
+            frame_type: None,
+            reason: Bytes::new(),
+        };
+        collector.observe(
+            &mut marks,
+            &ConnEvent::Closed {
+                reason,
+                initiator: Initiator::Local,
+            },
+        );
+        assert_eq!(
+            take(&mut collector).closes.get(CloseCode::Transport(0x100)),
+            1
+        );
+    }
+
+    #[test]
+    fn codes_past_the_capacity_count_as_overflow() {
+        let mut counts = CodeCounts::default();
+        for code in 0..CodeCounts::CAPACITY as u64 + 2 {
+            counts.add(CloseCode::Application(code));
+        }
+        counts.add(CloseCode::Application(0));
+        assert_eq!(counts.get(CloseCode::Application(0)), 2);
+        assert_eq!(counts.overflow(), 2);
+        assert_eq!(counts.total(), CodeCounts::CAPACITY as u64 + 3);
+    }
+
+    #[test]
+    fn an_attempt_counts_what_it_sent_and_the_limit_that_stopped_it() {
+        let mut collector = Collector::default();
+        let outcome = |stop| TxOutcome {
+            datagrams: 2,
+            bytes: 2_400,
+            stop,
+            pacing_at: None,
+            ahead: None,
+            due: true,
+        };
+        collector.attempt(3, &outcome(Stop::Cwnd));
+        collector.attempt(3, &outcome(Stop::Amplification));
+        collector.attempt(3, &outcome(Stop::Idle));
+        let counters = take(&mut collector);
+        assert_eq!(
+            (counters.cwnd_blocked, counters.amplification_limited),
+            (1, 1)
+        );
+        assert_eq!((counters.packets_sent, counters.bytes_sent), (9, 7_200));
+    }
+
+    /// Returns a handshaken pair whose server has opened one stream since its counters were last
+    /// taken, so that its next harvest counts one stream opened.
+    fn opened_one() -> Pair {
+        let mut pair = handshaken_pair();
+        let server = pair.server.conn_mut();
+        server.take_counters();
+        let id = server.open_stream(Dir::Uni, ORDER).expect("a stream opens");
+        let mut stream = server.stream(id).expect("open");
+        stream
+            .send(&mut Bytes::from_static(&[7; 3_000]))
+            .expect("room for it");
+        stream.finish().expect("open");
+        pair
+    }
+
+    /// Returns a handshaken pair whose server has bytes in flight and has counted one stream
+    /// opened since its counters were last taken.
+    fn in_flight() -> Pair {
+        let mut pair = opened_one();
+        pair.step();
+        assert!(pair.server.conn().stats().bytes_in_flight > 0);
+        pair
+    }
+
+    #[test]
+    fn a_connection_is_harvested_at_its_first_touch_after_a_take() {
+        let mut pair = in_flight();
+        let mut collector = Collector::default();
+        collector.grow(0);
+        let mut marks = ConnMarks::default();
+        take(&mut collector);
+        collector.sample(0, &mut marks, pair.server.conn_mut());
+        assert_eq!(take(&mut collector).conn.streams_opened, 1);
+    }
+
+    #[test]
+    fn a_connection_whose_bytes_in_flight_fall_to_zero_is_harvested() {
+        let mut pair = in_flight();
+        let mut collector = Collector::default();
+        collector.grow(0);
+        let mut marks = ConnMarks::default();
+        collector.sample(0, &mut marks, pair.server.conn_mut());
+        let quiet = pair.now + Duration::from_secs(1);
+        pair.run(quiet);
+        assert_eq!(pair.server.conn().stats().bytes_in_flight, 0);
+        collector.sample(0, &mut marks, pair.server.conn_mut());
+        assert_eq!(take(&mut collector).conn.streams_opened, 1);
+    }
+
+    /// Takes what `collector` counted as the driver's take does, first harvesting the connection
+    /// in slot 0, `conn`, if the collector names it as idle with counts no touch took.
+    fn take_idle(
+        collector: &mut Collector,
+        marks: &mut ConnMarks,
+        conn: &mut Connection,
+    ) -> StatsBlock {
+        collector.for_each_idle(|collector, index| {
+            assert_eq!(index, 0);
+            collector.harvest_idle(index, marks, conn);
+        });
+        take(collector)
+    }
+
+    #[test]
+    fn counts_after_a_connection_s_last_harvest_reach_the_take_after_the_next_without_a_touch() {
+        let mut pair = in_flight();
+        let mut collector = Collector::default();
+        collector.grow(0);
+        let mut marks = ConnMarks::default();
+        take(&mut collector);
+        let server = pair.server.conn_mut();
+        server.take_counters();
+        collector.sample(0, &mut marks, server);
+        // A later visit opens a stream, leaves bytes in flight and is the connection's last touch.
+        server.open_stream(Dir::Uni, ORDER).expect("a stream opens");
+        collector.visit(0, &mut marks, server);
+        let opened: Vec<u64> = (0..3)
+            .map(|_| {
+                take_idle(&mut collector, &mut marks, server)
+                    .conn
+                    .streams_opened
+            })
+            .collect();
+        assert_eq!(opened, [0, 1, 0]);
+    }
+
+    #[test]
+    fn a_visit_that_leaves_no_bytes_in_flight_harvests_what_its_turn_counted_after_a_due_touch() {
+        let mut pair = handshaken_pair();
+        let client = pair.client.conn_mut();
+        let id = client.open_stream(Dir::Uni, ORDER).expect("a stream opens");
+        let mut stream = client.stream(id).expect("open");
+        stream
+            .send(&mut Bytes::from_static(&[7; 3_000]))
+            .expect("room for it");
+        stream.finish().expect("open");
+        let quiet = pair.now + Duration::from_secs(1);
+        pair.run(quiet);
+        let mut collector = Collector::default();
+        collector.grow(0);
+        let mut marks = ConnMarks::default();
+        take(&mut collector);
+        let server = pair.server.conn_mut();
+        assert_eq!(server.stats().bytes_in_flight, 0);
+        // The receive that opened the client's stream is the first touch after the take. The
+        // session's turn after it reads the stream to its end and is handed its last edge, which
+        // reaps it.
+        collector.sample(0, &mut marks, server);
+        let mut stream = server.stream(id).expect("the client's stream");
+        let len = stream.readable().segments().map(Bytes::len).sum();
+        stream.consume(len).expect("the bytes are readable");
+        server.readiness().for_each(drop);
+        collector.visit(0, &mut marks, server);
+        let conn = take(&mut collector).conn;
+        assert_eq!((conn.streams_opened, conn.streams_closed), (1, 1));
+        let mut named = 0;
+        collector.for_each_idle(|_, _| named += 1);
+        assert_eq!(named, 0, "nothing is left for the take after");
+    }
+
+    #[test]
+    fn a_take_leaves_a_connection_touched_since_the_last_take_to_its_touches() {
+        let mut pair = in_flight();
+        let mut collector = Collector::default();
+        collector.grow(0);
+        let mut marks = ConnMarks::default();
+        let server = pair.server.conn_mut();
+        let named = |collector: &mut Collector| {
+            let mut named = 0;
+            collector.for_each_idle(|_, _| named += 1);
+            named
+        };
+        take(&mut collector);
+        collector.sample(0, &mut marks, server);
+        collector.visit(0, &mut marks, server);
+        take(&mut collector);
+        // The first touch after the take harvests it; a later visit that leaves bytes in flight
+        // leaves counts for later.
+        collector.sample(0, &mut marks, server);
+        collector.visit(0, &mut marks, server);
+        assert_eq!(named(&mut collector), 0);
+        take(&mut collector);
+        assert_eq!(named(&mut collector), 1, "untouched since the last take");
+    }
+
+    #[test]
+    fn a_touch_that_leaves_no_bytes_in_flight_and_no_counts_does_not_mark_its_connection() {
+        let mut pair = handshaken_pair();
+        let quiet = pair.now + Duration::from_secs(1);
+        pair.run(quiet);
+        let mut collector = Collector::default();
+        collector.grow(0);
+        let mut marks = ConnMarks::default();
+        take(&mut collector);
+        let server = pair.server.conn_mut();
+        assert_eq!(server.stats().bytes_in_flight, 0);
+        collector.sample(0, &mut marks, server);
+        // The touches after the harvest find nothing counted since it, as an acknowledgment sent
+        // after the session's turn.
+        collector.sample(0, &mut marks, server);
+        collector.visit(0, &mut marks, server);
+        take(&mut collector);
+        let mut named = 0;
+        collector.for_each_idle(|_, _| named += 1);
+        assert_eq!(named, 0, "the take after has nothing to harvest");
+    }
+
+    /// Returns `n` connections' marks, each touched again after its harvest, so that each holds
+    /// counts no harvest took.
+    fn touched_again(collector: &mut Collector, n: usize) -> Vec<ConnMarks> {
+        collector.grow(n as u32 - 1);
+        let mut marks = vec![ConnMarks::default(); n];
+        for (index, marks) in (0..).zip(&mut marks) {
+            collector.harvested(index, marks);
+            collector.mark_unharvested(index);
+        }
+        marks
+    }
+
+    /// Takes what `collector` counted as the driver's take does, after harvesting the connections
+    /// it names as idle with counts no touch took; returns their slots.
+    fn take_named(collector: &mut Collector, marks: &mut [ConnMarks]) -> Vec<u32> {
+        let mut named = Vec::new();
+        collector.for_each_idle(|collector, index| {
+            collector.harvested(index, &mut marks[index as usize]);
+            named.push(index);
+        });
+        take(collector);
+        named
+    }
+
+    #[test]
+    fn a_take_harvests_a_bounded_number_of_idle_connections_and_leaves_the_rest_to_later_takes() {
+        let mut collector = Collector::default();
+        let mut marks = touched_again(&mut collector, IDLE_HARVESTS * 2 + 10);
+        take(&mut collector);
+        let named: Vec<usize> = (0..4)
+            .map(|_| take_named(&mut collector, &mut marks).len())
+            .collect();
+        assert_eq!(named, [IDLE_HARVESTS, IDLE_HARVESTS, 10, 0]);
+    }
+
+    #[test]
+    fn a_take_harvests_idle_connections_from_where_the_take_before_stopped() {
+        let mut collector = Collector::default();
+        let mut marks = touched_again(&mut collector, IDLE_HARVESTS * 3);
+        take(&mut collector);
+        let first = take_named(&mut collector, &mut marks);
+        // The connections the first take harvested are harvested and touched again.
+        for &index in &first {
+            collector.harvested(index, &mut marks[index as usize]);
+            collector.mark_unharvested(index);
+        }
+        let second = take_named(&mut collector, &mut marks);
+        let third = take_named(&mut collector, &mut marks);
+        let cap = IDLE_HARVESTS as u32;
+        assert_eq!(first, (0..cap).collect::<Vec<_>>());
+        assert_eq!(second, (cap..2 * cap).collect::<Vec<_>>());
+        assert_eq!(
+            third,
+            (2 * cap..3 * cap).collect::<Vec<_>>(),
+            "those waiting longest go first"
+        );
+    }
+
+    #[test]
+    fn a_visit_harvests_a_connection_at_its_first_touch_after_a_take() {
+        let mut pair = in_flight();
+        let mut collector = Collector::default();
+        collector.grow(0);
+        let mut marks = ConnMarks::default();
+        take(&mut collector);
+        collector.visit(0, &mut marks, pair.server.conn_mut());
+        assert_eq!(take(&mut collector).conn.streams_opened, 1);
+    }
+
+    #[test]
+    fn a_connection_s_own_resets_count_with_the_peer_s_by_code() {
+        let mut pair = handshaken_pair();
+        let server = pair.server.conn_mut();
+        server.take_counters();
+        for code in [1, 1, 2, 3, 4, 5] {
+            let id = server.open_stream(Dir::Uni, ORDER).expect("a stream opens");
+            let mut stream = server.stream(id).expect("open");
+            stream.reset(AppCode::from_u32(code)).expect("open");
+        }
+        let mut collector = Collector::default();
+        collector.stream_reset(AppCode::from_u32(1));
+        collector.add_conn(server.take_counters());
+        let resets = take(&mut collector).stream_resets;
+        assert_eq!(resets.get(CloseCode::Application(1)), 3);
+        // The connection keeps four codes apart, and the fifth counts only in the total.
+        assert_eq!((resets.overflow(), resets.total()), (1, 7));
+    }
+
+    #[test]
+    fn a_freed_connection_is_harvested() {
+        let mut pair = opened_one();
+        let mut collector = Collector::default();
+        collector.grow(0);
+        let mut marks = ConnMarks::default();
+        collector.sample(0, &mut marks, pair.server.conn_mut());
+        collector.retire(0, &mut marks, pair.server.conn_mut());
+        assert_eq!(take(&mut collector).conn.streams_opened, 1);
+    }
+
+    #[test]
+    fn a_freed_connection_gives_no_samples() {
+        let mut pair = opened_one();
+        pair.step();
+        let mut collector = Collector::default();
+        collector.grow(0);
+        let mut marks = ConnMarks {
+            confirmed: true,
+            ..ConnMarks::default()
+        };
+        collector.sample(0, &mut marks, pair.server.conn_mut());
+        collector.retire(0, &mut marks, pair.server.conn_mut());
+        let mut delta = StatsDelta::default();
+        collector.take(&mut delta);
+        assert_eq!((delta.rtt_ms.len(), delta.inflight_bytes.len()), (0, 0));
+    }
+
+    #[test]
+    fn harvested_replays_and_their_drops_count_with_the_receive_batches() {
+        let mut collector = Collector::default();
+        let mut counters = ConnCounters {
+            replayed_packets: 4,
+            ..ConnCounters::default()
+        };
+        counters.drops[PacketDrop::DuplicatePacket.index()] = 2;
+        counters.drops[PacketDrop::InvalidSrcPort.index()] = 1;
+        collector.add_conn(counters);
+        let counted = take(&mut collector);
+        assert_eq!(counted.packets_processed, 4);
+        assert_eq!(counted.drops[PacketDrop::DuplicatePacket.index()], 2);
+        assert_eq!(
+            counted.drops[PacketDrop::InvalidSrcPort.index()],
+            0,
+            "the source port drops count it"
+        );
+    }
+
+    #[test]
+    fn a_receive_batch_counts_its_packets_and_drops() {
+        let mut collector = Collector::default();
+        let mut summary = RecvSummary {
+            packets: 5,
+            ..RecvSummary::default()
+        };
+        summary.drops[PacketDrop::DecryptionError.index()] = 3;
+        summary.drops[PacketDrop::InvalidSrcPort.index()] = 1;
+        collector.summary(&summary);
+        let counted = take(&mut collector);
+        assert_eq!(counted.packets_processed, 5);
+        assert_eq!(counted.drops[PacketDrop::DecryptionError.index()], 3);
+        assert_eq!(counted.drops[PacketDrop::InvalidSrcPort.index()], 0);
+    }
+
+    #[test]
+    fn the_endpoint_counters_map_to_the_names_mvfst_counts() {
+        let mut collector = Collector::default();
+        let mut counters = EndpointCounters {
+            initials_unknown: 2,
+            initials_reserved: 3,
+            malformed: 4,
+            short_initial: 5,
+            unsupported_version: 6,
+            not_listening: 7,
+            other_worker: 8,
+            version_negotiations: 9,
+            refusals: 10,
+            health_checks: 11,
+            replies_rate_limited: 12,
+            gate_refusals: 13,
+            accept_packets: 14,
+            ..EndpointCounters::default()
+        };
+        counters.initials[0] = 1;
+        counters.accept_drops[PacketDrop::DuplicatePacket.index()] = 15;
+        counters.accept_drops[PacketDrop::InvalidSrcPort.index()] = 16;
+        collector.fold_endpoint(counters);
+        let c = take(&mut collector);
+        assert_eq!(
+            (c.initials[0], c.initials_unknown, c.initials_reserved),
+            (1, 2, 3)
+        );
+        assert_eq!(c.drops[PacketDrop::ParseErrorLongHeader.index()], 4);
+        assert_eq!(c.drops[PacketDrop::InvalidPacketSize.index()], 5);
+        assert_eq!(c.drops[PacketDrop::InvalidPacketVersion.index()], 6);
+        assert_eq!((c.worker_not_initialized, c.forwarded_out), (7, 8));
+        assert_eq!(
+            (c.version_negotiations, c.refusals, c.health_checks),
+            (9, 10, 11)
+        );
+        assert_eq!((c.replies_rate_limited, c.gate_refusals), (12, 13));
+        assert_eq!(c.packets_processed, 14);
+        assert_eq!(c.drops[PacketDrop::DuplicatePacket.index()], 15);
+        assert_eq!(c.drops[PacketDrop::InvalidSrcPort.index()], 0);
+    }
+
+    #[test]
+    fn steered_unknown_connections_are_taken_out_of_the_endpoint_counts() {
+        let mut collector = Collector::default();
+        collector.steered_unknown();
+        collector.fold_endpoint(EndpointCounters {
+            unknown_connection: 3,
+            ..EndpointCounters::default()
+        });
+        assert_eq!(take(&mut collector).connection_not_found, 2);
+        // The correction applies once.
+        collector.fold_endpoint(EndpointCounters {
+            unknown_connection: 1,
+            ..EndpointCounters::default()
+        });
+        assert_eq!(take(&mut collector).connection_not_found, 1);
+    }
+
+    #[test]
+    fn the_driver_s_cumulative_counts_are_taken_as_the_change_since_the_last_fold() {
+        let mut collector = Collector::default();
+        let mut tx = TxCounters::default();
+        tx.send_errors[1] = 2;
+        tx.txtime_early = 3;
+        tx.txtime_held = 4;
+        tx.txtime_sampling_stopped = 1;
+        collector.fold_driver(tx, 5, 6);
+        tx.send_errors[1] = 7;
+        tx.txtime_early = 8;
+        collector.fold_driver(tx, 9, 10);
+        let c = take(&mut collector);
+        assert_eq!(c.send_errors[1], 7);
+        assert_eq!(
+            (c.txtime_early, c.txtime_held, c.txtime_sampling_stopped),
+            (8, 4, 1)
+        );
+        assert_eq!(c.drops[PacketDrop::InvalidSrcPort.index()], 9);
+        assert_eq!(c.cannot_make_transport, 10);
+        collector.fold_driver(tx, 9, 11);
+        let c = take(&mut collector);
+        assert_eq!((c.send_errors[1], c.txtime_early), (0, 0));
+        assert_eq!(c.cannot_make_transport, 1);
+    }
+
+    #[test]
+    fn transmit_counters_add_their_errors_and_release_samples() {
+        let mut total = TxCounters::default();
+        let mut counted = TxCounters::default();
+        counted.calls = 1;
+        counted.send_errors[5] = 2;
+        counted.txtime_early = 3;
+        counted.txtime_held = 4;
+        counted.txtime_sampling_stopped = 1;
+        add_tx(&mut total, &counted);
+        add_tx(&mut total, &counted);
+        assert_eq!(total.calls, 2);
+        assert_eq!(total.send_errors[5], 4);
+        assert_eq!(
+            (
+                total.txtime_early,
+                total.txtime_held,
+                total.txtime_sampling_stopped
+            ),
+            (6, 8, 2)
+        );
+    }
+
+    /// Times the take over 50,000 idle connections, with the folds and the scan for idle
+    /// connections to harvest that come with it. Run it on demand, with `--ignored`, in an
+    /// optimized build.
+    #[test]
+    #[ignore = "a timing harness, run on demand in an optimized build"]
+    fn time_a_take_over_50k_idle_connections() {
+        const CONNECTIONS: u32 = 50_000;
+        let mut collector = Collector::default();
+        collector.grow(CONNECTIONS - 1);
+        for (i, slot) in collector.side.iter_mut().enumerate() {
+            *slot = Sample {
+                rtt_ms: 20 + (i % 7) as u32,
+                inflight: 0,
+            };
+        }
+        let mut delta = StatsDelta::default();
+        collector.take(&mut delta);
+        let mut times: Vec<u128> = (0..1_000)
+            .map(|_| {
+                let start = Instant::now();
+                collector.fold_endpoint(EndpointCounters::default());
+                collector.fold_driver(TxCounters::default(), 0, 0);
+                collector.for_each_idle(|_, _| unreachable!("no connection was touched"));
+                collector.take(&mut delta);
+                start.elapsed().as_nanos()
+            })
+            .collect();
+        times.sort_unstable();
+        eprintln!(
+            "take over {CONNECTIONS} idle connections: min {} ns, median {} ns, p99 {} ns; \
+             side array {} B and harvest marks 2 bits per connection",
+            times[0],
+            times[times.len() / 2],
+            times[times.len() * 99 / 100],
+            std::mem::size_of::<Sample>(),
+        );
+        assert_eq!(delta.rtt_ms.len(), CONNECTIONS as usize);
+        assert!(delta.inflight_bytes.is_empty());
+    }
+}

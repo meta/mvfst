@@ -24,10 +24,11 @@ use std::task::Wake;
 use std::task::Waker;
 
 use bytes::Bytes;
-use mvfstr_proto::AppCode;
 use mvfstr_proto::ConnKey;
 use mvfstr_proto::StreamId;
 use roxygen_runtime::worker::SubmitError;
+
+use crate::stats::CloseCode;
 
 /// The session's own waker or a [`ConnHandle`](crate::ConnHandle) woke the session.
 pub(crate) const APP: u8 = 1;
@@ -90,10 +91,11 @@ impl fmt::Debug for Shared {
     }
 }
 
-/// A close from a [`ConnHandle`](crate::ConnHandle), with an application CONNECTION_CLOSE.
+/// A close from a [`ConnHandle`](crate::ConnHandle), as mvfst closes with `code` (see
+/// [`CloseCode`]).
 #[derive(Debug)]
 pub(crate) struct Close {
-    pub(crate) code: AppCode,
+    pub(crate) code: CloseCode,
     pub(crate) reason: Bytes,
 }
 
@@ -406,7 +408,7 @@ mod tests {
         let shared = Arc::new(Shared::default());
         let wake = ConnWake::new(shared, KEY);
         let close = |code| Close {
-            code: AppCode::from_u32(code),
+            code: CloseCode::Application(code),
             reason: Bytes::new(),
         };
         for code in 1..=100 {
@@ -420,7 +422,7 @@ mod tests {
         let Some(Close { code, .. }) = wake.take_close() else {
             panic!("the first close is missing");
         };
-        assert_eq!(code, AppCode::from_u32(1), "the first close wins");
+        assert_eq!(code, CloseCode::Application(1), "the first close wins");
         assert!(wake.take_close().is_none(), "the later closes are not kept");
 
         wake.submit(close(101)).unwrap();

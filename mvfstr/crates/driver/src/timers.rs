@@ -79,6 +79,11 @@ impl HostTimers {
         Self { wheel_tick, fine }
     }
 
+    /// Returns the tick of the host's wheel.
+    pub(crate) fn wheel_tick(&self) -> Duration {
+        self.wheel_tick
+    }
+
     /// Returns the timers of a Roxygen worker on Tokio: its 1 ms wheel, and a timerfd if the thread
     /// runs a Tokio runtime with I/O enabled.
     pub fn tokio() -> Self {
@@ -176,13 +181,18 @@ impl Timers {
 
     /// Removes the earliest entry of `kind` if it is due at `now`, and returns its slot.
     pub(crate) fn pop_due(&mut self, kind: Kind, now: Instant) -> Option<u32> {
+        self.pop_due_entry(kind, now).map(|(_, index)| index)
+    }
+
+    /// Removes the earliest entry of `kind` if it is due at `now`, and returns its time and slot.
+    pub(crate) fn pop_due_entry(&mut self, kind: Kind, now: Instant) -> Option<(Instant, u32)> {
         let set = self.set_of(kind);
         let &(at, index) = set.first()?;
         if at > now {
             return None;
         }
         set.pop_first();
-        Some(index)
+        Some((at, index))
     }
 
     /// Returns the earliest pacing wake, of either pacing kind.
@@ -197,14 +207,21 @@ impl Timers {
 
     /// Removes the earliest pacing wake, of either pacing kind, if it is due at `now`, and returns
     /// its slot.
+    #[cfg(test)]
     pub(crate) fn pop_due_pacing(&mut self, now: Instant) -> Option<u32> {
+        self.pop_due_pacing_entry(now).map(|(_, index)| index)
+    }
+
+    /// Removes the earliest pacing wake, of either pacing kind, if it is due at `now`, and returns
+    /// its time and slot.
+    pub(crate) fn pop_due_pacing_entry(&mut self, now: Instant) -> Option<(Instant, u32)> {
         let kind = match (self.pacing.first(), self.coarse.first()) {
             (Some(pacing), Some(coarse)) if coarse < pacing => Kind::Coarse,
             (Some(_), _) => Kind::Pacing,
             (None, Some(_)) => Kind::Coarse,
             (None, None) => return None,
         };
-        self.pop_due(kind, now)
+        self.pop_due_entry(kind, now)
     }
 
     fn set_of(&mut self, kind: Kind) -> &mut BTreeSet<(Instant, u32)> {

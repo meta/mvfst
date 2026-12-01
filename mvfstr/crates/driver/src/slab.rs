@@ -35,6 +35,11 @@ impl<T> Slot<T> {
         }
         self.value.as_mut()
     }
+
+    /// Returns the value, if the slot is occupied.
+    pub(crate) fn occupied(&mut self) -> Option<&mut T> {
+        self.value.as_mut()
+    }
 }
 
 /// A slot of the slab, held apart from the slab's own borrow.
@@ -47,6 +52,11 @@ impl<T> SlotRef<T> {
     /// Borrows the slot.
     pub(crate) fn borrow_mut(&self) -> RefMut<'_, Slot<T>> {
         self.chunk[self.offset].borrow_mut()
+    }
+
+    /// Borrows the slot, unless it is borrowed already, as while its value is lent out.
+    pub(crate) fn try_borrow_mut(&self) -> Option<RefMut<'_, Slot<T>>> {
+        self.chunk[self.offset].try_borrow_mut().ok()
     }
 }
 

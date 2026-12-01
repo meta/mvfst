@@ -827,14 +827,21 @@ impl<P: Prioritizer> Connection<P> {
                             ..e
                         })?;
                 }
-                Frame::StopSending { id, error_code } => self
-                    .sources
-                    .streams
-                    .on_stop_sending(id, crate::AppCode(error_code))
-                    .map_err(|e| ConnError {
-                        frame_type: Some(frame_type(kind)),
-                        ..e
-                    })?,
+                Frame::StopSending { id, error_code } => {
+                    let code = crate::AppCode(error_code);
+                    let reset = self
+                        .sources
+                        .streams
+                        .on_stop_sending(id, code)
+                        .map_err(|e| ConnError {
+                            frame_type: Some(frame_type(kind)),
+                            ..e
+                        })?;
+                    // mvfst counts the reset its application sends in answer.
+                    if reset {
+                        self.counters.local_resets.add(code);
+                    }
+                }
                 Frame::MaxStreams { dir, max } => {
                     let available = self
                         .sources
