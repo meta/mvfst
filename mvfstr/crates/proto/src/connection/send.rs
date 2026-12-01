@@ -17,6 +17,12 @@
 //! its slot goes back and its start's source is skipped for the rest of the attempt; the
 //! attempt then ends `Inconsistent` if it did not send any datagram.
 //!
+//! In the application-data packets of the current path, a source that a scan finds without a
+//! candidate is not polled again in the attempt while each datagram sent holds only frames of the
+//! Control and Scheduled sources, is not a probe and leaves the connection open (a commit at the
+//! confidentiality limit closes it). Such a datagram makes frames due only for Control, when a
+//! STREAM write uses up a credit, and Control and Scheduled are always polled.
+//!
 //! The datagram is bounded by the path's anti-amplification credit before validation, so every
 //! byte sent is charged. A client pads every datagram carrying an Initial packet, and a server
 //! every datagram carrying an ack-eliciting one, to the send size within the slot and the credit,
@@ -104,6 +110,9 @@ struct Scan {
     blocked: Blocked,
     /// Whether a candidate of a paced class may start, when the scan looked for one.
     paced: bool,
+    /// The sources found empty in application-data packets on the current path: those of its
+    /// limits, and those it found without a candidate there.
+    empty: SourceSet,
 }
 
 /// One packet built into the datagram.
@@ -157,25 +166,44 @@ impl Run {
     }
 }
 
-/// The sources skipped for the rest of an attempt because their start did not fit.
-#[derive(Clone, Copy, Debug, Default)]
-struct Skipped([bool; SourceId::ORDER.len()]);
+/// A set of sources, kept for one attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SourceSet(u8);
 
-impl Skipped {
-    fn contains(&self, id: SourceId) -> bool {
-        self.0[id.index()]
+const _: () = assert!(SourceId::ORDER.len() <= 8, "a source set is a byte");
+
+impl SourceSet {
+    fn contains(self, id: SourceId) -> bool {
+        self.0 & (1 << id.index()) != 0
     }
 
-    fn any(&self) -> bool {
-        self.0.contains(&true)
+    fn insert(&mut self, id: SourceId) {
+        self.0 |= 1 << id.index();
+    }
+
+    fn union(self, other: SourceSet) -> SourceSet {
+        SourceSet(self.0 | other.0)
+    }
+
+    fn any(self) -> bool {
+        self.0 != 0
     }
 }
 
+/// Returns whether an attempt skips source `id` once a scan finds it empty, as the module docs
+/// describe: every source but Control and Scheduled.
+fn may_stay_empty(id: SourceId) -> bool {
+    !matches!(id, SourceId::Control | SourceId::Scheduled)
+}
+
 /// What limits the candidates of a datagram besides the admission table: the sources skipped in
-/// this attempt, whether the egress grant has room for the datagram, and the pacing gate.
+/// this attempt because their start did not fit, the sources found empty in application-data
+/// packets on the current path, whether the egress grant has room for the datagram, and the pacing
+/// gate.
 #[derive(Clone, Copy, Debug)]
 struct JoinLimits {
-    skipped: Skipped,
+    skipped: SourceSet,
+    empty: SourceSet,
     grant: bool,
     pacing: Option<Instant>,
 }
@@ -188,8 +216,14 @@ enum Outcome {
     /// The sealer failed; the CRYPTO bytes written went back to their buffers as lost.
     Unsealed,
     /// The datagram was sealed and committed; `paced` if the connection is configured to pace
-    /// and the datagram carries a paced packet but not a probe.
-    Sent { len: u16, paced: bool },
+    /// and the datagram carries a paced packet but not a probe; `streams_only` if it is one
+    /// application-data packet on the current path, built while no probe was due, that only the
+    /// Control and Scheduled sources wrote into.
+    Sent {
+        len: u16,
+        paced: bool,
+        streams_only: bool,
+    },
 }
 
 impl<P: Prioritizer> Connection<P> {
@@ -238,7 +272,8 @@ impl<P: Prioritizer> Connection<P> {
             ahead: None,
             due: false,
         };
-        let mut skipped = Skipped::default();
+        let mut skipped = SourceSet::default();
+        let mut empty = SourceSet::default();
         let mut run: Option<Run> = None;
         let seg_max = self.mtu.min(lim.max_datagram);
         let pacing = PACES && self.pacing_active();
@@ -258,6 +293,7 @@ impl<P: Prioritizer> Connection<P> {
             let in_paced_run = pacing && run.as_ref().is_some_and(|open| open.paced);
             let joins = JoinLimits {
                 skipped,
+                empty,
                 grant: u64::from(out.bytes) + u64::from(seg_max) <= u64::from(lim.max_bytes),
                 // Only a connection configured to pace can become pacing-active during the
                 // attempt (BBR3 once its initial window is out).
@@ -274,6 +310,8 @@ impl<P: Prioritizer> Connection<P> {
                 .then(|| self.scan(lim.now, ALT_PATH, joins, predict, None))
                 .filter(|alt| alt.start.is_some());
             let scan = alt.unwrap_or_else(|| self.scan(lim.now, PathId(0), joins, predict, None));
+            empty = scan.empty;
+            let joins = JoinLimits { empty, ..joins };
             let Some(start) = scan.start else {
                 (out.stop, out.pacing_at) = self.classify(&scan.blocked);
                 break;
@@ -338,7 +376,7 @@ impl<P: Prioritizer> Connection<P> {
             match self.build::<PACES, Z>(times, start, joins, slot, buf, sealer) {
                 Outcome::Empty => {
                     sink.end_segment(0);
-                    skipped.0[start.source.index()] = true;
+                    skipped.insert(start.source);
                     self.stats.tx_inconsistent += 1;
                 }
                 Outcome::Unsealed => {
@@ -350,13 +388,23 @@ impl<P: Prioritizer> Connection<P> {
                     out.stop = Stop::Inconsistent;
                     break;
                 }
-                Outcome::Sent { len, paced } => {
+                Outcome::Sent {
+                    len,
+                    paced,
+                    streams_only,
+                } => {
                     sink.end_segment(len);
                     if let Some(open) = &mut run {
                         open.add(len, paced && pacing);
                     }
                     out.datagrams += 1;
                     out.bytes += u32::from(len);
+                    // The sources found empty stay so after a datagram of Control and Scheduled
+                    // frames alone, unless its commit closed the connection at the
+                    // confidentiality limit, which gives Close a frame to send.
+                    if !streams_only || self.state != State::Open {
+                        empty = SourceSet::default();
+                    }
                     // A segment shorter than the slot ends its run (the sink's slot contract).
                     if len < seg_max {
                         self.end_run(sink, &mut run, stamps, lim.now, &mut out);
@@ -403,7 +451,8 @@ impl<P: Prioritizer> Connection<P> {
         }
         let mut detail = String::new();
         let joins = JoinLimits {
-            skipped: Skipped::default(),
+            skipped: SourceSet::default(),
+            empty: SourceSet::default(),
             grant: u64::from(self.mtu.min(lim.max_datagram)) <= u64::from(lim.max_bytes),
             pacing: self.pacing_gate(lim.now, self.horizon_within(lim)),
         };
@@ -424,9 +473,9 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Finds the first candidate that may start a datagram on `path` within `joins`, scanning every
-    /// space and the sources in order, and records what blocked each candidate it scanned; with
-    /// `detail` it scans them all. With `find_paced`, it scans on until a candidate of a paced
-    /// class may start, and reports whether one may.
+    /// space and the sources in order, and records what blocked each candidate it scanned and the
+    /// sources it found empty; with `detail` it scans them all. With `find_paced`, it scans on
+    /// until a candidate of a paced class may start, and reports whether one may.
     fn scan(
         &self,
         now: Instant,
@@ -438,6 +487,7 @@ impl<P: Prioritizer> Connection<P> {
         let mut blocked = Blocked::default();
         let mut start = None;
         let mut paced = false;
+        let mut empty = joins.empty;
         let mut scratch = Vec::new();
         for space in Space::ALL {
             // A discarded space is skipped, as its keys are gone, and so is a space whose packets
@@ -450,11 +500,23 @@ impl<P: Prioritizer> Connection<P> {
             };
             let times = Times { now, release: now };
             let cx = self.send_cx(times, space, path, &mut scratch);
+            let current = space == Space::Data && path == PathId(0);
+            let masked = if current {
+                joins.empty
+            } else {
+                SourceSet::default()
+            };
+            #[cfg(debug_assertions)]
+            self.assert_empty(masked, &cx);
+            let skip = joins.skipped.union(masked);
             for id in SourceId::ORDER {
-                if joins.skipped.contains(id) || !self.source_active(id, space, path, &cx.packet) {
+                if skip.contains(id) || !self.source_active(id, space, path, &cx.packet) {
                     continue;
                 }
                 let Some(cand) = self.sources.candidate(id, &cx) else {
+                    if current && may_stay_empty(id) {
+                        empty.insert(id);
+                    }
                     continue;
                 };
                 let gate = self.start_gate(&cx, dcid.len(), cand, joins);
@@ -477,6 +539,7 @@ impl<P: Prioritizer> Connection<P> {
                                 start,
                                 blocked,
                                 paced,
+                                empty,
                             };
                         }
                     }
@@ -489,6 +552,7 @@ impl<P: Prioritizer> Connection<P> {
             start,
             blocked,
             paced,
+            empty,
         }
     }
 
@@ -782,6 +846,14 @@ impl<P: Prioritizer> Connection<P> {
             .min(buf.len());
         let buf = &mut buf[..room];
         let mut plan = self.plan(times, start, joins, room as u64);
+        // An application-data start's packet is the only one in its datagram; on the current path,
+        // it skips the sources found empty there.
+        let masked = if start.space == Space::Data && start.path == PathId(0) {
+            joins.empty
+        } else {
+            SourceSet::default()
+        };
+        let skip = joins.skipped.union(masked);
         let mut built: [Option<Built>; 3] = [None; 3];
         let mut pos = 0;
         let mut carries_initial = false;
@@ -832,10 +904,10 @@ impl<P: Prioritizer> Connection<P> {
                 packet: PacketCx::default(),
                 sent: &mut sent,
             };
+            #[cfg(debug_assertions)]
+            self.assert_empty(masked, &cx);
             for id in SourceId::FILL_ORDER {
-                if !joins.skipped.contains(id)
-                    && self.source_active(id, space, start.path, &cx.packet)
-                {
+                if !skip.contains(id) && self.source_active(id, space, start.path, &cx.packet) {
                     self.sources.fill(id, &mut w, &mut cx, admit, started);
                     if w.remaining() == 0 {
                         break;
@@ -937,9 +1009,15 @@ impl<P: Prioritizer> Connection<P> {
         // ACK-only and probe datagrams do not take pacing tokens.
         let mut carries_paced = false;
         let mut carries_probe = false;
+        let mut streams_only = path == PathId(0);
         for packet in built.iter().flatten() {
             carries_paced |= packet.packet.paced;
             carries_probe |= packet.probe;
+            let cx = packet.packet;
+            streams_only &= packet.space == Space::Data
+                && !packet.probe
+                && cx.ack.is_none()
+                && !(cx.close || cx.crypto || cx.handshake_done || cx.path || cx.ping);
             let mut flags = SentFlags::empty();
             if packet.ack_eliciting {
                 flags = flags | SentFlags::ACK_ELICITING | SentFlags::IN_FLIGHT;
@@ -1019,6 +1097,7 @@ impl<P: Prioritizer> Connection<P> {
             // The datagram fits its slot, whose length is a u16.
             len: u16::try_from(len).unwrap_or(u16::MAX),
             paced: PACES && carries_paced && !carries_probe,
+            streams_only,
         }
     }
 
@@ -1109,6 +1188,22 @@ impl<P: Prioritizer> Connection<P> {
                 key_phase: self.key_phases.as_ref().is_some_and(|phases| phases.phase),
             },
         }
+    }
+
+    /// Checks that the sources in `empty` do not have a candidate for the packet `cx` describes,
+    /// as an attempt that skips them assumes. Tests do not count these polls.
+    #[cfg(debug_assertions)]
+    fn assert_empty(&self, empty: SourceSet, cx: &SendCx<'_>) {
+        #[cfg(test)]
+        let polls = crate::sources::source_polls::read();
+        for id in SourceId::ORDER.into_iter().filter(|&id| empty.contains(id)) {
+            debug_assert!(
+                self.sources.candidate(id, cx).is_none(),
+                "{id:?} has a candidate in an attempt that skips it as empty"
+            );
+        }
+        #[cfg(test)]
+        crate::sources::source_polls::restore(polls);
     }
 
     /// Returns a hash of the state a later attempt reads, to check that an empty attempt does
@@ -1215,6 +1310,8 @@ mod tests {
     use mvfstr_wire::Dir;
     use mvfstr_wire::Frame;
     use mvfstr_wire::Frames;
+    use mvfstr_wire::TransportErrorCode;
+    use mvfstr_wire::Version;
 
     use super::*;
     use crate::AppCode;
@@ -1228,8 +1325,10 @@ mod tests {
     use crate::connection::tests::open_own_one_rtt;
     use crate::sources::Chosen;
     use crate::sources::min_lens;
+    use crate::sources::source_polls;
     use crate::streams::guard::census;
     use crate::testing::Pair;
+    use crate::testing::SentDatagram;
     use crate::testing::VecSink;
     use crate::testing::fixtures::Setup;
 
@@ -1361,7 +1460,8 @@ mod tests {
         between: impl FnOnce(&mut Connection),
     ) -> (StartCand, Vec<Vec<u8>>) {
         let joins = JoinLimits {
-            skipped: Skipped::default(),
+            skipped: SourceSet::default(),
+            empty: SourceSet::default(),
             grant: true,
             pacing: None,
         };
@@ -1644,6 +1744,447 @@ mod tests {
                 [Frame::Stream { id, offset, .. }] if id == ids[1] && offset.into_inner() == 0
             ),
             "the datagram does not hold only lost bytes of the second stream: {frames:?}"
+        );
+    }
+
+    /// A sink that reads the count of source polls each time it takes a datagram.
+    struct PollSink {
+        sink: VecSink,
+        polls: Vec<u64>,
+    }
+
+    impl SegmentSink for PollSink {
+        fn next_segment(&mut self, max_len: u16, class: TxClass) -> Option<(SlotId, &mut [u8])> {
+            self.sink.next_segment(max_len, class)
+        }
+
+        fn end_segment(&mut self, len: u16) {
+            if len > 0 {
+                self.polls.push(source_polls::read());
+            }
+            self.sink.end_segment(len);
+        }
+
+        fn end_run(&mut self, meta: TxMeta) {
+            self.sink.end_run(meta);
+        }
+    }
+
+    /// Makes one attempt on `conn` within `limits`. Returns its outcome, its datagrams, and the
+    /// sources polled for each datagram: by the scan that found its start and by its build.
+    fn polls_per_datagram(
+        conn: &mut Connection,
+        limits: &TxLimits,
+    ) -> (TxOutcome, Vec<SentDatagram>, Vec<u64>) {
+        let mut sink = PollSink {
+            sink: VecSink::new(1500),
+            polls: Vec::new(),
+        };
+        source_polls::reset();
+        let out = conn.poll_transmit(limits, &mut sink, &mut InlineSealer);
+        let per_datagram = std::iter::once(0)
+            .chain(sink.polls.iter().copied())
+            .zip(&sink.polls)
+            .map(|(before, &after)| after - before)
+            .collect();
+        (out, sink.sink.take(), per_datagram)
+    }
+
+    /// Returns the polls of the full datagrams of `datagrams` after the first `skip`.
+    fn full_after(datagrams: &[SentDatagram], polls: &[u64], skip: usize) -> Vec<u64> {
+        datagrams
+            .iter()
+            .zip(polls)
+            .skip(skip)
+            .filter(|(datagram, _)| datagram.data.len() == usize::from(MIN_DATAGRAM))
+            .map(|(_, &polls)| polls)
+            .collect()
+    }
+
+    #[test]
+    fn a_repeat_bulk_datagram_polls_only_control_and_scheduled() {
+        let mut pair = quiet_bulk_pair();
+        let limits = unbounded_limits(&pair);
+        let server = pair.server.conn_mut();
+        // A PING takes the ACK of what the server has received, so that the sources ahead of
+        // Scheduled other than Control are empty when the bulk attempt starts.
+        server.ping();
+        server.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer);
+        stage_bulk(server);
+        let (out, datagrams, polls) = polls_per_datagram(server, &limits);
+        assert_eq!(out.stop, Stop::Idle);
+        assert!(datagrams.len() >= 28, "only {} datagrams", datagrams.len());
+        let first = open_own_one_rtt(server, &datagrams[0].data);
+        let only_stream =
+            |plaintext: &[u8]| matches!(frames(plaintext)[..], [Frame::Stream { .. }]);
+        assert!(
+            matches!(&first[..], [plaintext] if only_stream(plaintext)),
+            "the first datagram holds more than STREAM bytes"
+        );
+        // After the first datagram, the scan for each start polls Control (the streams' control
+        // frames, then the connection ID frames) and Scheduled, and the build polls them again.
+        let repeats = full_after(&datagrams, &polls, 1);
+        assert!(repeats.len() >= 26, "only {} full datagrams", repeats.len());
+        assert!(
+            repeats.iter().all(|&polls| polls <= 6),
+            "sources polled for each full datagram after the first: {repeats:?}"
+        );
+        assert_eq!(
+            server.sources.fills_without_room, 0,
+            "a source was offered a packet without room in it"
+        );
+    }
+
+    #[test]
+    fn bulk_datagrams_after_the_one_an_ack_joined_poll_only_control_and_scheduled() {
+        let mut pair = quiet_bulk_pair();
+        // A PING from the client leaves the server's ACK of it to join the next datagram.
+        pair.client.conn_mut().ping();
+        let data = Space::Data.index();
+        assert!(
+            pair.run_until(pair.now + LIMIT, |pair| {
+                pair.server.conn().sources.ack[data].deadline().is_some()
+            }),
+            "the server does not delay its ACK of the PING"
+        );
+        let limits = unbounded_limits(&pair);
+        let server = pair.server.conn_mut();
+        stage_bulk(server);
+        let (out, datagrams, polls) = polls_per_datagram(server, &limits);
+        assert_eq!(out.stop, Stop::Idle);
+        assert!(datagrams.len() >= 28, "only {} datagrams", datagrams.len());
+        let first = open_own_one_rtt(server, &datagrams[0].data);
+        assert!(
+            first
+                .iter()
+                .any(|plaintext| matches!(frames(plaintext)[..], [Frame::Ack(_), ..])),
+            "the ACK did not join the first datagram"
+        );
+        // The second datagram follows one that held more than STREAM bytes; each full one after
+        // it polls Control and Scheduled in its scan and in its build.
+        let repeats = full_after(&datagrams, &polls, 2);
+        assert!(repeats.len() >= 25, "only {} full datagrams", repeats.len());
+        assert!(
+            repeats.iter().all(|&polls| polls <= 6),
+            "sources polled for each full datagram after the second: {repeats:?}"
+        );
+    }
+
+    /// Returns a pair whose server holds an ACK of the client's PING, with 32 KiB staged.
+    fn holding_an_ack() -> Pair {
+        let mut pair = quiet_bulk_pair();
+        pair.client.conn_mut().ping();
+        let data = Space::Data.index();
+        assert!(
+            pair.run_until(pair.now + LIMIT, |pair| {
+                pair.server.conn().sources.ack[data].deadline().is_some()
+            }),
+            "the server does not delay its ACK of the PING"
+        );
+        stage_bulk(pair.server.conn_mut());
+        pair
+    }
+
+    #[test]
+    fn a_datagram_an_ack_joined_leaves_the_next_one_to_poll_every_source_again() {
+        let mut pair = holding_an_ack();
+        let limits = unbounded_limits(&pair);
+        let server = pair.server.conn_mut();
+        let (_, datagrams, polls) = polls_per_datagram(server, &limits);
+        let first = open_own_one_rtt(server, &datagrams[0].data);
+        assert!(
+            first
+                .iter()
+                .any(|plaintext| matches!(frames(plaintext)[..], [Frame::Ack(_), ..])),
+            "the ACK did not join the first datagram"
+        );
+        assert_eq!(
+            datagrams[1].data.len(),
+            usize::from(MIN_DATAGRAM),
+            "the second datagram is not full"
+        );
+        // The ACK is a frame of another source than Control and Scheduled, so the next scan polls
+        // every source up to Scheduled again, Control twice (8), and the build polls Control twice
+        // and Scheduled (3).
+        assert_eq!(
+            polls[1], 11,
+            "sources polled for the datagram after the one the ACK joined: {polls:?}"
+        );
+    }
+
+    #[test]
+    fn a_datagram_sent_while_probes_are_due_leaves_the_next_one_to_poll_every_source_again() {
+        let mut pair = quiet_bulk_pair();
+        let limits = unbounded_limits(&pair);
+        let server = pair.server.conn_mut();
+        // A PING that the client never receives takes the ACK the server holds, and its PTO makes
+        // 1-RTT probes due.
+        server.ping();
+        server.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer);
+        let pto = loop {
+            let at = server.next_deadline().expect("a timer");
+            server.on_deadline(at);
+            if server.recovery.probes_due(Space::Data) > 0 {
+                break at;
+            }
+        };
+        assert_eq!(server.recovery.probes_due(Space::Data), 2);
+        stage_bulk(server);
+        let limits = TxLimits { now: pto, ..limits };
+        let (_, datagrams, polls) = polls_per_datagram(server, &limits);
+        assert!(
+            datagrams[..2]
+                .iter()
+                .all(|datagram| datagram.data.len() == usize::from(MIN_DATAGRAM)),
+            "the probes are not full datagrams of STREAM bytes"
+        );
+        // The first datagram is a probe, so the scan of the second polls every source again up to
+        // Probe, which starts it while a probe is still due, Control twice (7); its build polls
+        // Control twice and Scheduled (3).
+        assert_eq!(
+            polls[1], 10,
+            "sources polled for the datagram after a probe, with a probe still due: {polls:?}"
+        );
+    }
+
+    /// Returns the limits of a datagram that skip the Ack source as empty.
+    #[cfg(debug_assertions)]
+    fn skipping_ack() -> JoinLimits {
+        let mut empty = SourceSet::default();
+        empty.insert(SourceId::Ack);
+        JoinLimits {
+            skipped: SourceSet::default(),
+            empty,
+            grant: true,
+            pacing: None,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "Ack has a candidate in an attempt that skips it as empty")]
+    fn a_scan_that_skips_a_source_with_a_candidate_as_empty_panics_in_debug_builds() {
+        let mut pair = holding_an_ack();
+        let now = pair.now;
+        let server = pair.server.conn_mut();
+        server.scan(now, PathId(0), skipping_ack(), false, None);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "Ack has a candidate in an attempt that skips it as empty")]
+    fn a_build_that_skips_a_source_with_a_candidate_as_empty_panics_in_debug_builds() {
+        let mut pair = holding_an_ack();
+        let now = pair.now;
+        let server = pair.server.conn_mut();
+        let joins = JoinLimits {
+            empty: SourceSet::default(),
+            ..skipping_ack()
+        };
+        let start = server
+            .scan(now, PathId(0), joins, false, None)
+            .start
+            .expect("a candidate that starts a datagram");
+        assert_eq!(start.source, SourceId::Scheduled);
+        let mut buf = vec![0; usize::from(server.mtu)];
+        let times = Times { now, release: now };
+        server.build::<false, _>(
+            times,
+            start,
+            skipping_ack(),
+            SlotId(1),
+            &mut buf,
+            &mut InlineSealer,
+        );
+    }
+
+    /// The length of each datagram and the frames of its 1-RTT packets, a STREAM frame by its
+    /// stream, offset, length and FIN, and every other frame as it reads.
+    type Shapes = Vec<(usize, Vec<String>)>;
+
+    /// Returns the shapes of `datagrams`, which `conn` sent.
+    fn shapes(conn: &Connection, datagrams: &[SentDatagram]) -> Shapes {
+        datagrams
+            .iter()
+            .map(|datagram| {
+                let frames = open_own_one_rtt(conn, &datagram.data)
+                    .iter()
+                    .flat_map(|plaintext| {
+                        frames(plaintext)
+                            .into_iter()
+                            .map(|frame| match frame {
+                                Frame::Stream {
+                                    id,
+                                    offset,
+                                    data,
+                                    fin,
+                                } => format!("STREAM {id:?} {offset:?}+{} fin {fin}", data.len()),
+                                other => format!("{other:?}"),
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                (datagram.data.len(), frames)
+            })
+            .collect()
+    }
+
+    /// Runs `prepare` on the servers of `pair` and `twin`, two pairs made the same way. Then the
+    /// server of `pair` sends in one attempt, and that of `twin` in attempts of one datagram each,
+    /// until one sends nothing; such attempts do not carry anything from one datagram to the next.
+    /// Returns the one attempt's outcome and datagrams, and what each server sent.
+    fn in_one_attempt_and_one_by_one(
+        pair: &mut Pair,
+        twin: &mut Pair,
+        prepare: impl Fn(&mut Connection),
+    ) -> (TxOutcome, Vec<SentDatagram>, Shapes, Shapes) {
+        let limits = unbounded_limits(pair);
+        let server = pair.server.conn_mut();
+        prepare(server);
+        let mut sink = VecSink::new(1500);
+        let out = server.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        let datagrams = sink.take();
+        let at_once = shapes(server, &datagrams);
+
+        let single = TxLimits {
+            max_segments: 1,
+            ..twin.limits()
+        };
+        let server = twin.server.conn_mut();
+        prepare(server);
+        let mut sink = VecSink::new(1500);
+        let attempts = (0..100)
+            .take_while(|_| {
+                server
+                    .poll_transmit(&single, &mut sink, &mut InlineSealer)
+                    .datagrams
+                    > 0
+            })
+            .count();
+        assert!(attempts < 100, "attempts of one datagram did not run out");
+        let one_by_one = shapes(server, &sink.take());
+        (out, datagrams, at_once, one_by_one)
+    }
+
+    #[test]
+    fn credit_running_out_mid_attempt_sends_stream_data_blocked_in_the_next_datagram() {
+        // The client lets each server stream send 6,000 bytes, about five datagrams.
+        let quiet = || {
+            let setup = Setup {
+                client_transport: TransportConfig::builder()
+                    .max_stream_data_uni(6_000)
+                    .build()
+                    .unwrap(),
+                server_transport: TransportConfig::builder()
+                    .initial_window(64)
+                    .build()
+                    .unwrap(),
+                ..Setup::default()
+            };
+            let (_, mut pair) = handshake(setup.pair());
+            pair.run(pair.now + LIMIT);
+            pair
+        };
+        let (mut pair, mut twin) = (quiet(), quiet());
+        let stage = |conn: &mut Connection| {
+            let id = conn.open_stream(Dir::Uni, ORDER).unwrap();
+            let mut bulk = Bytes::from(pattern(32 * 1024));
+            assert_eq!(conn.stream(id).unwrap().send(&mut bulk), Ok(6_000));
+        };
+        let (out, datagrams, at_once, one_by_one) =
+            in_one_attempt_and_one_by_one(&mut pair, &mut twin, stage);
+        let server = pair.server.conn();
+        let carries = |datagram: &SentDatagram, wanted: &dyn Fn(&Frame<'_>) -> bool| {
+            open_own_one_rtt(server, &datagram.data)
+                .iter()
+                .any(|plaintext| frames(plaintext).iter().any(wanted))
+        };
+        // The datagram that spends the last byte of the stream's credit comes after full ones.
+        let last = datagrams
+            .iter()
+            .position(|datagram| {
+                carries(datagram, &|frame| {
+                    matches!(frame, Frame::Stream { offset, data, .. }
+                        if offset.into_inner() + data.len() as u64 == 6_000)
+                })
+            })
+            .expect("a datagram with the stream's last byte of credit");
+        assert!(last >= 2, "the credit ran out in datagram {last}");
+        let blocked = |frame: &Frame<'_>| match frame {
+            Frame::StreamDataBlocked { limit, .. } => limit.into_inner() == 6_000,
+            _ => false,
+        };
+        assert!(
+            datagrams
+                .get(last + 1)
+                .is_some_and(|next| carries(next, &blocked)),
+            "the datagram after the one that spent the credit does not carry STREAM_DATA_BLOCKED, \
+             in an attempt that sent {} datagrams and stopped at {:?}: {at_once:?}",
+            datagrams.len(),
+            out.stop
+        );
+        assert_eq!(
+            at_once, one_by_one,
+            "one attempt does not send what attempts of one datagram send"
+        );
+    }
+
+    #[test]
+    fn closing_at_the_confidentiality_limit_mid_attempt_sends_what_one_datagram_attempts_send() {
+        // An MVFST connection does not initiate key updates, so it closes at 0.8 of the limit.
+        let quiet = || {
+            let transport = TransportConfig::builder()
+                .initial_window(64)
+                .build()
+                .unwrap();
+            let setup = Setup {
+                client_versions: vec![Version::MVFST],
+                server_versions: vec![Version::V1, Version::MVFST],
+                ..Setup::default()
+            }
+            .transport(transport);
+            let (_, mut pair) = handshake(setup.pair());
+            pair.run(pair.now + LIMIT);
+            pair
+        };
+        let (mut pair, mut twin) = (quiet(), quiet());
+        // Five more packets reach 80 of a limit of 100.
+        let near_the_limit = |conn: &mut Connection| {
+            assert_eq!(conn.version, Version::MVFST);
+            let phases = conn.key_phases.as_mut().unwrap();
+            phases.confidentiality_limit = 100;
+            phases.sealed = 75;
+            stage_bulk(conn);
+        };
+        let (out, datagrams, at_once, one_by_one) =
+            in_one_attempt_and_one_by_one(&mut pair, &mut twin, near_the_limit);
+        let server = pair.server.conn();
+        let sent: Vec<Vec<Vec<u8>>> = datagrams
+            .iter()
+            .map(|datagram| open_own_one_rtt(server, &datagram.data))
+            .collect();
+        let carries = |packets: &[Vec<u8>], wanted: &dyn Fn(&Frame<'_>) -> bool| {
+            packets
+                .iter()
+                .any(|plaintext| frames(plaintext).iter().any(wanted))
+        };
+        let stream = |frame: &Frame<'_>| matches!(frame, Frame::Stream { .. });
+        let close = |frame: &Frame<'_>| {
+            matches!(frame, Frame::ConnectionClose { error_code, .. }
+                if *error_code == TransportErrorCode::AEAD_LIMIT_REACHED)
+        };
+        // The fifth datagram's commit closes the connection, and the sixth carries the CLOSE.
+        assert!(
+            matches!(&sent[..], [bulk @ .., last] if bulk.len() == 5
+                && bulk.iter().all(|packets| carries(packets, &stream) && !carries(packets, &close))
+                && carries(last, &close)),
+            "not five datagrams of STREAM bytes and then the CONNECTION_CLOSE, in an attempt that \
+             stopped at {:?}: {at_once:?}",
+            out.stop
+        );
+        assert_eq!(
+            at_once, one_by_one,
+            "one attempt does not send what attempts of one datagram send"
         );
     }
 

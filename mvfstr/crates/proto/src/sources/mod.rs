@@ -394,14 +394,21 @@ impl<P: Prioritizer> Sources<P> {
 
     /// Returns source `id`'s candidate for the packet `cx` describes.
     pub(crate) fn candidate(&self, id: SourceId, cx: &SendCx<'_>) -> Option<Candidate> {
+        #[cfg(test)]
+        source_polls::count();
         let space = cx.space.index();
         match id {
             SourceId::Close => tag(self.close.next(cx), |()| Chosen::Close),
             SourceId::Ack => tag(self.ack[space].next(cx), |()| Chosen::Ack),
             SourceId::Crypto => tag(self.crypto[space].next(cx), Chosen::Crypto),
             SourceId::Path => tag(self.path.next(cx), Chosen::Path),
-            SourceId::Control => tag(control::next(&self.streams, cx), Chosen::Control)
-                .or_else(|| tag(self.cids.next(cx), Chosen::Cid)),
+            SourceId::Control => {
+                tag(control::next(&self.streams, cx), Chosen::Control).or_else(|| {
+                    #[cfg(test)]
+                    source_polls::count();
+                    tag(self.cids.next(cx), Chosen::Cid)
+                })
+            }
             SourceId::Probe => tag(self.probe.next(cx), |()| Chosen::Probe),
             SourceId::Scheduled => tag(scheduled::next(&self.streams, cx), Chosen::Scheduled),
             SourceId::Ping => tag(self.ping.next(cx), |()| Chosen::Ping),
@@ -739,6 +746,49 @@ pub(crate) mod min_lens {
     }
 }
 
+/// Counts the calls of a source's [`FrameSource::next`] made through [`Sources::candidate`] and
+/// [`Sources::fill`], kept per thread in tests: a test resets the count, runs an operation and
+/// reads how many sources it polled. Control's candidate polls the streams' control frames, then
+/// the connection ID frames, so it counts once or twice.
+#[cfg(test)]
+pub(crate) mod source_polls {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Sets the count of this thread to zero.
+    pub(crate) fn reset() {
+        COUNT.set(0);
+    }
+
+    /// Returns the count of this thread.
+    pub(crate) fn read() -> u64 {
+        COUNT.get()
+    }
+
+    /// Counts one poll on this thread.
+    pub(super) fn count() {
+        COUNT.set(COUNT.get() + 1);
+    }
+
+    /// Sets the count of this thread back to `count`, which [`read`] returned, so that the polls
+    /// in between are not counted.
+    #[cfg(debug_assertions)]
+    pub(crate) fn restore(count: u64) {
+        COUNT.set(count);
+    }
+}
+
+/// Returns `source`'s next candidate for the packet `cx` describes, counted in tests.
+#[inline]
+fn poll<S: FrameSource>(source: &S, cx: &SendCx<'_>) -> Option<(Class, S::Cand)> {
+    #[cfg(test)]
+    source_polls::count();
+    source.next(cx)
+}
+
 /// Joins `source`'s candidates to the packet while room is left, `admit` accepts their class and
 /// they fit.
 // Inlined with `Sources::fill`; see there.
@@ -751,7 +801,7 @@ fn fill_from<S: FrameSource>(
 ) {
     // Every frame takes at least one byte.
     while w.remaining() > 0
-        && let Some((class, cand)) = source.next(cx)
+        && let Some((class, cand)) = poll(source, cx)
         && admit(class)
     {
         if source.write(cand, w, cx).is_err() {
