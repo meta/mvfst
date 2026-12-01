@@ -1086,6 +1086,67 @@ fn every_packet_a_client_sent_is_processed_or_dropped_by_the_server() {
     assert_eq!(handled, rig.client.stats().sent_packets);
 }
 
+/// Returns the datagrams of `arrival`, one arrival each.
+fn datagrams_of(arrival: &Arrival) -> Vec<Arrival> {
+    let stride = match arrival.stride {
+        0 => arrival.data.len(),
+        stride => usize::from(stride),
+    };
+    arrival
+        .data
+        .chunks(stride.max(1))
+        .map(|data| Arrival {
+            src: arrival.src,
+            stride: data.len() as u16,
+            data: data.to_vec(),
+        })
+        .collect()
+}
+
+#[test]
+fn one_rtt_packets_that_arrive_before_the_server_can_open_them_count_once_each_as_buffered() {
+    let rig = Rig::new(Plan::default());
+    rig.lab.net.hold(SERVER);
+    let (client, _) = rig.connect(config(Settings::default()), 1, Some(4_000));
+    rig.lab.settle();
+    let initials = rig.lab.net.take_held();
+    rig.lab.net.hold(SERVER);
+    for arrival in initials {
+        rig.lab.net.inject(SERVER, arrival);
+    }
+    rig.lab.run_until(|| client.connected.get());
+    rig.lab.settle();
+    // The client's Finished and the 1-RTT packets it sent once connected. Those that are alone in
+    // their datagrams reach the server first, before its handshake completes.
+    let flight: Vec<Arrival> = rig
+        .lab
+        .net
+        .take_held()
+        .iter()
+        .flat_map(datagrams_of)
+        .collect();
+    let (one_rtt, long): (Vec<_>, Vec<_>) = flight
+        .into_iter()
+        .partition(|arrival| arrival.data[0] & 0x80 == 0);
+    assert!(
+        !one_rtt.is_empty() && !long.is_empty(),
+        "{} short and {} long header datagrams",
+        one_rtt.len(),
+        long.len()
+    );
+    let early = one_rtt.len() as u64;
+    for arrival in one_rtt.into_iter().chain(long) {
+        rig.lab.net.inject(SERVER, arrival);
+    }
+    rig.lab.run_quiet(Duration::from_millis(500));
+    assert!(rig.server_session(0).0.connected.get());
+    let counters = rig.take_server().counters;
+    assert_eq!(
+        counters.buffered_for_keys, early,
+        "each 1-RTT packet that came before the client's Finished waited for the handshake"
+    );
+}
+
 /// Establishes a connection whose server end keeps a stream open, as the server socket stops
 /// sending; returns the rig and the server's probe and script.
 fn holding_a_stream() -> (Rig, Rc<Probe>, Rc<Script>) {

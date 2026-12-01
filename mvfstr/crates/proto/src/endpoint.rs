@@ -241,6 +241,9 @@ pub struct EndpointCounters {
     /// [`PacketDrop::index`](crate::PacketDrop::index), also when the accept fails
     /// (`packet_drop_reason_*`).
     pub accept_drops: [u32; PacketDrop::COUNT],
+    /// Packets buffered in that datagram until they can be opened
+    /// (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`).
+    pub accept_buffered: u32,
     /// Datagrams for another host (`ROUTING_ERROR_WRONG_HOST`). Not counted, as a route miss
     /// does not check the host.
     pub wrong_host: u32,
@@ -332,6 +335,7 @@ impl EndpointCounters {
     /// Counts what processing the datagram of an accepted Initial did.
     fn count_accept(&mut self, summary: &RecvSummary) {
         self.accept_packets = self.accept_packets.saturating_add(summary.packets);
+        self.accept_buffered = self.accept_buffered.saturating_add(summary.buffered);
         for (count, &dropped) in self.accept_drops.iter_mut().zip(&summary.drops) {
             *count = count.saturating_add(u32::from(dropped));
         }
@@ -3328,15 +3332,30 @@ mod tests {
     }
 
     #[test]
+    fn accept_counts_the_packets_its_datagram_buffered() {
+        let mut counters = EndpointCounters::default();
+        let summary = RecvSummary {
+            packets: 1,
+            buffered: 2,
+            ..RecvSummary::default()
+        };
+        counters.count_accept(&summary);
+        counters.count_accept(&summary);
+        assert_eq!((counters.accept_packets, counters.accept_buffered), (2, 4));
+    }
+
+    #[test]
     fn the_accept_counts_stay_at_their_maximum() {
         let full = EndpointCounters {
             accept_packets: u32::MAX,
             accept_drops: [u32::MAX; PacketDrop::COUNT],
+            accept_buffered: u32::MAX,
             ..EndpointCounters::default()
         };
         let mut counters = full;
         let mut summary = RecvSummary {
             packets: 1,
+            buffered: 1,
             ..RecvSummary::default()
         };
         summary.count_drop(PacketDrop::DecryptionErrorInitial);

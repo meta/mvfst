@@ -356,6 +356,10 @@ pub struct StatsBlock {
     /// source ports (`INVALID_SRC_PORT`, counted once). [`PacketDrop::IntegrityLimit`] has no
     /// mvfst reason and feeds `quic_mvfstr_integrity_limit_drop` instead.
     pub drops: [u64; PacketDrop::COUNT],
+    /// Packets the connections buffered until they could open them, in their receive batches and
+    /// in the datagram of each new connection (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`,
+    /// as mvfst counts each 1-RTT packet it buffers for its keys).
+    pub buffered_for_keys: u64,
     /// Datagrams for unknown connections that no other worker took, stateless resets included
     /// (`packet_drop_reason_CONNECTION_NOT_FOUND`).
     pub connection_not_found: u64,
@@ -808,9 +812,10 @@ impl Collector {
         self.block.bytes_received += bytes;
     }
 
-    /// Counts what a receive batch processed and dropped.
+    /// Counts what a receive batch processed, buffered and dropped.
     pub(crate) fn summary(&mut self, summary: &RecvSummary) {
         self.block.packets_processed += u64::from(summary.packets);
+        self.block.buffered_for_keys += u64::from(summary.buffered);
         if summary.drops != [0; PacketDrop::COUNT] {
             add_drops(&mut self.block.drops, summary.drops.map(u32::from));
         }
@@ -886,6 +891,7 @@ impl Collector {
             gate_refusals,
             accept_packets,
             accept_drops,
+            accept_buffered,
             wrong_host: _,
             unknown_cid_version: _,
             cannot_forward: _,
@@ -919,6 +925,7 @@ impl Collector {
         block.gate_refusals += u64::from(gate_refusals);
         block.packets_processed += u64::from(accept_packets);
         add_drops(&mut block.drops, accept_drops);
+        block.buffered_for_keys += u64::from(accept_buffered);
     }
 
     /// Adds what the driver's cumulative counts gained since the last call: the server and own
@@ -1580,6 +1587,7 @@ mod tests {
             replies_rate_limited: 12,
             gate_refusals: 13,
             accept_packets: 14,
+            accept_buffered: 17,
             ..EndpointCounters::default()
         };
         counters.initials[0] = 1;
@@ -1603,6 +1611,7 @@ mod tests {
         assert_eq!(c.packets_processed, 14);
         assert_eq!(c.drops[PacketDrop::DuplicatePacket.index()], 15);
         assert_eq!(c.drops[PacketDrop::InvalidSrcPort.index()], 0);
+        assert_eq!(c.buffered_for_keys, 17);
     }
 
     #[test]
