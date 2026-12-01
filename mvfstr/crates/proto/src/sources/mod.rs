@@ -263,6 +263,17 @@ pub(crate) struct PacketCx {
     pub(crate) challenge: bool,
 }
 
+/// Why a packet's frames went back to their sources as lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LossCause {
+    /// Loss detection declared the packet lost, or a Retry made it moot.
+    Detected,
+    /// The backend reported that its datagram never left, which re-arms the ACK it carried.
+    Dropped,
+    /// A PTO probe sends its frames again without declaring the packet lost.
+    Requeued,
+}
+
 /// The state of every frame source of a connection.
 pub(crate) struct Sources<P: Prioritizer = MvfstOrder> {
     pub(crate) close: CloseSource,
@@ -275,6 +286,10 @@ pub(crate) struct Sources<P: Prioritizer = MvfstOrder> {
     pub(crate) streams: StreamState<P>,
     /// The connection IDs whose frames the Control source sends after the streams'.
     pub(crate) cids: Cids,
+    /// CRYPTO bytes retransmitted in spaces whose keys were discarded.
+    discarded_retransmitted: u64,
+    /// The streams whose loss counted for the packet being declared lost, kept for its storage.
+    loss_counted: Vec<StreamId>,
     /// The calls of [`Sources::fill`] into a packet without room left.
     #[cfg(test)]
     pub(crate) fills_without_room: u64,
@@ -342,6 +357,8 @@ impl<P: Prioritizer> Sources<P> {
             ping: PingSource::default(),
             streams,
             cids,
+            discarded_retransmitted: 0,
+            loss_counted: Vec::new(),
             #[cfg(test)]
             fills_without_room: 0,
             #[cfg(test)]
@@ -450,7 +467,7 @@ impl<P: Prioritizer> Sources<P> {
                     len,
                     fin,
                 } => {
-                    self.streams.on_stream_lost(id, offset, len, fin);
+                    self.streams.on_stream_lost(id, offset, len, fin, false);
                 }
                 SentFrame::Control { kind, key, .. } if is_cid_kind(kind) => {
                     self.cids.on_lost(kind, key);
@@ -470,16 +487,15 @@ impl<P: Prioritizer> Sources<P> {
     }
 
     /// Hands a packet's acknowledgment or loss to the sources that wrote its frames. `space` is
-    /// the packet's space, if the caller has it. `dropped` is whether the backend reported that
-    /// its datagram never left, which re-arms the ACK it carried. `run` is given while one ACK
-    /// frame is processed and collects the STREAM bytes it acknowledges; without it, each STREAM
-    /// frame reaches its stream at once. Returns whether a loss made any of its frames pending
-    /// again.
+    /// the packet's space, if the caller has it. `cause` is why a loss happened; an
+    /// acknowledgment ignores it. `run` is given while one ACK frame is processed and collects
+    /// the STREAM bytes it acknowledges; without it, each STREAM frame reaches its stream at
+    /// once. Returns whether a loss made any of its frames pending again.
     pub(crate) fn on_packet_event(
         &mut self,
         space: Option<Space>,
         event: PacketEvent<'_>,
-        dropped: bool,
+        cause: LossCause,
         run: Option<&mut AckedRun>,
     ) -> bool {
         let mut run = run;
@@ -491,9 +507,13 @@ impl<P: Prioritizer> Sources<P> {
             PacketEvent::Acked(packet) | PacketEvent::AckedAfterLoss(packet) => (packet, true),
             PacketEvent::Lost(packet) => (packet, false),
         };
-        // Loss handling depends on the acknowledged bytes, so the run reaches its stream first.
-        if !delivered && let Some(run) = run.as_deref_mut() {
-            run.flush(&mut self.streams);
+        if !delivered {
+            // mvfst counts a stream's loss once per packet, whatever frames of it the packet holds.
+            self.loss_counted.clear();
+            // Loss handling depends on the acknowledged bytes, so the run reaches its stream first.
+            if let Some(run) = run.as_deref_mut() {
+                run.flush(&mut self.streams);
+            }
         }
         let mut pending = false;
         for frame in packet.frames() {
@@ -518,7 +538,9 @@ impl<P: Prioritizer> Sources<P> {
                     (Some(space), true) => self.ack[space.index()].on_frame_acked(largest),
                     // A dropped packet's space is unknown, so the ACK goes again in every space
                     // that has packets to acknowledge.
-                    (_, false) if dropped => self.ack.iter_mut().for_each(AckSource::rearm),
+                    (_, false) if cause == LossCause::Dropped => {
+                        self.ack.iter_mut().for_each(AckSource::rearm);
+                    }
                     _ => {}
                 },
                 (
@@ -531,7 +553,14 @@ impl<P: Prioritizer> Sources<P> {
                     },
                 ) => {
                     if !delivered {
-                        pending |= self.streams.on_stream_lost(id, offset, len, fin);
+                        let count =
+                            cause == LossCause::Detected && !self.loss_counted.contains(&id);
+                        if self.streams.on_stream_lost(id, offset, len, fin, count) {
+                            pending = true;
+                            if count {
+                                self.loss_counted.push(id);
+                            }
+                        }
                     } else if let Some(run) = run.as_deref_mut() {
                         run.add(&mut self.streams, id, offset, len, fin);
                     } else {
@@ -573,7 +602,24 @@ impl<P: Prioritizer> Sources<P> {
     /// probe without declaring the packet lost, as mvfst's non-cloning PTO does. Returns whether
     /// any of them became pending again.
     pub(crate) fn requeue(&mut self, packet: SentPacket<'_>) -> bool {
-        self.on_packet_event(Some(Space::Data), PacketEvent::Lost(packet), false, None)
+        self.on_packet_event(
+            Some(Space::Data),
+            PacketEvent::Lost(packet),
+            LossCause::Requeued,
+            None,
+        )
+    }
+
+    /// Returns the STREAM and CRYPTO bytes written again outside probe packets, for the
+    /// connection's life.
+    pub(crate) fn retransmitted_bytes(&self) -> u64 {
+        self.streams.retransmitted_bytes
+            + self.discarded_retransmitted
+            + self
+                .crypto
+                .iter()
+                .map(CryptoSource::retransmitted_bytes)
+                .sum::<u64>()
     }
 
     /// Clears the state of `space` when its keys are discarded.
@@ -583,6 +629,7 @@ impl<P: Prioritizer> Sources<P> {
             &mut self.streams.streams.counters.retransmissions,
             self.crypto[space.index()].take_retransmissions(),
         );
+        self.discarded_retransmitted += self.crypto[space.index()].retransmitted_bytes();
         self.crypto[space.index()] = CryptoSource::new(space);
         self.close.discard(space);
     }
@@ -801,6 +848,60 @@ mod tests {
         scheduled_candidates_fit_the_room_they_ask_for();
     }
 
+    /// Writes one CRYPTO frame from `crypto` into a packet with `probes_due` probes due.
+    fn write_crypto(crypto: &mut CryptoSource, probes_due: u8) {
+        let mut sent = Vec::new();
+        let mut buf = vec![0; 1200 + TAG_LEN];
+        let header = HeaderSpec::OneRtt {
+            dcid: ConnectionId::new(&[1; 8]).unwrap(),
+            spin: false,
+            key_phase: false,
+        };
+        let mut w = PacketWriter::new(&mut buf, header, 0, 4, TAG_LEN).unwrap();
+        let mut cx = SendCx {
+            now: test_epoch(),
+            release: test_epoch(),
+            space: Space::Handshake,
+            path: crate::PathId(0),
+            probes_due,
+            ack_delay_exponent: 3,
+            packet: PacketCx::default(),
+            sent: &mut sent,
+        };
+        crypto
+            .write(crypto::CryptoCand::Data, &mut w, &mut cx)
+            .unwrap();
+    }
+
+    #[test]
+    fn crypto_bytes_written_again_after_a_loss_count_as_retransmitted_outside_probes() {
+        let mut crypto = CryptoSource::new(Space::Handshake);
+        crypto.push(Bytes::from(vec![7; 300])).unwrap();
+        let retransmitted = |crypto: &mut CryptoSource, probes_due: u8| {
+            let before = crypto.retransmitted_bytes();
+            write_crypto(crypto, probes_due);
+            crypto.retransmitted_bytes() - before
+        };
+        assert_eq!(retransmitted(&mut crypto, 0), 0, "new bytes");
+        assert!(crypto.on_lost(0, 100));
+        assert_eq!(retransmitted(&mut crypto, 0), 100);
+        assert!(crypto.on_lost(100, 50));
+        assert_eq!(retransmitted(&mut crypto, 1), 0, "bytes a probe carries");
+    }
+
+    #[test]
+    fn retransmitted_crypto_bytes_stay_counted_once_their_keys_are_discarded() {
+        let mut sources = sources(server_streams(TransportParameters::default()));
+        let crypto = &mut sources.crypto[Space::Handshake.index()];
+        crypto.push(Bytes::from(vec![7; 300])).unwrap();
+        write_crypto(crypto, 0);
+        assert!(crypto.on_lost(0, 100));
+        write_crypto(crypto, 0);
+        assert_eq!(sources.retransmitted_bytes(), 100);
+        sources.discard(Space::Handshake, 32);
+        assert_eq!(sources.retransmitted_bytes(), 100);
+    }
+
     const ORDER: SendOrder = SendOrder {
         class: 1,
         urgency: 3,
@@ -954,7 +1055,7 @@ mod tests {
         };
         assert!(sent_end(&s) > 63, "the next offset takes two bytes");
         fits_the_room_it_asks_for(&mut ScheduledSource(&mut s), Space::Data, false);
-        s.on_stream_lost(id, 0, 10, false);
+        s.on_stream_lost(id, 0, 10, false, false);
         fits_the_room_it_asks_for(&mut ScheduledSource(&mut s), Space::Data, false);
     }
 
@@ -1329,20 +1430,39 @@ mod tests {
             let space = Some(Space::Data);
 
             let (mut reference, _) = sent_stream();
-            reference.on_packet_event(space, PacketEvent::Acked(packet(0)), false, None);
-            let want = reference.on_packet_event(space, PacketEvent::Lost(packet(1)), false, None);
+            reference.on_packet_event(
+                space,
+                PacketEvent::Acked(packet(0)),
+                LossCause::Detected,
+                None,
+            );
+            let want = reference.on_packet_event(
+                space,
+                PacketEvent::Lost(packet(1)),
+                LossCause::Detected,
+                None,
+            );
 
             let (mut sources, _) = sent_stream();
             let mut run = AckedRun::default();
             let before = sources.streams.streams.reindexes();
-            sources.on_packet_event(space, PacketEvent::Acked(packet(0)), false, Some(&mut run));
+            sources.on_packet_event(
+                space,
+                PacketEvent::Acked(packet(0)),
+                LossCause::Detected,
+                Some(&mut run),
+            );
             assert_eq!(
                 sources.streams.streams.reindexes(),
                 before,
                 "{acked:?}: the acknowledgment stays in the run"
             );
-            let pending =
-                sources.on_packet_event(space, PacketEvent::Lost(packet(1)), false, Some(&mut run));
+            let pending = sources.on_packet_event(
+                space,
+                PacketEvent::Lost(packet(1)),
+                LossCause::Detected,
+                Some(&mut run),
+            );
             assert_eq!(pending, want, "{lost:?} after {acked:?}");
             run.flush(&mut sources.streams);
             assert_eq!(
@@ -1352,6 +1472,41 @@ mod tests {
             );
             sources.streams.streams.assert_indexed();
         }
+    }
+
+    #[test]
+    fn a_lost_packet_counts_once_for_each_stream_whose_bytes_it_made_pending_again() {
+        let mut s = server_streams(TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_uni: VarInt::from_u32(1 << 20),
+            initial_max_streams_uni: VarInt::from_u32(2),
+            ..TransportParameters::default()
+        });
+        let ids = [0, 1].map(|_| {
+            let id = s.open(Dir::Uni, ORDER).unwrap();
+            assert_eq!(s.send(id, &mut Bytes::from(vec![7; 400]), 1 << 20), Ok(400));
+            id
+        });
+        write_all(&mut ScheduledSource(&mut s));
+        let mut sources = sources(s);
+        let stream = |id, offset| SentFrame::Stream {
+            id,
+            offset,
+            len: 100,
+            fin: false,
+        };
+        // Two ranges of the first stream on either side of one of the second's, as a packet that
+        // sends earlier losses again may carry them.
+        let sent = sent_packets(&[&[stream(ids[0], 0), stream(ids[1], 0), stream(ids[0], 200)]]);
+        let packet = sent.get(0).expect("a packet in the record");
+        assert!(sources.on_packet_event(
+            Some(Space::Data),
+            PacketEvent::Lost(packet),
+            LossCause::Detected,
+            None,
+        ));
+        let losses = |id| sources.streams.send_counts(id).expect("a send half").losses;
+        assert_eq!((losses(ids[0]), losses(ids[1])), (1, 1));
     }
 
     #[test]

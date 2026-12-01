@@ -33,6 +33,7 @@ pub use api::OpenError;
 pub use api::SendError;
 pub use api::StreamError;
 pub use api::StreamMut;
+pub use api::StreamSendCounts;
 pub use prioritizer::FairShare;
 pub use prioritizer::MvfstOrder;
 pub use prioritizer::Prioritizer;

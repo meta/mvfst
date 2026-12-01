@@ -271,6 +271,96 @@ fn each_side_derives_the_reset_token_of_its_handshake_id_once() {
 }
 
 #[test]
+fn both_ends_report_the_client_and_server_ids_and_the_clients_first_destination() {
+    let pair = settled(&Setup::default());
+    let (client, server) = (pair.client.conn(), pair.server.conn());
+    let ids = server.conn_ids();
+    assert_eq!(ids.client, Some(client.local_cid));
+    assert_eq!(ids.server, Some(server.local_cid));
+    assert_eq!(ids.client_chosen_dest, Some(client.original_dcid));
+    assert_ne!(
+        ids.server, ids.client_chosen_dest,
+        "the server chose its own ID"
+    );
+    assert_eq!(client.conn_ids(), ids, "the client reports the same IDs");
+}
+
+#[test]
+fn the_reported_ids_follow_each_peer_moving_to_another_of_its_ids() {
+    let mut pair = settled(&Setup::default());
+    let (first_client, first_server) = (pair.client.conn().local_cid, pair.server.conn().local_cid);
+    let client = pair.client.conn_mut();
+    assert!(client.sources.cids.peer.move_current(false));
+    let next_server = client.remote_cid();
+    assert_ne!(next_server, first_server);
+    client.sources.ping.queue();
+    let now = pair.now;
+    pair.run(now + Duration::from_millis(100));
+    let ids = pair.server.conn().conn_ids();
+    assert_eq!(ids.server, Some(next_server), "the ID the client sends to");
+    assert_eq!(ids.client, Some(first_client), "the ID the server sends to");
+    assert_eq!(
+        pair.client.conn().conn_ids(),
+        ids,
+        "the client reports the same IDs"
+    );
+
+    let server = pair.server.conn_mut();
+    assert!(server.sources.cids.peer.move_current(false));
+    let next_client = server.remote_cid();
+    assert_ne!(next_client, first_client);
+    server.sources.ping.queue();
+    let now = pair.now;
+    pair.run(now + Duration::from_millis(100));
+    let ids = pair.client.conn().conn_ids();
+    assert_eq!(ids.client, Some(next_client), "the ID the server sends to");
+    assert_eq!(ids.server, Some(next_server), "the ID the client sends to");
+    assert_eq!(
+        pair.server.conn().conn_ids(),
+        ids,
+        "the server reports the same IDs"
+    );
+}
+
+#[test]
+fn after_a_move_under_a_new_connection_id_the_server_reports_the_clients_id_on_the_new_path() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    let new_dcid = spare_server_id(&pair);
+    let first_client = pair.server.conn().conn_ids().client;
+    let moved = client_packet(
+        &pair,
+        10,
+        Some(new_dcid),
+        None,
+        &[Frame::Ping, Frame::Padding { len: 1200 }],
+    );
+    let server = pair.server.conn_mut();
+    deliver(server, now, stranger(), moved);
+    assert_eq!(server.remote_address(), stranger());
+    let in_use = server.remote_cid();
+    assert_ne!(
+        Some(in_use),
+        first_client,
+        "the new path has its own peer ID"
+    );
+    let ids = server.conn_ids();
+    // As mvfst's server, which takes the new path's peer ID as the client's when it moves there.
+    assert_eq!(ids.client, Some(in_use), "the ID the server sends to");
+    assert_eq!(ids.server, Some(new_dcid), "the ID the client sends to");
+}
+
+#[test]
+fn a_client_with_zero_length_ids_is_reported_with_an_empty_id() {
+    let pair = settled_with_zero_length_client_ids();
+    assert_eq!(
+        pair.server.conn().conn_ids().client,
+        Some(ConnectionId::EMPTY),
+        "an ID of no bytes, not a missing one"
+    );
+}
+
+#[test]
 fn a_retired_connection_id_is_replaced_and_no_longer_routed() {
     let mut pair = settled(&Setup::default());
     let now = pair.now;

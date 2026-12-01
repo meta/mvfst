@@ -688,6 +688,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             tx_inconsistent: 0,
             acks_received: 0,
             handshake_sent_bytes: 0,
+            ..ConnStats::default()
         };
         assert_eq!(
             stats_line(&stats),
@@ -720,6 +721,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             tx_inconsistent: 0,
             acks_received: 0,
             handshake_sent_bytes: 0,
+            ..ConnStats::default()
         };
         assert_eq!(
             client_stats_line(&stats, &tally(&[5_000]), 1),
@@ -769,6 +771,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             tx_inconsistent: 0,
             acks_received: 0,
             handshake_sent_bytes: 0,
+            ..ConnStats::default()
         };
         assert_eq!(
             closed_line(&stats, 7, 0, 0),
@@ -793,6 +796,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             tx_inconsistent: 0,
             acks_received: 0,
             handshake_sent_bytes: 0,
+            ..ConnStats::default()
         };
         assert_eq!(
             closed_line(&stats, 7, 4_211, 0),
@@ -817,6 +821,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             tx_inconsistent: 0,
             acks_received: 0,
             handshake_sent_bytes: 0,
+            ..ConnStats::default()
         };
         assert_eq!(
             closed_line(&stats, 7, 4_211, 389),

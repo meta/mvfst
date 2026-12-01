@@ -2682,7 +2682,12 @@ fn a_dropped_datagram_is_lost_at_once_and_its_ack_sent_again() {
             reason: DropReason::LocalQueue,
         },
     );
-    assert_eq!(server.stats().lost_packets, sent_packets as u64);
+    let stats = server.stats();
+    assert_eq!(
+        (stats.tx_dropped_packets, stats.lost_packets),
+        (sent_packets as u64, 0),
+        "dropped packets are not counted as lost"
+    );
     let counters = server.take_counters();
     assert_eq!(
         (

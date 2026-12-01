@@ -960,8 +960,12 @@ fn a_run_the_server_socket_drops_is_declared_lost_at_the_flush_and_sent_again_in
         ..ServerPlan::default()
     });
     scene.establish(1);
-    let lost = |scene: &Scene| scene.server_core().conn_stats()[0].lost_packets;
-    assert_eq!(lost(&scene), 0);
+    // Packets in datagrams the socket dropped are lost at once and counted as dropped, not lost.
+    let lost = |scene: &Scene| {
+        let stats = scene.server_core().conn_stats()[0];
+        (stats.tx_dropped_packets, stats.lost_packets)
+    };
+    assert_eq!(lost(&scene), (0, 0));
     // The stream's 4,000 bytes fill four datagrams, which leave as one run.
     scene.lab.net.drop_next_run(SERVER);
     scene.lab.net.clear_events();
@@ -979,8 +983,8 @@ fn a_run_the_server_socket_drops_is_declared_lost_at_the_flush_and_sent_again_in
         .collect();
     assert_eq!(
         lost(&scene),
-        4,
-        "the dropped run's packets are lost at the flush: {marks:?}"
+        (4, 0),
+        "the dropped run's packets are lost at the flush, as dropped: {marks:?}"
     );
     assert_eq!(
         built,

@@ -1222,13 +1222,40 @@ fn datagrams_the_backend_dropped_are_lost_with_no_congestion_response() {
         };
         let reason = DropReason::LocalQueue;
         conn.on_tx_report(now, TxReport::Dropped { tx, reason });
+        let stats = conn.stats();
         assert_eq!(
-            conn.stats().lost_packets,
-            u64::from(sent.datagrams),
-            "{cc:?}"
+            (stats.tx_dropped_packets, stats.lost_packets),
+            (u64::from(sent.datagrams), 0),
+            "{cc:?}: dropped packets are not counted as lost"
         );
         assert_eq!(conn.stats().cwnd, cwnd, "{cc:?}");
         assert_eq!(conn.cc.ssthresh(), u64::MAX, "{cc:?}");
+    }
+}
+
+#[test]
+fn bbr3_reports_its_bandwidth_estimate_and_the_window_controllers_none() {
+    for cc in [
+        CongestionControl::NewReno,
+        CongestionControl::Cubic,
+        CongestionControl::Bbr3,
+    ] {
+        let bbr3 = cc == CongestionControl::Bbr3;
+        let (_, mut pair) =
+            handshake(setup(config(|c| c.congestion_control(cc).pacing(bbr3))).pair());
+        pair.run(pair.now + RTT);
+        let conn = pair.client.conn_mut();
+        let id = conn.open_stream(Dir::Uni, ORDER).unwrap();
+        let mut data = Bytes::from(pattern(100_000));
+        conn.stream(id).unwrap().send(&mut data).unwrap();
+        pair.run(pair.now + 10 * RTT);
+        let conn = pair.client.conn();
+        let want = bbr3.then(|| conn.cc.bbr3().bw());
+        assert_eq!(conn.stats().bandwidth, want, "{cc:?}");
+        assert!(
+            want.is_none_or(|bw| bw > 0),
+            "{cc:?}: the transfer gave rate samples"
+        );
     }
 }
 

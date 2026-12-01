@@ -20,6 +20,7 @@ use crate::Prioritizer;
 use crate::SendError;
 use crate::SendOrder;
 use crate::StreamError;
+use crate::StreamSendCounts;
 use crate::streams::conn::staging_budget;
 use crate::streams::send_buf::SendBuffer;
 use crate::streams::state::SendState;
@@ -138,6 +139,11 @@ impl<P: Prioritizer> Connection<P> {
     /// Returns stream `id`'s send buffer, if it has a send half here.
     pub(crate) fn stream_send_buf(&self, id: StreamId) -> Option<&SendBuffer> {
         self.sources.streams.send_buf(id)
+    }
+
+    /// Returns what stream `id`'s send half counted, if it has one here.
+    pub(crate) fn stream_send_counts(&self, id: StreamId) -> Option<StreamSendCounts> {
+        self.sources.streams.send_counts(id)
     }
 
     /// Returns the state of stream `id`'s send half, if it has one here.

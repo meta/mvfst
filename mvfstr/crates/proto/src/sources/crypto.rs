@@ -62,6 +62,9 @@ pub(crate) struct CryptoSource {
     handshake_done: HandshakeDone,
     /// CRYPTO frames outside probes that carried bytes declared lost, since the last take.
     retransmissions: u32,
+    /// CRYPTO bytes written again outside probe packets, as
+    /// [`ConnStats::retransmitted_bytes`](crate::ConnStats::retransmitted_bytes) counts them.
+    retransmitted: u64,
 }
 
 impl CryptoSource {
@@ -72,6 +75,7 @@ impl CryptoSource {
             send: SendBuffer::new(),
             handshake_done: HandshakeDone::Idle,
             retransmissions: 0,
+            retransmitted: 0,
         }
     }
 
@@ -79,6 +83,11 @@ impl CryptoSource {
     /// call, as mvfst counts its loss-buffer CRYPTO writes, and starts counting from zero again.
     pub(crate) fn take_retransmissions(&mut self) -> u32 {
         std::mem::take(&mut self.retransmissions)
+    }
+
+    /// Returns the CRYPTO bytes written again outside probe packets.
+    pub(crate) fn retransmitted_bytes(&self) -> u64 {
+        self.retransmitted
     }
 
     /// Queues CRYPTO bytes TLS wrote at this level.
@@ -212,9 +221,11 @@ impl FrameSource for CryptoSource {
                     len: u16::try_from(emitted.len).unwrap_or(u16::MAX),
                 });
                 cx.packet.crypto = true;
-                // As for STREAM frames, bytes a probe sends again do not count.
+                // As for STREAM frames, bytes a probe sends again do not count. A probe
+                // resends the unacknowledged bytes without a loss.
                 if emitted.retransmit && cx.probes_due == 0 {
                     bump(&mut self.retransmissions);
+                    self.retransmitted += emitted.len as u64;
                 }
             }
             CryptoCand::HandshakeDone => {

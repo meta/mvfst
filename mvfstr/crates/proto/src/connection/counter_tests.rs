@@ -18,6 +18,7 @@ use mvfstr_wire::Side;
 use mvfstr_wire::StreamId;
 use mvfstr_wire::VarInt;
 
+use super::Connection;
 use super::stream_tests::App;
 use super::stream_tests::ORDER;
 use super::stream_tests::RTT;
@@ -32,8 +33,11 @@ use super::tests::limits;
 use super::tests::server_addr;
 use crate::AppCode;
 use crate::ConnCounters;
+use crate::DropReason;
 use crate::PacketDrop;
 use crate::RecvSummary;
+use crate::TxReport;
+use crate::TxSeqRange;
 use crate::recovery::Space;
 use crate::streams::guard::StreamCounters;
 use crate::testing::Pair;
@@ -190,10 +194,23 @@ fn server_ping(pair: &mut Pair, now: Instant) -> u64 {
 /// Hands the server of `pair` an ACK of its packets `acked` at `now`, in a packet the client
 /// could send `ahead` packet numbers past its next one.
 fn ack_to_server(pair: &mut Pair, now: Instant, ahead: u64, acked: std::ops::RangeInclusive<u64>) {
+    delayed_ack_to_server(pair, now, ahead, acked, 0);
+}
+
+/// [`ack_to_server`] with `ack_delay` in the frame's ACK Delay field, which the client's default
+/// ack_delay_exponent of 3 scales to `ack_delay * 8` microseconds.
+fn delayed_ack_to_server(
+    pair: &mut Pair,
+    now: Instant,
+    ahead: u64,
+    acked: std::ops::RangeInclusive<u64>,
+    ack_delay: u32,
+) {
     let client = pair.client.conn();
     let pn = client.recovery.space(Space::Data).next_pn() + ahead;
     let mut forge = Forge::of(client, Space::Data, pn, &[]);
     forge.ack = Some(acked);
+    forge.ack_delay = VarInt::from(ack_delay);
     let packet = forge.seal(client);
     let summary = deliver(pair.server.conn_mut(), now, client_addr(), packet);
     assert_eq!(summary.packets, 1);
@@ -285,6 +302,7 @@ fn stream_bytes_a_probe_carries_again_do_not_count_as_retransmissions() {
     let mut sink = VecSink::new(1500);
     server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
     server.take_counters();
+    let retransmitted = server.stats().retransmitted_bytes;
     // The client does not acknowledge the packet, so the probe timeout fires and a probe carries
     // the bytes again.
     let mut counted = ConnCounters::default();
@@ -308,6 +326,245 @@ fn stream_bytes_a_probe_carries_again_do_not_count_as_retransmissions() {
     ack_to_server(&mut pair, at + Duration::from_millis(1), 0, first..=last);
     counted.retransmissions += pair.server.conn_mut().take_counters().retransmissions;
     assert_eq!(counted.retransmissions, 0);
+    assert_eq!(
+        pair.server.conn().stats().retransmitted_bytes,
+        retransmitted,
+        "nor as retransmitted bytes"
+    );
+}
+
+#[test]
+fn packets_loss_detection_declares_lost_count_as_retransmitted_for_the_connections_life() {
+    let mut pair = settled();
+    let now = pair.now;
+    let first = server_ping(&mut pair, now);
+    server_ping(&mut pair, now);
+    server_ping(&mut pair, now);
+    let later = now + Duration::from_secs(1);
+    let last = server_ping(&mut pair, later);
+    let before = pair.server.conn().stats().retransmitted_packets;
+    // The three earlier packets are a time threshold old when the last is acknowledged.
+    ack_to_server(&mut pair, later + Duration::from_millis(1), 0, last..=last);
+    let server = pair.server.conn_mut();
+    server.take_counters();
+    assert_eq!(server.stats().retransmitted_packets - before, 3);
+    // Taking the per-interval counters leaves the lifetime count alone, and a loss the timer
+    // finds adds to it.
+    let at = later + Duration::from_secs(1);
+    let early = server_ping(&mut pair, at);
+    let acked = server_ping(&mut pair, at);
+    assert_eq!(early + 1, acked);
+    ack_to_server(&mut pair, at + Duration::from_millis(1), 1, acked..=acked);
+    let server = pair.server.conn_mut();
+    let deadline = server
+        .recovery
+        .space(Space::Data)
+        .loss_time()
+        .expect("should wait for the time threshold");
+    server.on_deadline(deadline);
+    assert_eq!(server.stats().retransmitted_packets - before, 4);
+    assert!(first < last);
+}
+
+#[test]
+fn bytes_acked_counts_each_in_flight_packet_once_when_newly_acknowledged() {
+    let mut pair = settled();
+    let now = pair.now;
+    let before = pair.server.conn().stats();
+    let first = server_ping(&mut pair, now);
+    let second = server_ping(&mut pair, now);
+    let sent = pair.server.conn().stats().sent_bytes - before.sent_bytes;
+    ack_to_server(&mut pair, now + Duration::from_millis(1), 0, first..=second);
+    let acked = pair.server.conn().stats().bytes_acked - before.bytes_acked;
+    assert_eq!(
+        acked, sent,
+        "both one-packet datagrams, header and tag included"
+    );
+    ack_to_server(&mut pair, now + Duration::from_millis(2), 1, first..=second);
+    let again = pair.server.conn().stats().bytes_acked - before.bytes_acked;
+    assert_eq!(again, sent, "an ACK of acknowledged packets adds nothing");
+}
+
+#[test]
+fn min_rtt_is_the_smallest_sample_and_latest_rtt_the_last() {
+    let mut pair = settled();
+    let mut at = pair.now;
+    for (ahead, rtt) in [5, 8].into_iter().enumerate() {
+        let pn = server_ping(&mut pair, at);
+        at += Duration::from_millis(rtt);
+        ack_to_server(&mut pair, at, ahead as u64, pn..=pn);
+        at += Duration::from_millis(50);
+    }
+    let stats = pair.server.conn().stats();
+    // The handshake's samples took the links' 20 ms round trip.
+    assert_eq!(
+        (stats.min_rtt, stats.latest_rtt),
+        (Duration::from_millis(5), Duration::from_millis(8))
+    );
+}
+
+#[test]
+fn latest_ack_delay_is_the_delay_of_the_frame_that_gave_the_latest_rtt_sample() {
+    let mut pair = settled();
+    let now = pair.now;
+    let pn = server_ping(&mut pair, now);
+    // 250 * 8 microseconds.
+    delayed_ack_to_server(&mut pair, now + Duration::from_millis(10), 0, pn..=pn, 250);
+    let latest = |pair: &Pair| pair.server.conn().stats().latest_ack_delay;
+    assert_eq!(latest(&pair), Duration::from_millis(2));
+    delayed_ack_to_server(&mut pair, now + Duration::from_millis(11), 1, pn..=pn, 500);
+    assert_eq!(
+        latest(&pair),
+        Duration::from_millis(2),
+        "an ACK that gives no RTT sample leaves it"
+    );
+    let at = now + Duration::from_millis(50);
+    let pn = server_ping(&mut pair, at);
+    delayed_ack_to_server(&mut pair, at + Duration::from_millis(1), 2, pn..=pn, 1_000);
+    assert_eq!(
+        latest(&pair),
+        Duration::from_millis(8),
+        "taken as the frame carried it, larger than the sample"
+    );
+}
+
+#[test]
+fn min_rtt_no_ack_delay_is_the_smallest_sample_less_its_delay_among_samples_not_below_it() {
+    let mut pair = settled();
+    let mut at = pair.now;
+    // Samples of 10 ms less 2 ms, 9 ms less nothing, and 7 ms with a larger delay of 7.5 ms,
+    // which mvfst leaves out.
+    for (ahead, (rtt, ack_delay)) in [(10, 250), (9, 0), (7, 937)].into_iter().enumerate() {
+        let pn = server_ping(&mut pair, at);
+        at += Duration::from_millis(rtt);
+        delayed_ack_to_server(&mut pair, at, ahead as u64, pn..=pn, ack_delay);
+        at += Duration::from_millis(50);
+    }
+    let stats = pair.server.conn().stats();
+    assert_eq!(stats.min_rtt_no_ack_delay, Some(Duration::from_millis(8)));
+    assert_eq!(
+        stats.min_rtt,
+        Duration::from_millis(7),
+        "min_rtt keeps every sample"
+    );
+}
+
+#[test]
+fn stream_bytes_sent_again_after_a_detected_loss_count_as_retransmitted_bytes() {
+    let mut pair = settled();
+    let now = pair.now;
+    let server = pair.server.conn_mut();
+    let id = server.open_stream(Dir::Uni, ORDER).unwrap();
+    let mut data = Bytes::from(vec![7; 100]);
+    assert_eq!(server.stream(id).unwrap().send(&mut data), Ok(100));
+    let lost = server.recovery.space(Space::Data).next_pn();
+    let mut sink = VecSink::new(1500);
+    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let before = server.stats().retransmitted_bytes;
+    server_ping(&mut pair, now);
+    server_ping(&mut pair, now);
+    let last = server_ping(&mut pair, now);
+    assert_eq!(last, lost + 3);
+    let later = now + Duration::from_millis(1);
+    // The packet threshold declares the stream's packet lost.
+    ack_to_server(&mut pair, later, 0, last..=last);
+    let server = pair.server.conn_mut();
+    server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer);
+    assert_eq!(server.stats().retransmitted_bytes - before, 100);
+}
+
+#[test]
+fn a_stream_counts_the_frames_that_carried_its_new_bytes_or_its_fin_once() {
+    let mut pair = settled();
+    let now = pair.now;
+    let server = pair.server.conn_mut();
+    let id = server.open_stream(Dir::Uni, ORDER).unwrap();
+    let mut data = Bytes::from(vec![7; 3_000]);
+    assert_eq!(server.stream(id).unwrap().send(&mut data), Ok(3_000));
+    let new_data = |server: &mut Connection| {
+        let counts = server.stream(id).unwrap().send_counts().unwrap();
+        u64::from(counts.new_data_packets)
+    };
+    let first = server.recovery.space(Space::Data).next_pn();
+    let mut sink = VecSink::new(1500);
+    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let packets = server.recovery.space(Space::Data).next_pn() - first;
+    assert!(packets > 1, "3,000 bytes take more than one packet");
+    assert_eq!(new_data(server), packets);
+    server.stream(id).unwrap().finish().unwrap();
+    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    assert_eq!(new_data(server), packets + 1, "the FIN alone");
+    server_ping(&mut pair, now);
+    server_ping(&mut pair, now);
+    let last = server_ping(&mut pair, now);
+    let later = now + Duration::from_millis(1);
+    // The packet threshold declares the first packets lost, and they go again.
+    ack_to_server(&mut pair, later, 0, last..=last);
+    let server = pair.server.conn_mut();
+    let before = server.stats().retransmitted_bytes;
+    server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer);
+    assert!(server.stats().retransmitted_bytes > before);
+    assert_eq!(
+        new_data(server),
+        packets + 1,
+        "retransmissions do not count"
+    );
+}
+
+#[test]
+fn a_stream_counts_the_packets_loss_detection_declared_lost_with_its_bytes() {
+    let mut pair = settled();
+    let now = pair.now;
+    let server = pair.server.conn_mut();
+    let id = server.open_stream(Dir::Uni, ORDER).unwrap();
+    let mut data = Bytes::from(vec![7; 100]);
+    assert_eq!(server.stream(id).unwrap().send(&mut data), Ok(100));
+    let losses = |server: &mut Connection| server.stream(id).unwrap().send_counts().unwrap().losses;
+    let mut sink = VecSink::new(1500);
+    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    server_ping(&mut pair, now);
+    server_ping(&mut pair, now);
+    let last = server_ping(&mut pair, now);
+    let mut at = now + Duration::from_millis(1);
+    // The packet threshold declares the stream's packet lost.
+    ack_to_server(&mut pair, at, 0, last..=last);
+    let server = pair.server.conn_mut();
+    assert_eq!(losses(server), 1);
+    server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+
+    // Nothing more is acknowledged, so a probe carries the bytes again without a loss.
+    let mut ptos = 0;
+    for _ in 0..10 {
+        at = server
+            .next_deadline()
+            .expect("should wait for the probe timeout");
+        server.on_deadline(at);
+        server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+        ptos += server.take_counters().ptos;
+        if ptos > 0 {
+            break;
+        }
+    }
+    assert_eq!(ptos, 1);
+    assert_eq!(losses(server), 1, "a probe does not count");
+
+    let mut more = Bytes::from(vec![8; 100]);
+    assert_eq!(server.stream(id).unwrap().send(&mut more), Ok(100));
+    let start = server.tx_seq;
+    let sent = server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+    assert!(sent.datagrams > 0);
+    let tx = TxSeqRange {
+        start,
+        end: start + u64::from(sent.datagrams),
+    };
+    server.on_tx_report(
+        at,
+        TxReport::Dropped {
+            tx,
+            reason: DropReason::LocalQueue,
+        },
+    );
+    assert_eq!(losses(server), 1, "a dropped datagram does not count");
 }
 
 #[test]

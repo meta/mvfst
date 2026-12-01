@@ -57,6 +57,7 @@ use crate::SendError;
 use crate::SendOrder;
 use crate::StreamError;
 use crate::StreamReady;
+use crate::StreamSendCounts;
 use crate::TransportConfig;
 use crate::connection::ConnError;
 use crate::connection::bump;
@@ -114,6 +115,8 @@ pub(crate) struct SendPart {
     /// The value armed by `notify_credit_above`, or [`NO_LIMIT`]: a raise of the credit limit
     /// above it marks a `CreditRaised` edge and disarms it.
     credit_armed: u64,
+    /// What the send half counted for mvfst's per-stream transport info.
+    pub(crate) counts: StreamSendCounts,
 }
 
 impl SendPart {
@@ -299,6 +302,7 @@ impl PartsConfig {
                 push_blocked: false,
                 blocked_delivered: NO_LIMIT,
                 credit_armed: NO_LIMIT,
+                counts: StreamSendCounts::default(),
             }),
             recv: recv.map(|window| RecvPart {
                 buf: RecvBuffer::new(),
@@ -369,6 +373,9 @@ pub(crate) struct StreamState<P: Prioritizer = MvfstOrder> {
     every_rise: bool,
     /// Bytes staged on every stream and not yet sent.
     pub(crate) staged: u64,
+    /// STREAM bytes written again outside probe packets, as
+    /// [`ConnStats::retransmitted_bytes`](crate::ConnStats::retransmitted_bytes) counts them.
+    pub(crate) retransmitted_bytes: u64,
     /// The number of streams whose push sender was refused bytes and waits for `Writable`.
     push_blocked: u32,
     /// Whether a `Writable` edge was delivered since the last wake: its stream's demand may have
@@ -478,6 +485,7 @@ impl<P: Prioritizer> StreamState<P> {
             open_refused: [false; 2],
             every_rise: config.streams_available_on_every_rise(),
             staged: 0,
+            retransmitted_bytes: 0,
             push_blocked: 0,
             rewake: false,
             frames_due: false,
@@ -1036,6 +1044,14 @@ impl<P: Prioritizer> StreamState<P> {
             .map(|send| &send.buf)
     }
 
+    /// Returns what stream `id`'s send half counted, if the stream has one here.
+    pub(crate) fn send_counts(&self, id: StreamId) -> Option<StreamSendCounts> {
+        self.streams
+            .get(id)
+            .and_then(|stream| stream.data().send.as_ref())
+            .map(|send| send.counts)
+    }
+
     /// Returns the in-order bytes of stream `id` not yet consumed.
     pub(crate) fn readable(&self, id: StreamId) -> &BufQueue {
         self.streams
@@ -1453,7 +1469,8 @@ impl<P: Prioritizer> StreamState<P> {
     }
 
     /// Records that a packet carrying stream `id`'s bytes `offset..offset + len` (and its FIN if
-    /// `fin`) was lost, or never sealed: they go again unless the send half was reset. Returns
+    /// `fin`) was lost, or never sealed: they go again unless the send half was reset. A loss
+    /// that made any of them pending again counts in the stream's losses if `count`. Returns
     /// whether any of them became pending again.
     pub(crate) fn on_stream_lost(
         &mut self,
@@ -1461,6 +1478,7 @@ impl<P: Prioritizer> StreamState<P> {
         offset: u64,
         len: u16,
         fin: bool,
+        count: bool,
     ) -> bool {
         let Some(mut stream) = self.streams.stream(id) else {
             return false;
@@ -1472,11 +1490,13 @@ impl<P: Prioritizer> StreamState<P> {
         {
             return false;
         }
-        stream
-            .data_mut()
-            .send
-            .as_mut()
-            .is_some_and(|send| send.buf.on_lost(offset, usize::from(len), fin))
+        stream.data_mut().send.as_mut().is_some_and(|send| {
+            let pending = send.buf.on_lost(offset, usize::from(len), fin);
+            if pending && count {
+                bump(&mut send.counts.losses);
+            }
+            pending
+        })
     }
 
     /// Records that a packet carrying a control frame of `kind` about `key` with `value` was

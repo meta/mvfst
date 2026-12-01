@@ -86,6 +86,11 @@ impl<P: Prioritizer> StreamMut<'_, P> {
             .map_or(0, SendBuffer::acked_end)
     }
 
+    /// Returns what the stream's send half counted, `None` without one.
+    pub fn send_counts(&self) -> Option<StreamSendCounts> {
+        self.conn.stream_send_counts(self.id)
+    }
+
     /// Returns the state of the stream's send half, `None` without one.
     pub fn send_state(&self) -> Option<SendState> {
         self.conn.stream_send_state(self.id)
@@ -238,6 +243,18 @@ impl<P: Prioritizer> fmt::Debug for StreamMut<'_, P> {
             .field("id", &self.id)
             .finish_non_exhaustive()
     }
+}
+
+/// What a stream's send half counted, for mvfst's per-stream transport info. Each count stays at
+/// its maximum once there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamSendCounts {
+    /// STREAM frames that carried new bytes or the FIN for the first time, mvfst's
+    /// `numPacketsTxWithNewData`.
+    pub new_data_packets: u32,
+    /// Packets loss detection declared lost whose bytes or FIN of the stream became pending
+    /// again, mvfst's `streamLossCount`; probes and datagrams the backend dropped do not count.
+    pub losses: u32,
 }
 
 /// Whether consuming bytes made a flow-control update due.

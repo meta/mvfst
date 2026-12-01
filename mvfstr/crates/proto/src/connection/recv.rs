@@ -69,6 +69,7 @@ use crate::recovery::Space;
 use crate::recovery::sent::PacketEvent;
 use crate::recovery::sent::SentFlags;
 use crate::sources::AckedRun;
+use crate::sources::LossCause;
 use crate::streams::conn::StreamState;
 use crate::streams::recv_buf::RecvError;
 
@@ -309,7 +310,12 @@ impl<P: Prioritizer> Connection<P> {
         } = self;
         for space in [Space::Initial, Space::Data] {
             for packet in recovery.space(space).outstanding() {
-                sources.on_packet_event(Some(space), PacketEvent::Lost(packet), false, None);
+                sources.on_packet_event(
+                    Some(space),
+                    PacketEvent::Lost(packet),
+                    LossCause::Detected,
+                    None,
+                );
             }
         }
         let next_pn = Space::ALL.map(|space| self.recovery.space(space).next_pn());
@@ -980,24 +986,30 @@ impl<P: Prioritizer> Connection<P> {
             ..
         } = self;
         let mut acked_in_recovery = 0;
+        let mut acked_bytes = 0;
         let mut run = AckedRun::default();
         let outcome = recovery.on_ack_received(space, ack.ranges(), delay, ack_time, |event| {
             if let PacketEvent::Acked(packet) = &event
                 && packet.flags.contains(SentFlags::IN_FLIGHT)
-                && packet.on_path
-                && cc.in_recovery(packet.time_sent)
             {
-                acked_in_recovery += u64::from(packet.size);
+                acked_bytes += u64::from(packet.size);
+                if packet.on_path && cc.in_recovery(packet.time_sent) {
+                    acked_in_recovery += u64::from(packet.size);
+                }
             }
-            sources.on_packet_event(Some(space), event, false, Some(&mut run));
+            sources.on_packet_event(Some(space), event, LossCause::Detected, Some(&mut run));
         });
+        stats.bytes_acked += acked_bytes;
         run.flush(&mut sources.streams);
         let outcome = outcome.map_err(|e| ConnError {
             code: e.code(),
             frame_type: Some(frame_type(FrameKind::Ack)),
             reason: "ACK of a packet never sent",
         })?;
-        stats.lost_packets += u64::from(outcome.loss.lost_packets);
+        stats.count_losses(&outcome.loss);
+        if let Some(sample) = outcome.ack.rtt_sample {
+            stats.on_rtt_sample(sample, delay);
+        }
         counters.count_losses(&outcome.loss, outcome.ack.spurious);
         on_losses(cc, ack_time, &outcome.loss);
         if let Some((_, sent)) = outcome.ack.largest_newly_acked {
@@ -1281,11 +1293,14 @@ impl<P: Prioritizer> Connection<P> {
         } else {
             self.recovery.forget_space(Space::Data);
             let pool = self.sources.streams.pool().clone();
+            let retransmitted_bytes = self.sources.streams.retransmitted_bytes;
             let early = &mut self.sources.streams.streams;
             early.close_counts();
             self.counters
                 .add_streams(std::mem::take(&mut early.counters));
             self.sources.streams = StreamState::new(Side::Client, &self.config, pool);
+            // A count for the connection's life, which the early data's retransmissions are in.
+            self.sources.streams.retransmitted_bytes = retransmitted_bytes;
             self.sources.streams.on_peer_params(peer)
         };
         self.push_event(ConnEvent::EarlyData { accepted });

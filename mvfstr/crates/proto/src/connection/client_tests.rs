@@ -1466,6 +1466,41 @@ fn a_retry_after_0rtt_sends_the_early_data_again() {
     assert_eq!(client.readiness().count(), 0);
 }
 
+#[test]
+fn early_data_sent_again_stays_counted_as_retransmitted_once_0rtt_is_rejected() {
+    let config = resumable(&early_setup());
+    let rejecting = with_server(&config, Arc::new(TransportConfig::default()), false);
+    let (epoch, mut pair) = start(rejecting);
+    let client = pair.client.conn_mut();
+    let id = client.open_stream(Dir::Bi, ORDER).unwrap();
+    send_all(client, id, 1_000);
+    assert!(pair.run_until(epoch + LIMIT, |pair| !pair.client.sent.is_empty()));
+    // The early data goes back to its stream, as after a Retry, and is sent again before the
+    // server's answer arrives.
+    let client = pair.client.conn_mut();
+    assert!(
+        client
+            .sources
+            .streams
+            .on_stream_lost(id, 0, 1_000, true, false)
+    );
+    let now = pair.now;
+    transmit(client, now);
+    assert_eq!(client.stats().retransmitted_bytes, 1_000);
+    assert!(pair.run_until(epoch + LIMIT, |pair| {
+        pair.client.has_event(&ConnEvent::Confirmed)
+    }));
+    assert!(
+        pair.client
+            .has_event(&ConnEvent::EarlyData { accepted: false })
+    );
+    assert_eq!(
+        pair.client.conn().stats().retransmitted_bytes,
+        1_000,
+        "a count for the connection's life"
+    );
+}
+
 /// Checks that `packet_room` in `space` is the header a writer lays out for a `ty` packet on the
 /// first path, at a 4-byte packet number and Length field, plus the payload and the AEAD tag.
 fn assert_room_is_the_written_header(conn: &Connection, space: Space, ty: PacketType) {

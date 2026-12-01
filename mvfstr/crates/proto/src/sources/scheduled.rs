@@ -218,6 +218,9 @@ impl<P: Prioritizer> FrameSource for ScheduledSource<'_, P> {
                 credit_end,
             )
             .ok_or(Full)?;
+        if !emitted.retransmit {
+            bump(&mut send.counts.new_data_packets);
+        }
         let new = send.buf.sent_end() - before;
         send.credit.consume(new);
         state.conn_send.consume(new);
@@ -241,6 +244,7 @@ impl<P: Prioritizer> FrameSource for ScheduledSource<'_, P> {
         // does not count.
         if emitted.retransmit && cx.probes_due == 0 {
             bump(&mut state.streams.counters.retransmissions);
+            state.retransmitted_bytes += emitted.len as u64;
         }
         if blocked {
             bump(&mut state.streams.counters.stream_flow_blocked);
@@ -391,10 +395,10 @@ mod tests {
         let first = Some((Class::NewStream, slot(&s, ids[0])));
         // Stream 5's bytes and stream 8's FIN are sent and lost, behind streams with new bytes.
         write(&mut s, ids[5]);
-        assert!(s.on_stream_lost(ids[5], 0, 100, false));
+        assert!(s.on_stream_lost(ids[5], 0, 100, false, false));
         s.finish(ids[8]).unwrap();
         write(&mut s, ids[8]);
-        assert!(s.on_stream_lost(ids[8], 100, 0, true));
+        assert!(s.on_stream_lost(ids[8], 100, 0, true, false));
         assert_eq!(s.streams.lost(), 2);
         assert_eq!(candidate(&s, 0), first, "without probes, the wire order");
         assert_eq!(
@@ -417,7 +421,7 @@ mod tests {
         let (mut s, ids) = staged(1);
         write(&mut s, ids[0]);
         assert_eq!(s.streams.counters.retransmissions, 0, "fresh bytes");
-        assert!(s.on_stream_lost(ids[0], 0, 100, false));
+        assert!(s.on_stream_lost(ids[0], 0, 100, false, false));
         write(&mut s, ids[0]);
         assert_eq!(s.streams.counters.retransmissions, 1);
     }
@@ -426,10 +430,10 @@ mod tests {
     fn a_stream_frame_in_a_probe_does_not_count_as_a_retransmission() {
         let (mut s, ids) = staged(1);
         write(&mut s, ids[0]);
-        assert!(s.on_stream_lost(ids[0], 0, 100, false));
+        assert!(s.on_stream_lost(ids[0], 0, 100, false, false));
         write_with(&mut s, ids[0], 1);
         assert_eq!(s.streams.counters.retransmissions, 0, "in a probe");
-        assert!(s.on_stream_lost(ids[0], 0, 100, false));
+        assert!(s.on_stream_lost(ids[0], 0, 100, false, false));
         write(&mut s, ids[0]);
         assert_eq!(s.streams.counters.retransmissions, 1, "outside a probe");
     }
@@ -559,7 +563,7 @@ mod tests {
                 write(&mut s, ids[i]);
             }
             s.finish(ids[5]).unwrap();
-            assert!(s.on_stream_lost(ids[7], 0, 100, false));
+            assert!(s.on_stream_lost(ids[7], 0, 100, false, false));
             write(&mut s, ids[0]);
             assert_eq!(s.conn_send.available(), 0, "the connection window is spent");
             let offered = |s: &StreamState| next_with_visits(s, 0);
@@ -634,7 +638,7 @@ mod tests {
 
         write(&mut s, ids[1]);
         assert_eq!(counts(&s), (0, 1), "a sent FIN leaves the count");
-        assert!(s.on_stream_lost(ids[1], 100, 0, true));
+        assert!(s.on_stream_lost(ids[1], 100, 0, true, false));
         assert_eq!(
             counts(&s),
             (1, 1),
@@ -646,7 +650,7 @@ mod tests {
         write(&mut s, ids[2]);
         s.finish(ids[2]).unwrap();
         assert_eq!(counts(&s), (0, 2));
-        assert!(s.on_stream_lost(ids[2], 0, 100, false));
+        assert!(s.on_stream_lost(ids[2], 0, 100, false, false));
         assert_eq!(
             counts(&s),
             (1, 1),

@@ -1187,7 +1187,7 @@ impl Bbr3 {
     }
 
     /// Returns BBR.bw in bytes per second, 0 before the first rate sample.
-    pub(super) fn bw(&self) -> u64 {
+    pub(crate) fn bw(&self) -> u64 {
         self.bw
     }
 

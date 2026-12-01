@@ -3552,7 +3552,7 @@ mod tests {
     fn a_connections_stream_entry_keeps_its_size() {
         assert_eq!(
             size_of::<Entry<crate::streams::conn::StreamParts>>(),
-            704,
+            720,
             "bytes of a stream's entry in a connection's stream table"
         );
     }

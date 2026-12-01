@@ -145,6 +145,7 @@ use crate::recovery::Space;
 use crate::recovery::loss::TimeoutOutcome;
 use crate::recovery::sent::LossSummary;
 use crate::sources::CloseFrame;
+use crate::sources::LossCause;
 use crate::sources::Sources;
 use crate::sources::path::ALTERNATE;
 use crate::sources::path::CURRENT;
@@ -429,7 +430,8 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     tx_seq: u64,
     /// The DATAGRAM frames (RFC 9221) received and not yet read.
     datagrams_received: datagram::RecvQueue,
-    stats: ConnStats,
+    /// What [`stats`](Self::stats) reports from the connection's own counts.
+    stats: StatsCounts,
     /// The events counted since the last `take_counters`, but those the streams and the
     /// received-packet tracking count.
     counters: ConnCounters,
@@ -618,7 +620,7 @@ impl<P: Prioritizer> Connection<P> {
             sent_frames: Default::default(),
             tx_seq: 0,
             datagrams_received: datagram::RecvQueue::new(config.datagram_recv_queue()),
-            stats: ConnStats::default(),
+            stats: StatsCounts::default(),
             counters: ConnCounters {
                 paths_added: 1,
                 ..ConnCounters::default()
@@ -750,7 +752,8 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Applies a backend's report about datagrams this connection built: the packets of dropped
-    /// datagrams are declared lost at once, without a congestion response.
+    /// datagrams are declared lost at once, without a congestion response, and counted as
+    /// dropped rather than lost.
     pub fn on_tx_report(&mut self, _now: Instant, report: TxReport) {
         let TxReport::Dropped { tx, .. } = report else {
             return;
@@ -762,9 +765,9 @@ impl<P: Prioritizer> Connection<P> {
             ..
         } = self;
         let lost = recovery.on_tx_dropped(tx, |event| {
-            sources.on_packet_event(None, event, true, None);
+            sources.on_packet_event(None, event, LossCause::Dropped, None);
         });
-        stats.lost_packets += u64::from(lost.lost_packets);
+        stats.tx_dropped_packets += u64::from(lost.lost_packets);
     }
 
     /// Describes what [`poll_transmit`](Self::poll_transmit) would do now and why, without
@@ -849,11 +852,11 @@ impl<P: Prioritizer> Connection<P> {
             ..
         } = self;
         let outcome = recovery.on_timeout(now, amplification_blocked, |event| {
-            sources.on_packet_event(None, event, false, None);
+            sources.on_packet_event(None, event, LossCause::Detected, None);
         });
         match outcome {
             TimeoutOutcome::Lost(_, lost) => {
-                stats.lost_packets += u64::from(lost.lost_packets);
+                stats.count_losses(&lost);
                 counters.count_losses(&lost, 0);
                 on_losses(cc, now, &lost);
                 if recovery.takes_rate_samples() {
@@ -1233,15 +1236,49 @@ impl<P: Prioritizer> Connection<P> {
         self.cc.bandwidth()
     }
 
+    /// Returns the connection IDs mvfst's transport reports for the connection. An end's own ID
+    /// is the one its peer's newest packet on the current path was sent to, and the peer's is the
+    /// one this end sends to on the current path, which changes as mvfst's does when the
+    /// connection moves to a path with its own peer ID; none while that path has no usable one.
+    pub fn conn_ids(&self) -> ConnIds {
+        let peer = self.dcid_of(crate::PathId(0));
+        let (client, server) = match self.side {
+            Side::Client => (Some(self.rx_dcid), peer),
+            Side::Server => (peer, Some(self.rx_dcid)),
+        };
+        ConnIds {
+            client,
+            server,
+            client_chosen_dest: Some(self.original_dcid),
+        }
+    }
+
     /// Returns counters and current values for logs and benchmarks.
     pub fn stats(&self) -> ConnStats {
+        let counts = self.stats;
+        let rtt = self.recovery.rtt();
         ConnStats {
+            sent_packets: counts.sent_packets,
+            sent_bytes: counts.sent_bytes,
+            lost_packets: counts.lost_packets,
+            tx_dropped_packets: counts.tx_dropped_packets,
+            retransmitted_packets: counts.retransmitted_packets,
+            retransmitted_bytes: self.sources.retransmitted_bytes(),
+            bytes_acked: counts.bytes_acked,
+            recv_packets: counts.recv_packets,
+            recv_bytes: counts.recv_bytes,
             cwnd: self.cc.cwnd(),
+            bandwidth: self.cc.bandwidth(),
             bytes_in_flight: self.recovery.bytes_in_flight(),
-            smoothed_rtt: self.recovery.rtt().smoothed(),
-            latest_rtt: self.recovery.rtt().latest(),
-            rtt_var: self.recovery.rtt().var(),
-            ..self.stats
+            smoothed_rtt: rtt.smoothed(),
+            latest_rtt: rtt.latest(),
+            rtt_var: rtt.var(),
+            min_rtt: rtt.min(),
+            min_rtt_no_ack_delay: counts.min_rtt_no_ack_delay,
+            latest_ack_delay: counts.latest_ack_delay,
+            tx_inconsistent: counts.tx_inconsistent,
+            acks_received: counts.acks_received,
+            handshake_sent_bytes: counts.handshake_sent_bytes,
         }
     }
 
@@ -1866,14 +1903,31 @@ pub struct ConnStats {
     pub sent_packets: u64,
     /// Bytes sent in UDP payloads.
     pub sent_bytes: u64,
-    /// Packets declared lost.
+    /// Packets declared lost, in flight or not, which feeds mvfst's `totalPacketsMarkedLost`;
+    /// unlike mvfst's, the count includes packets that carried only ACK frames, which mvfst does
+    /// not track and so never declares lost. Packets in datagrams the backend dropped count in
+    /// `tx_dropped_packets` instead.
     pub lost_packets: u64,
+    /// Packets in datagrams the backend reported it dropped; they are lost at once.
+    pub tx_dropped_packets: u64,
+    /// In-flight packets loss detection declared lost, mvfst's `rtxCount`.
+    pub retransmitted_packets: u64,
+    /// STREAM and CRYPTO bytes written again outside probe packets, mvfst's
+    /// `totalBytesRetransmitted`. Unlike `retransmitted_packets`, the count takes bytes whatever
+    /// made them pending again: a declared loss, a Retry, a datagram the backend dropped, or a PTO
+    /// that queued more than its probe packets carried.
+    pub retransmitted_bytes: u64,
+    /// Bytes of in-flight packets newly acknowledged, on any path, mvfst's `totalBytesAcked`.
+    pub bytes_acked: u64,
     /// Packets received and processed.
     pub recv_packets: u64,
     /// Bytes received in UDP payloads.
     pub recv_bytes: u64,
     /// The congestion window in bytes.
     pub cwnd: u64,
+    /// The congestion controller's delivery rate estimate in bytes per second, as mvfst's
+    /// `getBandwidth`: BBR3's, and none from NewReno and CUBIC.
+    pub bandwidth: Option<u64>,
     /// Bytes in flight.
     pub bytes_in_flight: u64,
     /// The smoothed RTT.
@@ -1882,6 +1936,14 @@ pub struct ConnStats {
     pub latest_rtt: Duration,
     /// The RTT variation (RFC 9002).
     pub rtt_var: Duration,
+    /// The minimum RTT (RFC 9002), zero before the first sample.
+    pub min_rtt: Duration,
+    /// The smallest RTT sample less the ACK Delay of its ACK frame, among samples no smaller than
+    /// that delay, mvfst's `maybeMrttNoAckDelay`.
+    pub min_rtt_no_ack_delay: Option<Duration>,
+    /// The ACK Delay of the ACK frame that gave the latest RTT sample, as the frame carried it,
+    /// mvfst's `maybeLrttAckDelay`; zero before the first sample.
+    pub latest_ack_delay: Duration,
     /// Candidates that did not fit an empty packet and were skipped; expected to stay zero.
     pub tx_inconsistent: u64,
     /// ACK frames received, in every packet number space.
@@ -1889,6 +1951,56 @@ pub struct ConnStats {
     /// Bytes sent in Initial and Handshake packets before the connection closed, mvfst's
     /// `numHandshakeBytesSent`.
     pub handshake_sent_bytes: u64,
+}
+
+/// The connection IDs mvfst's transport reports: `getClientConnectionId`,
+/// `getServerConnectionId` and `getClientChosenDestConnectionId`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConnIds {
+    /// The client's ID.
+    pub client: Option<ConnectionId>,
+    /// The server's ID.
+    pub server: Option<ConnectionId>,
+    /// The Destination Connection ID of the client's first Initial packet.
+    pub client_chosen_dest: Option<ConnectionId>,
+}
+
+/// The [`ConnStats`] fields a connection counts itself, each as the field of its name; the others
+/// are read when [`Connection::stats`] is called.
+#[derive(Clone, Copy, Debug, Default)]
+struct StatsCounts {
+    sent_packets: u64,
+    sent_bytes: u64,
+    lost_packets: u64,
+    tx_dropped_packets: u64,
+    retransmitted_packets: u64,
+    bytes_acked: u64,
+    recv_packets: u64,
+    recv_bytes: u64,
+    min_rtt_no_ack_delay: Option<Duration>,
+    latest_ack_delay: Duration,
+    tx_inconsistent: u64,
+    acks_received: u64,
+    handshake_sent_bytes: u64,
+}
+
+impl StatsCounts {
+    /// Counts the losses of one loss detection pass.
+    fn count_losses(&mut self, loss: &LossSummary) {
+        self.lost_packets += u64::from(loss.lost_packets);
+        self.retransmitted_packets += u64::from(loss.newly_lost);
+    }
+
+    /// Records an RTT sample `latest` from an ACK frame whose ACK Delay field reads `ack_delay`.
+    fn on_rtt_sample(&mut self, latest: Duration, ack_delay: Duration) {
+        self.latest_ack_delay = ack_delay;
+        if let Some(adjusted) = latest.checked_sub(ack_delay) {
+            self.min_rtt_no_ack_delay = Some(
+                self.min_rtt_no_ack_delay
+                    .map_or(adjusted, |min| min.min(adjusted)),
+            );
+        }
+    }
 }
 
 /// The events a connection counted since its last [`Connection::take_counters`], for the QUIC
