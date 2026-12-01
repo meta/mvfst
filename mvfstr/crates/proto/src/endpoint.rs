@@ -143,15 +143,37 @@ pub enum RxDropReason {
 }
 
 /// The source ports a server does not accept connections from or move connections to: every port
-/// below a bound, and a sorted list of others. The endpoint checks the list before it routes a
-/// datagram for an unknown connection, and a server connection checks it when its peer's address
-/// changes, so a connection accepted before an update keeps its port. mvfst servers block such
-/// ports, typically those of well-known services, so that a spoofed source address cannot aim their
-/// replies at a service.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// below a bound, and of the others those of a sorted list, or those a [`SrcPortQuery`] blocks. The
+/// endpoint checks the list before it routes a datagram for an unknown connection, and a server
+/// connection checks it when its peer's address changes, so a connection accepted before an update
+/// keeps its port. mvfst servers block such ports, typically those of well-known services, so that
+/// a spoofed source address cannot aim their replies at a service.
+#[derive(Clone, Debug, Default)]
 pub struct SrcPortBlocklist {
     below: u16,
-    select: Box<[u16]>,
+    above: Above,
+}
+
+/// What decides about the ports at or above a [`SrcPortBlocklist`]'s bound.
+#[derive(Clone, Debug)]
+enum Above {
+    /// The ports of a sorted list are blocked.
+    Listed(Box<[u16]>),
+    /// A query is asked.
+    Asked(Arc<dyn SrcPortQuery>),
+}
+
+impl Default for Above {
+    fn default() -> Self {
+        Self::Listed(Box::default())
+    }
+}
+
+/// What a [`SrcPortBlocklist`] made by [`SrcPortBlocklist::asking`] asks about a port at or above
+/// its bound.
+pub trait SrcPortQuery: Send + Sync + fmt::Debug {
+    /// Returns whether `port` is blocked.
+    fn blocks(&self, port: u16) -> bool;
 }
 
 impl SrcPortBlocklist {
@@ -162,13 +184,25 @@ impl SrcPortBlocklist {
         select.dedup();
         Self {
             below,
-            select: select.into(),
+            above: Above::Listed(select.into()),
+        }
+    }
+
+    /// Returns a list that blocks every port below `below` and asks `query` about the others.
+    pub fn asking(below: u16, query: Arc<dyn SrcPortQuery>) -> Self {
+        Self {
+            below,
+            above: Above::Asked(query),
         }
     }
 
     /// Returns whether `port` is blocked.
     pub fn blocks(&self, port: u16) -> bool {
-        port < self.below || self.select.binary_search(&port).is_ok()
+        port < self.below
+            || match &self.above {
+                Above::Listed(select) => select.binary_search(&port).is_ok(),
+                Above::Asked(query) => query.blocks(port),
+            }
     }
 }
 
@@ -2344,6 +2378,42 @@ mod tests {
         assert!(!SrcPortBlocklist::default().blocks(0), "blocks nothing");
     }
 
+    /// A query that blocks the ports of its list and counts what it is asked.
+    #[derive(Debug, Default)]
+    struct CountingQuery {
+        blocked: Vec<u16>,
+        asked: AtomicU64,
+    }
+
+    impl CountingQuery {
+        fn asked(&self) -> u64 {
+            self.asked.load(Ordering::Relaxed)
+        }
+    }
+
+    impl SrcPortQuery for CountingQuery {
+        fn blocks(&self, port: u16) -> bool {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            self.blocked.contains(&port)
+        }
+    }
+
+    #[test]
+    fn an_asked_list_asks_only_about_ports_at_or_above_its_bound_and_blocks_what_the_query_blocks()
+    {
+        let query = Arc::new(CountingQuery {
+            blocked: vec![4000],
+            ..CountingQuery::default()
+        });
+        let list = SrcPortBlocklist::asking(1024, query.clone());
+        assert!(list.blocks(80));
+        assert_eq!(query.asked(), 0, "a port below the bound");
+        assert!(list.blocks(4000));
+        assert_eq!(query.asked(), 1);
+        assert!(!list.blocks(4001));
+        assert_eq!(query.asked(), 2);
+    }
+
     /// Returns the metadata of a datagram from `port` of the client's IP.
     fn from_port(now: Instant, port: u16) -> RxMeta {
         RxMeta {
@@ -2992,6 +3062,33 @@ mod tests {
         assert_eq!(
             endpoint.counting_calls, 0,
             "the hit path does not make a counting call"
+        );
+    }
+
+    #[test]
+    fn a_known_connections_short_header_datagrams_ask_the_list_nothing() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (_, datagram) = client(&setup, now);
+        let offered = offer(&mut endpoint, now, &datagram);
+        let dcid: [u8; 8] = offered.dcid[..].try_into().unwrap();
+        accept_as_key(&mut endpoint, &setup, now, offered).unwrap();
+        let query = Arc::new(CountingQuery::default());
+        endpoint.set_src_port_blocklist(Some(Arc::new(SrcPortBlocklist::asking(0, query.clone()))));
+        let packet = short_header(dcid, 100);
+        for _ in 0..3 {
+            assert!(matches!(
+                endpoint.route(now, &meta(now), &packet),
+                Route::Existing(KEY)
+            ));
+        }
+        assert_eq!(query.asked(), 0, "the hit path asks nothing");
+        incoming(endpoint.route(now, &from_port(now, 40_000), &initial(1200, 8)));
+        assert_eq!(
+            query.asked(),
+            1,
+            "an Initial for an unknown connection from a new port"
         );
     }
 

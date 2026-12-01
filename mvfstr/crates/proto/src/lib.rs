@@ -110,6 +110,7 @@ pub use endpoint::Route;
 pub use endpoint::RxDropReason;
 pub use endpoint::SrcPortBlocklist;
 pub use endpoint::SrcPortDrops;
+pub use endpoint::SrcPortQuery;
 pub use endpoint::StatelessKind;
 pub use endpoint::StatelessReply;
 pub use events::AppCode;
