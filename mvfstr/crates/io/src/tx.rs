@@ -402,6 +402,10 @@ impl Tx {
         &self.caps
     }
 
+    pub(crate) fn set_send_buffer(&mut self, bytes: usize) {
+        self.caps.send_buffer = bytes;
+    }
+
     pub(crate) fn blocked(&self) -> bool {
         self.blocked
     }

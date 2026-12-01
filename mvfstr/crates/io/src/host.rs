@@ -230,6 +230,14 @@ impl<H: IoHost> HostBackend<H> {
     pub fn icmp_errors(&self) -> u64 {
         self.tx.icmp_errors
     }
+
+    /// Reads the socket's send buffer into [`TxCaps::send_buffer`] again, for a caller that
+    /// resized the buffer after the open, which the capabilities otherwise report as it was then.
+    pub fn reread_send_buffer(&mut self) {
+        // An unreadable size is reported as 0, as the open's probe reports it.
+        self.tx
+            .set_send_buffer(self.socket.send_buffer_size().unwrap_or(0));
+    }
 }
 
 impl<H: IoHost> TxBackend for HostBackend<H> {
@@ -858,6 +866,21 @@ mod tests {
             host.poll(Some(HANG_GUARD)).unwrap();
         }
         panic!("no batch within 8 host polls");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_reread_reports_the_send_buffer_the_socket_was_resized_to_after_the_open() {
+        let host = ManualHost::new().unwrap();
+        let mut backend = bind(&host, 1);
+        let opened = backend.caps().send_buffer;
+        backend.socket.set_send_buffer_size(64 * 1024).unwrap();
+        let resized = backend.socket.send_buffer_size().unwrap();
+        assert_ne!(resized, opened, "the kernel took the new size");
+        assert_eq!(backend.caps().send_buffer, opened, "as probed at the open");
+
+        backend.reread_send_buffer();
+        assert_eq!(backend.caps().send_buffer, resized);
     }
 
     /// Binds a backend on `host` to an IPv4 loopback port, with kernel release when `txtime` is
