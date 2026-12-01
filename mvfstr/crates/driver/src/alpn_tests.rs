@@ -51,6 +51,7 @@ use crate::QuicApplication;
 use crate::QuicSession;
 use crate::Refusal;
 use crate::SendSink;
+use crate::stats::ConnMarks;
 use crate::test_support::ORDER;
 use crate::test_support::configs_offering;
 use crate::test_support::handshaken_pair_offering;
@@ -516,6 +517,7 @@ fn info() -> ConnInfo {
 struct Lender {
     wake: Arc<ConnWake>,
     dirty: bool,
+    marks: ConnMarks,
 }
 
 impl Lender {
@@ -529,6 +531,7 @@ impl Lender {
                 },
             ),
             dirty: false,
+            marks: ConnMarks::default(),
         }
     }
 
@@ -538,6 +541,7 @@ impl Lender {
             pair.now,
             &self.wake,
             &mut self.dirty,
+            &mut self.marks,
         )
     }
 

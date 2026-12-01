@@ -78,6 +78,8 @@ pub(crate) struct Rx {
     delays: Reservoir,
     /// Valid buffers until the next receive-delay sample, the last of them included.
     until_sample: usize,
+    /// Datagrams the kernel cut short to fit their buffers, since the count was last cleared.
+    truncated: u64,
     /// The `recvmmsg` calls made, for tests that count them.
     #[cfg(test)]
     pub(crate) calls: usize,
@@ -142,6 +144,7 @@ impl Rx {
             latest: placeholder.meta.rx_time,
             delays: Reservoir::new(if stamps { RX_DELAY_SAMPLES } else { 0 }),
             until_sample: RX_DELAY_EVERY,
+            truncated: 0,
             #[cfg(test)]
             calls: 0,
         }
@@ -224,10 +227,17 @@ impl Rx {
             let entry = &mut self.entries[i];
             entry.len = len;
             entry.valid = false;
-            // A cut-short datagram, or the tail of a GRO run, cannot be parsed; an empty one does
-            // not hold a packet and would have a zero stride. Cut-short control data may have lost
-            // the GRO segment size, which would turn a run into one bad datagram. Drop all three.
-            if len == 0 || hdr.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+            // An empty datagram does not hold a packet and would have a zero stride. A cut-short
+            // datagram, or the tail of a GRO run, cannot be parsed, and cut-short control data may
+            // have lost the GRO segment size, which would turn a run into one bad datagram. Drop
+            // all three, and count the cut-short datagrams; cut-short control data comes from the
+            // host's sizing, not from the peer.
+            if len == 0 {
+                continue;
+            }
+            let flags = hdr.msg_hdr.msg_flags;
+            if flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+                self.truncated += u64::from(flags & libc::MSG_TRUNC != 0);
                 continue;
             }
             let Some(src) = sys::to_socket_addr(&self.names[i], hdr.msg_hdr.msg_namelen) else {
@@ -341,9 +351,10 @@ impl Rx {
         self.received < self.hdrs.len()
     }
 
-    /// Returns the receive delays sampled since the reservoir was last cleared.
-    pub(crate) fn delays(&mut self) -> &mut Reservoir {
-        &mut self.delays
+    /// Returns the receive delays sampled since the reservoir was last cleared, and the count of
+    /// datagrams cut short since it was last cleared.
+    pub(crate) fn samples(&mut self) -> (&mut Reservoir, &mut u64) {
+        (&mut self.delays, &mut self.truncated)
     }
 
     /// Returns the buffers of the last batch that hold datagrams.
@@ -1325,7 +1336,23 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn a_datagram_whose_control_data_was_cut_short_is_discarded() {
+    fn a_datagram_longer_than_its_buffer_is_discarded_and_counted_as_truncated() {
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let socket = crate::socket::open(local, None, &SocketOptions::default()).unwrap();
+        let to = socket.local_addr().unwrap().as_socket().unwrap();
+        let sender = std::net::UdpSocket::bind(local).unwrap();
+        sender.send_to(&[1; 100], to).unwrap();
+        sender.send_to(&[2; 10], to).unwrap();
+        let mut rx = Rx::new(2, 64, false, false);
+        let got = batch(&mut rx, socket.as_raw_fd());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].4, [2; 10]);
+        assert_eq!(rx.truncated, 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_datagram_whose_control_data_was_cut_short_is_discarded_but_not_counted_as_truncated() {
         let local = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
         let read_ttl = SocketOptions {
             read_ttl: true,
@@ -1369,6 +1396,8 @@ mod tests {
         let mut rx = Rx::new(1, 2048, false, false);
         assert_eq!(rx.recv(socket.as_raw_fd(), &mut idle_tx()).unwrap(), 0);
         assert_eq!(rx.buffers().count(), 0);
+        // The host sized the control space, not the peer the datagram.
+        assert_eq!(rx.truncated, 0);
     }
 
     #[test]

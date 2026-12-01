@@ -40,6 +40,7 @@ use roxygen_runtime::worker::CleanupRegistrationError;
 use roxygen_runtime::worker::WorkerContext;
 use rustls::pki_types::ServerName;
 
+use crate::CloseCode;
 use crate::ConnHandle;
 use crate::HostTimers;
 use crate::QuicApplication;
@@ -53,6 +54,7 @@ use crate::timers::Kind;
 use crate::turn::Core;
 use crate::turn::EndpointStats;
 use crate::turn::Limits;
+use crate::turn::QUIESCE_CLOSE;
 use crate::turn::Server;
 #[cfg(test)]
 use crate::turn::TxRecord;
@@ -529,8 +531,15 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
     /// and abort what is left at the forced deadline. A `grace` past the clock's range, such as
     /// `Duration::MAX`, never forces a close.
     pub fn quiesce(&self, grace: Duration) {
+        self.quiesce_with(grace, QUIESCE_CLOSE);
+    }
+
+    /// Starts a graceful shutdown as [`quiesce`](Self::quiesce) does, which closes the connections
+    /// still open after `grace` as [`ConnHandle::close_with`](crate::ConnHandle::close_with) closes
+    /// one with `code`, and counts their closes under `code`.
+    pub fn quiesce_with(&self, grace: Duration, code: CloseCode) {
         if let Some(core) = self.core.upgrade() {
-            core.quiesce(grace);
+            core.quiesce(grace, code);
         }
     }
 

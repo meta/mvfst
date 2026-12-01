@@ -54,6 +54,7 @@ use mvfstr_proto::Incoming;
 use mvfstr_proto::InlineSealer;
 use mvfstr_proto::Inputs;
 use mvfstr_proto::NewConnectionGate;
+use mvfstr_proto::PacketDrop;
 use mvfstr_proto::PathId;
 use mvfstr_proto::Random;
 use mvfstr_proto::Release;
@@ -149,6 +150,9 @@ const QUIESCE_FORCE_AFTER: Duration = Duration::from_secs(1);
 
 /// The grace period of a quiesce that the worker starts by draining.
 const WORKER_QUIESCE_GRACE: Duration = Duration::from_secs(5);
+
+/// The code a quiesce closes the connections still open with unless it was given one: NO_ERROR.
+pub(crate) const QUIESCE_CLOSE: CloseCode = CloseCode::Transport(0);
 
 /// The backend key stateless replies are sent under; the slab never hands out its index.
 const STATELESS: ConnKey = ConnKey {
@@ -685,8 +689,9 @@ struct Sched {
     host_wake: HostWake,
     /// Fires when the worker starts shutting down; `None` once it has.
     quiescing: Option<WorkerQuiescing>,
-    /// A quiesce requested through the handle, with its grace period.
-    quiesce_request: Option<Duration>,
+    /// A quiesce requested through the handle, with its grace period and the code it closes the
+    /// connections still open with.
+    quiesce_request: Option<(Duration, CloseCode)>,
     quiesce: Option<Quiesce>,
     /// Under a work budget, the quiesce sweeps not finished.
     sweeps: Sweeps,
@@ -915,10 +920,12 @@ pub(crate) fn add_buckets(total: &mut [u64; 8], counts: [u64; 8]) {
 /// past the clock's range.
 #[derive(Clone, Copy, Debug)]
 struct Quiesce {
-    /// When the connections still open are closed with NO_ERROR.
+    /// When the connections still open are closed with `code`.
     close_at: Option<Instant>,
     /// When the connections still open are aborted.
     abort_at: Option<Instant>,
+    /// The code the close step closes with, as a host's close command does.
+    code: CloseCode,
 }
 
 /// The action a quiesce sweep takes on each connection.
@@ -926,7 +933,7 @@ struct Quiesce {
 enum SweepKind {
     /// Notifies the connection's session of the quiesce.
     Notify,
-    /// Closes the connection with NO_ERROR.
+    /// Closes the connection with the quiesce's code.
     Close,
     /// Aborts the connection.
     Abort,
@@ -1421,8 +1428,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     }
 
     /// Moves the QUIC stats counted since the last take into `delta`: the driver's and its
-    /// connections', its endpoint's counters, and its server socket's samples, which the take
-    /// clears.
+    /// connections', its endpoint's counters, and its server socket's samples and cut-short
+    /// datagrams, which the take clears.
     pub(crate) fn take_stats(&self, delta: &mut StatsDelta) {
         let mut stats = self.stats.borrow_mut();
         self.fold_stats(&mut stats);
@@ -1442,6 +1449,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 .txtime_lateness_us
                 .extend_from_slice(samples.txtime_lateness_us.samples());
             samples.txtime_lateness_us.clear();
+            delta.counters.drops[PacketDrop::InvalidPacketSize.index()] +=
+                std::mem::take(samples.truncated);
         }
     }
 
@@ -1596,11 +1605,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         Err(error)
     }
 
-    /// Requests a graceful shutdown with `grace`; a quiesce already running keeps its own.
-    pub(crate) fn quiesce(&self, grace: Duration) {
+    /// Requests a graceful shutdown with `grace` that closes what is left with `code`; a quiesce
+    /// already running keeps its own.
+    pub(crate) fn quiesce(&self, grace: Duration, code: CloseCode) {
         let mut sched = self.sched.borrow_mut();
         if sched.quiesce.is_none() && sched.quiesce_request.is_none() {
-            sched.quiesce_request = Some(grace);
+            sched.quiesce_request = Some((grace, code));
         }
         drop(sched);
         self.shared.wake_task();
@@ -1852,7 +1862,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         {
             sched.quiescing = None;
             if sched.quiesce.is_none() && sched.quiesce_request.is_none() {
-                sched.quiesce_request = Some(WORKER_QUIESCE_GRACE);
+                sched.quiesce_request = Some((WORKER_QUIESCE_GRACE, QUIESCE_CLOSE));
             }
         }
         drop(sched);
@@ -1890,12 +1900,13 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// Starts a requested quiesce, and closes or aborts what is left once its times come.
     fn quiesce_steps(&self, now: Instant) {
         let request = self.sched.borrow_mut().quiesce_request.take();
-        if let Some(grace) = request {
+        if let Some((grace, code)) = request {
             // A grace too long for the clock, such as `Duration::MAX`, never forces a close.
             let close_at = now.checked_add(grace);
             self.sched.borrow_mut().quiesce = Some(Quiesce {
                 close_at,
                 abort_at: close_at.and_then(|at| at.checked_add(QUIESCE_FORCE_AFTER)),
+                code,
             });
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.app.borrow_mut().quiesce()))
             {
@@ -1924,16 +1935,26 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         if self.budget.is_some() {
             self.sched.borrow_mut().sweeps.push(kind);
         } else {
+            let code = self.quiesce_code();
             self.for_each_entry("quiesce", |key, entry| {
-                self.sweep_entry(kind, now, key, entry);
+                self.sweep_entry(kind, now, code, key, entry);
             });
         }
+    }
+
+    /// Returns the code the running quiesce closes with.
+    fn quiesce_code(&self) -> CloseCode {
+        self.sched
+            .borrow()
+            .quiesce
+            .map_or(QUIESCE_CLOSE, |quiesce| quiesce.code)
     }
 
     /// Walks the queued quiesce sweeps on from their cursor, oldest first: at most
     /// [`SWEEP_PER_TURN`] slab entries a turn, in steps of [`BUDGET_STEP`] that are units of work.
     #[cold]
     fn walk_sweeps(&self, now: Instant) {
+        let code = self.quiesce_code();
         let mut walked = 0;
         while walked < SWEEP_PER_TURN {
             let Some((kind, next)) = self.sched.borrow().sweeps.front() else {
@@ -1953,7 +1974,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     continue;
                 };
                 self.with_entry(key, "quiesce", |entry| {
-                    self.sweep_entry(kind, now, key, entry);
+                    self.sweep_entry(kind, now, code, key, entry);
                 });
             }
             walked += stop - next;
@@ -1965,6 +1986,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         &self,
         kind: SweepKind,
         now: Instant,
+        code: CloseCode,
         key: ConnKey,
         entry: &mut Entry<A::Session, B>,
     ) {
@@ -1976,9 +1998,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 self.queue_app(key, entry);
             }
             SweepKind::Close => {
-                entry
-                    .conn
-                    .close_transport(now, TransportErrorCode::NO_ERROR, Bytes::new());
+                entry.marks.host_close(code);
+                code.close(&mut entry.conn, now, Bytes::new());
                 self.mark_dirty(key, entry);
                 self.queue_app(key, entry);
                 self.after_transport(key, entry);
@@ -2275,7 +2296,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             return true;
         }
         if mem::take(quiesce_due) {
-            session.on_quiesce(&mut Conn::new(conn, now, wake, &mut dirty));
+            session.on_quiesce(&mut Conn::new(conn, now, wake, &mut dirty, marks));
             if deliver(
                 conn,
                 session,
@@ -2291,7 +2312,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
         if mem::take(app_due) {
             let mut cx = Context::from_waker(app_waker);
-            let _ = session.poll_session(&mut cx, &mut Conn::new(conn, now, wake, &mut dirty));
+            let _ =
+                session.poll_session(&mut cx, &mut Conn::new(conn, now, wake, &mut dirty, marks));
             if deliver(
                 conn,
                 session,
@@ -4180,7 +4202,7 @@ fn deliver<S: QuicSession>(
         if let Some(event) = conn.poll_event() {
             let drained = event == ConnEvent::Drained;
             stats.borrow_mut().observe(marks, &event);
-            session.on_event(&mut Conn::new(conn, now, wake, dirty), event);
+            session.on_event(&mut Conn::new(conn, now, wake, dirty, marks), event);
             if drained {
                 return true;
             }
@@ -4192,7 +4214,7 @@ fn deliver<S: QuicSession>(
                 StreamReady::Reset { code, .. } => stats.borrow_mut().stream_reset(code),
                 _ => {}
             }
-            session.on_stream(&mut Conn::new(conn, now, wake, dirty), id, ready);
+            session.on_stream(&mut Conn::new(conn, now, wake, dirty, marks), id, ready);
         } else {
             return false;
         }

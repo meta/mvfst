@@ -29,6 +29,7 @@ use mvfstr_proto::datagram::datagram_frame_len;
 use roxygen_runtime::worker::SubmitError;
 
 use crate::stats::CloseCode;
+use crate::stats::ConnMarks;
 use crate::wake;
 use crate::wake::Close;
 use crate::wake::ConnWake;
@@ -42,21 +43,25 @@ pub struct Conn<'a> {
     now: Instant,
     wake: &'a Arc<ConnWake>,
     dirty: &'a mut bool,
+    marks: &'a mut ConnMarks,
 }
 
 impl<'a> Conn<'a> {
-    /// Lends `conn` for one callback at `now`; mutable access sets `dirty`.
+    /// Lends `conn`, whose stats keep `marks`, for one callback at `now`; mutable access sets
+    /// `dirty`.
     pub(crate) fn new(
         conn: &'a mut Connection,
         now: Instant,
         wake: &'a Arc<ConnWake>,
         dirty: &'a mut bool,
+        marks: &'a mut ConnMarks,
     ) -> Self {
         Self {
             conn,
             now,
             wake,
             dirty,
+            marks,
         }
     }
 }
@@ -84,6 +89,14 @@ impl Conn<'_> {
     /// Returns a handle for reaching this connection from other tasks or threads.
     pub fn handle(&self) -> ConnHandle {
         ConnHandle::new(Arc::clone(self.wake))
+    }
+
+    /// Closes the connection now, as [`ConnHandle::close_with`] does in the connection's next
+    /// turn.
+    pub fn close_with(&mut self, code: CloseCode, reason: Bytes) {
+        *self.dirty = true;
+        self.marks.host_close(code);
+        code.close(self.conn, self.now, reason);
     }
 }
 
@@ -389,7 +402,8 @@ impl ConnHandle {
     }
 
     /// Closes the connection as mvfst closes one with proxygen's `QuicError` `code` (see
-    /// [`CloseCode`]), and counts the close under `code` in the driver's stats if the connection
+    /// [`CloseCode`]), with `reason` unless `code` is a local one, whose close carries mvfst's
+    /// "Internal error", and counts the close under `code` in the driver's stats if the connection
     /// was still open. The first close wins: a later one succeeds, and changes the connection
     /// only if it is a CONNECTION_RESET or CONNECTION_ABANDONED close that the driver takes after
     /// the first, which ends the closing period at once as mvfst's `closeNow` does. The close is
@@ -430,9 +444,10 @@ mod tests {
         let now = pair.now;
         let wake = ConnWake::new(Arc::new(Shared::default()), KEY);
         let mut dirty = false;
+        let mut marks = ConnMarks::default();
 
         {
-            let conn = Conn::new(pair.client.conn_mut(), now, &wake, &mut dirty);
+            let conn = Conn::new(pair.client.conn_mut(), now, &wake, &mut dirty, &mut marks);
             assert_eq!(conn.now(), now);
             let _ = conn.stats();
             let _ = conn.remote_address();
@@ -444,7 +459,7 @@ mod tests {
         assert!(!dirty, "reads leave the connection clean");
 
         let id = {
-            let mut conn = Conn::new(pair.client.conn_mut(), now, &wake, &mut dirty);
+            let mut conn = Conn::new(pair.client.conn_mut(), now, &wake, &mut dirty, &mut marks);
             let id = conn.open_stream(Dir::Bi, ORDER).expect("a stream opens");
             conn.handle().wake().expect("the connection is live");
             conn.stream_waker(id).wake();

@@ -318,8 +318,8 @@ pub trait Backend: TxBackend + RxBackend + Sized + 'static {
     /// Returns the local address the socket is bound to.
     fn local_addr(&self) -> io::Result<SocketAddr>;
 
-    /// Lends the backend's sample reservoirs, which keep filling until the caller clears them. A
-    /// backend that does not sample returns `None`.
+    /// Lends the backend's sample reservoirs and its count of cut-short datagrams, which keep
+    /// filling until the caller clears them. A backend that does not sample returns `None`.
     fn stats(&mut self) -> Option<IoSamples<'_>> {
         None
     }
@@ -334,6 +334,9 @@ pub struct IoSamples<'a> {
     /// How late sampled messages with a kernel release left the host, in µs, negative for early
     /// (`quic_mvfstr_txtime_lateness_us`); empty unless the socket samples TX timestamps.
     pub txtime_lateness_us: &'a mut Reservoir,
+    /// Datagrams the kernel cut short to fit their receive buffers, which the backend dropped,
+    /// since the count was last cleared (`packet_drop_reason_INVALID_PACKET_SIZE`).
+    pub truncated: &'a mut u64,
 }
 
 #[cfg(test)]

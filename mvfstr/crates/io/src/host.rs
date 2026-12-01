@@ -367,9 +367,11 @@ impl<H: IoHost + Clone> Backend for HostBackend<H> {
     }
 
     fn stats(&mut self) -> Option<IoSamples<'_>> {
+        let (rx_delay_us, truncated) = self.rx.samples();
         Some(IoSamples {
-            rx_delay_us: self.rx.delays(),
+            rx_delay_us,
             txtime_lateness_us: self.tx.lateness(),
+            truncated,
         })
     }
 }

@@ -25,6 +25,7 @@ use mvfstr_proto::CongestionControl;
 use mvfstr_proto::ConnEvent;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::Dir;
+use mvfstr_proto::PacketDrop;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
 use mvfstr_proto::TransportConfig;
@@ -69,6 +70,8 @@ struct Script {
     panics: Cell<bool>,
     /// The code of a RESET_STREAM that the next `poll_session` sends on a new stream.
     reset: Cell<Option<u32>>,
+    /// The code the next `poll_session` closes the connection with.
+    close: Cell<Option<CloseCode>>,
 }
 
 /// A [`Bulk`] session that also follows its [`Script`].
@@ -121,6 +124,9 @@ impl QuicSession for Watched {
             let id = conn.open_stream(Dir::Uni, ORDER).expect("a stream opens");
             let mut stream = conn.stream(id).expect("open");
             stream.reset(AppCode::from_u32(code)).expect("open");
+        }
+        if let Some(code) = self.script.close.take() {
+            conn.close_with(code, Bytes::new());
         }
         self.bulk.poll_session(cx, conn)
     }
@@ -616,7 +622,7 @@ fn host_close(code: CloseCode) -> (crate::CodeCounts, crate::CodeCounts) {
         .close_with(code, Bytes::new())
         .expect("open");
     rig.lab.run_quiet(Duration::from_secs(1));
-    assert!(client.closed.get(), "the client learns of the close");
+    assert!(client.closed.get(), "the client receives the close");
     (
         rig.take_server().counters.closes,
         rig.take_client().counters.closes,
@@ -639,6 +645,34 @@ fn a_host_close_with_a_transport_code_sends_that_code() {
     let (server, client) = host_close(CloseCode::Transport(0x3));
     assert_eq!(server.get(CloseCode::Transport(0x3)), 1);
     assert_eq!(client.get(CloseCode::Transport(0x3)), 1);
+}
+
+/// Has the server's session close its end of a new connection with `code` in its turn, and
+/// returns the closes the server and the client counted.
+fn session_close(code: CloseCode) -> (crate::CodeCounts, crate::CodeCounts) {
+    let rig = Rig::new(Plan::default());
+    let (client, server) = rig.establish();
+    rig.take_server();
+    rig.take_client();
+    rig.server_session(0).1.close.set(Some(code));
+    server.poke(1);
+    rig.lab.run_quiet(Duration::from_secs(1));
+    assert!(client.closed.get(), "the client receives the close");
+    (
+        rig.take_server().counters.closes,
+        rig.take_client().counters.closes,
+    )
+}
+
+#[test]
+fn a_session_s_close_with_a_local_code_counts_that_code_and_sends_internal_error() {
+    let (server, client) = session_close(CloseCode::SHUTTING_DOWN);
+    assert_eq!(
+        (server.get(CloseCode::SHUTTING_DOWN), server.total()),
+        (1, 1)
+    );
+    let internal = CloseCode::Transport(TransportErrorCode::INTERNAL_ERROR.into_inner());
+    assert_eq!((client.get(internal), client.total()), (1, 1));
 }
 
 #[test]
@@ -1198,4 +1232,53 @@ fn an_attempt_during_a_quiesce_counts_as_refused() {
     let c = rig.take_server().counters;
     assert_eq!((c.accept_refusals, c.refusals), (1, 1));
     assert_eq!(rig.attempts.get(), 1, "the application is not asked");
+}
+
+#[test]
+fn a_quiesce_with_a_local_code_counts_the_connections_it_closes_under_that_code() {
+    let rig = Rig::new(Plan::default());
+    let (client, _) = rig.establish();
+    rig.take_server();
+    rig.take_client();
+    rig.server
+        .quiesce_with(Duration::ZERO, CloseCode::SHUTTING_DOWN);
+    rig.lab.run_until(|| client.closed.get());
+    let server = rig.take_server().counters.closes;
+    assert_eq!(
+        (server.get(CloseCode::SHUTTING_DOWN), server.total()),
+        (1, 1)
+    );
+    let client = rig.take_client().counters.closes;
+    let internal = CloseCode::Transport(TransportErrorCode::INTERNAL_ERROR.into_inner());
+    assert_eq!((client.get(internal), client.total()), (1, 1));
+}
+
+#[test]
+fn each_connection_with_a_bandwidth_estimate_gives_a_bandwidth_sample() {
+    let rig = Rig::new(Plan::default());
+    let with = |controller| {
+        config(Settings {
+            congestion_control: Some(controller),
+            ..Settings::default()
+        })
+    };
+    let (bbr, _) = rig.connect(with(CongestionControl::Bbr3), 1, Some(100_000));
+    let (cubic, _) = rig.connect(with(CongestionControl::Cubic), 1, Some(100_000));
+    rig.lab
+        .run_until(|| bbr.connected.get() && cubic.connected.get());
+    rig.lab.run_quiet(Duration::from_millis(500));
+    let bandwidth = rig.take_client().bandwidth;
+    assert_eq!(bandwidth.len(), 1, "only BBR3 keeps an estimate");
+    assert!(bandwidth[0] > 0);
+}
+
+#[test]
+fn datagrams_the_server_socket_found_cut_short_count_as_invalid_packet_size() {
+    let rig = Rig::new(Plan::default());
+    rig.lab.net.cut_short(SERVER, 2);
+    rig.lab.settle();
+    let first = rig.take_server().counters;
+    assert_eq!(first.drops[PacketDrop::InvalidPacketSize.index()], 2);
+    let second = rig.take_server().counters;
+    assert_eq!(second.drops[PacketDrop::InvalidPacketSize.index()], 0);
 }

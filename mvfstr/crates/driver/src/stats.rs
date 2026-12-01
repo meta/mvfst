@@ -22,9 +22,9 @@
 //! then. Otherwise it reaches the take after: the connection's first touch after the next take
 //! harvests it, and if no touch comes before the take after, that take does, or a later one while
 //! more than [`IDLE_HARVESTS`] connections wait, one take later for each [`IDLE_HARVESTS`] of them.
-//! Each touch that transport work makes also writes the connection's smoothed RTT and bytes in
-//! flight into a dense side array indexed by slot, which a take reads whole, 8 bytes a connection,
-//! for the samples.
+//! Each touch that transport work makes also writes the connection's smoothed RTT, bytes in
+//! flight and bandwidth estimate into a dense side array indexed by slot, which a take reads whole,
+//! 12 bytes a connection, for the samples.
 
 use std::time::Instant;
 
@@ -100,9 +100,9 @@ impl CloseCode {
     }
 
     /// Closes `conn` as mvfst closes a connection with this code: with a CONNECTION_CLOSE that
-    /// carries an application or transport code; at once and without sending for a stateless
-    /// reset or an abandoned connection; and with an INTERNAL_ERROR CONNECTION_CLOSE for any
-    /// other local code.
+    /// carries an application or transport code and `reason`; at once and without sending for a
+    /// stateless reset or an abandoned connection; and for any other local code, with an
+    /// INTERNAL_ERROR CONNECTION_CLOSE that carries mvfst's "Internal error" instead of `reason`.
     pub(crate) fn close(self, conn: &mut Connection, now: Instant, reason: Bytes) {
         match self {
             CloseCode::Application(code) => conn.close(now, AppCode(varint(code)), reason),
@@ -110,9 +110,11 @@ impl CloseCode {
                 conn.close_transport(now, TransportErrorCode::new(varint(code)), reason);
             }
             CloseCode::CONNECTION_RESET | CloseCode::CONNECTION_ABANDONED => conn.abort(),
-            CloseCode::Local(_) => {
-                conn.close_transport(now, TransportErrorCode::INTERNAL_ERROR, reason);
-            }
+            CloseCode::Local(_) => conn.close_transport(
+                now,
+                TransportErrorCode::INTERNAL_ERROR,
+                Bytes::from_static(LOCAL_CLOSE_REASON),
+            ),
         }
     }
 
@@ -151,6 +153,9 @@ impl CloseCode {
         }
     }
 }
+
+/// The reason phrase of mvfst's CONNECTION_CLOSE for a local error code.
+const LOCAL_CLOSE_REASON: &[u8] = b"Internal error";
 
 /// `TransportErrorCode::CRYPTO_ERROR`, the first of the range a TLS alert maps into.
 const CRYPTO_ERROR: u64 = 0x100;
@@ -346,9 +351,10 @@ pub struct StatsBlock {
     /// [`PacketDrop`], at its [`index`](PacketDrop::index) (`packet_drop_reason_<R>`): the
     /// connections' drops, and the endpoint's malformed long headers (`PARSE_ERROR_LONG_HEADER`),
     /// unsupported versions (`INVALID_PACKET_VERSION`), Initials in datagrams under 1,200 bytes
-    /// (`INVALID_PACKET_SIZE`, as mvfst drops them) and datagrams from blocked source ports
-    /// (`INVALID_SRC_PORT`, counted once). [`PacketDrop::IntegrityLimit`] has no mvfst reason and
-    /// feeds `quic_mvfstr_integrity_limit_drop` instead.
+    /// (`INVALID_PACKET_SIZE`, as mvfst drops them), datagrams the server socket's kernel cut short
+    /// (`INVALID_PACKET_SIZE`, which mvfst drops without counting) and datagrams from blocked
+    /// source ports (`INVALID_SRC_PORT`, counted once). [`PacketDrop::IntegrityLimit`] has no
+    /// mvfst reason and feeds `quic_mvfstr_integrity_limit_drop` instead.
     pub drops: [u64; PacketDrop::COUNT],
     /// Datagrams for unknown connections that no other worker took, stateless resets included
     /// (`packet_drop_reason_CONNECTION_NOT_FOUND`).
@@ -359,6 +365,10 @@ pub struct StatsBlock {
     /// Initials dropped because too many waited for a later turn or for another worker
     /// (`packet_drop_reason_CANNOT_MAKE_TRANSPORT`).
     pub cannot_make_transport: u64,
+    /// Datagrams too short to hold a first byte (`packet_drop_reason_INVALID_PACKET_INITIAL_BYTE`).
+    /// It stays 0: mvfst's read path does not pass an empty datagram on, and the driver skips
+    /// empty datagrams too.
+    pub invalid_packet_initial_byte: u64,
     /// Client Initials by the version at the same index of [`INITIAL_VERSIONS`]
     /// (`received_client_initial_<VERSION>`).
     pub initials: [u64; INITIAL_VERSIONS.len()],
@@ -441,6 +451,11 @@ pub struct StatsDelta {
     /// The bytes in flight of each connection with bytes in flight, as of its last touch
     /// (`quic_server_inflight_bytes`).
     pub inflight_bytes: Vec<u32>,
+    /// The bandwidth estimate in bytes per second of each connection whose congestion controller
+    /// keeps one, as of its last touch, saturating below `u32::MAX` (`quic_server_bandwidth`, in
+    /// bits per second). Only BBR3 keeps one, which is 0 before its first rate sample, and mvfst
+    /// samples that 0 too.
+    pub bandwidth: Vec<u32>,
     /// The server socket's sampled receive delays in µs (`quic_rx_delay_us`).
     pub rx_delay_us: Vec<i64>,
     /// The server socket's sampled kernel release lateness in µs, negative for early
@@ -456,10 +471,18 @@ struct Sample {
     rtt_ms: u32,
     /// The bytes in flight.
     inflight: u32,
+    /// The bitwise complement of the bandwidth estimate in bytes per second, or of
+    /// [`NO_BANDWIDTH`], so 0, for a connection whose congestion controller keeps none or for a
+    /// free slot. The take tests it against 0, which costs fewer instructions per connection than
+    /// a test against `u32::MAX`.
+    bandwidth_complement: u32,
 }
 
 /// The RTT of a slot without one.
 const NO_RTT: u32 = u32::MAX;
+
+/// The bandwidth of a slot without an estimate.
+const NO_BANDWIDTH: u32 = u32::MAX;
 
 /// The most connections a take harvests because no touch has, so that the take's cost stays
 /// bounded however many connections went idle with counts left; the rest wait for later takes.
@@ -469,7 +492,16 @@ pub(crate) const IDLE_HARVESTS: usize = 32;
 const FREE: Sample = Sample {
     rtt_ms: NO_RTT,
     inflight: 0,
+    bandwidth_complement: !NO_BANDWIDTH,
 };
+
+/// Returns `conn`'s bandwidth estimate in bytes per second, saturating, or [`NO_BANDWIDTH`] if its
+/// congestion controller keeps none.
+fn bandwidth(conn: &Connection) -> u32 {
+    conn.bandwidth().map_or(NO_BANDWIDTH, |bw| {
+        u32::try_from(bw).map_or(NO_BANDWIDTH - 1, |bw| bw.min(NO_BANDWIDTH - 1))
+    })
+}
 
 /// Returns `rtt` in whole milliseconds, as mvfst's `quic_server_rtt` truncates it.
 fn rtt_ms(rtt: std::time::Duration) -> u32 {
@@ -556,6 +588,7 @@ impl Collector {
         // its counts reach the next take even if it is not touched again before it.
         let due = marks.epoch != self.epoch || (inflight == 0 && slot.inflight != 0);
         slot.inflight = inflight;
+        slot.bandwidth_complement = !bandwidth(conn);
         if marks.confirmed {
             slot.rtt_ms = rtt_ms(stats.smoothed_rtt);
         }
@@ -581,6 +614,7 @@ impl Collector {
         {
             slot.inflight = inflight;
             slot.rtt_ms = rtt_ms(stats.smoothed_rtt);
+            slot.bandwidth_complement = !bandwidth(conn);
         }
         if marks.epoch != self.epoch {
             self.harvest(index, marks, conn);
@@ -929,21 +963,28 @@ impl Collector {
         delta.inflight_bytes.clear();
         delta.rx_delay_us.clear();
         delta.txtime_lateness_us.clear();
-        // Every RTT is written at the next place and kept by moving past it, so that the sweep
-        // neither branches on it nor updates the vector's length per connection.
+        // Every RTT and bandwidth is written at the next place and kept by moving past it, so that
+        // the sweep neither branches on it nor updates the vector's length per connection.
         delta.rtt_ms.resize(self.side.len(), 0);
+        delta.bandwidth.resize(self.side.len(), 0);
         let rtt = delta.rtt_ms.as_mut_slice();
-        let mut kept = 0;
+        let bandwidth = delta.bandwidth.as_mut_slice();
+        let (mut kept, mut measured) = (0, 0);
         for sample in &self.side {
             if let Some(place) = rtt.get_mut(kept) {
                 *place = sample.rtt_ms;
             }
             kept += usize::from(sample.rtt_ms != NO_RTT);
+            if let Some(place) = bandwidth.get_mut(measured) {
+                *place = !sample.bandwidth_complement;
+            }
+            measured += usize::from(sample.bandwidth_complement != !NO_BANDWIDTH);
             if sample.inflight > 0 {
                 delta.inflight_bytes.push(sample.inflight);
             }
         }
         delta.rtt_ms.truncate(kept);
+        delta.bandwidth.truncate(measured);
     }
 
     /// Frees the side array's entries and the harvest marks once the driver has ended.
@@ -1060,6 +1101,32 @@ mod tests {
         assert_eq!(
             take(&mut collector).closes.get(CloseCode::Transport(0x100)),
             1
+        );
+    }
+
+    #[test]
+    fn a_close_with_a_local_code_sends_internal_error_with_mvfst_s_reason() {
+        let mut pair = handshaken_pair();
+        let now = pair.now;
+        CloseCode::SHUTTING_DOWN.close(
+            pair.server.conn_mut(),
+            now,
+            Bytes::from_static(b"shutting down"),
+        );
+        pair.run(now + Duration::from_secs(1));
+        let received = pair.client.events.iter().find_map(|event| match event {
+            ConnEvent::Closed {
+                reason: CloseReason::Transport { code, reason, .. },
+                ..
+            } => Some((*code, reason.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            received,
+            Some((
+                TransportErrorCode::INTERNAL_ERROR,
+                Bytes::from_static(b"Internal error")
+            ))
         );
     }
 
@@ -1377,7 +1444,51 @@ mod tests {
         collector.retire(0, &mut marks, pair.server.conn_mut());
         let mut delta = StatsDelta::default();
         collector.take(&mut delta);
-        assert_eq!((delta.rtt_ms.len(), delta.inflight_bytes.len()), (0, 0));
+        assert_eq!(
+            (
+                delta.rtt_ms.len(),
+                delta.inflight_bytes.len(),
+                delta.bandwidth.len()
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn a_visit_after_confirmation_gives_no_bandwidth_sample_for_a_controller_that_keeps_none() {
+        let mut pair = handshaken_pair();
+        let server = pair.server.conn_mut();
+        assert_eq!(server.bandwidth(), None);
+        let mut collector = Collector::default();
+        collector.grow(0);
+        let mut marks = ConnMarks {
+            confirmed: true,
+            resample: true,
+            ..ConnMarks::default()
+        };
+        collector.visit(0, &mut marks, server);
+        let mut delta = StatsDelta::default();
+        collector.take(&mut delta);
+        assert_eq!(delta.rtt_ms.len(), 1, "the visit wrote the sample");
+        assert_eq!(delta.bandwidth, []);
+    }
+
+    #[test]
+    fn a_bbr3_connection_before_its_first_rate_sample_gives_a_bandwidth_sample_of_0() {
+        let mut collector = Collector::default();
+        collector.grow(2);
+        // BBR3 before its first rate sample, BBR3 with an estimate, and a free slot.
+        collector.side[0] = Sample {
+            bandwidth_complement: !0,
+            ..FREE
+        };
+        collector.side[1] = Sample {
+            bandwidth_complement: !5_000,
+            ..FREE
+        };
+        let mut delta = StatsDelta::default();
+        collector.take(&mut delta);
+        assert_eq!(delta.bandwidth, [0, 5_000]);
     }
 
     #[test]
@@ -1537,6 +1648,7 @@ mod tests {
             *slot = Sample {
                 rtt_ms: 20 + (i % 7) as u32,
                 inflight: 0,
+                bandwidth_complement: !1_000_000,
             };
         }
         let mut delta = StatsDelta::default();
@@ -1562,5 +1674,6 @@ mod tests {
         );
         assert_eq!(delta.rtt_ms.len(), CONNECTIONS as usize);
         assert!(delta.inflight_bytes.is_empty());
+        assert_eq!(delta.bandwidth.len(), CONNECTIONS as usize);
     }
 }

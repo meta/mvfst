@@ -187,6 +187,8 @@ pub(crate) struct Arrival {
 #[derive(Default)]
 struct Port {
     inbox: RefCell<VecDeque<Arrival>>,
+    /// Datagrams that the socket's next receive reports cut short to fit their buffers.
+    cut_short: Cell<u64>,
     waker: RefCell<Option<Waker>>,
     /// Whether the socket's readiness is [`LabReadiness::Cached`].
     cached: Cell<bool>,
@@ -369,6 +371,18 @@ impl Net {
         }
     }
 
+    /// Makes the next receive of the socket at `dst` report `datagrams` datagrams cut short to fit
+    /// their buffers, as the kernel cuts one longer than its buffer.
+    pub(crate) fn cut_short(&self, dst: SocketAddr, datagrams: u64) {
+        let Some(port) = self.0.ports.borrow().get(&dst).cloned() else {
+            return;
+        };
+        port.cut_short.set(port.cut_short.get() + datagrams);
+        if let Some(waker) = port.waker.borrow_mut().take() {
+            waker.wake();
+        }
+    }
+
     fn send(&self, dst: SocketAddr, arrival: Arrival) {
         if let Some((held_dst, held)) = self.0.held.borrow_mut().as_mut()
             && *held_dst == dst
@@ -485,6 +499,8 @@ pub(crate) struct MemBackend {
     /// Samples for [`Backend::stats`]: the datagrams of each receive and of each flush.
     rx_samples: Reservoir,
     tx_samples: Reservoir,
+    /// Datagrams that its receives reported cut short, for [`Backend::stats`].
+    truncated: u64,
 }
 
 impl MemBackend {
@@ -527,6 +543,7 @@ impl MemBackend {
             batch: Vec::new(),
             rx_samples: Reservoir::new(16),
             tx_samples: Reservoir::new(16),
+            truncated: 0,
         })
     }
 }
@@ -694,10 +711,12 @@ impl MemBackend {
         self.net.charge(self.net.costs().recv);
         self.batch.clear();
         let mut inbox = self.port.inbox.borrow_mut();
-        if inbox.is_empty() {
+        let cut_short = self.port.cut_short.take();
+        if inbox.is_empty() && cut_short == 0 {
             self.net.log(NetEvent::Recv(self.addr, 0));
             return None;
         }
+        self.truncated += cut_short;
         let now = self.net.now();
         let mut datagrams = 0;
         let mut gro_runs = 0;
@@ -752,7 +771,7 @@ impl RxBackend for MemBackend {
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         self.net.deliver();
         if !self.port.cached.get() {
-            if self.port.inbox.borrow().is_empty() {
+            if self.port.inbox.borrow().is_empty() && self.port.cut_short.get() == 0 {
                 self.register(cx);
                 return Poll::Pending;
             }
@@ -822,6 +841,7 @@ impl Backend for MemBackend {
         Some(IoSamples {
             rx_delay_us: &mut self.rx_samples,
             txtime_lateness_us: &mut self.tx_samples,
+            truncated: &mut self.truncated,
         })
     }
 }

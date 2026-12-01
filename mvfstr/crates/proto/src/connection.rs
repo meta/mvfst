@@ -1090,6 +1090,12 @@ impl<P: Prioritizer> Connection<P> {
         self.tls.alpn()
     }
 
+    /// Returns the connection ID this endpoint chose for itself in its first Initial, which
+    /// mvfst reports as a server's connection ID.
+    pub fn local_cid(&self) -> &ConnectionId {
+        &self.local_cid
+    }
+
     /// Returns the certificate chain the peer presented, end-entity certificate first, once TLS has
     /// verified it, and through the rest of the connection; on a resumed connection, the chain is
     /// the one verified when the session was first established. A client has the server's chain. A
@@ -1219,6 +1225,12 @@ impl<P: Prioritizer> Connection<P> {
         self.sources.streams.datagrams.add_stats(&mut stats);
         self.datagrams_received.add_stats(&mut stats);
         stats
+    }
+
+    /// Returns the congestion controller's bandwidth estimate in bytes per second, if it keeps one:
+    /// only BBR3 does, and its estimate is 0 before its first rate sample.
+    pub fn bandwidth(&self) -> Option<u64> {
+        self.cc.bandwidth()
     }
 
     /// Returns counters and current values for logs and benchmarks.

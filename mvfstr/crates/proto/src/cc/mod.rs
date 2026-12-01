@@ -488,6 +488,15 @@ impl Cc {
         }
     }
 
+    /// Returns BBR3's bandwidth estimate, BBR.bw in bytes per second, 0 before its first rate
+    /// sample; `None` for the other controllers, which do not keep one.
+    pub fn bandwidth(&self) -> Option<u64> {
+        match self {
+            Self::Bbr3(c) => Some(c.bw()),
+            _ => None,
+        }
+    }
+
     /// Returns this controller as BBR3, for a test that built one.
     #[cfg(test)]
     pub(crate) fn bbr3(&self) -> &Bbr3 {
@@ -630,6 +639,18 @@ mod tests {
             };
             assert_eq!(Cc::new(kind, &one, 1200).unwrap().cwnd(), 2400);
         }
+    }
+
+    #[test]
+    fn only_bbr3_keeps_a_bandwidth_estimate_which_is_0_before_its_first_rate_sample() {
+        let config = CcConfig::default();
+        for kind in [CongestionControl::NewReno, CongestionControl::Cubic] {
+            assert_eq!(Cc::new(kind, &config, 1200).unwrap().bandwidth(), None);
+        }
+        let fresh = Cc::new(CongestionControl::Bbr3, &config, 1200).unwrap();
+        assert_eq!(fresh.bandwidth(), Some(0));
+        let (bbr3, _) = bbr3::tests::up_and_idle_at(2_000_000, 100_000);
+        assert_eq!(bbr3.bandwidth(), Some(2_000_000));
     }
 
     #[test]

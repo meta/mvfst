@@ -1186,6 +1186,11 @@ impl Bbr3 {
         self.pacing_rate
     }
 
+    /// Returns BBR.bw in bytes per second, 0 before the first rate sample.
+    pub(super) fn bw(&self) -> u64 {
+        self.bw
+    }
+
     /// Grows and bounds cwnd, the draft's SetCwnd().
     fn set_cwnd(&mut self, newly_acked: u64, delivered: u64) {
         let max_inflight = self.max_inflight();
