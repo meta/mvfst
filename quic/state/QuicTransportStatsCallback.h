@@ -38,6 +38,10 @@ class QuicTransportStatsCallback {
 
   virtual ~QuicTransportStatsCallback() = default;
 
+  // The batch forms record n events in one call, for transports that count
+  // events and report them later. Each default makes n calls to the
+  // single-event method.
+
   // packet level metrics
   virtual void onPacketReceived() = 0;
 
@@ -51,7 +55,19 @@ class QuicTransportStatsCallback {
 
   virtual void onDuplicatedPacketReceived() = 0;
 
+  virtual void onDuplicatedPacketReceivedBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onDuplicatedPacketReceived();
+    }
+  }
+
   virtual void onOutOfOrderPacketReceived() = 0;
+
+  virtual void onOutOfOrderPacketReceivedBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onOutOfOrderPacketReceived();
+    }
+  }
 
   virtual void onPacketProcessed() = 0;
 
@@ -71,17 +87,47 @@ class QuicTransportStatsCallback {
 
   virtual void onPacketRetransmission() = 0;
 
+  virtual void onPacketRetransmissionBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onPacketRetransmission();
+    }
+  }
+
   virtual void onPacketLoss() = 0;
+
+  virtual void onPacketLossBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onPacketLoss();
+    }
+  }
 
   virtual void onPacketLossByTimeout() = 0;
 
+  virtual void onPacketLossByTimeoutBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onPacketLossByTimeout();
+    }
+  }
+
   virtual void onPacketLossByReorderingThreshold() = 0;
+
+  virtual void onPacketLossByReorderingThresholdBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onPacketLossByReorderingThreshold();
+    }
+  }
 
   virtual void onPacketSpuriousLoss() = 0;
 
   virtual void onPersistentCongestion() = 0;
 
   virtual void onPacketDropped(quic::PacketDropReason reason) = 0;
+
+  virtual void onPacketDroppedBatch(uint32_t n, quic::PacketDropReason reason) {
+    for (uint32_t i = 0; i < n; i++) {
+      onPacketDropped(reason);
+    }
+  }
 
   virtual void onPacketForwarded() = 0;
 
@@ -95,11 +141,23 @@ class QuicTransportStatsCallback {
 
   virtual void onClientInitialReceived(QuicVersion version) = 0;
 
+  virtual void onClientInitialReceivedBatch(uint32_t n, QuicVersion version) {
+    for (uint32_t i = 0; i < n; i++) {
+      onClientInitialReceived(version);
+    }
+  }
+
   virtual void onNewConnectionAttemptRejected() = 0;
 
   virtual void onConnectionRateLimited() = 0;
 
   virtual void onConnectionWritableBytesLimited() = 0;
+
+  virtual void onConnectionWritableBytesLimitedBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onConnectionWritableBytesLimited();
+    }
+  }
 
   virtual void onNewTokenReceived() = 0;
 
@@ -135,15 +193,45 @@ class QuicTransportStatsCallback {
   // flow control / congestion control / loss recovery related metrics
   virtual void onConnFlowControlUpdate() = 0;
 
+  virtual void onConnFlowControlUpdateBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onConnFlowControlUpdate();
+    }
+  }
+
   virtual void onConnFlowControlBlocked() = 0;
+
+  virtual void onConnFlowControlBlockedBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onConnFlowControlBlocked();
+    }
+  }
 
   virtual void onStatelessReset() = 0;
 
   virtual void onStreamFlowControlUpdate() = 0;
 
+  virtual void onStreamFlowControlUpdateBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onStreamFlowControlUpdate();
+    }
+  }
+
   virtual void onStreamFlowControlBlocked() = 0;
 
+  virtual void onStreamFlowControlBlockedBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onStreamFlowControlBlocked();
+    }
+  }
+
   virtual void onCwndBlocked() = 0;
+
+  virtual void onCwndBlockedBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onCwndBlocked();
+    }
+  }
 
   virtual void onInflightBytesSample(uint64_t) = 0;
 

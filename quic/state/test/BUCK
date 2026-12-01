@@ -261,3 +261,15 @@ mvfst_cpp_test(
         ":mocks",
     ],
 )
+
+mvfst_cpp_test(
+    name = "quic_transport_stats_callback_test",
+    srcs = [
+        "QuicTransportStatsCallbackTest.cpp",
+    ],
+    deps = [
+        "fbsource//xplat/folly/portability:gmock",
+        "fbsource//xplat/folly/portability:gtest",
+        ":mocks",
+    ],
+)
