@@ -23,8 +23,7 @@ using LastAckedPacketInfo = OutstandingPacketWrapper::LastAckedPacketInfo;
 
 LastAckedPacketInfo
 lastAckedInfo(TimePoint sentTime, TimePoint ackTime, uint64_t totalBytesAcked) {
-  return LastAckedPacketInfo(
-      sentTime, ackTime, ackTime, /*totalBytesSentIn=*/0, totalBytesAcked);
+  return {sentTime, ackTime, ackTime, /*totalBytesSentIn=*/0, totalBytesAcked};
 }
 
 LossEvent::LostPacket lostPacket(PacketNum packetNum) {
