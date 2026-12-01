@@ -126,8 +126,10 @@ const TURN_BUDGET: usize = 4;
 /// Receive batches per turn from a connection's own socket.
 pub(crate) const RX_BATCHES: usize = 4;
 
-/// Receive calls per receive phase on the server socket: 1,024 datagrams at the default 32
-/// buffers per call.
+/// Receive calls per receive phase on the server socket. Each call fills up to 32 buffers at the
+/// default [`mvfstr_io::MmsgOptions::rx_batch`], and with GRO a buffer can hold a run of up to 64
+/// datagrams, so the calls of one phase take in up to 65,536 datagrams. Under a work budget the
+/// phase routes them in chunks of up to [`BUDGET_BATCH`] datagrams, each a unit of work.
 const SERVER_RX_CALLS: NonZeroU16 = NonZeroU16::new(32).expect("not zero");
 
 /// When a receive phase reads the server socket past the readiness the host last reported: once

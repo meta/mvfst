@@ -41,8 +41,9 @@ mvfstr is under active development, and its APIs will change before 1.0.
   (0xfaceb003, 0xfaceb004 and 0xfaceb010).
 - Version negotiation, stateless resets, connection ID management and key
   updates.
-- Loss recovery, and congestion control with NewReno or CUBIC (RFC 9438).
-  Pacing at the congestion controller's rate is optional.
+- Loss recovery, and congestion control with NewReno, CUBIC (RFC 9438) or
+  BBRv3 (as mvfst's BBR3 behaves; it needs pacing). Pacing at the congestion
+  controller's rate is optional.
 - Connection and stream flow control, with receive windows that can grow as
   mvfst's do.
 - Streams scheduled by urgency, with incremental streams taking turns, as in

@@ -36,7 +36,7 @@
 //! | [`streams`] | stream API, buffers, map, state machines, scheduler, prioritizers, guard |
 //! | [`flow_control`] | connection and stream credit, receive windows |
 //! | [`recovery`] | RTT, ACK tracking, sent packets, loss detection, PTO (RFC 9002) |
-//! | [`cc`] | NewReno and CUBIC with explicit inputs and outputs |
+//! | [`cc`] | NewReno, CUBIC and BBRv3 with explicit inputs and outputs |
 //! | [`pacer`] | the per-path virtual departure clock |
 //! | `cid` | connection IDs and their layouts, reset tokens, the connection RNG |
 //! | [`events`] | connection, stream and endpoint events |
