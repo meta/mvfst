@@ -119,6 +119,12 @@ class QuicTransportStatsCallback {
 
   virtual void onPacketSpuriousLoss() = 0;
 
+  virtual void onPacketSpuriousLossBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onPacketSpuriousLoss();
+    }
+  }
+
   virtual void onPersistentCongestion() = 0;
 
   virtual void onPacketDropped(quic::PacketDropReason reason) = 0;
@@ -184,9 +190,21 @@ class QuicTransportStatsCallback {
   // stream level metrics
   virtual void onNewQuicStream() = 0;
 
+  virtual void onNewQuicStreamBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onNewQuicStream();
+    }
+  }
+
   virtual void onNewUnifiedAppStream() {}
 
   virtual void onQuicStreamClosed() = 0;
+
+  virtual void onQuicStreamClosedBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onQuicStreamClosed();
+    }
+  }
 
   virtual void onQuicStreamReset(QuicErrorCode code) = 0;
 
@@ -208,6 +226,12 @@ class QuicTransportStatsCallback {
   }
 
   virtual void onStatelessReset() = 0;
+
+  virtual void onStatelessResetBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onStatelessReset();
+    }
+  }
 
   virtual void onStreamFlowControlUpdate() = 0;
 
@@ -248,12 +272,26 @@ class QuicTransportStatsCallback {
   // retransmission timeout counter
   virtual void onPTO() = 0;
 
+  virtual void onPTOBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onPTO();
+    }
+  }
+
   // metrics to track bytes read from / written to wire
   virtual void onRead(size_t bufSize) = 0;
 
   virtual void onWrite(size_t bufSize) = 0;
 
   virtual void onUDPSocketWriteError(SocketErrorType errorType) = 0;
+
+  virtual void onUDPSocketWriteErrorBatch(
+      uint32_t n,
+      SocketErrorType errorType) {
+    for (uint32_t i = 0; i < n; i++) {
+      onUDPSocketWriteError(errorType);
+    }
+  }
 
   virtual void onTransportKnobApplied(TransportKnobParamId knobType) = 0;
 
@@ -293,6 +331,12 @@ class QuicTransportStatsCallback {
   }
 
   virtual void onPacerTimerLagged() = 0;
+
+  virtual void onPacerTimerLaggedBatch(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      onPacerTimerLagged();
+    }
+  }
 
   virtual void onPeerMaxUniStreamsLimitSaturated() = 0;
 

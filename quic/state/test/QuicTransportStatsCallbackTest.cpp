@@ -61,4 +61,42 @@ TEST(QuicTransportStatsCallbackTest, DefaultCountBatchesReportEachEvent) {
   stats.onCwndBlockedBatch(12);
 }
 
+TEST(QuicTransportStatsCallbackTest, DefaultEventBatchesReportEachEvent) {
+  StrictMock<MockQuicStats> stats;
+
+  EXPECT_CALL(stats, onNewQuicStream()).Times(1);
+  EXPECT_CALL(stats, onQuicStreamClosed()).Times(2);
+  EXPECT_CALL(stats, onPTO()).Times(3);
+  EXPECT_CALL(stats, onPacerTimerLagged()).Times(4);
+  EXPECT_CALL(stats, onPacketSpuriousLoss()).Times(5);
+  EXPECT_CALL(stats, onStatelessReset()).Times(6);
+  stats.onNewQuicStreamBatch(1);
+  stats.onQuicStreamClosedBatch(2);
+  stats.onPTOBatch(3);
+  stats.onPacerTimerLaggedBatch(4);
+  stats.onPacketSpuriousLossBatch(5);
+  stats.onStatelessResetBatch(6);
+}
+
+TEST(QuicTransportStatsCallbackTest, DefaultWriteErrorBatchKeepsItsErrorType) {
+  using SocketErrorType = QuicTransportStatsCallback::SocketErrorType;
+  StrictMock<MockQuicStats> stats;
+
+  EXPECT_CALL(stats, onUDPSocketWriteError(SocketErrorType::NOBUFS)).Times(3);
+  stats.onUDPSocketWriteErrorBatch(3, SocketErrorType::NOBUFS);
+}
+
+TEST(QuicTransportStatsCallbackTest, DefaultEventBatchesOfZeroReportNothing) {
+  StrictMock<MockQuicStats> stats;
+
+  stats.onNewQuicStreamBatch(0);
+  stats.onQuicStreamClosedBatch(0);
+  stats.onPTOBatch(0);
+  stats.onPacerTimerLaggedBatch(0);
+  stats.onPacketSpuriousLossBatch(0);
+  stats.onStatelessResetBatch(0);
+  stats.onUDPSocketWriteErrorBatch(
+      0, QuicTransportStatsCallback::SocketErrorType::AGAIN);
+}
+
 } // namespace quic::test
