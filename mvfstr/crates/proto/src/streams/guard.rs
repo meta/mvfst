@@ -48,6 +48,7 @@ use mvfstr_wire::Side;
 use mvfstr_wire::StreamId;
 use mvfstr_wire::TransportErrorCode;
 
+use super::conn::dir_index;
 use super::map::Half;
 use super::map::PeerStream;
 use super::map::StreamTable;
@@ -69,6 +70,8 @@ use crate::AppCode;
 use crate::OpenError;
 use crate::SendOrder;
 use crate::StreamReady;
+use crate::connection::add;
+use crate::connection::bump;
 
 /// What a stream's data parts (send and receive buffers, flow control) contribute to its list
 /// membership.
@@ -361,6 +364,28 @@ impl<D: StreamData> Stream<D> {
     }
 }
 
+/// The stream events a connection counts in its [`ConnCounters`](crate::ConnCounters).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StreamCounters {
+    /// Streams created.
+    pub(crate) opened: u32,
+    /// Streams removed once closed, and those left when the connection ends or discards them.
+    pub(crate) closed: u32,
+    /// Peer streams opened up to the limit the peer was given, bidirectional then
+    /// unidirectional.
+    pub(crate) saturated: [u32; 2],
+    /// STREAM frames outside probes that carried bytes or a FIN declared lost.
+    pub(crate) retransmissions: u32,
+    /// MAX_DATA frames written.
+    pub(crate) conn_flow_updates: u32,
+    /// MAX_STREAM_DATA frames written.
+    pub(crate) stream_flow_updates: u32,
+    /// Times the sender was blocked at a new connection limit.
+    pub(crate) conn_flow_blocked: u32,
+    /// Times a stream's sender was blocked at a new stream limit.
+    pub(crate) stream_flow_blocked: u32,
+}
+
 /// A connection's streams with their lists, and the prioritizer `P`, which holds their wire order
 /// and the split of the staging budget among the streams on the demand list.
 pub(crate) struct Streams<D, P = MvfstOrder> {
@@ -377,6 +402,11 @@ pub(crate) struct Streams<D, P = MvfstOrder> {
     /// data edges at once (see
     /// [`Connection::coalesce_data_edges`](crate::Connection::coalesce_data_edges)).
     coalesce: bool,
+    /// The stream events counted since the connection last took them.
+    pub(crate) counters: StreamCounters,
+    /// Whether [`close_counts`](Self::close_counts) counted every stream left as closed, after
+    /// which opening and reaping streams do not count.
+    counts_closed: bool,
     /// The reindexes run so far, one per dropped guard.
     #[cfg(test)]
     reindexes: u64,
@@ -461,6 +491,8 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
             lost: 0,
             fin_only: 0,
             coalesce: false,
+            counters: StreamCounters::default(),
+            counts_closed: false,
             #[cfg(test)]
             reindexes: 0,
             #[cfg(test)]
@@ -498,6 +530,25 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         self.coalesce = on;
     }
 
+    /// Counts every stream still here as closed, once, as the connection ends or discards them,
+    /// so that each stream counted opened is counted closed once, as mvfst counts the streams it
+    /// clears on close. Streams opened or reaped afterwards are not counted.
+    pub(crate) fn close_counts(&mut self) {
+        if self.counts_closed {
+            return;
+        }
+        self.counts_closed = true;
+        let live = u32::try_from(self.table.map().len()).unwrap_or(u32::MAX);
+        add(&mut self.counters.closed, live);
+    }
+
+    /// Counts a stream opened, unless [`close_counts`](Self::close_counts) ran.
+    fn count_opened(&mut self) {
+        if !self.counts_closed {
+            bump(&mut self.counters.opened);
+        }
+    }
+
     /// Opens a local stream at `order` with data parts `data`.
     pub(crate) fn open_local(
         &mut self,
@@ -509,6 +560,7 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         let (id, key) = self
             .table
             .open_local(dir, |id| Entry::new(Halves::new(side, id), order, data))?;
+        self.count_opened();
         Ok(self.guard(key.slot(), id))
     }
 
@@ -529,6 +581,10 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         Ok(match found {
             PeerStream::Live(key) => Some(self.guard(key.slot(), id)),
             PeerStream::Opened(key) => {
+                self.count_opened();
+                if self.table.saturates(id) {
+                    bump(&mut self.counters.saturated[dir_index(id.dir())]);
+                }
                 self.entry_mut(key.slot()).stream.edges.0 |= Edges::OPENED;
                 Some(self.guard(key.slot(), id))
             }
@@ -551,6 +607,7 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         }) else {
             return false;
         };
+        self.count_opened();
         self.reindex(key.slot(), id);
         true
     }
@@ -851,6 +908,9 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
             debug_assert!(want.lists == 0 && want.scheduled.is_none());
             self.plug.forget(slot);
             self.table.reap(id);
+            if !self.counts_closed {
+                bump(&mut self.counters.closed);
+            }
         }
     }
 
@@ -2066,6 +2126,16 @@ mod tests {
                 ..NOWHERE
             }
         );
+    }
+
+    #[test]
+    fn the_streams_left_count_as_closed_once() {
+        let mut s = streams();
+        open(&mut s, Dir::Bi, Data::default());
+        open(&mut s, Dir::Uni, Data::default());
+        s.close_counts();
+        s.close_counts();
+        assert_eq!((s.counters.opened, s.counters.closed), (2, 2));
     }
 
     #[test]

@@ -447,6 +447,13 @@ impl<T> StreamTable<T> {
         Ok(PeerStream::Opened(self.insert(id, make(id))))
     }
 
+    /// Returns whether the frame that just opened peer stream `id` took the peer to the limit it
+    /// was sent for `id`'s direction: `id` is the highest the peer has opened, at the limit.
+    pub fn saturates(&self, id: StreamId) -> bool {
+        let ids = &self.peer[dir_index(id.dir())];
+        id.index() + 1 == ids.next && ids.next >= ids.sent
+    }
+
     /// Materializes `id`, if it is a peer stream opened implicitly and not yet materialized, with
     /// the value `make` returns for it, as when the application looks it up before a frame names
     /// it. Returns its key, or `None` if `id` is not such a stream.

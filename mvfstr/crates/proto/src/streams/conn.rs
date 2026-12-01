@@ -59,6 +59,7 @@ use crate::StreamError;
 use crate::StreamReady;
 use crate::TransportConfig;
 use crate::connection::ConnError;
+use crate::connection::bump;
 use crate::datagram::SendQueue;
 use crate::flow_control::RecvWindow;
 use crate::flow_control::SendCredit;
@@ -734,10 +735,14 @@ impl<P: Prioritizer> StreamState<P> {
         // Refused with every byte of stream credit sent, as at a zero initial limit: a later STREAM
         // frame does not spend the credit and note the block, so STREAM_DATA_BLOCKED is due now, as
         // RFC 9000 recommends.
-        if refused && send.credit.note_blocked().is_some() {
+        let credit_blocked = refused && send.credit.note_blocked().is_some();
+        if credit_blocked {
             stream.owe(Owed::STREAM_DATA_BLOCKED);
         }
         drop(stream);
+        if credit_blocked {
+            bump(&mut self.streams.counters.stream_flow_blocked);
+        }
         if blocked {
             self.push_blocked += 1;
         }
@@ -753,6 +758,7 @@ impl<P: Prioritizer> StreamState<P> {
             && let Some(limit) = self.conn_send.note_blocked()
         {
             self.data_blocked.raise(limit);
+            bump(&mut self.streams.counters.conn_flow_blocked);
         }
     }
 

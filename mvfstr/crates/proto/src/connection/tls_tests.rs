@@ -38,6 +38,7 @@ use crate::ClientTls;
 use crate::CloseReason;
 use crate::ConnEvent;
 use crate::Initiator;
+use crate::PacketDrop;
 use crate::ServerTls;
 use crate::StreamReady;
 use crate::TlsConnId;
@@ -447,6 +448,43 @@ fn packets_that_wait_for_a_slow_host_are_replayed_as_its_step_arrives() {
         Some(&b"early"[..]),
         "the client's 1-RTT packet is opened as soon as the server's handshake completes"
     );
+}
+
+#[test]
+fn packets_replayed_after_a_step_count_as_processed_or_dropped() {
+    let (epoch, mut pair) = external(
+        &Setup::default(),
+        &[Side::Client],
+        Duration::from_millis(50),
+    );
+    assert!(pair.run_until(epoch + LIMIT, |pair| buffered(&pair.client) > 0));
+    // The server's datagrams again: the Handshake packets wait with their first copies, and
+    // the copies are dropped once both are replayed.
+    let now = pair.now;
+    let server = pair.server.addr;
+    let again: Vec<_> = pair
+        .server
+        .sent
+        .iter()
+        .map(|(_, d)| d.data.clone())
+        .collect();
+    let mut buffered_again = 0;
+    for datagram in again {
+        buffered_again += deliver(pair.client.conn_mut(), now, server, datagram).buffered;
+    }
+    pair.client.conn_mut().take_counters();
+    assert!(pair.run_until(epoch + LIMIT, |pair| {
+        pair.client.has_event(&ConnEvent::Connected)
+    }));
+    let counters = pair.client.conn_mut().take_counters();
+    let dropped: u32 = counters.drops.iter().map(|&n| u32::from(n)).sum();
+    assert!(counters.replayed_packets > 0, "{counters:?}");
+    assert!(
+        counters.dropped_for(PacketDrop::DuplicatePacket) > 0,
+        "{counters:?}"
+    );
+    let waiting = buffered(&pair.client) + buffered_again;
+    assert_eq!(counters.replayed_packets + dropped, waiting, "{counters:?}");
 }
 
 #[test]

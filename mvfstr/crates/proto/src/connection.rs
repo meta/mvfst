@@ -32,6 +32,8 @@ mod client_auth_tests;
 #[cfg(test)]
 mod client_tests;
 #[cfg(test)]
+mod counter_tests;
+#[cfg(test)]
 mod datagram_tests;
 #[cfg(test)]
 mod horizon_tests;
@@ -105,6 +107,7 @@ use crate::KeepAlive;
 use crate::KeyUpdatePolicy;
 use crate::MvfstOrder;
 use crate::OpenError;
+use crate::PacketDrop;
 use crate::Prioritizer;
 use crate::Random;
 use crate::RecvSummary;
@@ -146,6 +149,7 @@ use crate::sources::Sources;
 use crate::sources::path::ALTERNATE;
 use crate::sources::path::CURRENT;
 use crate::streams::conn::StreamState;
+use crate::streams::guard::StreamCounters;
 use crate::streams::recv_buf::PagePool;
 use crate::streams::recv_buf::RecvBuffer;
 
@@ -426,6 +430,9 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     /// The DATAGRAM frames (RFC 9221) received and not yet read.
     datagrams_received: datagram::RecvQueue,
     stats: ConnStats,
+    /// The events counted since the last `take_counters`, but those the streams and the
+    /// received-packet tracking count.
+    counters: ConnCounters,
     /// The rustls error behind a local TLS failure.
     local_tls_error: Option<Box<rustls::Error>>,
     /// The Retry a client followed.
@@ -612,6 +619,10 @@ impl<P: Prioritizer> Connection<P> {
             tx_seq: 0,
             datagrams_received: datagram::RecvQueue::new(config.datagram_recv_queue()),
             stats: ConnStats::default(),
+            counters: ConnCounters {
+                paths_added: 1,
+                ..ConnCounters::default()
+            },
             local_tls_error: None,
             retry: None,
             #[cfg(test)]
@@ -833,6 +844,7 @@ impl<P: Prioritizer> Connection<P> {
             recovery,
             sources,
             stats,
+            counters,
             cc,
             ..
         } = self;
@@ -842,12 +854,14 @@ impl<P: Prioritizer> Connection<P> {
         match outcome {
             TimeoutOutcome::Lost(_, lost) => {
                 stats.lost_packets += u64::from(lost.lost_packets);
+                counters.count_losses(&lost, 0);
                 on_losses(cc, now, &lost);
                 if recovery.takes_rate_samples() {
                     on_ack_or_loss(cc, recovery, now, None, &lost, 0);
                 }
             }
             TimeoutOutcome::Probe(_) => {
+                bump(&mut counters.ptos);
                 // A probe in a handshake space carries the unacknowledged CRYPTO bytes, so one
                 // lost flight does not wait for loss detection (RFC 9002).
                 for space in [Space::Initial, Space::Handshake] {
@@ -1225,6 +1239,16 @@ impl<P: Prioritizer> Connection<P> {
         self.stats.sent_packets
     }
 
+    /// Returns the events counted since the last call, and starts counting from zero again.
+    pub fn take_counters(&mut self) -> ConnCounters {
+        for ack in &mut self.sources.ack {
+            add(&mut self.counters.out_of_order, ack.take_out_of_order());
+        }
+        self.counters
+            .add_streams(std::mem::take(&mut self.sources.streams.streams.counters));
+        std::mem::take(&mut self.counters)
+    }
+
     /// Paces at the congestion controller's rate for the current window and RTT. An unpaced
     /// connection's pacer only stamps releases, which do not depend on the rate.
     fn refresh_pacing_rate(&mut self) {
@@ -1497,6 +1521,7 @@ impl<P: Prioritizer> Connection<P> {
     /// Ends the connection and reports `Drained` to the application and the endpoint.
     fn drained(&mut self) {
         self.state = State::Drained;
+        self.sources.streams.streams.close_counts();
         self.sources.close = Default::default();
         self.push_event(ConnEvent::Drained);
         self.endpoint_events.push_back(EndpointEvent::Drained);
@@ -1541,6 +1566,7 @@ impl<P: Prioritizer> Connection<P> {
             return;
         };
         phases.advance(keys, None);
+        bump(&mut self.counters.key_updates_initiated);
     }
 
     /// Initiates a key update when the policy and RFC 9001 allow, after packets were sealed with
@@ -1602,6 +1628,8 @@ impl<P: Prioritizer> Connection<P> {
         state.discarded = true;
         state.keys = None;
         state.crypto_recv = RecvBuffer::new();
+        let out_of_order = self.sources.ack[space.index()].take_out_of_order();
+        add(&mut self.counters.out_of_order, out_of_order);
         self.sources.discard(space, MAX_ACK_RANGES);
         self.recovery.discard_space(space, now);
         self.buffered.discard(space);
@@ -1831,4 +1859,155 @@ pub struct ConnStats {
     /// Bytes sent in Initial and Handshake packets before the connection closed, mvfst's
     /// `numHandshakeBytesSent`.
     pub handshake_sent_bytes: u64,
+}
+
+/// The events a connection counted since its last [`Connection::take_counters`], for the QUIC
+/// stats of mvfst: a field that feeds an mvfst stat names it. The fields described as not counted
+/// stay zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConnCounters {
+    /// Packets whose number was already received (`duplicate_packet_received`); each is also
+    /// dropped as [`PacketDrop::DuplicatePacket`].
+    pub duplicates: u32,
+    /// Packets received with a number other than one past the largest received in their space
+    /// (`out_of_order_packet_received`).
+    pub out_of_order: u32,
+    /// Packets processed after a TLS host's step opened them, outside any receive batch's
+    /// [`RecvSummary`] (`packet_processed`).
+    pub replayed_packets: u32,
+    /// Packets discarded outside any receive batch's [`RecvSummary`], when a TLS host's step
+    /// replayed them, by reason, at [`PacketDrop::index`] (`packet_drop_reason_*`).
+    pub drops: [u16; PacketDrop::COUNT],
+    /// In-flight packets declared lost (`packet_loss`); packets in datagrams the backend
+    /// dropped do not count.
+    pub lost: u32,
+    /// Of those, the packets past the time threshold (`packet_loss_by_timeout`).
+    pub lost_by_time: u32,
+    /// Of those, the packets past the packet threshold (`packet_loss_by_reordering_threshold`);
+    /// a packet past both thresholds counts in both.
+    pub lost_by_reorder: u32,
+    /// Packets declared lost and acknowledged later (`packet_spurious_loss`).
+    pub spurious_losses: u32,
+    /// Losses that established persistent congestion (`persistent_congestion`).
+    pub persistent_congestion: u32,
+    /// Probe timeouts (`pto`).
+    pub ptos: u32,
+    /// STREAM frames that carried bytes or a FIN declared lost (`packet_retransmission`). A frame
+    /// in a probe packet does not count. mvfst does count a probe's frame whose bytes loss
+    /// detection declared lost.
+    pub retransmissions: u32,
+    /// MAX_DATA frames written (`conn_flow_control_update`).
+    pub conn_flow_updates: u32,
+    /// MAX_STREAM_DATA frames written (`stream_flow_control_update`).
+    pub stream_flow_updates: u32,
+    /// Times the sender was blocked at a new connection limit (`conn_flow_control_blocked`).
+    pub conn_flow_blocked: u32,
+    /// Times a stream's sender was blocked at a new stream limit
+    /// (`stream_flow_control_blocked`).
+    pub stream_flow_blocked: u32,
+    /// Streams created, local or peer (`streams_opened`, and `streams_open` with
+    /// [`streams_closed`](Self::streams_closed)).
+    pub streams_opened: u32,
+    /// Streams removed once closed, and the streams left when the connection ends or a 0-RTT
+    /// rejection discards them, so that every stream opened is counted closed once (`streams_open`
+    /// with [`streams_opened`](Self::streams_opened)).
+    pub streams_closed: u32,
+    /// Peer bidirectional streams opened up to the limit the peer was given
+    /// (`peer_max_bidi_streams_limit_saturated`).
+    pub bidi_limit_saturated: u32,
+    /// Peer unidirectional streams opened up to the limit the peer was given
+    /// (`peer_max_uni_streams_limit_saturated`).
+    pub uni_limit_saturated: u32,
+    /// Key updates this endpoint started (`key_update_attempt_initiated`).
+    pub key_updates_initiated: u32,
+    /// Packets that opened with the next phase's keys, the peer's key updates
+    /// (`key_update_attempt_received`).
+    pub key_updates_received: u32,
+    /// First packets opened in a new key phase (`key_update_attempt_succeeded`).
+    pub key_updates_succeeded: u32,
+    /// Peer addresses given a path, the first one included (`path_added`).
+    pub paths_added: u32,
+    /// Paths validated for the first time (`path_validation_success`).
+    pub path_validations_succeeded: u32,
+    /// Validations of paths not yet validated that timed out (`path_validation_failure`).
+    pub path_validations_failed: u32,
+    /// Moves of the current path to the address of the peer's newest packet, counted at the move
+    /// as mvfst does, before the new path is validated (`connection_migration`).
+    pub migrations: u32,
+    /// Early data a server accepted (`zero_rtt_accepted`). Not counted.
+    pub zero_rtt_accepted: u32,
+    /// Early data a server rejected (`zero_rtt_rejected`). Not counted.
+    pub zero_rtt_rejected: u32,
+    /// NEW_TOKEN frames sent (`new_token_issued`). Not counted, as a server does not send them.
+    pub new_tokens_issued: u32,
+    /// ACKs with legacy receive timestamps (`ack_receive_timestamps_received_legacy`). Not
+    /// counted, as ACK receive timestamps are not supported.
+    pub ack_timestamps_legacy: u32,
+    /// Extended ACKs with receive timestamps (`ack_receive_timestamps_received_ack_extended`). Not
+    /// counted, as ACK receive timestamps are not supported.
+    pub ack_timestamps_extended: u32,
+    /// ACKs with draft receive timestamps (`ack_receive_timestamps_received_draft`). Not counted,
+    /// as ACK receive timestamps are not supported.
+    pub ack_timestamps_draft: u32,
+    /// Instrumentation records skipped because their buffer was full. Not counted, as a
+    /// connection does not write instrumentation records.
+    pub tap_overflows: u32,
+}
+
+impl ConnCounters {
+    /// Returns the packets discarded for `reason` outside any receive batch's summary.
+    pub fn dropped_for(&self, reason: PacketDrop) -> u16 {
+        self.drops[reason.index()]
+    }
+
+    /// Counts the losses in `loss` and the `spurious` ones an acknowledgment revealed.
+    #[inline]
+    fn count_losses(&mut self, loss: &LossSummary, spurious: u32) {
+        if loss.newly_lost != 0 || spurious != 0 {
+            self.add_losses(loss, spurious);
+        }
+    }
+
+    #[cold]
+    fn add_losses(&mut self, loss: &LossSummary, spurious: u32) {
+        add(&mut self.lost, loss.newly_lost);
+        add(&mut self.lost_by_time, loss.lost_by_time);
+        add(&mut self.lost_by_reorder, loss.lost_by_reorder);
+        add(&mut self.spurious_losses, spurious);
+        add(
+            &mut self.persistent_congestion,
+            u32::from(loss.persistent_congestion),
+        );
+    }
+
+    /// Counts what replaying buffered packets outside a receive batch did.
+    fn count_replay(&mut self, summary: &RecvSummary) {
+        add(&mut self.replayed_packets, summary.packets);
+        for (count, &dropped) in self.drops.iter_mut().zip(&summary.drops) {
+            *count = count.saturating_add(dropped);
+        }
+    }
+
+    /// Adds the stream events in `streams`.
+    fn add_streams(&mut self, streams: StreamCounters) {
+        add(&mut self.streams_opened, streams.opened);
+        add(&mut self.streams_closed, streams.closed);
+        add(&mut self.bidi_limit_saturated, streams.saturated[0]);
+        add(&mut self.uni_limit_saturated, streams.saturated[1]);
+        add(&mut self.retransmissions, streams.retransmissions);
+        add(&mut self.conn_flow_updates, streams.conn_flow_updates);
+        add(&mut self.stream_flow_updates, streams.stream_flow_updates);
+        add(&mut self.conn_flow_blocked, streams.conn_flow_blocked);
+        add(&mut self.stream_flow_blocked, streams.stream_flow_blocked);
+    }
+}
+
+/// Adds one to `counter`, which stays at its maximum once there.
+pub(crate) fn bump(counter: &mut u32) {
+    add(counter, 1);
+}
+
+/// Adds `n` to `counter`, which stays at its maximum once there.
+pub(crate) fn add(counter: &mut u32, n: u32) {
+    *counter = counter.saturating_add(n);
 }

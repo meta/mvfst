@@ -51,6 +51,7 @@ use super::stream_tests::RTT;
 use super::stream_tests::run_apps;
 use super::tests::Forge;
 use super::tests::LIMIT;
+use super::tests::client_addr;
 use super::tests::deliver;
 use super::tests::handshake;
 use super::tests::limits;
@@ -65,6 +66,7 @@ use crate::Initiator;
 use crate::InlineSealer;
 use crate::KeepAlive;
 use crate::OpenError;
+use crate::PacketDrop;
 use crate::PathId;
 use crate::ServerConfig;
 use crate::ServerTls;
@@ -897,7 +899,7 @@ fn a_client_follows_a_retry() {
     let now = epoch + Duration::from_millis(20);
     let retry = retry_packet(client, retry_scid, &token, odcid);
     let summary = deliver(client, now, server_addr(), retry);
-    assert_eq!(summary.dropped, 0);
+    assert_eq!(summary.dropped(), 0);
     let sent = transmit(client, now);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].len(), 1200);
@@ -946,7 +948,12 @@ fn a_client_ignores_a_retry_it_must_not_follow() {
             server_addr(),
             retry,
         );
-        assert_eq!(summary.dropped, 1, "{name}");
+        assert_eq!(summary.dropped(), 1, "{name}");
+        assert_eq!(
+            summary.dropped_for(PacketDrop::UnexpectedRetry),
+            1,
+            "{name}"
+        );
         assert!(client.retry.is_none(), "{name}");
         assert_eq!(client.remote_cid(), client.original_dcid, "{name}");
     };
@@ -976,7 +983,7 @@ fn a_client_follows_only_the_first_retry_and_none_after_a_server_packet() {
     let retry = retry_packet(client, cid(0xab), &token, odcid);
     deliver(client, now, server_addr(), retry);
     let second = retry_packet(client, cid(0xcd), b"another", odcid);
-    assert_eq!(deliver(client, now, server_addr(), second).dropped, 1);
+    assert_eq!(deliver(client, now, server_addr(), second).dropped(), 1);
     assert_eq!(
         client.retry.as_ref().map(|retry| retry.scid),
         Some(cid(0xab))
@@ -991,7 +998,7 @@ fn a_client_follows_only_the_first_retry_and_none_after_a_server_packet() {
     let client = pair.client.conn_mut();
     let peer = client.remote_cid();
     let late = retry_packet(client, cid(0xab), &token, client.original_dcid);
-    assert_eq!(deliver(client, pair.now, server_addr(), late).dropped, 1);
+    assert_eq!(deliver(client, pair.now, server_addr(), late).dropped(), 1);
     assert!(client.retry.is_none());
     assert_eq!(client.remote_cid(), peer);
 }
@@ -1041,7 +1048,7 @@ fn a_client_parses_datagrams_for_a_retry_only_until_it_follows_one() {
     let odcid = client.original_dcid;
     let now = epoch + Duration::from_millis(20);
     let first = retry_packet(client, cid(0xab), b"retry token", odcid);
-    assert_eq!(deliver(client, now, server_addr(), first).dropped, 0);
+    assert_eq!(deliver(client, now, server_addr(), first).dropped(), 0);
     assert_eq!(
         client.retry_probes, 1,
         "the first Retry is parsed and followed"
@@ -1050,7 +1057,7 @@ fn a_client_parses_datagrams_for_a_retry_only_until_it_follows_one() {
 
     let second = retry_packet(client, cid(0xcd), b"another", odcid);
     let summary = deliver(client, now, server_addr(), second);
-    assert_eq!((summary.packets, summary.dropped), (0, 1));
+    assert_eq!((summary.packets, summary.dropped()), (0, 1));
     assert_eq!(
         client.retry.as_ref().map(|retry| retry.scid),
         Some(cid(0xab))
@@ -1071,7 +1078,8 @@ fn a_retry_after_the_first_server_packet_is_dropped_without_a_retry_parse() {
     let probes = client.retry_probes;
     let late = retry_packet(client, cid(0xab), b"retry token", client.original_dcid);
     let summary = deliver(client, now, server_addr(), late);
-    assert_eq!((summary.packets, summary.dropped), (0, 1));
+    assert_eq!((summary.packets, summary.dropped()), (0, 1));
+    assert_eq!(summary.dropped_for(PacketDrop::UnexpectedRetry), 1);
     assert!(client.retry.is_none());
     assert_eq!(client.remote_cid(), peer);
     assert_eq!(client.stats().recv_packets, received);
@@ -1104,7 +1112,8 @@ fn a_version_negotiation_after_the_first_server_packet_is_ignored_without_a_retr
     .unwrap();
     vn.truncate(len);
     let summary = deliver(client, now, server_addr(), vn);
-    assert_eq!((summary.packets, summary.dropped), (0, 1));
+    assert_eq!((summary.packets, summary.dropped()), (0, 1));
+    assert_eq!(summary.dropped_for(PacketDrop::InvalidPacketVn), 1);
     assert_eq!(client.poll_event(), None);
     assert_eq!(client.state, State::Open);
     assert_eq!(
@@ -1123,7 +1132,7 @@ fn a_retry_shaped_datagram_ending_in_the_peer_token_resets_an_established_client
     let mut datagram = retry_packet(client, cid(0xab), b"retry token", client.original_dcid);
     datagram.extend_from_slice(&token.0);
     let summary = deliver(client, now, server_addr(), datagram);
-    assert_eq!((summary.packets, summary.dropped), (0, 1));
+    assert_eq!((summary.packets, summary.dropped()), (0, 1));
     let events: Vec<_> = std::iter::from_fn(|| client.poll_event()).collect();
     assert_eq!(
         closed(&events),
@@ -1302,6 +1311,16 @@ fn rejected_0rtt_discards_the_early_streams_and_numbering_starts_over() {
             .iter()
             .any(|datagram| packet_types(datagram).contains(&PacketType::ZeroRtt))
     );
+    let early_drops: u32 = pair
+        .server
+        .recvs
+        .iter()
+        .map(|summary| u32::from(summary.dropped_for(PacketDrop::DecryptionError0Rtt)))
+        .sum();
+    assert!(
+        early_drops > 0,
+        "the server drops 0-RTT it does not have keys for"
+    );
     let client = pair.client.conn_mut();
     assert_eq!(client.readiness().count(), 0);
     assert_eq!(client.poll_stream_acked(), None);
@@ -1320,6 +1339,46 @@ fn rejected_0rtt_discards_the_early_streams_and_numbering_starts_over() {
     pair.run(quiet);
     assert_eq!(read_all(pair.client.conn_mut(), again), (400, true));
     assert_eq!(drain_acked(pair.client.conn_mut()), [(again, 300)]);
+    let client = pair.client.conn_mut();
+    while client.readiness().next().is_some() {}
+    let counters = client.take_counters();
+    assert_eq!(
+        (counters.streams_opened, counters.streams_closed),
+        (3, 3),
+        "the early streams count too, and close when the rejection discards them"
+    );
+}
+
+#[test]
+fn an_accepted_0rtt_packet_that_fails_authentication_is_dropped_as_a_decryption_error_0rtt() {
+    let config = resumable(&with_ack_progress(early_setup()));
+    let (epoch, mut pair) = start(config);
+    let client = pair.client.conn_mut();
+    let id = client.open_stream(Dir::Bi, ORDER).unwrap();
+    send_all(client, id, 1_000);
+    // The server holds the keys of the early data it accepted until a 1-RTT packet arrives.
+    assert!(pair.run_until(epoch + LIMIT, |pair| {
+        pair.server.conn.as_ref().is_some_and(|server| {
+            server
+                .early
+                .as_ref()
+                .is_some_and(|early| early.keys.is_some())
+        })
+    }));
+    let mut datagram = client_datagrams(&pair)[0].clone();
+    let (mut offset, mut zero_rtt_end) = (0, None);
+    while let Ok(Header::Protected(header)) = Header::parse(&datagram[offset..], 8) {
+        offset += header.packet_len();
+        if header.ty() == PacketType::ZeroRtt {
+            zero_rtt_end = Some(offset);
+        }
+    }
+    let end = zero_rtt_end.expect("a 0-RTT packet in the first datagram");
+    datagram[end - 1] ^= 1;
+    let now = pair.now;
+    let summary = deliver(pair.server.conn_mut(), now, client_addr(), datagram);
+    assert_eq!(summary.dropped_for(PacketDrop::DecryptionError0Rtt), 1);
+    assert_eq!(summary.dropped_for(PacketDrop::DecryptionError), 0);
 }
 
 #[test]

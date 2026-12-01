@@ -27,6 +27,7 @@ use mvfstr_wire::VarInt;
 use super::Adapter;
 use super::FrameSource;
 use super::SendCx;
+use crate::connection::bump;
 use crate::datagram::wire_key;
 use crate::recovery::Space;
 use crate::recovery::sent::SentFrame;
@@ -235,6 +236,15 @@ impl<P: Prioritizer> FrameSource for ScheduledSource<'_, P> {
         let sent = stream.on_sent(emitted.fin);
         debug_assert!(sent.is_ok(), "a scheduled stream may send STREAM frames");
         drop(stream);
+        // A probe marks the oldest packet's frames lost to send them again, and the send buffer
+        // keeps those bytes like any others declared lost, so a STREAM frame in a probe packet
+        // does not count.
+        if emitted.retransmit && cx.probes_due == 0 {
+            bump(&mut state.streams.counters.retransmissions);
+        }
+        if blocked {
+            bump(&mut state.streams.counters.stream_flow_blocked);
+        }
         state.note_conn_blocked();
         cx.sent.push(SentFrame::Stream {
             id,
@@ -336,9 +346,15 @@ mod tests {
 
     /// Writes stream `id`'s next STREAM frame into a packet with room for all of its bytes.
     fn write(s: &mut StreamState, id: StreamId) {
+        write_with(s, id, 0);
+    }
+
+    /// Writes stream `id`'s next STREAM frame as [`write`] does, into a packet built with
+    /// `probes_due` probes due.
+    fn write_with(s: &mut StreamState, id: StreamId, probes_due: u8) {
         let cand = slot(s, id);
         let mut sent = Vec::new();
-        let mut cx = cx(0, &mut sent);
+        let mut cx = cx(probes_due, &mut sent);
         let mut buf = vec![0; 1_200];
         let header = HeaderSpec::OneRtt {
             dcid: ConnectionId::new(&[1; 8]).unwrap(),
@@ -394,6 +410,105 @@ mod tests {
             "a lost FIN goes first under probes"
         );
         assert_eq!(candidate(&s, 0), first);
+    }
+
+    #[test]
+    fn a_stream_frame_counts_as_a_retransmission_only_when_it_carries_lost_bytes() {
+        let (mut s, ids) = staged(1);
+        write(&mut s, ids[0]);
+        assert_eq!(s.streams.counters.retransmissions, 0, "fresh bytes");
+        assert!(s.on_stream_lost(ids[0], 0, 100, false));
+        write(&mut s, ids[0]);
+        assert_eq!(s.streams.counters.retransmissions, 1);
+    }
+
+    #[test]
+    fn a_stream_frame_in_a_probe_does_not_count_as_a_retransmission() {
+        let (mut s, ids) = staged(1);
+        write(&mut s, ids[0]);
+        assert!(s.on_stream_lost(ids[0], 0, 100, false));
+        write_with(&mut s, ids[0], 1);
+        assert_eq!(s.streams.counters.retransmissions, 0, "in a probe");
+        assert!(s.on_stream_lost(ids[0], 0, 100, false));
+        write(&mut s, ids[0]);
+        assert_eq!(s.streams.counters.retransmissions, 1, "outside a probe");
+    }
+
+    #[test]
+    fn a_sender_blocked_twice_at_one_connection_limit_counts_once() {
+        let (mut s, ids) = staged_with(2, 50, false);
+        write(&mut s, ids[0]);
+        assert_eq!(s.conn_send.available(), 0, "the connection window is spent");
+        s.note_conn_blocked();
+        assert_eq!(s.streams.counters.conn_flow_blocked, 1);
+    }
+
+    #[test]
+    fn a_sender_blocked_twice_at_one_stream_limit_counts_once() {
+        let config = TransportConfig::builder()
+            .build()
+            .expect("a valid transport config");
+        let mut s = StreamState::new(Side::Server, &config, PagePool::new());
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_uni: VarInt::from_u32(50),
+            initial_max_streams_uni: VarInt::from_u32(1),
+            ..TransportParameters::default()
+        })
+        .expect("valid parameters");
+        let order = SendOrder {
+            class: 1,
+            urgency: 3,
+            incremental: false,
+            order: 0,
+        };
+        let id = s.open(Dir::Uni, order).unwrap();
+        assert_eq!(
+            s.send(id, &mut Bytes::from_static(&[7; 50]), u64::MAX),
+            Ok(50)
+        );
+        write(&mut s, id);
+        assert_eq!(
+            s.streams.counters.stream_flow_blocked, 1,
+            "the credit is spent"
+        );
+        assert_eq!(
+            s.send(id, &mut Bytes::from_static(&[7; 50]), u64::MAX),
+            Ok(0)
+        );
+        assert_eq!(
+            s.streams.counters.stream_flow_blocked, 1,
+            "refused at the same limit"
+        );
+    }
+
+    #[test]
+    fn a_sender_refused_at_a_zero_stream_limit_counts_a_block_once() {
+        let config = TransportConfig::builder()
+            .build()
+            .expect("a valid transport config");
+        let mut s: StreamState = StreamState::new(Side::Server, &config, PagePool::new());
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_uni: VarInt::from_u32(0),
+            initial_max_streams_uni: VarInt::from_u32(1),
+            ..TransportParameters::default()
+        })
+        .expect("valid parameters");
+        let order = SendOrder {
+            class: 1,
+            urgency: 3,
+            incremental: false,
+            order: 0,
+        };
+        let id = s.open(Dir::Uni, order).unwrap();
+        for attempt in ["the first refusal", "refused at the same limit"] {
+            assert_eq!(
+                s.send(id, &mut Bytes::from_static(&[7; 50]), u64::MAX),
+                Ok(0)
+            );
+            assert_eq!(s.streams.counters.stream_flow_blocked, 1, "{attempt}");
+        }
     }
 
     /// Returns the streams counted with lost data and with a lone FIN, after checking that every

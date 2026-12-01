@@ -20,6 +20,7 @@ use mvfstr_wire::VarInt;
 
 use super::FrameSource;
 use super::SendCx;
+use crate::connection::bump;
 use crate::recovery::Space;
 use crate::recovery::sent::ControlKind;
 use crate::recovery::sent::SentFrame;
@@ -248,7 +249,10 @@ impl<P: Prioritizer> FrameSource for ControlSource<'_, P> {
         };
         let state = &mut *self.0;
         match cand {
-            ControlCand::MaxData => state.conn_recv.on_update_sent(value, cx.now),
+            ControlCand::MaxData => {
+                state.conn_recv.on_update_sent(value, cx.now);
+                bump(&mut state.streams.counters.conn_flow_updates);
+            }
             ControlCand::MaxStreams(dir) => {
                 state.max_streams[dir_index(dir)].on_written(value);
                 state.streams.on_max_streams_sent(dir, value);
@@ -258,6 +262,9 @@ impl<P: Prioritizer> FrameSource for ControlSource<'_, P> {
                 state.streams_blocked[dir_index(dir)].on_written(value);
             }
             ControlCand::Stream { slot, frame } => {
+                if frame == StreamControl::MaxStreamData {
+                    bump(&mut state.streams.counters.stream_flow_updates);
+                }
                 if let Some(mut stream) = state.streams.by_slot(slot) {
                     match frame {
                         StreamControl::ResetStream | StreamControl::StopSending => {}
@@ -408,6 +415,26 @@ mod tests {
             }
             assert_eq!(due(&s), None, "resent {resent}: the peer has both limits");
         }
+    }
+
+    #[test]
+    fn each_credit_update_written_counts_at_its_level() {
+        let now = test_epoch();
+        let a = StreamId::new(Side::Client, Dir::Bi, 0).unwrap();
+        let mut s = state();
+        s.on_stream_frame(a, 0, &[0; 600], false, now, SRTT)
+            .unwrap();
+        assert_eq!(s.consume(a, 600, now, SRTT), Ok(CreditDue::Due));
+        let counted = |s: &StreamState| {
+            let counters = &s.streams.counters;
+            (counters.conn_flow_updates, counters.stream_flow_updates)
+        };
+        assert_eq!(counted(&s), (0, 0));
+        let updates = [write(&mut s), write(&mut s)];
+        assert_eq!(counted(&s), (1, 1));
+        lose(&mut s, &updates);
+        resend(&mut s, &updates);
+        assert_eq!(counted(&s), (2, 2), "a copy written again counts again");
     }
 
     #[test]

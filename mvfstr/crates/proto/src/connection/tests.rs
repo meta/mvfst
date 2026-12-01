@@ -41,6 +41,7 @@ use super::Connection;
 use super::Handshake;
 use super::PacketSpace;
 use super::PeerParams;
+use super::State;
 use super::stream_tests::App;
 use super::stream_tests::ORDER;
 use super::stream_tests::pattern;
@@ -61,6 +62,7 @@ use crate::EndpointEvent;
 use crate::Initiator;
 use crate::InlineSealer;
 use crate::Inputs;
+use crate::PacketDrop;
 use crate::PathEvent;
 use crate::Prioritizer;
 use crate::RecvSummary;
@@ -1497,7 +1499,11 @@ fn buffers_1rtt_packets_up_to(setup: Setup, limit: usize) {
             }],
         );
         let expect = if copy < limit { (1, 0) } else { (0, 1) };
-        assert_eq!((summary.buffered, summary.dropped), expect);
+        assert_eq!((summary.buffered, summary.dropped()), expect);
+        assert_eq!(
+            summary.dropped_for(PacketDrop::MaxBuffered),
+            expect.1 as u16
+        );
         assert_eq!(summary.packets, 0);
     }
     let mut data = rest;
@@ -1512,7 +1518,12 @@ fn buffers_1rtt_packets_up_to(setup: Setup, limit: usize) {
     // The Handshake packet, then one copy of the PING; the other copies are duplicates, and the
     // Initial is in a datagram below 1,200 bytes.
     assert_eq!(summary.packets, 2);
-    assert_eq!(summary.dropped, limit as u32);
+    assert_eq!(summary.dropped(), limit as u32);
+    assert_eq!(
+        summary.dropped_for(PacketDrop::DuplicatePacket),
+        limit as u16 - 1
+    );
+    assert_eq!(summary.dropped_for(PacketDrop::InvalidPacketSize), 1);
     assert_eq!(server.sources.ack[Space::Data.index()].log.received, [0]);
 }
 
@@ -1539,7 +1550,8 @@ fn a_client_drops_a_server_initial_that_carries_a_token() {
     };
     // RFC 9000 requires an empty token in a server's Initial, so the client discards the packet.
     let summary = deliver(&mut client, now, server_addr(), with_token.seal(&server));
-    assert_eq!((summary.packets, summary.dropped), (0, 1));
+    assert_eq!((summary.packets, summary.dropped()), (0, 1));
+    assert_eq!(summary.dropped_for(PacketDrop::ProtocolViolation), 1);
     assert_eq!(client.poll_event(), None);
     // Without the token the same CONNECTION_CLOSE is taken.
     let packet = Forge::of(&server, Space::Initial, 1, &close).seal(&server);
@@ -2335,6 +2347,25 @@ fn client_handshake_packet(pair: &mut Pair, ahead: u64, frames: &[Frame<'_>]) ->
 }
 
 #[test]
+fn out_of_order_packets_of_a_space_stay_counted_once_its_keys_are_discarded() {
+    let (mut pair, offset, finished) = held_finished();
+    let crypto = Frame::Crypto {
+        offset: VarInt::from_u64(offset).unwrap(),
+        data: &finished,
+    };
+    pair.server.conn_mut().take_counters();
+    assert_eq!(
+        client_handshake_packet(&mut pair, 0, &[Frame::Ping]).packets,
+        1
+    );
+    // The Finished comes past a gap, and confirming the handshake discards the Handshake space.
+    assert_eq!(client_handshake_packet(&mut pair, 2, &[crypto]).packets, 1);
+    let server = pair.server.conn_mut();
+    assert!(server.spaces[Space::Handshake.index()].discarded);
+    assert_eq!(server.take_counters().out_of_order, 1);
+}
+
+#[test]
 fn the_finished_repeated_in_its_own_packet_completes_the_handshake() {
     let (mut pair, offset, finished) = held_finished();
     let crypto = Frame::Crypto {
@@ -2417,7 +2448,8 @@ fn later_packets_of_a_datagram_for_another_connection_id_are_ignored() {
     assert_eq!(datagram.len(), 1200);
     // RFC 9000 has a receiver ignore a later packet with a different Destination Connection ID.
     let summary = deliver(&mut server, now, client_addr(), datagram);
-    assert_eq!((summary.packets, summary.dropped), (1, 1));
+    assert_eq!((summary.packets, summary.dropped()), (1, 1));
+    assert_eq!(summary.dropped_for(PacketDrop::ParseErrorDcid), 1);
 }
 
 #[test]
@@ -2439,13 +2471,141 @@ fn long_header_packets_from_another_source_connection_id_are_ignored() {
     };
     // The client's first Initial fixed its connection ID (RFC 9000).
     let summary = deliver(&mut server, now, client_addr(), stranger.seal(&client));
-    assert_eq!((summary.packets, summary.dropped), (0, 1));
+    assert_eq!((summary.packets, summary.dropped()), (0, 1));
+    assert_eq!(summary.dropped_for(PacketDrop::InvalidPacketCid), 1);
     let own = Forge {
         len: 1200,
         ..Forge::of(&client, Space::Initial, 2, &[Frame::Ping])
     };
     let summary = deliver(&mut server, now, client_addr(), own.seal(&client));
-    assert_eq!((summary.packets, summary.dropped), (1, 0));
+    assert_eq!((summary.packets, summary.dropped()), (1, 0));
+}
+
+#[test]
+fn a_long_header_of_another_version_is_dropped_as_an_invalid_packet_version() {
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = accepted(&Setup::default());
+    let mvfst = Forge {
+        header: HeaderSpec::Initial {
+            version: Version::MVFST,
+            dcid: client.remote_cid(),
+            scid: client.local_cid,
+            token: &[],
+        },
+        len: 1200,
+        ..Forge::of(&client, Space::Initial, 1, &[Frame::Ping])
+    };
+    let summary = deliver(&mut server, now, client_addr(), mvfst.seal(&client));
+    assert_eq!(summary.dropped_for(PacketDrop::InvalidPacketVersion), 1);
+    // A version whose header mvfstr does not parse ends the datagram for the same reason.
+    let mut unknown = vec![0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8];
+    unknown.extend_from_slice(&client.remote_cid());
+    unknown.push(8);
+    unknown.extend_from_slice(&client.local_cid);
+    unknown.resize(1200, 0);
+    let summary = deliver(&mut server, now, client_addr(), unknown);
+    assert_eq!(
+        (
+            summary.dropped(),
+            summary.dropped_for(PacketDrop::InvalidPacketVersion)
+        ),
+        (1, 1)
+    );
+}
+
+#[test]
+fn a_packet_for_a_discarded_space_is_dropped_as_cipher_unavailable() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let now = pair.now;
+    let first = pair.client.sent[0].1.data.clone();
+    let server = pair.server.conn_mut();
+    assert!(server.spaces[Space::Initial.index()].discarded);
+    let summary = deliver(server, now, client_addr(), first);
+    assert_eq!(summary.dropped_for(PacketDrop::CipherUnavailable), 1);
+}
+
+#[test]
+fn a_draining_or_drained_connection_drops_packets_as_closed_on_its_side() {
+    for (closer, reason) in [
+        (Side::Client, PacketDrop::ServerStateClosed),
+        (Side::Server, PacketDrop::ClientStateClosed),
+    ] {
+        let (_, mut pair) = handshake(Setup::default().pair());
+        let now = pair.now;
+        let (from, closing) = match closer {
+            Side::Client => (client_addr(), pair.client.conn_mut()),
+            Side::Server => (server_addr(), pair.server.conn_mut()),
+        };
+        closing.close(now, AppCode(VarInt::from_u32(7)), Bytes::new());
+        assert!(pair.run_until(now + LIMIT, |pair| {
+            let draining = match closer {
+                Side::Client => &pair.server,
+                Side::Server => &pair.client,
+            };
+            draining
+                .events
+                .iter()
+                .any(|event| matches!(event, ConnEvent::Closed { .. }))
+        }));
+        let (closing, draining) = match closer {
+            Side::Client => (pair.client.conn(), pair.server.conn.as_mut().unwrap()),
+            Side::Server => (pair.server.conn(), pair.client.conn.as_mut().unwrap()),
+        };
+        let pn = closing.recovery.space(Space::Data).next_pn() + 10;
+        let packet = Forge::of(closing, Space::Data, pn, &[Frame::Ping]).seal(closing);
+        let now = pair.now;
+        let summary = deliver(draining, now, from, packet.clone());
+        assert_eq!(summary.dropped_for(reason), 1, "draining: {reason:?}");
+        draining.on_deadline(draining.next_deadline().expect("a draining deadline"));
+        assert_eq!(draining.state, State::Drained);
+        let summary = deliver(draining, now, from, packet);
+        assert_eq!(summary.dropped_for(reason), 1, "drained: {reason:?}");
+    }
+}
+
+#[test]
+fn an_initial_that_fails_authentication_is_dropped_as_a_decryption_error_initial() {
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = accepted(&Setup::default());
+    let mut forged = Forge {
+        len: 1200,
+        ..Forge::of(&client, Space::Initial, 1, &[Frame::Ping])
+    }
+    .seal(&client);
+    *forged.last_mut().unwrap() ^= 1;
+    let summary = deliver(&mut server, now, client_addr(), forged);
+    assert_eq!(summary.dropped_for(PacketDrop::DecryptionErrorInitial), 1);
+}
+
+#[test]
+fn a_handshake_packet_that_fails_authentication_is_dropped_as_a_decryption_error_handshake() {
+    let (mut pair, _, _) = held_finished();
+    let now = pair.now;
+    let client = pair.client.conn();
+    let pn = client.recovery.space(Space::Handshake).next_pn() + 10;
+    let mut forged = Forge::of(client, Space::Handshake, pn, &[Frame::Ping]).seal(client);
+    *forged.last_mut().unwrap() ^= 1;
+    let summary = deliver(pair.server.conn_mut(), now, client_addr(), forged);
+    assert_eq!(summary.dropped_for(PacketDrop::DecryptionErrorHandshake), 1);
+}
+
+#[test]
+fn a_header_that_does_not_parse_is_dropped_as_a_parse_error_of_its_form() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let now = pair.now;
+    let server = pair.server.conn_mut();
+    // A short header too short for a header protection sample.
+    let summary = deliver(server, now, client_addr(), vec![0x40; 12]);
+    assert_eq!(summary.dropped_for(PacketDrop::ParseErrorShortHeader), 1);
+    // A long header cut off in its Destination Connection ID.
+    let summary = deliver(server, now, client_addr(), vec![0xc0, 0, 0, 0, 1, 20, 1, 2]);
+    assert_eq!(summary.dropped_for(PacketDrop::ParseErrorLongHeader), 1);
 }
 
 #[test]
@@ -2523,6 +2683,16 @@ fn a_dropped_datagram_is_lost_at_once_and_its_ack_sent_again() {
         },
     );
     assert_eq!(server.stats().lost_packets, sent_packets as u64);
+    let counters = server.take_counters();
+    assert_eq!(
+        (
+            counters.lost,
+            counters.lost_by_time,
+            counters.lost_by_reorder
+        ),
+        (0, 0, 0),
+        "a dropped datagram's packets are not losses"
+    );
     // The CRYPTO data goes out again at once, with the Initial ACK.
     let again = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
     assert_eq!(again.datagrams, first.datagrams);

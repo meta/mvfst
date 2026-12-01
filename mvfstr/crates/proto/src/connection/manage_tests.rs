@@ -48,6 +48,7 @@ use crate::AppCode;
 use crate::ClockEpoch;
 use crate::CloseReason;
 use crate::CongestionControl;
+use crate::ConnCounters;
 use crate::ConnEvent;
 use crate::DatagramSize;
 use crate::Ecn;
@@ -57,6 +58,7 @@ use crate::EndpointEvent;
 use crate::Initiator;
 use crate::InlineSealer;
 use crate::KeyUpdatePolicy;
+use crate::PacketDrop;
 use crate::PathEvent;
 use crate::PathId;
 use crate::Route;
@@ -707,19 +709,22 @@ fn version_negotiation_is_ignored_unless_it_answers_the_first_initial() {
             version_negotiation_for(&scid, &dcid, &other),
         ),
     ] {
-        deliver(client, now, server_addr(), vn);
+        let summary = deliver(client, now, server_addr(), vn);
         assert_eq!(events(client), [], "{why}");
+        assert_eq!(summary.dropped_for(PacketDrop::InvalidPacketVn), 1, "{why}");
     }
     let mut pair = settled(&Setup::default());
     let now = pair.now;
     let client = pair.client.conn_mut();
     let vn = version_negotiation(client, &other);
-    deliver(client, now, server_addr(), vn);
+    let summary = deliver(client, now, server_addr(), vn);
     assert_eq!(events(client), [], "packets were processed before");
+    assert_eq!(summary.dropped_for(PacketDrop::InvalidPacketVn), 1);
     let server = pair.server.conn_mut();
     let vn = version_negotiation_for(&server.local_cid, &server.remote_cid(), &other);
-    deliver(server, now, client_addr(), vn);
+    let summary = deliver(server, now, client_addr(), vn);
     assert_eq!(events(server), [], "a server ignores Version Negotiation");
+    assert_eq!(summary.dropped_for(PacketDrop::InvalidPacketVn), 1);
 }
 
 #[test]
@@ -1110,7 +1115,8 @@ fn a_server_does_not_move_to_a_blocklisted_source_port() {
     let server = pair.server.conn_mut();
     for datagram in [rebound, probe] {
         let summary = deliver(server, now, blocked, datagram);
-        assert_eq!((summary.packets, summary.dropped), (0, 1));
+        assert_eq!((summary.packets, summary.dropped()), (0, 1));
+        assert_eq!(summary.dropped_for(PacketDrop::InvalidSrcPort), 1);
     }
     assert_eq!(server.remote_address(), client_addr());
     assert!(
@@ -1148,7 +1154,7 @@ fn a_server_checks_a_move_against_the_blocklist_posted_last() {
     let server = pair.server.conn_mut();
     let summary = deliver(server, now, later, to_later);
     assert_eq!(
-        (summary.packets, summary.dropped),
+        (summary.packets, summary.dropped()),
         (0, 1),
         "the list posted after the accept blocks the port"
     );
@@ -2541,6 +2547,107 @@ fn a_new_address_that_fails_validation_sends_the_connection_back_to_the_validate
     );
 }
 
+/// Returns the path events of `counters`: paths added, validations that succeeded and failed,
+/// and migrations.
+fn path_counts(counters: ConnCounters) -> (u32, u32, u32, u32) {
+    (
+        counters.paths_added,
+        counters.path_validations_succeeded,
+        counters.path_validations_failed,
+        counters.migrations,
+    )
+}
+
+#[test]
+fn each_side_counts_its_first_path() {
+    let mut pair = settled(&Setup::default());
+    assert_eq!(
+        path_counts(pair.client.conn_mut().take_counters()),
+        (1, 0, 0, 0)
+    );
+    assert_eq!(
+        path_counts(pair.server.conn_mut().take_counters()),
+        (1, 0, 0, 0)
+    );
+}
+
+#[test]
+fn a_move_counts_the_new_path_its_validation_and_the_migration() {
+    let (_, _, mut pair) = migrate_after_congestion(stranger());
+    assert_eq!(
+        path_counts(pair.server.conn_mut().take_counters()),
+        (2, 1, 0, 1),
+        "the first path and the new one"
+    );
+}
+
+#[test]
+fn a_move_whose_validation_fails_counts_the_failure() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    let moved = from_client(&pair, 10, &[Frame::Ping]);
+    let server = pair.server.conn_mut();
+    server.take_counters();
+    deliver(server, now, stranger(), moved);
+    let limit = now + LIMIT;
+    let mut at = now;
+    while server.remote_address() == stranger() {
+        transmit(server, at);
+        at = server.next_deadline().expect("a deadline");
+        assert!(at <= limit, "validation never failed");
+        server.on_deadline(at);
+    }
+    // The previous address, challenged when the client left it, was validated already.
+    assert_eq!(path_counts(server.take_counters()), (1, 0, 1, 1));
+}
+
+#[test]
+fn a_probe_from_a_new_address_counts_a_path_without_a_migration() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    let probe = from_client(
+        &pair,
+        10,
+        &[Frame::PathChallenge([3; 8]), Frame::Padding { len: 1200 }],
+    );
+    let server = pair.server.conn_mut();
+    server.take_counters();
+    deliver(server, now, stranger(), probe);
+    assert_eq!(path_counts(server.take_counters()), (1, 0, 0, 0));
+}
+
+#[test]
+fn a_move_to_a_probed_address_counts_the_migration_but_not_the_path_again() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    let probe = from_client(
+        &pair,
+        10,
+        &[Frame::PathChallenge([3; 8]), Frame::Padding { len: 1200 }],
+    );
+    let moved = from_client(&pair, 11, &[Frame::Ping]);
+    let server = pair.server.conn_mut();
+    server.take_counters();
+    deliver(server, now, stranger(), probe);
+    deliver(server, now, stranger(), moved);
+    assert_eq!(server.remote_address(), stranger());
+    assert_eq!(path_counts(server.take_counters()), (1, 0, 0, 1));
+}
+
+#[test]
+fn a_move_back_to_the_previous_validated_address_counts_a_second_migration() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    let moved = from_client(&pair, 10, &[Frame::Ping]);
+    let back = from_client(&pair, 11, &[Frame::Ping]);
+    let server = pair.server.conn_mut();
+    server.take_counters();
+    deliver(server, now, stranger(), moved);
+    deliver(server, now, client_addr(), back);
+    assert_eq!(server.remote_address(), client_addr());
+    assert_eq!(path_counts(server.take_counters()), (1, 0, 0, 2));
+}
+
 #[test]
 fn a_second_move_before_validation_keeps_the_last_validated_address_to_return_to() {
     let mut pair = settled(&Setup::default());
@@ -2746,11 +2853,13 @@ fn before_confirmation_packets_from_a_stranger_address_are_dropped() {
         Forge::of(pair.server.conn(), Space::Handshake, 50, &frames).seal(pair.server.conn());
     let server = pair.server.conn_mut();
     let summary = deliver(server, now, stranger(), from_client.clone());
-    assert_eq!((summary.packets, summary.dropped), (0, 1), "server");
+    assert_eq!((summary.packets, summary.dropped()), (0, 1), "server");
+    assert_eq!(summary.dropped_for(PacketDrop::PeerAddressChange), 1);
     assert_eq!(deliver(server, now, client_addr(), from_client).packets, 1);
     let client = pair.client.conn_mut();
     let summary = deliver(client, now, stranger(), from_server.clone());
-    assert_eq!((summary.packets, summary.dropped), (0, 1), "client");
+    assert_eq!((summary.packets, summary.dropped()), (0, 1), "client");
+    assert_eq!(summary.dropped_for(PacketDrop::PeerAddressChange), 1);
     assert_eq!(deliver(client, now, server_addr(), from_server).packets, 1);
 }
 
@@ -3217,6 +3326,46 @@ fn after_a_peer_key_update_the_previous_keys_go_three_ptos_after_its_first_packe
 }
 
 #[test]
+fn a_key_update_counts_as_initiated_received_and_succeeded() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    let (client, server) = (
+        pair.client.conn.as_mut().unwrap(),
+        pair.server.conn.as_mut().unwrap(),
+    );
+    client.take_counters();
+    server.take_counters();
+    let key_updates = |counters: ConnCounters| {
+        (
+            counters.key_updates_initiated,
+            counters.key_updates_received,
+            counters.key_updates_succeeded,
+        )
+    };
+    let server_next = server.recovery.space(Space::Data).next_pn();
+    client.initiate_key_update();
+    let client_next = client.recovery.space(Space::Data).next_pn();
+    for pn in client_next..client_next + 3 {
+        let packet = one_rtt(client, pn, true);
+        assert_eq!(deliver(server, now, client_addr(), packet).packets, 1);
+    }
+    assert_eq!(
+        key_updates(server.take_counters()),
+        (0, 1, 1),
+        "the peer's update, on its first packet"
+    );
+    for pn in server_next..server_next + 3 {
+        let packet = one_rtt(server, pn, true);
+        assert_eq!(deliver(client, now, server_addr(), packet).packets, 1);
+    }
+    assert_eq!(
+        key_updates(client.take_counters()),
+        (1, 0, 1),
+        "the update succeeds with the peer's first packet in the new phase"
+    );
+}
+
+#[test]
 fn after_a_local_key_update_the_previous_keys_go_three_ptos_after_the_first_new_packet() {
     let mut pair = settled(&Setup::default());
     let now = pair.now;
@@ -3319,7 +3468,8 @@ fn packets_failing_authentication_past_the_integrity_limit_close_the_connection(
     let last = forged.len() - 1;
     forged[last] ^= 1;
     for _ in 0..2 {
-        deliver(server, now, client_addr(), forged.clone());
+        let summary = deliver(server, now, client_addr(), forged.clone());
+        assert_eq!(summary.dropped_for(PacketDrop::DecryptionError), 1);
     }
     assert!(!closed_by(server, TransportErrorCode::AEAD_LIMIT_REACHED));
     deliver(server, now, client_addr(), forged);
@@ -3344,7 +3494,9 @@ fn past_the_integrity_limit_no_packet_is_opened_or_answered() {
     assert_eq!(transmit(server, now).len(), 1, "the CLOSE");
     client.initiate_key_update();
     let update = one_rtt(client, next + 1, true);
-    assert_eq!(deliver(server, now, client_addr(), update).packets, 0);
+    let summary = deliver(server, now, client_addr(), update);
+    assert_eq!(summary.packets, 0);
+    assert_eq!(summary.dropped_for(PacketDrop::IntegrityLimit), 1);
     assert_eq!(generation(server), 0);
     assert!(
         transmit(server, now).is_empty(),

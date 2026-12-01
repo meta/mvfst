@@ -312,6 +312,11 @@ pub struct LossSummary {
     /// packets do not count. This is the population [`AckSummary::spurious`] and
     /// [`SentPackets::declared_lost`] count.
     pub newly_lost: u32,
+    /// Of `newly_lost`, the packets past the time threshold (RFC 9002).
+    pub lost_by_time: u32,
+    /// Of `newly_lost`, the packets past the packet threshold (RFC 9002); a packet past both
+    /// thresholds counts here and in `lost_by_time`.
+    pub lost_by_reorder: u32,
     /// The send time of the last in-flight packet declared lost that went on the current path,
     /// which starts a congestion event (RFC 9002); losses on another path do not.
     pub largest_lost_sent: Option<Instant>,
@@ -327,6 +332,8 @@ impl LossSummary {
         self.lost_bytes += other.lost_bytes;
         self.on_path_lost_bytes += other.on_path_lost_bytes;
         self.newly_lost += other.newly_lost;
+        self.lost_by_time += other.lost_by_time;
+        self.lost_by_reorder += other.lost_by_reorder;
         self.largest_lost_sent = self.largest_lost_sent.max(other.largest_lost_sent);
         self.persistent_congestion |= other.persistent_congestion;
     }
@@ -759,12 +766,16 @@ impl SentPackets {
             if pkt.state != PktState::Outstanding {
                 continue;
             }
+            let by_time = lost_send_time.is_some_and(|t| pkt.time_sent <= t);
             // Never lost before its release time, even if the peer acknowledged later packets.
-            if lost_send_time.is_some_and(|t| pkt.time_sent <= t)
-                || (pkt.time_sent <= now_offset
-                    && largest_acked >= pkt.pn + params.packet_threshold)
-            {
+            let by_reorder =
+                pkt.time_sent <= now_offset && largest_acked >= pkt.pn + params.packet_threshold;
+            if by_time || by_reorder {
                 self.mark_lost(i, PktState::Lost, &mut summary);
+                if pkt.flags.contains(SentFlags::IN_FLIGHT) {
+                    summary.lost_by_time += u32::from(by_time);
+                    summary.lost_by_reorder += u32::from(by_reorder);
+                }
                 if pkt.flags.contains(SentFlags::ACK_ELICITING)
                     && self.on_path(&pkt)
                     && pc_after.is_some_and(|after| pkt.time_sent > after)
@@ -1426,6 +1437,49 @@ mod tests {
         // A second pass does not find new losses.
         let (summary, events) = detect(&mut s, t0 + 7 * MS, &params(Duration::from_secs(1)));
         assert_eq!((summary.lost_packets, events.len()), (0, 0));
+    }
+
+    /// Returns the packets of `summary` newly lost, and of those the ones past the time threshold
+    /// and the ones past the packet threshold.
+    fn splits(summary: &LossSummary) -> (u32, u32, u32) {
+        (
+            summary.newly_lost,
+            summary.lost_by_time,
+            summary.lost_by_reorder,
+        )
+    }
+
+    #[test]
+    fn a_loss_counts_under_each_threshold_it_passed() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = ring(t0, 10);
+        ack(&mut s, &[5..=5], t0 + 6 * MS).unwrap();
+        // 0 and 1 are past both thresholds and 2 only past the packet threshold.
+        let (first, _) = detect(&mut s, t0 + 6 * MS, &params(MS * 9 / 2));
+        assert_eq!(splits(&first), (3, 2, 3));
+        // 3 and 4 pass only the time threshold.
+        let (mut merged, _) = detect(&mut s, t0 + 9 * MS, &params(MS * 9 / 2));
+        assert_eq!(splits(&merged), (2, 2, 0));
+        merged.merge(first);
+        assert_eq!(splits(&merged), (5, 4, 3));
+    }
+
+    #[test]
+    fn a_lost_packet_outside_flight_counts_under_neither_threshold() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = SentPackets::new(t0, 0);
+        s.push_frame(SentFrame::Ack { largest: 1 });
+        s.on_sent(0, t0, 40, SentFlags::empty(), 0).unwrap();
+        for pn in 1..5 {
+            s.push_frame(stream_frame(1000 * pn));
+            s.on_sent(pn, t0 + pn as u32 * MS, 1200, ELICITING, pn)
+                .unwrap();
+        }
+        ack(&mut s, &[4..=4], t0 + 6 * MS).unwrap();
+        // 0, which carries only an ACK, and 1 are past both thresholds.
+        let (summary, _) = detect(&mut s, t0 + 6 * MS, &params(MS * 9 / 2));
+        assert_eq!(summary.lost_packets, 2);
+        assert_eq!(splits(&summary), (1, 1, 1));
     }
 
     #[test]

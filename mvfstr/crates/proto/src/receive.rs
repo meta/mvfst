@@ -64,13 +64,150 @@ pub struct RxDatagram<'a> {
 pub struct RecvSummary {
     /// Packets decrypted and processed.
     pub packets: u32,
-    /// Packets or datagrams discarded: undecryptable, duplicate, malformed or for a discarded
-    /// space.
-    pub dropped: u32,
     /// Packets buffered until their keys arrive.
     pub buffered: u32,
     /// Whether the connection may have work for its TLS host: an input from
     /// [`tls_input`](crate::Connection::tls_input), or a cancel from
     /// [`take_tls_cancel`](crate::Connection::take_tls_cancel).
     pub tls_due: bool,
+    /// The packets or datagrams discarded, by reason, at [`PacketDrop::index`].
+    pub drops: [u16; PacketDrop::COUNT],
+}
+
+impl RecvSummary {
+    /// Returns the packets or datagrams discarded: undecryptable, duplicate, malformed or for a
+    /// discarded space.
+    pub fn dropped(&self) -> u32 {
+        self.drops.iter().map(|&count| u32::from(count)).sum()
+    }
+
+    /// Returns the packets or datagrams discarded for `reason`.
+    pub fn dropped_for(&self, reason: PacketDrop) -> u16 {
+        self.drops[reason.index()]
+    }
+
+    /// Counts a packet or datagram discarded for `reason`.
+    pub(crate) fn count_drop(&mut self, reason: PacketDrop) {
+        let count = &mut self.drops[reason.index()];
+        *count = count.saturating_add(1);
+    }
+}
+
+/// Declares an enum of fieldless variants with its `COUNT` and `ALL`, both taken from the one list
+/// of variants, so that a variant added to the enum is counted and listed too.
+macro_rules! listed_enum {
+    (
+        $(#[$attr:meta])*
+        pub enum $name:ident {
+            $($(#[$doc:meta])* $variant:ident,)*
+        }
+    ) => {
+        $(#[$attr])*
+        pub enum $name {
+            $($(#[$doc])* $variant,)*
+        }
+
+        impl $name {
+            /// The number of variants.
+            pub const COUNT: usize = [$($name::$variant,)*].len();
+
+            /// Every variant, in declaration order.
+            pub const ALL: [$name; $name::COUNT] = [$($name::$variant,)*];
+        }
+    };
+}
+
+listed_enum! {
+    /// Why a connection discarded a packet or a datagram. Each reason is named after the mvfst
+    /// `PacketDropReason` it counts as, apart from [`IntegrityLimit`](Self::IntegrityLimit), which
+    /// mvfst does not have. [`COUNT`](Self::COUNT) and [`ALL`](Self::ALL), every reason at its
+    /// [`index`](Self::index), follow the list.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum PacketDrop {
+        /// A server connection had closed: it was draining or drained.
+        ServerStateClosed,
+        /// A client connection had closed: it was draining or drained.
+        ClientStateClosed,
+        /// It came from an address the peer may not move to: any but the server's, for a client,
+        /// and any but the client's before the handshake is confirmed, for a server.
+        PeerAddressChange,
+        /// It would have moved a server connection to a source port the endpoint blocks.
+        /// [`SrcPortDrops`](crate::SrcPortDrops) counts it too.
+        InvalidSrcPort,
+        /// A Retry that the connection does not follow.
+        UnexpectedRetry,
+        /// A Version Negotiation packet that the connection ignores.
+        InvalidPacketVn,
+        /// A short header that does not parse; the rest of the datagram goes with it.
+        ParseErrorShortHeader,
+        /// A long header that does not parse; the rest of the datagram goes with it.
+        ParseErrorLongHeader,
+        /// A long header of a version other than the connection's.
+        InvalidPacketVersion,
+        /// A later packet of a datagram, for a Destination Connection ID other than the first
+        /// one's.
+        ParseErrorDcid,
+        /// A 0-RTT packet that a server cannot open: one before the keys of early data it accepted,
+        /// or one that fails authentication.
+        DecryptionError0Rtt,
+        /// For a packet number space whose keys are discarded.
+        CipherUnavailable,
+        /// An Initial in a datagram below 1,200 bytes, which a server discards.
+        InvalidPacketSize,
+        /// A long header from a Source Connection ID other than the one the peer's first Initial
+        /// set.
+        InvalidPacketCid,
+        /// A server's Initial that carries a token, which a client discards.
+        ProtocolViolation,
+        /// Any packet once more failed authentication than the integrity limit allows. mvfst does
+        /// not have this reason.
+        IntegrityLimit,
+        /// A packet waiting for its keys, with the buffer for such packets full.
+        MaxBuffered,
+        /// An Initial that fails header protection or authentication.
+        DecryptionErrorInitial,
+        /// A Handshake packet that fails header protection or authentication.
+        DecryptionErrorHandshake,
+        /// A 1-RTT packet that fails header protection or authentication.
+        DecryptionError,
+        /// A packet whose number was already received.
+        DuplicatePacket,
+    }
+}
+
+impl PacketDrop {
+    /// Returns the reason's index in a per-reason array.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_drop_reason_is_listed_once_at_its_index() {
+        for (i, reason) in PacketDrop::ALL.into_iter().enumerate() {
+            assert_eq!(reason.index(), i, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn dropped_is_the_sum_of_the_drops_by_reason() {
+        let mut summary = RecvSummary::default();
+        summary.count_drop(PacketDrop::DuplicatePacket);
+        summary.count_drop(PacketDrop::DuplicatePacket);
+        summary.count_drop(PacketDrop::CipherUnavailable);
+        assert_eq!(summary.dropped(), 3);
+        assert_eq!(summary.dropped_for(PacketDrop::DuplicatePacket), 2);
+    }
+
+    #[test]
+    fn a_drop_count_stays_at_its_maximum() {
+        let mut summary = RecvSummary::default();
+        summary.drops[PacketDrop::DuplicatePacket.index()] = u16::MAX;
+        summary.count_drop(PacketDrop::DuplicatePacket);
+        assert_eq!(summary.dropped_for(PacketDrop::DuplicatePacket), u16::MAX);
+    }
 }

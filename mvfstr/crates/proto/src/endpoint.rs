@@ -64,7 +64,9 @@ use crate::Connection;
 use crate::EndpointConfig;
 use crate::EndpointEvent;
 use crate::MvfstOrder;
+use crate::PacketDrop;
 use crate::Prioritizer;
+use crate::RecvSummary;
 use crate::RxDatagram;
 use crate::RxMeta;
 use crate::ServerConfig;
@@ -72,6 +74,7 @@ use crate::cid::CidGenerator;
 use crate::connection::ConnSetup;
 use crate::connection::DatagramPool;
 use crate::connection::MIN_DATAGRAM;
+use crate::connection::bump;
 use crate::streams::recv_buf::PagePool;
 
 /// The driver's slab key of a connection: its slot index and the slot's generation, so a stale
@@ -167,6 +170,194 @@ impl SrcPortBlocklist {
     pub fn blocks(&self, port: u16) -> bool {
         port < self.below || self.select.binary_search(&port).is_ok()
     }
+}
+
+/// The versions whose client Initials [`EndpointCounters::initials`] counts apart, in its
+/// order: those mvfst's QUIC stats name (`received_client_initial_<VERSION>`).
+pub const INITIAL_VERSIONS: [Version; 13] = [
+    Version::NEGOTIATION,
+    Version::MVFST,
+    Version::V1,
+    Version::QUIC_V1_ALIAS,
+    Version::QUIC_V1_ALIAS2,
+    Version(0xface_b00e),
+    Version(0xface_b011),
+    Version(0xface_b013),
+    Version(0xface_b014),
+    Version(0xface_b015),
+    Version::MVFST_ALIAS,
+    Version(0xface_feed),
+    MVFST_INVALID,
+];
+
+/// What an endpoint counted since its last [`Endpoint::take_counters`], for the QUIC stats of
+/// mvfst: a field that feeds an mvfst stat names it. The path that routes a short header to a known
+/// connection does not count anything. The fields described as not counted stay zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EndpointCounters {
+    /// Client Initials a server endpoint received, by the version at the same index of
+    /// [`INITIAL_VERSIONS`] (`received_client_initial_<VERSION>`). As mvfst does, each datagram
+    /// whose first packet is a long header with the Initial type bits of version 1 counts, in any
+    /// version, before any check drops it but the source port blocklist, which mvfst also applies
+    /// first.
+    pub initials: [u32; INITIAL_VERSIONS.len()],
+    /// Client Initials of a version not in [`INITIAL_VERSIONS`] and not reserved for
+    /// negotiation (`received_client_initial_unknown`).
+    pub initials_unknown: u32,
+    /// Client Initials of a version of the form 0x?a?a?a?a, which RFC 9000 reserves to exercise
+    /// negotiation; mvfst counts them only in the total (`received_client_initial`).
+    pub initials_reserved: u32,
+    /// Datagrams dropped as [`RxDropReason::Malformed`].
+    pub malformed: u32,
+    /// Datagrams dropped as [`RxDropReason::UnknownConnection`].
+    pub unknown_connection: u32,
+    /// Datagrams dropped as [`RxDropReason::ShortInitial`].
+    pub short_initial: u32,
+    /// Datagrams dropped as [`RxDropReason::UnsupportedVersion`].
+    pub unsupported_version: u32,
+    /// Datagrams dropped as [`RxDropReason::NotListening`].
+    pub not_listening: u32,
+    /// Datagrams dropped as [`RxDropReason::OtherWorker`].
+    pub other_worker: u32,
+    /// Version Negotiation packets built, whatever asked for them.
+    pub version_negotiations: u32,
+    /// Stateless resets built (`stateless_reset`).
+    pub stateless_resets: u32,
+    /// Initial CONNECTION_CLOSE refusals built.
+    pub refusals: u32,
+    /// Answers to the health check token built.
+    pub health_checks: u32,
+    /// Stateless replies the rate limit refused: those `route` drops as
+    /// [`RxDropReason::RateLimited`], which are not counted elsewhere, and those
+    /// [`refuse`](Endpoint::refuse), [`refuse_by_negotiation`](Endpoint::refuse_by_negotiation)
+    /// and [`shed_by_negotiation`](Endpoint::shed_by_negotiation) do not build.
+    pub replies_rate_limited: u32,
+    /// Client Initials the new connection gate turned away (`new_connection_attempts_rejected`).
+    pub gate_refusals: u32,
+    /// Packets processed in the datagram that [`accept`](Endpoint::accept) hands its new
+    /// connection, which a [`RecvSummary`] does not report (`packet_processed`).
+    pub accept_packets: u32,
+    /// Packets discarded in that datagram, by reason, at
+    /// [`PacketDrop::index`](crate::PacketDrop::index), also when the accept fails
+    /// (`packet_drop_reason_*`).
+    pub accept_drops: [u32; PacketDrop::COUNT],
+    /// Datagrams for another host (`ROUTING_ERROR_WRONG_HOST`). Not counted, as a route miss
+    /// does not check the host.
+    pub wrong_host: u32,
+    /// Connection IDs of an unknown version (`UNKNOWN_CID_VERSION`). Not counted.
+    pub unknown_cid_version: u32,
+    /// Datagrams that could not be forwarded (`CANNOT_FORWARD_DATA`). Not counted, as the
+    /// endpoint does not forward datagrams.
+    pub cannot_forward: u32,
+    /// Connections that a limit on new connections answered with a Retry or a refusal
+    /// (`conns_rate_limited`). Not counted.
+    pub conns_rate_limited: u32,
+    /// Tokens received (`new_token_received`). Not counted.
+    pub new_tokens_received: u32,
+    /// Tokens that did not decrypt (`token_decrypt_failure`). Not counted.
+    pub token_decrypt_failures: u32,
+    /// 0-RTT packets buffered before their connection (`zero_rtt_buffered`). Not counted, as the
+    /// endpoint does not buffer 0-RTT packets.
+    pub zero_rtt_buffered: u32,
+    /// Buffered 0-RTT packets pruned (`zero_rtt_buffered_pruned`). Not counted, as the endpoint
+    /// does not buffer 0-RTT packets.
+    pub zero_rtt_buffered_pruned: u32,
+    /// Packets routed to the linked worker (`packet_routed_to_linked_worker`). Not counted, as
+    /// the endpoint does not route datagrams to takeover predecessors.
+    pub routed_to_linked_worker: u32,
+}
+
+impl EndpointCounters {
+    /// Returns the client Initials of `version` counted apart, or `None` for a version not in
+    /// [`INITIAL_VERSIONS`].
+    pub fn initials_of(&self, version: Version) -> Option<u32> {
+        let index = INITIAL_VERSIONS.iter().position(|&v| v == version)?;
+        Some(self.initials[index])
+    }
+
+    /// Counts `datagram` if it is a client Initial as mvfst reads one: a long header with version
+    /// 1's Initial type bits, whose version and connection IDs of 20 bytes or less are all there.
+    /// The fixed bit and the rest of the packet are not read.
+    fn count_initial(&mut self, datagram: &[u8]) {
+        let Some(version) = client_initial_version(datagram) else {
+            return;
+        };
+        let counter = match INITIAL_VERSIONS.iter().position(|&v| v == version) {
+            Some(index) => &mut self.initials[index],
+            None if version.0 & 0x0f0f_0f0f == 0x0a0a_0a0a => &mut self.initials_reserved,
+            None => &mut self.initials_unknown,
+        };
+        bump(counter);
+    }
+
+    /// Counts what [`Endpoint::route`] decided for a datagram.
+    fn count_route(&mut self, route: &Route) {
+        let counter = match route {
+            Route::Existing(_) | Route::Accept(_) => return,
+            Route::Stateless(reply) => return self.count_reply(reply.kind),
+            Route::Drop(reason) => match reason {
+                RxDropReason::Malformed => &mut self.malformed,
+                RxDropReason::UnknownConnection => &mut self.unknown_connection,
+                RxDropReason::ShortInitial => &mut self.short_initial,
+                RxDropReason::UnsupportedVersion => &mut self.unsupported_version,
+                RxDropReason::NotListening => &mut self.not_listening,
+                RxDropReason::RateLimited => &mut self.replies_rate_limited,
+                RxDropReason::OtherWorker => &mut self.other_worker,
+                // SrcPortDrops counts these.
+                RxDropReason::InvalidSrcPort => return,
+            },
+        };
+        bump(counter);
+    }
+
+    /// Counts a stateless reply built.
+    fn count_reply(&mut self, kind: StatelessKind) {
+        let counter = match kind {
+            StatelessKind::VersionNegotiation => &mut self.version_negotiations,
+            StatelessKind::Reset => &mut self.stateless_resets,
+            StatelessKind::Refusal => &mut self.refusals,
+            StatelessKind::HealthCheck => &mut self.health_checks,
+        };
+        bump(counter);
+    }
+
+    /// Counts `reply` if it was built, and returns it.
+    fn built(&mut self, reply: Option<StatelessReply>) -> Option<StatelessReply> {
+        if let Some(reply) = &reply {
+            self.count_reply(reply.kind);
+        }
+        reply
+    }
+
+    /// Counts what processing the datagram of an accepted Initial did.
+    fn count_accept(&mut self, summary: &RecvSummary) {
+        self.accept_packets = self.accept_packets.saturating_add(summary.packets);
+        for (count, &dropped) in self.accept_drops.iter_mut().zip(&summary.drops) {
+            *count = count.saturating_add(u32::from(dropped));
+        }
+    }
+}
+
+/// Returns the version of `datagram` if it is a client Initial as mvfst reads one; see
+/// [`EndpointCounters::count_initial`].
+fn client_initial_version(datagram: &[u8]) -> Option<Version> {
+    let (&first, rest) = datagram.split_first()?;
+    if first & 0xb0 != 0x80 {
+        return None;
+    }
+    let (&version, rest) = rest.split_first_chunk::<4>()?;
+    skip_cid(skip_cid(rest)?)?;
+    Some(Version(u32::from_be_bytes(version)))
+}
+
+/// Returns what follows the length-prefixed connection ID at the start of `data`, or `None` if it
+/// is longer than 20 bytes or cut short.
+fn skip_cid(data: &[u8]) -> Option<&[u8]> {
+    let (&len, rest) = data.split_first()?;
+    if usize::from(len) > ConnectionId::MAX_LEN {
+        return None;
+    }
+    rest.get(usize::from(len)..)
 }
 
 /// The source port blocklist an endpoint has in force and the count of datagrams dropped under it.
@@ -407,6 +598,12 @@ pub struct Endpoint<P: Prioritizer = MvfstOrder> {
     gate: Option<Box<dyn NewConnectionGate>>,
     /// How many host IDs the endpoint truncated to 24 bits.
     host_id_truncations: u64,
+    /// What the endpoint counted since the last `take_counters`.
+    counters: EndpointCounters,
+    /// The calls that counted a datagram's client Initial or route outcome, so that tests can
+    /// check that the 1-RTT hit path does not make any.
+    #[cfg(test)]
+    counting_calls: u32,
     /// Spare buffers for the packets its connections keep until their keys arrive.
     pool: DatagramPool,
     /// Free pages for the data its connections receive.
@@ -490,6 +687,9 @@ impl<P: Prioritizer> Endpoint<P> {
             src_ports: None,
             shared_src_ports: Arc::default(),
             gate: None,
+            counters: EndpointCounters::default(),
+            #[cfg(test)]
+            counting_calls: 0,
             pool: DatagramPool::default(),
             pages: PagePool::new(),
             _plug: PhantomData,
@@ -508,12 +708,26 @@ impl<P: Prioritizer> Endpoint<P> {
         {
             return Route::Existing(key);
         }
-        self.route_rest(now, meta, datagram, header)
+        self.route_rest(now, meta, datagram, header, true)
+    }
+
+    /// Routes a datagram a second time, such as an Initial kept for a later turn, without
+    /// counting it as a client Initial again.
+    pub fn route_again(&mut self, now: Instant, meta: &RxMeta, datagram: &[u8]) -> Route {
+        let header = Header::parse(datagram, self.config.local_cid_len());
+        if let Ok(Header::Protected(h)) = &header
+            && h.version().is_none()
+            && let Some(key) = self.routed(h.dcid())
+        {
+            return Route::Existing(key);
+        }
+        self.route_rest(now, meta, datagram, header, false)
     }
 
     /// Routes what [`route`](Self::route) leaves: long headers, datagrams that do not parse, and
-    /// short headers for no known connection ID. Kept cold and out of line, so that the 1-RTT hit
-    /// path spills and reloads nothing for it.
+    /// short headers for an unknown connection ID. Kept cold and out of line, so that the 1-RTT
+    /// hit path does not spill or reload anything for it. Counts the outcome, and a client Initial
+    /// if `count_initials` holds.
     #[cold]
     #[inline(never)]
     fn route_rest(
@@ -522,11 +736,32 @@ impl<P: Prioritizer> Endpoint<P> {
         meta: &RxMeta,
         datagram: &[u8],
         header: Result<Header<'_>, HeaderError>,
+        count_initials: bool,
+    ) -> Route {
+        let route = self.route_miss(now, meta, datagram, header, count_initials);
+        self.count_route(&route);
+        route
+    }
+
+    /// Decides for [`route_rest`](Self::route_rest).
+    #[inline]
+    fn route_miss(
+        &mut self,
+        now: Instant,
+        meta: &RxMeta,
+        datagram: &[u8],
+        header: Result<Header<'_>, HeaderError>,
+        count_initials: bool,
     ) -> Route {
         if let Ok(header) = &header
             && header.version().is_some()
             && let Some(key) = self.routed(header.dcid())
         {
+            // mvfst drops a datagram from a blocked port before it counts it. A known connection
+            // still takes it, as it checks the list only when its peer moves.
+            if count_initials && !self.blocks_src_port(meta.src.port()) {
+                self.count_initial(datagram);
+            }
             // mvfst asks about each client Initial before it routes one, so the rest of a
             // ClientHello that arrives once the gate turns clients away is refused too.
             if let Some(refusal) = self.gate_initial(meta, datagram, header) {
@@ -545,6 +780,9 @@ impl<P: Prioritizer> Endpoint<P> {
         // moves, and drops what would move it to a blocked port.
         if self.refuses_src_port(meta.src.port()) {
             return Route::Drop(RxDropReason::InvalidSrcPort);
+        }
+        if count_initials {
+            self.count_initial(datagram);
         }
         let Ok(header) = header else {
             return self.health_check(meta, datagram);
@@ -609,6 +847,26 @@ impl<P: Prioritizer> Endpoint<P> {
         }
     }
 
+    /// Counts `datagram` if it is a client Initial and this endpoint serves.
+    fn count_initial(&mut self, datagram: &[u8]) {
+        #[cfg(test)]
+        {
+            self.counting_calls += 1;
+        }
+        if self.server.is_some() {
+            self.counters.count_initial(datagram);
+        }
+    }
+
+    /// Counts what [`route`](Self::route) decided for a datagram.
+    fn count_route(&mut self, route: &Route) {
+        #[cfg(test)]
+        {
+            self.counting_calls += 1;
+        }
+        self.counters.count_route(route);
+    }
+
     /// Returns the connection that `dcid` routes to, if any.
     #[inline]
     fn routed(&self, dcid: &[u8]) -> Option<ConnKey> {
@@ -637,7 +895,12 @@ impl<P: Prioritizer> Endpoint<P> {
     /// before it routes it, whether or not it is for a connection the server knows. Returns `None`
     /// to let the packet through.
     #[inline]
-    fn gate_initial(&self, meta: &RxMeta, datagram: &[u8], header: &Header<'_>) -> Option<Route> {
+    fn gate_initial(
+        &mut self,
+        meta: &RxMeta,
+        datagram: &[u8],
+        header: &Header<'_>,
+    ) -> Option<Route> {
         let (dcid, scid) = match header {
             Header::Protected(h) if h.ty() == PacketType::Initial => (h.dcid(), h.scid()),
             Header::UnsupportedVersion(h)
@@ -656,11 +919,12 @@ impl<P: Prioritizer> Endpoint<P> {
     /// Initial, so it cannot amplify, and a client left unanswered would keep trying. Returns
     /// `None` to let the Initial through: one in a datagram under 1,200 bytes, which starts no
     /// connection, is not checked.
-    fn ask_gate(&self, meta: &RxMeta, len: usize, dcid: &[u8], scid: &[u8]) -> Option<Route> {
+    fn ask_gate(&mut self, meta: &RxMeta, len: usize, dcid: &[u8], scid: &[u8]) -> Option<Route> {
         let gate = self.gate.as_ref()?;
         if len < usize::from(MIN_DATAGRAM) || !gate.rejects(meta.src) {
             return None;
         }
+        bump(&mut self.counters.gate_refusals);
         Some(
             match version_negotiation(meta, dcid, scid, &[MVFST_INVALID]) {
                 Some(reply) => Route::Stateless(reply),
@@ -759,6 +1023,12 @@ impl<P: Prioritizer> Endpoint<P> {
         SrcPortDrops(Arc::clone(&self.shared_src_ports))
     }
 
+    /// Returns what the endpoint counted since the last call, and starts counting from zero
+    /// again.
+    pub fn take_counters(&mut self) -> EndpointCounters {
+        std::mem::take(&mut self.counters)
+    }
+
     /// Returns how many host IDs the endpoint truncated to the 24 bits that a version 2 connection
     /// ID carries: 1 when the `host_id` of its [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2)
     /// is wider, and 0 otherwise.
@@ -777,14 +1047,18 @@ impl<P: Prioritizer> Endpoint<P> {
     /// Returns whether the list in force blocks `port`, and counts the datagram from it as
     /// dropped if so.
     fn refuses_src_port(&self, port: u16) -> bool {
-        let blocked = self
-            .src_ports
-            .as_ref()
-            .is_some_and(|ports| ports.blocks(port));
+        let blocked = self.blocks_src_port(port);
         if blocked {
             self.shared_src_ports.count_drop();
         }
         blocked
+    }
+
+    /// Returns whether the list in force blocks `port`.
+    fn blocks_src_port(&self, port: u16) -> bool {
+        self.src_ports
+            .as_ref()
+            .is_some_and(|ports| ports.blocks(port))
     }
 
     /// Creates and routes the server connection for an Initial, to be stored by the driver under
@@ -838,6 +1112,7 @@ impl<P: Prioritizer> Endpoint<P> {
                 data: &mut datagram,
             }],
         );
+        self.counters.count_accept(&summary);
         // Anyone can forge the datagram, so the endpoint keeps state only once a packet opens.
         if summary.packets == 0 {
             return Err(AcceptError::Undecryptable);
@@ -905,6 +1180,7 @@ impl<P: Prioritizer> Endpoint<P> {
         code: TransportErrorCode,
     ) -> Option<StatelessReply> {
         if !self.limiter.allow(now) {
+            bump(&mut self.counters.replies_rate_limited);
             return None;
         }
         let keys =
@@ -934,6 +1210,7 @@ impl<P: Prioritizer> Endpoint<P> {
         };
         InlineSealer.seal(job, &mut out).ok()?;
         out.truncate(layout.len);
+        self.counters.count_reply(StatelessKind::Refusal);
         Some(StatelessReply {
             dst: incoming.meta.src,
             src_ip: incoming.meta.dst_ip,
@@ -951,14 +1228,16 @@ impl<P: Prioritizer> Endpoint<P> {
         incoming: Incoming,
     ) -> Option<StatelessReply> {
         if !self.limiter.allow(now) {
+            bump(&mut self.counters.replies_rate_limited);
             return None;
         }
-        version_negotiation(
+        let reply = version_negotiation(
             &incoming.meta,
             &incoming.dcid,
             &incoming.scid,
             &[MVFST_INVALID],
-        )
+        );
+        self.counters.built(reply)
     }
 
     /// Turns an Initial away as mvfst servers answer a connection they cannot make: with Version
@@ -970,15 +1249,17 @@ impl<P: Prioritizer> Endpoint<P> {
         incoming: Incoming,
     ) -> Option<StatelessReply> {
         if !self.limiter.allow(now) {
+            bump(&mut self.counters.replies_rate_limited);
             return None;
         }
         let server = self.server.as_ref()?;
-        version_negotiation(
+        let reply = version_negotiation(
             &incoming.meta,
             &incoming.dcid,
             &incoming.scid,
             server.versions(),
-        )
+        );
+        self.counters.built(reply)
     }
 
     /// Applies a routing change reported by the connection stored under `key`.
@@ -2543,5 +2824,468 @@ mod tests {
             assert!(matches!(error, ConnectError::InvalidRemoteAddress(r) if r == remote));
         }
         assert_eq!(endpoint.route_count(), 0);
+    }
+
+    /// Returns what `endpoint` counts while it routes `datagram` from the client.
+    fn counted(endpoint: &mut Endpoint, now: Instant, datagram: &[u8]) -> EndpointCounters {
+        endpoint.take_counters();
+        endpoint.route(now, &meta(now), datagram);
+        endpoint.take_counters()
+    }
+
+    /// Returns counters that hold one client Initial of `version`, one of [`INITIAL_VERSIONS`].
+    fn one_initial(version: Version) -> EndpointCounters {
+        let mut counters = EndpointCounters::default();
+        let index = INITIAL_VERSIONS
+            .iter()
+            .position(|&v| v == version)
+            .expect("should be a version counted apart");
+        counters.initials[index] = 1;
+        counters
+    }
+
+    /// Returns `datagram`, a long header, with its version replaced by `version`.
+    fn of_version(mut datagram: Vec<u8>, version: Version) -> Vec<u8> {
+        datagram[1..5].copy_from_slice(&version.0.to_be_bytes());
+        datagram
+    }
+
+    /// Routes `datagram`, which `endpoint` offers for acceptance, and forgets what that counted.
+    fn offer(endpoint: &mut Endpoint, now: Instant, datagram: &[u8]) -> Incoming {
+        let incoming = incoming(endpoint.route(now, &meta(now), datagram));
+        endpoint.take_counters();
+        incoming
+    }
+
+    /// Accepts `incoming` as a connection under [`KEY`].
+    fn accept_as_key(
+        endpoint: &mut Endpoint,
+        setup: &Setup,
+        now: Instant,
+        incoming: Incoming,
+    ) -> Result<Connection, AcceptError> {
+        let mut rng = TestRng::new(2);
+        let mut cx = Inputs {
+            now,
+            unix_now: unix_now(),
+            rng: &mut rng,
+        };
+        endpoint.accept(
+            &mut cx,
+            KEY,
+            incoming,
+            &setup.pair().server,
+            ConnOptions::default(),
+        )
+    }
+
+    #[test]
+    fn an_initial_for_an_existing_connection_counts_in_the_v1_bucket() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (_, datagram) = client(&setup, now);
+        let incoming = offer(&mut endpoint, now, &datagram);
+        accept_as_key(&mut endpoint, &setup, now, incoming).unwrap();
+        assert_eq!(
+            counted(&mut endpoint, now, &datagram),
+            one_initial(Version::V1)
+        );
+    }
+
+    #[test]
+    fn an_initial_for_an_existing_connection_from_a_blocked_port_is_not_counted() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (_, datagram) = client(&setup, now);
+        let incoming = offer(&mut endpoint, now, &datagram);
+        accept_as_key(&mut endpoint, &setup, now, incoming).unwrap();
+        let port = meta(now).src.port();
+        endpoint.set_src_port_blocklist(Some(Arc::new(SrcPortBlocklist::new(0, [port]))));
+        endpoint.take_counters();
+        assert!(matches!(
+            endpoint.route(now, &meta(now), &datagram),
+            Route::Existing(KEY)
+        ));
+        assert_eq!(endpoint.take_counters(), EndpointCounters::default());
+    }
+
+    #[test]
+    fn a_1rtt_packet_for_a_known_connection_is_not_counted() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (_, datagram) = client(&setup, now);
+        let incoming = offer(&mut endpoint, now, &datagram);
+        assert_ne!(endpoint.counting_calls, 0, "the Initial is counted");
+        let dcid: [u8; 8] = incoming.dcid[..].try_into().unwrap();
+        accept_as_key(&mut endpoint, &setup, now, incoming).unwrap();
+        endpoint.take_counters();
+        endpoint.counting_calls = 0;
+        let packet = short_header(dcid, 100);
+        assert!(matches!(
+            endpoint.route(now, &meta(now), &packet),
+            Route::Existing(KEY)
+        ));
+        assert_eq!(endpoint.take_counters(), EndpointCounters::default());
+        assert_eq!(
+            endpoint.counting_calls, 0,
+            "the hit path does not make a counting call"
+        );
+    }
+
+    #[test]
+    fn a_version_negotiation_reply_counts_once() {
+        let now = test_epoch();
+        let mut endpoint = server(&Setup::default());
+        let expected = EndpointCounters {
+            version_negotiations: 1,
+            initials_reserved: 1,
+            ..EndpointCounters::default()
+        };
+        assert_eq!(
+            counted(&mut endpoint, now, &unknown_version(1200)),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_reply_the_limiter_refuses_counts_only_the_rate_limit() {
+        let now = test_epoch();
+        let mut endpoint = worker(2, 4);
+        let trigger = short_header([6, 1, 2, 3, 4, 5, 6, 7], 100);
+        for _ in 0..ReplyLimiter::BURST {
+            reply(endpoint.route(now, &meta(now), &trigger));
+        }
+        let expected = EndpointCounters {
+            replies_rate_limited: 1,
+            ..EndpointCounters::default()
+        };
+        assert_eq!(counted(&mut endpoint, now, &trigger), expected);
+    }
+
+    #[test]
+    fn take_counters_returns_the_counts_and_starts_again_from_zero() {
+        let now = test_epoch();
+        let mut endpoint = server(&Setup::default());
+        endpoint.route(now, &meta(now), b"junk");
+        assert_eq!(endpoint.take_counters().malformed, 1);
+        assert_eq!(endpoint.take_counters(), EndpointCounters::default());
+    }
+
+    #[test]
+    fn each_route_drop_counts_under_its_reason() {
+        let now = test_epoch();
+        let none = EndpointCounters::default();
+        let mut client_endpoint = Endpoint::new(Setup::default().pair().endpoint, None);
+        // A Handshake packet lacks the token length that follows an Initial's connection IDs.
+        let mut handshake_packet = initial(1200, 8);
+        handshake_packet[0] = 0xe0;
+        handshake_packet.remove(23);
+        let cases = [
+            (
+                "malformed",
+                server(&Setup::default()),
+                b"junk".to_vec(),
+                EndpointCounters {
+                    malformed: 1,
+                    ..none
+                },
+            ),
+            (
+                "a Handshake packet for an unknown connection",
+                server(&Setup::default()),
+                handshake_packet,
+                EndpointCounters {
+                    unknown_connection: 1,
+                    ..none
+                },
+            ),
+            (
+                "short Initial",
+                server(&Setup::default()),
+                initial(1199, 8),
+                EndpointCounters {
+                    short_initial: 1,
+                    ..one_initial(Version::V1)
+                },
+            ),
+            (
+                "unsupported version",
+                server(&Setup::default()),
+                unknown_version(1199),
+                EndpointCounters {
+                    unsupported_version: 1,
+                    initials_reserved: 1,
+                    ..none
+                },
+            ),
+            (
+                "other worker",
+                worker(2, 4),
+                short_header([1, 1, 2, 3, 4, 5, 6, 7], 100),
+                EndpointCounters {
+                    other_worker: 1,
+                    ..none
+                },
+            ),
+        ];
+        for (case, mut endpoint, datagram, expected) in cases {
+            assert_eq!(counted(&mut endpoint, now, &datagram), expected, "{case}");
+        }
+        let not_listening = EndpointCounters {
+            not_listening: 1,
+            ..none
+        };
+        assert_eq!(
+            counted(&mut client_endpoint, now, &initial(1200, 8)),
+            not_listening,
+            "a client endpoint does not count the Initial"
+        );
+    }
+
+    #[test]
+    fn each_stateless_reply_counts_under_its_kind() {
+        let now = test_epoch();
+        let none = EndpointCounters::default();
+        let reset = short_header([6, 1, 2, 3, 4, 5, 6, 7], 100);
+        assert_eq!(
+            counted(&mut worker(2, 4), now, &reset),
+            EndpointCounters {
+                stateless_resets: 1,
+                ..none
+            }
+        );
+        assert_eq!(
+            counted(&mut health_checked(b"health"), now, b"health"),
+            EndpointCounters {
+                health_checks: 1,
+                ..none
+            }
+        );
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (_, datagram) = client(&setup, now);
+        let incoming = offer(&mut endpoint, now, &datagram);
+        endpoint
+            .refuse(now, incoming, TransportErrorCode::CONNECTION_REFUSED)
+            .unwrap();
+        assert_eq!(
+            endpoint.take_counters(),
+            EndpointCounters {
+                refusals: 1,
+                ..none
+            }
+        );
+        let refused = offer(&mut endpoint, now, &datagram);
+        let shed = offer(&mut endpoint, now, &datagram);
+        endpoint.refuse_by_negotiation(now, refused).unwrap();
+        endpoint.shed_by_negotiation(now, shed).unwrap();
+        assert_eq!(
+            endpoint.take_counters(),
+            EndpointCounters {
+                version_negotiations: 2,
+                ..none
+            }
+        );
+    }
+
+    #[test]
+    fn refusals_the_limiter_refuses_count_as_rate_limited() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (_, datagram) = client(&setup, now);
+        let incomings: [Incoming; 3] =
+            std::array::from_fn(|_| offer(&mut endpoint, now, &datagram));
+        for _ in 0..ReplyLimiter::BURST {
+            reply(endpoint.route(now, &meta(now), &unknown_version(1200)));
+        }
+        endpoint.take_counters();
+        let [first, second, third] = incomings;
+        assert!(
+            endpoint
+                .refuse(now, first, TransportErrorCode::CONNECTION_REFUSED)
+                .is_none()
+        );
+        assert!(endpoint.refuse_by_negotiation(now, second).is_none());
+        assert!(endpoint.shed_by_negotiation(now, third).is_none());
+        let expected = EndpointCounters {
+            replies_rate_limited: 3,
+            ..EndpointCounters::default()
+        };
+        assert_eq!(endpoint.take_counters(), expected);
+    }
+
+    #[test]
+    fn a_client_the_gate_refuses_counts_a_rejected_attempt_and_a_negotiation() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let (mut endpoint, _) = gated(&setup, true);
+        let (_, datagram) = client(&setup, now);
+        let expected = EndpointCounters {
+            gate_refusals: 1,
+            version_negotiations: 1,
+            ..one_initial(Version::V1)
+        };
+        assert_eq!(counted(&mut endpoint, now, &datagram), expected);
+    }
+
+    #[test]
+    fn client_initials_count_by_version_before_any_check() {
+        let now = test_epoch();
+        let mut endpoint = server(&Setup::default());
+        for version in INITIAL_VERSIONS {
+            let counters = counted(&mut endpoint, now, &of_version(initial(1200, 8), version));
+            assert_eq!(
+                counters.initials,
+                one_initial(version).initials,
+                "{version:?}"
+            );
+            assert_eq!(counters.initials_of(version), Some(1), "{version:?}");
+            assert_eq!(
+                (counters.initials_unknown, counters.initials_reserved),
+                (0, 0),
+                "{version:?}"
+            );
+        }
+        let unknown = counted(
+            &mut endpoint,
+            now,
+            &of_version(initial(1200, 8), Version(0x1234_5678)),
+        );
+        assert_eq!(
+            (unknown.initials_unknown, unknown.initials_reserved),
+            (1, 0)
+        );
+        assert_eq!(unknown.initials_of(Version(0x1234_5678)), None);
+        for reserved in [0x0a0a_0a0a, 0xfafa_fafa, 0x1a2a_3a4a] {
+            let counters = counted(
+                &mut endpoint,
+                now,
+                &of_version(initial(1200, 8), Version(reserved)),
+            );
+            let counted_as = (counters.initials_unknown, counters.initials_reserved);
+            assert_eq!(counted_as, (0, 1), "{reserved:#x}");
+        }
+        // mvfst reads only the form bit, the type bits and the invariant fields, so an Initial
+        // without the fixed bit or with too short a Destination Connection ID counts too.
+        let mut no_fixed_bit = initial(1200, 8);
+        no_fixed_bit[0] = 0x80;
+        for counts in [no_fixed_bit, initial(1200, 4)] {
+            let counters = counted(&mut endpoint, now, &counts);
+            assert_eq!(counters.initials, one_initial(Version::V1).initials);
+        }
+        let mut handshake = initial(1200, 8);
+        handshake[0] = 0xe0;
+        let mut zero_rtt = initial(1200, 8);
+        zero_rtt[0] = 0xd0;
+        let mut long_dcid = initial(1200, 8);
+        long_dcid[5] = 21;
+        let truncated = initial(1200, 8)[..14].to_vec();
+        for (case, datagram) in [
+            ("Handshake", handshake),
+            ("0-RTT", zero_rtt),
+            ("a 21-byte ID", long_dcid),
+            ("without a Source Connection ID", truncated),
+        ] {
+            let counters = counted(&mut endpoint, now, &datagram);
+            assert_eq!(counters.initials, [0; INITIAL_VERSIONS.len()], "{case}");
+            assert_eq!(
+                (counters.initials_unknown, counters.initials_reserved),
+                (0, 0),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn initials_from_a_blocked_port_or_to_a_client_are_not_counted() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        endpoint.set_src_port_blocklist(Some(Arc::new(SrcPortBlocklist::new(1024, []))));
+        endpoint.route(now, &from_port(now, 80), &initial(1200, 8));
+        assert_eq!(endpoint.take_counters(), EndpointCounters::default());
+
+        let mut client_endpoint = Endpoint::new(setup.pair().endpoint, None);
+        connect_to_server(&mut client_endpoint, &setup, now, 1);
+        let cid = *client_endpoint.routes.keys().next().unwrap();
+        let mut datagram = initial(1200, u8::try_from(cid.len()).unwrap());
+        datagram[6..6 + cid.len()].copy_from_slice(&cid);
+        assert!(matches!(
+            client_endpoint.route(now, &meta(now), &datagram),
+            Route::Existing(_)
+        ));
+        assert_eq!(client_endpoint.take_counters(), EndpointCounters::default());
+    }
+
+    #[test]
+    fn routing_an_initial_again_counts_its_outcome_but_not_the_initial() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (_, datagram) = client(&setup, now);
+        let incoming = offer(&mut endpoint, now, &datagram);
+        accept_as_key(&mut endpoint, &setup, now, incoming).unwrap();
+        endpoint.take_counters();
+        assert!(matches!(
+            endpoint.route_again(now, &meta(now), &datagram),
+            Route::Existing(KEY)
+        ));
+        assert_eq!(endpoint.take_counters(), EndpointCounters::default());
+
+        let (mut gated, _) = gated(&setup, true);
+        reply(gated.route_again(now, &meta(now), &datagram));
+        let refused = EndpointCounters {
+            gate_refusals: 1,
+            version_negotiations: 1,
+            ..EndpointCounters::default()
+        };
+        assert_eq!(gated.take_counters(), refused);
+    }
+
+    #[test]
+    fn accept_counts_the_packets_and_drops_of_its_datagram() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (_, datagram) = client(&setup, now);
+        let incoming = offer(&mut endpoint, now, &datagram);
+        accept_as_key(&mut endpoint, &setup, now, incoming).unwrap();
+        let accepted = EndpointCounters {
+            accept_packets: 1,
+            ..EndpointCounters::default()
+        };
+        assert_eq!(endpoint.take_counters(), accepted);
+
+        let forged = offer(&mut endpoint, now, &initial(1200, 8));
+        let error = accept_as_key(&mut endpoint, &setup, now, forged).unwrap_err();
+        assert!(matches!(error, AcceptError::Undecryptable), "{error:?}");
+        let mut accept_drops = [0; PacketDrop::COUNT];
+        accept_drops[PacketDrop::DecryptionErrorInitial.index()] = 1;
+        let undecryptable = EndpointCounters {
+            accept_drops,
+            ..EndpointCounters::default()
+        };
+        assert_eq!(endpoint.take_counters(), undecryptable);
+    }
+
+    #[test]
+    fn the_accept_counts_stay_at_their_maximum() {
+        let full = EndpointCounters {
+            accept_packets: u32::MAX,
+            accept_drops: [u32::MAX; PacketDrop::COUNT],
+            ..EndpointCounters::default()
+        };
+        let mut counters = full;
+        let mut summary = RecvSummary {
+            packets: 1,
+            ..RecvSummary::default()
+        };
+        summary.count_drop(PacketDrop::DecryptionErrorInitial);
+        counters.count_accept(&summary);
+        assert_eq!(counters, full);
     }
 }

@@ -42,6 +42,7 @@ use super::MIN_DATAGRAM;
 use super::PeerParams;
 use super::RetryState;
 use super::State;
+use super::bump;
 use super::congestion_state;
 use super::key_update::KeyPhases;
 use super::key_update::ReadKey;
@@ -53,6 +54,7 @@ use crate::AlpnPolicy;
 use crate::CloseReason;
 use crate::ConnEvent;
 use crate::Initiator;
+use crate::PacketDrop;
 use crate::Prioritizer;
 use crate::RecvSummary;
 use crate::RxDatagram;
@@ -127,16 +129,23 @@ impl<P: Prioritizer> Connection<P> {
             // As RFC 9000 requires, a client takes packets only from the server's address, and a
             // peer does not migrate before the handshake is confirmed. A server also refuses a move
             // to a source port the endpoint blocks.
-            let stranger = datagram.meta.src != self.remote
-                && (self.side == Side::Client
-                    || !self.handshake.confirmed
-                    || self
-                        .src_ports
-                        .as_ref()
-                        .is_some_and(|ports| ports.refuses(datagram.meta.src.port())));
-            if self.state == State::Drained || stranger {
-                summary.dropped += 1;
+            if self.state == State::Drained {
+                summary.count_drop(self.closed_drop());
                 continue;
+            }
+            if datagram.meta.src != self.remote {
+                if self.side == Side::Client || !self.handshake.confirmed {
+                    summary.count_drop(PacketDrop::PeerAddressChange);
+                    continue;
+                }
+                if self
+                    .src_ports
+                    .as_ref()
+                    .is_some_and(|ports| ports.refuses(datagram.meta.src.port()))
+                {
+                    summary.count_drop(PacketDrop::InvalidSrcPort);
+                    continue;
+                }
             }
             self.recv_datagram(now, datagram.meta, datagram.data, &mut summary);
         }
@@ -150,6 +159,7 @@ impl<P: Prioritizer> Connection<P> {
     pub(super) fn replay_after_tls(&mut self, now: Instant) {
         let mut summary = RecvSummary::default();
         self.replay_buffered(now, &mut summary);
+        self.counters.count_replay(&summary);
         if summary.packets > 0 {
             self.decide_acks(now);
         }
@@ -195,7 +205,7 @@ impl<P: Prioritizer> Connection<P> {
             && let Ok(Header::Retry(retry)) = Header::parse(data, self.local_cid.len())
         {
             if !self.recv_retry(now, &retry, &data[..retry.packet_len()]) {
-                summary.dropped += 1;
+                summary.count_drop(PacketDrop::UnexpectedRetry);
             }
             return;
         }
@@ -206,7 +216,7 @@ impl<P: Prioritizer> Connection<P> {
             && let Ok(Header::VersionNegotiation(vn)) = Header::parse(data, self.local_cid.len())
         {
             if !self.recv_version_negotiation(&vn) {
-                summary.dropped += 1;
+                summary.count_drop(PacketDrop::InvalidPacketVn);
             }
             return;
         }
@@ -222,14 +232,14 @@ impl<P: Prioritizer> Connection<P> {
         while offset < data.len() {
             let Some(info) = self.parse(&data[offset..]) else {
                 // A malformed or unexpected header ends the datagram.
-                summary.dropped += 1;
+                summary.count_drop(self.parse_drop(&data[offset..]));
                 break;
             };
             let packet = &mut data[offset..offset + info.len];
             offset += info.len;
             // Later packets for another connection ID are ignored (RFC 9000).
             if *first_dcid.get_or_insert(info.dcid) != info.dcid {
-                summary.dropped += 1;
+                summary.count_drop(PacketDrop::ParseErrorDcid);
                 continue;
             }
             self.recv_packet(now, meta, datagram_len, packet, info, summary);
@@ -347,6 +357,24 @@ impl<P: Prioritizer> Connection<P> {
         })
     }
 
+    /// Returns why [`parse`](Self::parse) refused `data`, reading the header again.
+    #[cold]
+    fn parse_drop(&self, data: &[u8]) -> PacketDrop {
+        match Header::parse(data, self.local_cid.len()) {
+            Ok(Header::Retry(_)) => PacketDrop::UnexpectedRetry,
+            Ok(Header::VersionNegotiation(_)) => PacketDrop::InvalidPacketVn,
+            Ok(Header::UnsupportedVersion(_)) => PacketDrop::InvalidPacketVersion,
+            // A header that does not parse, or a connection ID longer than any.
+            Ok(Header::Protected(_)) | Err(_) => {
+                if data.first().is_some_and(|first| first & 0x80 != 0) {
+                    PacketDrop::ParseErrorLongHeader
+                } else {
+                    PacketDrop::ParseErrorShortHeader
+                }
+            }
+        }
+    }
+
     /// Processes one packet, or buffers it until its keys arrive.
     fn recv_packet(
         &mut self,
@@ -365,32 +393,19 @@ impl<P: Prioritizer> Connection<P> {
             // packets that come before those keys.
             PacketType::ZeroRtt if self.zero_rtt_read_keys().is_some() => Space::Data,
             PacketType::ZeroRtt => {
-                summary.dropped += 1;
+                summary.count_drop(PacketDrop::DecryptionError0Rtt);
                 return;
             }
         };
         let zero_rtt = info.ty == PacketType::ZeroRtt;
-        let stale = !info.version_ok
-            || self.spaces[space.index()].discarded
-            || matches!(self.state, State::Draining { .. } | State::Drained)
-            // A server discards an Initial in a datagram below 1,200 bytes (RFC 9000).
-            || (self.side == Side::Server
-                && space == Space::Initial
-                && datagram_len < usize::from(MIN_DATAGRAM))
-            // Once the peer's first Initial set its connection ID, long-header packets from
-            // another one are not this peer's (RFC 9000).
-            || (info.long
-                && self.peer_initial_scid.is_some_and(|scid| scid != info.scid))
-            // A server's Initial must not carry a token (RFC 9000).
-            || (self.side == Side::Client && info.token);
-        if stale {
-            summary.dropped += 1;
+        if let Some(reason) = self.stale(space, datagram_len, &info) {
+            summary.count_drop(reason);
             return;
         }
         // Past the integrity limit, packets are not opened and do not prompt the CLOSE again as
         // in other closing periods; only stateless resets may answer (RFC 9001).
         if self.integrity_exceeded {
-            summary.dropped += 1;
+            summary.count_drop(PacketDrop::IntegrityLimit);
             return;
         }
         if !zero_rtt && !self.can_open(space) {
@@ -398,14 +413,19 @@ impl<P: Prioritizer> Connection<P> {
             if self.buffered.push(space, meta, datagram_len, packet, limit) {
                 summary.buffered += 1;
             } else {
-                summary.dropped += 1;
+                summary.count_drop(PacketDrop::MaxBuffered);
             }
             return;
         }
         let (pn, first, read, payload) = match self.decrypt(space, packet, &info) {
             Ok(opened) => opened,
             Err(unopened) => {
-                summary.dropped += 1;
+                summary.count_drop(match space {
+                    _ if zero_rtt => PacketDrop::DecryptionError0Rtt,
+                    Space::Initial => PacketDrop::DecryptionErrorInitial,
+                    Space::Handshake => PacketDrop::DecryptionErrorHandshake,
+                    Space::Data => PacketDrop::DecryptionError,
+                });
                 if unopened == Unopened::Aead {
                     self.on_auth_failure(now);
                 }
@@ -413,7 +433,8 @@ impl<P: Prioritizer> Connection<P> {
             }
         };
         if self.sources.ack[space.index()].received().is_duplicate(pn) {
-            summary.dropped += 1;
+            summary.count_drop(PacketDrop::DuplicatePacket);
+            bump(&mut self.counters.duplicates);
             return;
         }
         summary.packets += 1;
@@ -491,6 +512,45 @@ impl<P: Prioritizer> Connection<P> {
         // Handshake data in them must still close the connection, as RFC 9001 requires.
         if self.handshake.confirmed {
             self.discard_space(Space::Handshake, now);
+        }
+    }
+
+    /// Returns why a packet in `space`, in a datagram of `datagram_len` bytes, is stale and
+    /// dropped before it is opened, if it is.
+    fn stale(&self, space: Space, datagram_len: usize, info: &PacketInfo) -> Option<PacketDrop> {
+        if !info.version_ok {
+            return Some(PacketDrop::InvalidPacketVersion);
+        }
+        if self.spaces[space.index()].discarded {
+            return Some(PacketDrop::CipherUnavailable);
+        }
+        if matches!(self.state, State::Draining { .. } | State::Drained) {
+            return Some(self.closed_drop());
+        }
+        // A server discards an Initial in a datagram below 1,200 bytes (RFC 9000).
+        if self.side == Side::Server
+            && space == Space::Initial
+            && datagram_len < usize::from(MIN_DATAGRAM)
+        {
+            return Some(PacketDrop::InvalidPacketSize);
+        }
+        // Once the peer's first Initial set its connection ID, long-header packets from another
+        // one are not this peer's (RFC 9000).
+        if info.long && self.peer_initial_scid.is_some_and(|scid| scid != info.scid) {
+            return Some(PacketDrop::InvalidPacketCid);
+        }
+        // A server's Initial must not carry a token (RFC 9000).
+        if self.side == Side::Client && info.token {
+            return Some(PacketDrop::ProtocolViolation);
+        }
+        None
+    }
+
+    /// Returns the reason for a packet dropped because the connection closed, on its side.
+    fn closed_drop(&self) -> PacketDrop {
+        match self.side {
+            Side::Server => PacketDrop::ServerStateClosed,
+            Side::Client => PacketDrop::ClientStateClosed,
         }
     }
 
@@ -610,6 +670,11 @@ impl<P: Prioritizer> Connection<P> {
             {
                 self.key_discard_times += 1;
             }
+            // The first packet in the phase of this endpoint's key update; the peer's is counted
+            // once its packet passes the checks below.
+            if matches!(read, ReadKey::Current) {
+                bump(&mut self.counters.key_updates_succeeded);
+            }
             Some(now + 3 * self.pto_interval())
         } else {
             None
@@ -633,6 +698,8 @@ impl<P: Prioritizer> Connection<P> {
                 }
                 phases.advance(keys, discard_at);
                 phases.on_received(pn, discard_at);
+                bump(&mut self.counters.key_updates_received);
+                bump(&mut self.counters.key_updates_succeeded);
             }
         }
         Ok(())
@@ -900,6 +967,7 @@ impl<P: Prioritizer> Connection<P> {
             recovery,
             sources,
             stats,
+            counters,
             cc,
             app_limited,
             ..
@@ -923,6 +991,7 @@ impl<P: Prioritizer> Connection<P> {
             reason: "ACK of a packet never sent",
         })?;
         stats.lost_packets += u64::from(outcome.loss.lost_packets);
+        counters.count_losses(&outcome.loss, outcome.ack.spurious);
         on_losses(cc, ack_time, &outcome.loss);
         if let Some((_, sent)) = outcome.ack.largest_newly_acked {
             cc.on_ack(&AckEvent {
@@ -1205,6 +1274,10 @@ impl<P: Prioritizer> Connection<P> {
         } else {
             self.recovery.forget_space(Space::Data);
             let pool = self.sources.streams.pool().clone();
+            let early = &mut self.sources.streams.streams;
+            early.close_counts();
+            self.counters
+                .add_streams(std::mem::take(&mut early.counters));
             self.sources.streams = StreamState::new(Side::Client, &self.config, pool);
             self.sources.streams.on_peer_params(peer)
         };

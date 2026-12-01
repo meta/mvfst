@@ -257,6 +257,7 @@ fn persistent_congestion_collapses_the_window_to_the_minimum() {
         bulk.run(&mut pair, until);
         // Every packet sent for a second is lost, PTO probes included, which spans well over the
         // persistent congestion duration of three PTOs.
+        pair.client.conn_mut().take_counters();
         pair.to_server.set_loss(BLACKOUT);
         let until = pair.now + 10 * RTT;
         bulk.run(&mut pair, until);
@@ -273,6 +274,9 @@ fn persistent_congestion_collapses_the_window_to_the_minimum() {
             (4 * 1200..=6 * 1200).contains(&smallest),
             "{cc:?}: smallest window {smallest}"
         );
+        let counters = pair.client.conn_mut().take_counters();
+        assert_eq!(counters.persistent_congestion, 1, "{cc:?}");
+        assert!(counters.ptos > 0, "{cc:?}");
     }
 }
 

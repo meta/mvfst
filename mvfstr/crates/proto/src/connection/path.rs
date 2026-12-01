@@ -30,6 +30,7 @@ use super::Connection;
 use super::GRANULARITY;
 use super::MIN_DATAGRAM;
 use super::PathCredit;
+use super::bump;
 use super::congestion_state;
 use crate::CloseReason;
 use crate::ConnEvent;
@@ -100,6 +101,7 @@ impl<P: Prioritizer> Connection<P> {
                 };
                 self.drop_alt();
                 self.sources.cids.peer.open_alt(own_id);
+                bump(&mut self.counters.paths_added);
                 self.alt = Some(AltPath {
                     remote: src,
                     credit: PathCredit {
@@ -126,6 +128,7 @@ impl<P: Prioritizer> Connection<P> {
         };
         if let Some(alt) = self.alt.filter(|alt| alt.remote == src) {
             self.remote = src;
+            bump(&mut self.counters.migrations);
             self.path = alt.credit;
             self.rx_dcid = dcid;
             self.sources.path.slots = [alt_slot, current_slot];
@@ -161,6 +164,8 @@ impl<P: Prioritizer> Connection<P> {
                 ids.open_alt(false);
             }
             self.remote = src;
+            bump(&mut self.counters.migrations);
+            bump(&mut self.counters.paths_added);
             self.rx_dcid = dcid;
             self.path = PathCredit {
                 received: len as u64,
@@ -212,6 +217,9 @@ impl<P: Prioritizer> Connection<P> {
             return;
         }
         let first = !self.path.validated;
+        if first {
+            bump(&mut self.counters.path_validations_succeeded);
+        }
         self.path.validated = true;
         if let Some(from) = self.migrated_from.take() {
             if from.ip() != self.remote.ip() {
@@ -271,6 +279,7 @@ impl<P: Prioritizer> Connection<P> {
             if self.path.validated {
                 continue;
             }
+            bump(&mut self.counters.path_validations_failed);
             let failed = self.remote;
             match self.alt.filter(|alt| alt.credit.validated) {
                 Some(alt) => {

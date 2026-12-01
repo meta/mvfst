@@ -70,6 +70,9 @@ pub struct ReceivedPackets {
     largest_eliciting: Option<u64>,
     /// The largest packet number received and when it arrived.
     largest: Option<(u64, Instant)>,
+    /// Packets recorded with a number other than one past the largest received, since the last
+    /// [`take_out_of_order`](Self::take_out_of_order).
+    out_of_order: u32,
     /// Searches of the ranges, for tests of their cost.
     #[cfg(test)]
     searches: Cell<u64>,
@@ -93,6 +96,7 @@ impl ReceivedPackets {
             immediate: false,
             largest_eliciting: None,
             largest: None,
+            out_of_order: 0,
             #[cfg(test)]
             searches: Cell::new(0),
         }
@@ -129,6 +133,12 @@ impl ReceivedPackets {
             self.floor = end + 1;
         }
         true
+    }
+
+    /// Returns how many packets were recorded with a number other than one past the largest
+    /// received since the last call, and starts counting from zero again.
+    pub fn take_out_of_order(&mut self) -> u32 {
+        std::mem::take(&mut self.out_of_order)
     }
 
     /// Returns whether `pn` was already received; if so, the packet must not be processed again.
@@ -185,6 +195,7 @@ impl ReceivedPackets {
             Some(last) if pn > last.1 + 1 => {
                 self.reserve_range();
                 self.ranges.push_back((pn, pn));
+                self.out_of_order = self.out_of_order.saturating_add(1);
                 return true;
             }
             None => {
@@ -197,6 +208,7 @@ impl ReceivedPackets {
         if self.is_duplicate(pn) {
             return false;
         }
+        self.out_of_order = self.out_of_order.saturating_add(1);
         let i = self.search(pn);
         let joins_prev = i > 0 && self.ranges[i - 1].1 + 1 == pn;
         let joins_next = i < self.ranges.len() && self.ranges[i].0 == pn + 1;
@@ -335,6 +347,40 @@ mod tests {
         assert_eq!(ranges(&r), vec![20..=20, 18..=18, 10..=15]);
         receive(&mut r, t0, &[19, 5]);
         assert_eq!(ranges(&r), vec![18..=20, 10..=15, 5..=5]);
+    }
+
+    #[test]
+    fn packets_past_a_gap_or_below_the_largest_count_as_out_of_order() {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = ReceivedPackets::new(Space::Data, 32);
+        receive(&mut r, t0, &[5, 6, 7]);
+        assert_eq!(
+            r.take_out_of_order(),
+            0,
+            "the first packet and those in order"
+        );
+        receive(&mut r, t0, &[9]);
+        assert_eq!(r.take_out_of_order(), 1, "past a gap");
+        receive(&mut r, t0, &[8, 2]);
+        assert_eq!(r.take_out_of_order(), 2, "below the largest");
+        assert!(!r.on_packet(8, true, Ecn::NotEct, t0));
+        receive(&mut r, t0, &[10]);
+        assert_eq!(
+            r.take_out_of_order(),
+            0,
+            "a duplicate, then the next in order"
+        );
+    }
+
+    #[test]
+    fn the_out_of_order_count_stays_at_its_maximum() {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = ReceivedPackets::new(Space::Data, 32);
+        receive(&mut r, t0, &[5]);
+        r.out_of_order = u32::MAX;
+        // 7 is past a gap and 6 below the largest.
+        receive(&mut r, t0, &[7, 6]);
+        assert_eq!(r.take_out_of_order(), u32::MAX);
     }
 
     #[test]

@@ -68,6 +68,12 @@ impl AckSource {
         &self.received
     }
 
+    /// Returns the packets received out of order since the last call (see
+    /// [`ReceivedPackets::take_out_of_order`]).
+    pub(crate) fn take_out_of_order(&mut self) -> u32 {
+        self.received.take_out_of_order()
+    }
+
     /// Records a decrypted packet; `false` if it is a duplicate.
     pub(crate) fn on_packet(
         &mut self,
