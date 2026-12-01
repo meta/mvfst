@@ -62,6 +62,11 @@ struct CongestionControlConfig {
   // use (draft-kazuho-ccwg-abba).
   bool enableAbba{false};
 
+  // Used by: Cuback
+  // With ABBA, stop its growth along its line through the origin once the RTT
+  // is 5 ms above the RTT floor at the redraw.
+  bool enableAbbaStopOnQueue{false};
+
   // These parameters control how BBR sends ACK_FREQUENCY frames every new RTT.
   //  The first controls how many ack eliciting packets have to be received
   //  to trigger an ACK.

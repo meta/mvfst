@@ -523,6 +523,25 @@ class CubackTest : public Test {
     return cuback.getCongestionWindow() - reduced;
   }
 
+  // The cwnd growth from one ACK at `rtt` after flights at 100 ms take cwnd to
+  // twice the window that met the loss. The line then runs through the origin
+  // and a window just past 1.3 times the one that met the loss, so it predicts
+  // about 150 ms here.
+  uint64_t originLineGrowth(std::chrono::microseconds rtt, bool stopOnQueue) {
+    outstanding_.clear();
+    SetUp();
+    conn_->transportSettings.ccaConfig.enableAbba = true;
+    conn_->transportSettings.ccaConfig.enableAbbaStopOnQueue = stopOnQueue;
+    Cuback cuback(*conn_);
+    const auto cwndPrior = reduceAt(cuback, 20 * kPacketSize);
+    endRecovery(cuback);
+    growTo(cuback, 2 * cwndPrior);
+    const auto flight = fillCwnd(cuback);
+    const auto cwnd = cuback.getCongestionWindow();
+    ack(cuback, {flight[0]}, rtt);
+    return cuback.getCongestionWindow() - cwnd;
+  }
+
   [[nodiscard]] uint64_t ssthresh(const Cuback& cuback) const {
     CongestionControllerStats stats{};
     cuback.getStats(stats);
@@ -1534,6 +1553,17 @@ TEST_F(CubackTest, AbbaAcceleratesAtAFlatRttWellPastTheReducedWindow) {
       static_cast<double>(plain[index - 1]),
       static_cast<double>(cwndPrior) * (2 - kBeta));
   EXPECT_GT(accelerated[index], plain[index]);
+}
+
+TEST_F(CubackTest, AbbaStopsGrowingAlongTheOriginLineWhenAQueueForms) {
+  // Above the line, only the Cuback curve grows cwnd.
+  const auto curveGrowth = originLineGrowth(300ms, true);
+  EXPECT_GT(originLineGrowth(104ms, true), curveGrowth);
+  EXPECT_EQ(originLineGrowth(105ms, true), curveGrowth);
+}
+
+TEST_F(CubackTest, AbbaKeepsGrowingAlongTheOriginLineWithoutTheStopRule) {
+  EXPECT_GT(originLineGrowth(105ms, false), originLineGrowth(300ms, false));
 }
 
 TEST_F(CubackTest, AbbaModelReturnsWhenTheLossWasSpurious) {

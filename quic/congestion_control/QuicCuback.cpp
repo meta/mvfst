@@ -625,16 +625,27 @@ void Cuback::updateAbba() {
           std::max(rtt, abba.line.slope * cwnd + abba.line.intercept) / cwnd,
       .intercept = 0};
   abba.throughOrigin = true;
+  abba.originRttFloor = rtt;
 }
 
 void Cuback::accelerate(uint64_t cwndBytes, uint64_t ackedBytes) {
   if (!abba_) {
     return;
   }
+  const auto latest = static_cast<double>(latestRtt().count());
+  // A line through the origin drawn below the BDP is steeper than the RTT can
+  // rise once the link is full, so the RTT would never meet it. The stop rule
+  // ends growth along it once the RTT exceeds the floor at the redraw by the
+  // span threshold.
+  if (conn_.transportSettings.ccaConfig.enableAbbaStopOnQueue &&
+      abba_->throughOrigin &&
+      latest >= abba_->originRttFloor +
+              static_cast<double>(kAbbaRttSpanThresh.count())) {
+    return;
+  }
   const auto increase = abbaIncrease(
       abba_->line,
-      {.cwnd = static_cast<double>(cwndBytes),
-       .rtt = static_cast<double>(latestRtt().count())},
+      {.cwnd = static_cast<double>(cwndBytes), .rtt = latest},
       static_cast<double>(ackedBytes),
       epoch_);
   const auto accelerated = cwndBytes + static_cast<uint64_t>(increase);

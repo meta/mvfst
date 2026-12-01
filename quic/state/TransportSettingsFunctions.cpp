@@ -66,7 +66,7 @@ quic::CongestionControlConfig parseCongestionControlConfig(
   quic::CongestionControlConfig ccaConfig;
 
   // Parse known boolean fields
-  const std::array<std::pair<std::string_view, bool&>, 20> boolFields = {{
+  const std::array<std::pair<std::string_view, bool&>, 21> boolFields = {{
       {"conservativeRecovery", ccaConfig.conservativeRecovery},
       {"largeProbeRttCwnd", ccaConfig.largeProbeRttCwnd},
       {"enableAckAggregationInStartup",
@@ -78,6 +78,7 @@ quic::CongestionControlConfig parseCongestionControlConfig(
       {"leaveHeadroomForCwndLimited", ccaConfig.leaveHeadroomForCwndLimited},
       {"enableSpuriousLossRecovery", ccaConfig.enableSpuriousLossRecovery},
       {"enableAbba", ccaConfig.enableAbba},
+      {"enableAbbaStopOnQueue", ccaConfig.enableAbbaStopOnQueue},
       {"ignoreInflightHi", ccaConfig.ignoreInflightLongTerm},
       {"ignoreLoss", ccaConfig.ignoreShortTerm},
       {"enableRecoveryInStartup", ccaConfig.enableRecoveryInStartup},

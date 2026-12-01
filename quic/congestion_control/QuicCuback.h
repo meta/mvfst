@@ -108,13 +108,15 @@ class Cuback : public CongestionController {
  private:
   // The high point is the cwnd and RTT at a congestion event; after a loss, its
   // RTT falls to the lowest RTT of the recovery. The low point is the cwnd at
-  // the end of the recovery and the lowest RTT since.
+  // the end of the recovery and the lowest RTT since. originRttFloor is the
+  // RTT floor when the line moved to the origin.
   struct Abba {
     AbbaPoint high;
     bool lossEvent{false};
     Optional<AbbaPoint> low;
     AbbaLine line;
     bool throughOrigin{false};
+    double originRttFloor{0};
   };
 
   // The lowest RTT over the last min RTT, kept in four slots so that the
