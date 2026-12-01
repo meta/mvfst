@@ -452,6 +452,9 @@ pub struct SentPackets {
     /// Records visited by ACK processing and loss detection, for tests of their cost.
     #[cfg(test)]
     examined: u64,
+    /// Drains of the frame ring by [`SentPackets::prune`], for tests of their cost.
+    #[cfg(test)]
+    frame_drains: u64,
     /// Record times converted to an `Instant`, for tests of their cost.
     #[cfg(test)]
     instants: Cell<u64>,
@@ -485,6 +488,8 @@ impl SentPackets {
             snapshots_from: 0,
             #[cfg(test)]
             examined: 0,
+            #[cfg(test)]
+            frame_drains: 0,
             #[cfg(test)]
             instants: Cell::new(0),
         }
@@ -856,6 +861,7 @@ impl SentPackets {
         let cutoff = self.offset(forget_before);
         let largest_acked = self.largest_acked;
         let mut forgotten_lost = 0;
+        let mut popped = false;
         while let Some(front) = self.pkts.front() {
             let old = front.time_sent < cutoff;
             let done = match front.state {
@@ -871,9 +877,18 @@ impl SentPackets {
                 forgotten_lost += 1;
             }
             self.pkts.pop_front();
+            popped = true;
+        }
+        if popped {
+            // The frames of the popped records lead the frame ring; those of the packet being
+            // built, past `frames_end`, stay.
             let next_frames = self.pkts.front().map_or(self.frames_end, |p| p.frames);
             let n = next_frames.wrapping_sub(self.frames_front) as usize;
             self.frames.drain(..n);
+            #[cfg(test)]
+            {
+                self.frame_drains += 1;
+            }
             self.frames_front = next_frames;
         }
         let front = self.pkts.front().map_or(self.next_pn, |p| p.pn);
@@ -1621,6 +1636,62 @@ mod tests {
         s.push_frame(SentFrame::Ping);
         s.on_sent(3, t0 + 2 * MS, 40, ELICITING, 2).unwrap();
         assert_eq!(frames(&s.get(3).unwrap()), vec![SentFrame::Ping]);
+    }
+
+    #[test]
+    fn prune_drains_the_frame_ring_once_per_call() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = ring(t0, 32);
+        s.prune(t0);
+        assert_eq!(s.frame_drains, 0, "a prune that drops no record");
+        ack(&mut s, &[0..=31], t0 + 40 * MS).unwrap();
+        s.prune(t0);
+        assert_eq!(s.frame_drains, 1, "one drain for the 32 records dropped");
+        assert_eq!((s.tracked(), s.frames.len()), (0, 0));
+        s.prune(t0);
+        assert_eq!(s.frame_drains, 1, "a prune of an empty ring");
+        s.push_frame(stream_frame(32_000));
+        s.on_sent(32, t0 + 40 * MS, 1200, ELICITING, 32).unwrap();
+        assert_eq!(frames(&s.get(32).unwrap()), vec![stream_frame(32_000)]);
+    }
+
+    #[test]
+    fn prune_behind_an_outstanding_packet_drains_once_and_keeps_the_later_frames() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = ring(t0, 32);
+        // Packets 10 and 11 stay outstanding and hold the front at 10.
+        ack(&mut s, &[12..=31, 0..=9], t0 + 40 * MS).unwrap();
+        let before: Vec<_> = (10..32).map(|pn| frames(&s.get(pn).unwrap())).collect();
+        assert_eq!(before[0], vec![stream_frame(10_000)]);
+        s.prune(t0);
+        assert_eq!(s.tracked(), 22);
+        assert!(s.get(9).is_none());
+        for (pn, kept) in (10..32).zip(&before) {
+            assert_eq!(
+                &frames(&s.get(pn).unwrap()),
+                kept,
+                "the frames of packet {pn}"
+            );
+        }
+        assert_eq!(s.frames.len(), 22);
+        assert_eq!(s.frame_drains, 1, "one drain for the 10 records dropped");
+    }
+
+    #[test]
+    fn prune_keeps_the_frames_of_the_packet_being_built() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = ring(t0, 4);
+        ack(&mut s, &[0..=3], t0 + 10 * MS).unwrap();
+        // Packet 4 is still being built when every record before it goes.
+        s.push_frame(SentFrame::Ping);
+        s.prune(t0);
+        assert_eq!(
+            (s.tracked(), s.frames.len()),
+            (0, 1),
+            "only the frame of the packet being built stays"
+        );
+        s.on_sent(4, t0 + 10 * MS, 40, ELICITING, 4).unwrap();
+        assert_eq!(frames(&s.get(4).unwrap()), vec![SentFrame::Ping]);
     }
 
     #[test]
