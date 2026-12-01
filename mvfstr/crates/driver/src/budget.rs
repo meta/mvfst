@@ -31,7 +31,8 @@ pub enum UnitKind {
     Accept,
     /// One connection's application visit: its events, `poll_session` and pull steps.
     AppVisit,
-    /// One timer or wake the intake serves.
+    /// One timer or wake the intake serves, or one loss step it held for the end of the receive
+    /// phase.
     IntakeServe,
     /// One Initial kept from an earlier turn, routed again.
     WaitingDatagram,

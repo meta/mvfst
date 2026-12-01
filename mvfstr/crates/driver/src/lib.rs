@@ -39,6 +39,8 @@ mod hold_tests;
 #[cfg(test)]
 mod lab;
 #[cfg(test)]
+mod loss_tests;
+#[cfg(test)]
 mod receive_tests;
 mod slab;
 mod stats;

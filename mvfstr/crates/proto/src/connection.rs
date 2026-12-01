@@ -36,6 +36,8 @@ mod counter_tests;
 #[cfg(test)]
 mod datagram_tests;
 #[cfg(test)]
+mod deadline_tests;
+#[cfg(test)]
 mod horizon_tests;
 mod key_update;
 #[cfg(test)]
@@ -783,6 +785,18 @@ impl<P: Prioritizer> Connection<P> {
     /// PTO, ACK delay, idle timeout, drain, key discard and path validation. Pacing is not
     /// included; it comes from [`TxOutcome::pacing_at`].
     pub fn next_deadline(&self) -> Option<Instant> {
+        self.deadline(true)
+    }
+
+    /// Returns the earliest time [`on_deadline_except_loss`](Self::on_deadline_except_loss) must
+    /// run: [`next_deadline`](Self::next_deadline) without the loss detection timer.
+    pub fn next_deadline_except_loss(&self) -> Option<Instant> {
+        self.deadline(false)
+    }
+
+    /// Returns the earliest deadline, counting the loss detection timer only if `with_loss`.
+    #[inline]
+    fn deadline(&self, with_loss: bool) -> Option<Instant> {
         match self.state {
             State::Closing { deadline, .. } | State::Draining { deadline } => {
                 return Some(deadline);
@@ -790,10 +804,13 @@ impl<P: Prioritizer> Connection<P> {
             State::Drained => return None,
             State::Open => {}
         }
-        let loss = self
-            .recovery
-            .loss_detection_timer(self.amplification_blocked())
-            .map(|(at, _)| at);
+        let loss = with_loss
+            .then(|| {
+                self.recovery
+                    .loss_detection_timer(self.amplification_blocked())
+                    .map(|(at, _)| at)
+            })
+            .flatten();
         let acks = self.sources.ack.iter().filter_map(|ack| ack.deadline());
         let key_discard = self.key_phases.as_ref().and_then(KeyPhases::discard_at);
         [
@@ -809,8 +826,30 @@ impl<P: Prioritizer> Connection<P> {
         .min()
     }
 
-    /// Runs every timer due at `now`.
+    /// Returns when the loss detection timer fires (RFC 9002), which
+    /// [`on_loss_deadline`](Self::on_loss_deadline) serves; `None` when the timer is not armed or
+    /// the connection is closing, draining or drained.
+    pub fn loss_deadline(&self) -> Option<Instant> {
+        if self.state != State::Open {
+            return None;
+        }
+        self.recovery
+            .loss_detection_timer(self.amplification_blocked())
+            .map(|(at, _)| at)
+    }
+
+    /// Runs every timer due at `now`:
+    /// [`on_deadline_except_loss`](Self::on_deadline_except_loss), then
+    /// [`on_loss_deadline`](Self::on_loss_deadline).
     pub fn on_deadline(&mut self, now: Instant) {
+        self.on_deadline_except_loss(now);
+        self.on_loss_deadline(now);
+    }
+
+    /// Runs every timer due at `now` but the loss detection timer, which a caller may then run
+    /// apart with [`on_loss_deadline`](Self::on_loss_deadline) once it has processed the datagrams
+    /// already received.
+    pub fn on_deadline_except_loss(&mut self, now: Instant) {
         self.now = self.now.max(now);
         match self.state {
             State::Closing { deadline, .. } | State::Draining { deadline } => {
@@ -844,6 +883,16 @@ impl<P: Prioritizer> Connection<P> {
         if self.keepalive_deadline().is_some_and(|at| now >= at) {
             self.sources.ping.queue();
             self.keepalive_base = now;
+        }
+    }
+
+    /// Runs the loss detection timer if it is due at `now` (RFC 9002) and the connection is open:
+    /// declares the packets past the time threshold lost, or makes probes due. The timer is read
+    /// again here, so an acknowledgment processed since it came due cancels or moves it.
+    pub fn on_loss_deadline(&mut self, now: Instant) {
+        self.now = self.now.max(now);
+        if self.state != State::Open {
+            return;
         }
         let amplification_blocked = self.amplification_blocked();
         let Self {

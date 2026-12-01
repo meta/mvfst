@@ -595,6 +595,19 @@ struct OwnSocket<B> {
     tx_waker: Waker,
 }
 
+/// Where a connection's loss step stands once the intake has found its loss detection timer due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LossStep {
+    /// The step runs with the connection's other timers.
+    Free,
+    /// On [`Sched::held`], waiting for the end of the receive phase. The deadline timer leaves
+    /// the loss detection timer out meanwhile.
+    Held,
+    /// A stop came before the held step ran. The deadline timer stays due, and the next intake
+    /// runs the step with the connection's other timers.
+    Late,
+}
+
 /// One connection and its session.
 struct Entry<S, B> {
     conn: Connection,
@@ -624,6 +637,8 @@ struct Entry<S, B> {
     tls_queued: bool,
     /// The TLS host has been handed the connection's first input.
     tls_started: bool,
+    /// Where the connection's loss step stands.
+    loss: LossStep,
     /// The connection's entry in the deadline timers: the earlier of its own deadline and its
     /// session's.
     deadline: Option<Instant>,
@@ -669,6 +684,9 @@ struct Sched {
     app_first: Vec<ConnKey>,
     /// Connections whose own socket may be readable.
     rx: KeyQueue,
+    /// Connections whose loss detection timer the intake found due, oldest first; their loss
+    /// steps run once the receive phase has processed the datagrams already queued.
+    held: Vec<ConnKey>,
     /// The server socket may hold more datagrams than the turn took.
     rx_more: bool,
     /// Initials for new connections that came after their turn's connection attempts ran out,
@@ -1073,6 +1091,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 app_next: Vec::new(),
                 app_first: Vec::new(),
                 rx: KeyQueue::default(),
+                held: Vec::new(),
                 rx_more: false,
                 waiting: WaitingQueue::default(),
                 parked: VecDeque::new(),
@@ -1229,6 +1248,20 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 let slot = slab.slot(index)?;
                 let mut slot = slot.borrow_mut();
                 slot.get(key).map(|entry| read(&entry.conn))
+            })
+            .collect()
+    }
+
+    /// Returns every connection's deadline timer, in slot order.
+    #[cfg(test)]
+    pub(crate) fn deadlines(&self) -> Vec<Option<Instant>> {
+        let slab = self.slab.borrow();
+        (0..slab.end())
+            .filter_map(|index| {
+                let key = slab.key_at(index)?;
+                let slot = slab.slot(index)?;
+                let mut slot = slot.borrow_mut();
+                slot.get(key).map(|entry| entry.deadline)
             })
             .collect()
     }
@@ -1676,10 +1709,10 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
     }
 
-    /// Runs one turn: intake, application phase, transmit, receive, the TLS host's calls,
-    /// application phase and transmit, then decides between another turn, waiting for a wake and
-    /// finishing. `entry` is the reading a poll with a work budget took as it began, which its
-    /// first turn runs at.
+    /// Runs one turn: intake, application phase, transmit, receive and the loss steps the intake
+    /// held, the TLS host's calls, application phase and transmit, then decides between another
+    /// turn, waiting for a wake and finishing. `entry` is the reading a poll with a work budget
+    /// took as it began, which its first turn runs at.
     ///
     /// After a check stops a turn, the next turn starts at the phase after the one that stopped,
     /// and only a turn that starts at the intake counts as a new turn. After a transmit phase
@@ -1746,6 +1779,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 Phase::Receive => {
                     self.rx_owed.set(false);
                     self.receive(cx);
+                    self.serve_held(now);
                 }
                 Phase::Tls => {
                     if let Some(tls) = &self.tls {
@@ -1818,18 +1852,19 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
 
     /// Returns the host's time. A turn reads it once for its quiesce steps, intake and first
     /// application phase, then again for each later application or transmit phase, for a TLS phase
-    /// with connections due a call, and after each batch is received, so packet times and RTT
-    /// samples do not lag by earlier work. A transmit phase also reads it for each attempt on a
-    /// socket with kernel release and each attempt of a paced connection, and before each pop from
-    /// its queue while a pacing wake is armed, until the phase's requeue cap is spent; under a work
-    /// budget, only before the pops on the wakes' turn, and once per 64 pops inside a run of stale
-    /// slots. Under a work budget, a poll also reads it as it begins, for the budget and its first
-    /// turn, and a check reads it only when it cannot reuse one of these. Under a work budget, a
-    /// transmit phase also reads it after its end-of-phase flush, and before the flush unless a
-    /// check stopped the phase. With a release hold, a transmit phase also reads it after each
-    /// flush the check before an attempt makes; while the server socket holds runs, for that check
-    /// before an unpaced attempt on a socket without kernel release or on its own; and at its end
-    /// if an EAGAIN stopped its flushes with runs held.
+    /// with connections due a call, after each batch is received, and at the end of a receive phase
+    /// that did not stop with loss steps held, so packet times, RTT samples and loss steps do not
+    /// lag by earlier work. A transmit phase also reads it for each attempt on a socket with kernel
+    /// release and each attempt of a paced connection, and before each pop from its queue while a
+    /// pacing wake is armed, until the phase's requeue cap is spent; under a work budget, only
+    /// before the pops on the wakes' turn, and once per 64 pops inside a run of stale slots. Under
+    /// a work budget, a poll also reads it as it begins, for the budget and its first turn, and a
+    /// check reads it only when it cannot reuse one of these. Under a work budget, a transmit phase
+    /// also reads it after its end-of-phase flush, and before the flush unless a check stopped the
+    /// phase. With a release hold, a transmit phase also reads it after each flush the check before
+    /// an attempt makes; while the server socket holds runs, for that check before an unpaced
+    /// attempt on a socket without kernel release or on its own; and at its end if an EAGAIN
+    /// stopped its flushes with runs held.
     fn clock(&self) -> Instant {
         #[cfg(test)]
         self.record.borrow_mut().clock_read();
@@ -2151,7 +2186,10 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
     }
 
-    /// Serves the connection whose deadline came due first.
+    /// Serves the connection whose deadline came due first. If its loss detection timer is due,
+    /// its other timers run now and its loss step waits for the end of the receive phase, so an
+    /// acknowledgment already waiting in a socket cancels or moves the timer first. A step that a
+    /// stop left runs now with the other timers, since a receive phase has run since it was held.
     fn serve_deadline(&self, now: Instant) {
         let Some(index) = self.sched.borrow_mut().timers.pop_due(Kind::Deadline, now) else {
             return;
@@ -2161,18 +2199,83 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         };
         self.with_entry(key, "deadline", |entry| {
             entry.deadline = None;
+            let late = entry.loss == LossStep::Late;
+            if late {
+                entry.loss = LossStep::Free;
+            }
             if let Some(at) = entry.session_deadline.filter(|&at| at <= now) {
                 entry.served_deadline = Some(at);
                 entry.app_due = true;
                 self.queue_app(key, entry);
             }
             if entry.conn.next_deadline().is_some_and(|at| at <= now) {
-                entry.conn.on_deadline(now);
+                if !late && entry.conn.loss_deadline().is_some_and(|at| at <= now) {
+                    entry.conn.on_deadline_except_loss(now);
+                    self.hold_loss(key, entry);
+                } else {
+                    entry.conn.on_deadline(now);
+                }
                 self.mark_dirty(key, entry);
                 self.queue_app(key, entry);
             }
             self.after_transport(key, entry);
         });
+    }
+
+    /// Puts the connection on the list of loss steps that wait for the end of the receive phase,
+    /// and a connection on its own socket on the receive queue, so that phase reads it.
+    fn hold_loss(&self, key: ConnKey, entry: &mut Entry<A::Session, B>) {
+        if entry.loss == LossStep::Held {
+            return;
+        }
+        entry.loss = LossStep::Held;
+        let mut sched = self.sched.borrow_mut();
+        sched.held.push(key);
+        if entry.socket.is_some() {
+            sched.rx.push_back(key);
+        }
+    }
+
+    /// Runs the loss steps the intake held, each as a unit of work, at a fresh reading after a
+    /// receive phase that did not stop. Each step reads the loss detection timer again, so it
+    /// declares losses or makes probes due only if what the phase received left the timer due;
+    /// the probes leave in the second transmit phase. A step that a stop leaves, in the receive
+    /// phase or before the step, runs in the next intake if its timer was still due at `turn`,
+    /// the turn's reading.
+    fn serve_held(&self, turn: Instant) {
+        if self.sched.borrow().held.is_empty() {
+            return;
+        }
+        let held = self.take_list(|sched| &mut sched.held);
+        let mut served = 0;
+        if !self.stopped.get() {
+            let now = self.clock();
+            let mut reading = Some(now);
+            for &key in &held {
+                if !self.gate(UnitKind::IntakeServe, reading.take()) {
+                    break;
+                }
+                served += 1;
+                self.with_entry(key, "deadline", |entry| {
+                    entry.loss = LossStep::Free;
+                    entry.conn.on_loss_deadline(now);
+                    self.mark_dirty(key, entry);
+                    self.queue_app(key, entry);
+                    self.after_transport(key, entry);
+                });
+            }
+        }
+        for &key in &held[served..] {
+            self.with_entry(key, "deadline", |entry| {
+                entry.loss = if entry.conn.loss_deadline().is_some_and(|at| at <= turn) {
+                    LossStep::Late
+                } else {
+                    LossStep::Free
+                };
+                self.resync(key, entry);
+            });
+        }
+        self.give_back(held);
     }
 
     /// Serves the connection whose pacing wake of `kind` came due first.
@@ -3988,6 +4091,10 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
         let mut sched = self.sched.borrow_mut();
         let sched = &mut *sched;
+        debug_assert!(
+            sched.held.is_empty(),
+            "a turn that runs to its end serves its held loss steps"
+        );
         if !sched.dirty.is_empty()
             || !sched.tx_queue.is_empty()
             || sched.rx_resume.is_some()
@@ -4083,6 +4190,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             tls_hosted: tls_queued,
             tls_queued,
             tls_started: false,
+            loss: LossStep::Free,
             deadline: None,
             session_deadline: None,
             served_deadline: None,
@@ -4139,18 +4247,24 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     }
 
     /// Moves the connection's deadline timer to the earlier of its own deadline and its
-    /// session's.
+    /// session's. Its own leaves out the loss detection timer while its loss step is held, and
+    /// does not move later while a stop has left the step to the next intake.
     fn resync(&self, key: ConnKey, entry: &mut Entry<A::Session, B>) {
         entry.session_deadline = entry
             .session
             .deadline()
             .filter(|&at| Some(at) != entry.served_deadline);
-        let at = entry
-            .conn
-            .next_deadline()
-            .into_iter()
-            .chain(entry.session_deadline)
-            .min();
+        let own = match entry.loss {
+            LossStep::Free => entry.conn.next_deadline(),
+            LossStep::Held => entry.conn.next_deadline_except_loss(),
+            LossStep::Late => entry
+                .conn
+                .next_deadline()
+                .into_iter()
+                .chain(entry.deadline)
+                .min(),
+        };
+        let at = own.into_iter().chain(entry.session_deadline).min();
         if at != entry.deadline {
             self.deadline_rearms.set(self.deadline_rearms.get() + 1);
             self.sched
@@ -4636,7 +4750,7 @@ mod tests {
 
     /// The bytes an [`Entry`] holds besides its connection and its session, in a build without
     /// debug assertions. Both of those are inline, and the test subtracts their sizes.
-    const ENTRY_OWN: usize = 224;
+    const ENTRY_OWN: usize = 232;
 
     #[test]
     fn an_entry_keeps_the_own_socket_wakers_in_the_socket_box() {

@@ -1231,6 +1231,8 @@ impl Drop for Lab {
 pub(crate) struct Probe {
     pub(crate) handle: RefCell<Option<ConnHandle>>,
     pub(crate) connected: Cell<bool>,
+    /// Whether the handshake is confirmed.
+    pub(crate) confirmed: Cell<bool>,
     /// Stream bytes received.
     pub(crate) received: Cell<u64>,
     /// Streams the peer finished.
@@ -1246,6 +1248,9 @@ pub(crate) struct Probe {
     pub(crate) sends: Cell<u64>,
     /// Streams to open in the next `poll_session`.
     open: Cell<usize>,
+    /// Streams to open in the next callback that reads stream bytes, as a server answers a
+    /// request.
+    pub(crate) answers: Cell<usize>,
     /// Whether the connection has closed.
     pub(crate) closed: Cell<bool>,
     /// Whether the next `poll_session` aborts the connection.
@@ -1342,6 +1347,9 @@ impl QuicSession for Bulk {
         if matches!(event, ConnEvent::Closed { .. }) {
             self.probe.closed.set(true);
         }
+        if event == ConnEvent::Confirmed {
+            self.probe.confirmed.set(true);
+        }
         if event != ConnEvent::Connected {
             return;
         }
@@ -1352,20 +1360,24 @@ impl QuicSession for Bulk {
 
     fn on_stream(&mut self, conn: &mut Conn<'_>, id: StreamId, ready: StreamReady) {
         let peers_bidi = id.dir() == Dir::Bi && id.initiator() != conn.side();
+        let mut read = 0;
         if matches!(ready, StreamReady::Readable | StreamReady::Finished)
             && let Ok(mut stream) = conn.stream(id)
         {
-            let len: usize = stream.readable().segments().map(Bytes::len).sum();
-            stream.consume(len).expect("the bytes are readable");
+            read = stream.readable().segments().map(Bytes::len).sum();
+            stream.consume(read).expect("the bytes are readable");
             self.probe
                 .received
-                .set(self.probe.received.get() + len as u64);
+                .set(self.probe.received.get() + read as u64);
             if ready == StreamReady::Finished {
                 self.probe.finished.set(self.probe.finished.get() + 1);
                 if peers_bidi {
                     stream.finish().expect("our half is open");
                 }
             }
+        }
+        if read > 0 {
+            self.open(conn, self.probe.answers.take());
         }
         self.probe.stats.set(conn.stats());
     }

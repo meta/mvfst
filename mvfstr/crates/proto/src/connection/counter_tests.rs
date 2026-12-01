@@ -169,7 +169,7 @@ fn a_connection_has_counts_from_its_first_count_until_they_are_taken() {
 }
 
 /// Returns a pair past the handshake, run until every packet in flight is acknowledged.
-fn settled() -> Pair {
+pub(super) fn settled() -> Pair {
     let (_, mut pair) = handshake(Setup::default().pair());
     let quiet = pair.now + Duration::from_millis(500);
     pair.run(quiet);
@@ -177,7 +177,7 @@ fn settled() -> Pair {
 }
 
 /// Has the server of `pair` send one ack-eliciting packet at `now`, and returns its number.
-fn server_ping(pair: &mut Pair, now: Instant) -> u64 {
+pub(super) fn server_ping(pair: &mut Pair, now: Instant) -> u64 {
     let server = pair.server.conn_mut();
     let pn = server.recovery.space(Space::Data).next_pn();
     server.sources.ping.queue();
@@ -193,7 +193,12 @@ fn server_ping(pair: &mut Pair, now: Instant) -> u64 {
 
 /// Hands the server of `pair` an ACK of its packets `acked` at `now`, in a packet the client
 /// could send `ahead` packet numbers past its next one.
-fn ack_to_server(pair: &mut Pair, now: Instant, ahead: u64, acked: std::ops::RangeInclusive<u64>) {
+pub(super) fn ack_to_server(
+    pair: &mut Pair,
+    now: Instant,
+    ahead: u64,
+    acked: std::ops::RangeInclusive<u64>,
+) {
     delayed_ack_to_server(pair, now, ahead, acked, 0);
 }
 
