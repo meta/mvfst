@@ -60,7 +60,7 @@ struct CongestionControlConfig {
   // Used by: Cuback
   // Whether cwnd grows faster when the RTT shows bandwidth that cwnd does not
   // use (draft-kazuho-ccwg-abba).
-  bool enableAbba{false};
+  bool enableAbba{true};
 
   // Used by: Cuback
   // With ABBA, stop its growth along its line through the origin once the RTT

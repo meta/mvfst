@@ -67,9 +67,9 @@ struct AbbaLine {
 // congestion avoidance is driven by acknowledged bytes. Slow start is HyStart++
 // (RFC 9406). On an L4S path, its response to CE marks follows Prague
 // (draft-briscoe-iccrg-prague-congestion-control-04). On other paths, a CE mark
-// outside slow start reduces cwnd by the ABE factor (RFC 8511). With
-// ccaConfig.enableAbba, cwnd also grows faster in congestion avoidance when the
-// RTT shows bandwidth that cwnd does not use (draft-kazuho-ccwg-abba).
+// outside slow start reduces cwnd by the ABE factor (RFC 8511). Unless
+// ccaConfig.enableAbba is off, cwnd also grows faster in congestion avoidance
+// when the RTT shows bandwidth that cwnd does not use (draft-kazuho-ccwg-abba).
 class Cuback : public CongestionController {
  public:
   enum class State : uint8_t {

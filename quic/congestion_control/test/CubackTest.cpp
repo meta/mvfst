@@ -243,6 +243,8 @@ class CubackTest : public Test {
   void SetUp() override {
     conn_ = std::make_unique<QuicConnectionStateBase>(QuicNodeType::Server);
     conn_->udpSendPacketLen = kPacketSize;
+    // These tests check the Cuback curve; the ABBA tests turn ABBA back on.
+    conn_->transportSettings.ccaConfig.enableAbba = false;
     auto pacer = std::make_unique<NiceMock<MockPacer>>();
     ON_CALL(*pacer, refreshPacingRate(_, _, _))
         .WillByDefault(
