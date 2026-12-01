@@ -18,6 +18,7 @@ use std::net::SocketAddr;
 use std::os::fd::RawFd;
 use std::time::Instant;
 
+use libc::c_int;
 use mvfstr_proto::Ecn;
 use mvfstr_proto::RxMeta;
 
@@ -235,18 +236,11 @@ impl Rx {
             };
             #[allow(clippy::unnecessary_cast, reason = "msg_controllen is u32 on musl")]
             let control_len = hdr.msg_hdr.msg_controllen as usize;
-            let control = &self.control[i].0[..control_len.min(cmsg::SPACE)];
-            let cmsgs = Cmsgs::parse::<TTL>(control);
             let meta = &mut entry.meta;
             meta.src = src;
-            meta.dst_ip = cmsgs.dst_ip;
-            meta.ecn = cmsgs.ecn;
-            // Without TTLs, the field keeps the `None` every entry starts with.
-            if TTL {
-                meta.ttl = cmsgs.ttl;
-            }
+            let gro = Cmsgs::read::<TTL>(&self.control[i], control_len, meta);
             // The GRO segment size, clamped so that one short datagram is its own stride.
-            meta.stride = cmsgs.gro.map_or(len, |gro| gro.min(len)) as u16;
+            meta.stride = gro.map_or(len, |gro| gro.min(len)) as u16;
             meta.rx_time = rx_time;
             entry.valid = true;
             valid += 1;
@@ -314,6 +308,7 @@ fn icmp_error(error: &io::Error) -> bool {
 
 /// The fields parsed from a received message's control data.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, Copy, Debug, PartialEq))]
 struct Cmsgs {
     dst_ip: Option<IpAddr>,
     ecn: Ecn,
@@ -322,8 +317,116 @@ struct Cmsgs {
 }
 
 impl Cmsgs {
-    /// Parses `control`, reading the TTL only when `TTL` is set.
-    fn parse<const TTL: bool>(control: &[u8]) -> Self {
+    /// Parses the first `len` bytes of `control`, reading the TTL only when `TTL` is set.
+    #[cfg(test)]
+    fn parse<const TTL: bool>(control: &CmsgSpace, len: usize) -> Self {
+        let len = len.min(cmsg::SPACE);
+        Self::known::<TTL>(control, len).unwrap_or_else(|| Self::walk::<TTL>(&control.0[..len]))
+    }
+
+    /// Reads the first `len` bytes of `control` into `meta`, and returns the GRO segment size.
+    fn read<const TTL: bool>(control: &CmsgSpace, len: usize, meta: &mut RxMeta) -> Option<usize> {
+        let len = len.min(cmsg::SPACE);
+        match Self::known::<TTL>(control, len) {
+            Some(cmsgs) => cmsgs.write::<TTL>(meta),
+            None => Self::walk_into::<TTL>(&control.0[..len], meta),
+        }
+    }
+
+    /// Writes the destination, the ECN codepoint and, when `TTL` is set, the TTL into `meta`, and
+    /// returns the GRO segment size. Without TTLs, the field keeps the `None` every entry starts
+    /// with.
+    fn write<const TTL: bool>(self, meta: &mut RxMeta) -> Option<usize> {
+        meta.dst_ip = self.dst_ip;
+        meta.ecn = self.ecn;
+        if TTL {
+            meta.ttl = self.ttl;
+        }
+        self.gro
+    }
+
+    /// [`walk`](Self::walk) into `meta`, out of the receive loop.
+    #[cold]
+    #[inline(never)]
+    fn walk_into<const TTL: bool>(control: &[u8], meta: &mut RxMeta) -> Option<usize> {
+        Self::walk::<TTL>(control).write::<TTL>(meta)
+    }
+
+    /// Reads the control data that the backend's own sockets receive at known offsets. Returns
+    /// `None` for any other control data.
+    fn known<const TTL: bool>(control: &CmsgSpace, len: usize) -> Option<Self> {
+        if !cmsg::FIXED_HEADER {
+            return None;
+        }
+        // The kernel puts UDP_GRO ahead of the address family's messages.
+        if !cmsg::headers_at(control, [(0, GRO)]) {
+            return Self::family::<TTL, 0>(control, len);
+        }
+        let family = Self::family::<TTL, INT>(control, len)?;
+        let gro = i32::from_ne_bytes(cmsg::bytes(control, DATA));
+        Some(Self {
+            gro: usize::try_from(gro).ok().filter(|&gro| gro > 0),
+            ..family
+        })
+    }
+
+    /// Reads an address family's messages, which start at `AT` and end the control data, in the
+    /// kernel's order: IPV6_PKTINFO, IPV6_HOPLIMIT and IPV6_TCLASS for IPv6; IPV6_PKTINFO and
+    /// IP_TOS for IPv4 on a dual-stack socket; IP_PKTINFO, IP_TTL and IP_TOS for IPv4. The TTL's
+    /// message is there only when `TTL` is set.
+    fn family<const TTL: bool, const AT: usize>(control: &CmsgSpace, len: usize) -> Option<Self> {
+        // Each header is compared whole, length included, so that the next one starts where the
+        // known set says.
+        let int = |at| i32::from_ne_bytes(cmsg::bytes(control, AT + at + DATA));
+        let ttl_space = if TTL { INT } else { 0 };
+        if cmsg::headers_at(control, [(AT, PKTINFO6)]) {
+            let dst_ip = Some(v6_destination(cmsg::bytes(control, AT + DATA)));
+            let tclass = INFO6 + ttl_space;
+            let v6 = if TTL {
+                cmsg::headers_at(control, [(AT + INFO6, HOPLIMIT), (AT + tclass, TCLASS)])
+            } else {
+                cmsg::headers_at(control, [(AT + tclass, TCLASS)])
+            };
+            if v6 && len == AT + tclass + INT {
+                return Some(Self {
+                    dst_ip,
+                    ecn: ecn(int(tclass) as u8),
+                    ttl: if TTL { ttl(int(INFO6)) } else { None },
+                    gro: None,
+                });
+            }
+            if cmsg::headers_at(control, [(AT + INFO6, TOS)]) && len == AT + INFO6 + BYTE {
+                return Some(Self {
+                    dst_ip,
+                    ecn: ecn(cmsg::bytes::<1>(control, AT + INFO6 + DATA)[0]),
+                    ttl: None,
+                    gro: None,
+                });
+            }
+            return None;
+        }
+        let tos = INFO4 + ttl_space;
+        let v4 = if TTL {
+            cmsg::headers_at(
+                control,
+                [(AT, PKTINFO4), (AT + INFO4, TTL4), (AT + tos, TOS)],
+            )
+        } else {
+            cmsg::headers_at(control, [(AT, PKTINFO4), (AT + tos, TOS)])
+        };
+        if v4 && len == AT + tos + BYTE {
+            return Some(Self {
+                dst_ip: Some(IpAddr::from(cmsg::bytes::<4>(control, AT + DATA + 8))),
+                ecn: ecn(cmsg::bytes::<1>(control, AT + tos + DATA)[0]),
+                ttl: if TTL { ttl(int(INFO4)) } else { None },
+                gro: None,
+            });
+        }
+        None
+    }
+
+    /// Walks every control message in `control`, reading the TTL only when `TTL` is set.
+    fn walk<const TTL: bool>(control: &[u8]) -> Self {
         let mut out = Self::default();
         for (level, ty, data) in Decoder::new(control) {
             match (level, ty) {
@@ -335,8 +438,7 @@ impl Cmsgs {
                 }
                 // struct in6_pktinfo { in6_addr ipi6_addr; unsigned ipi6_ifindex; }
                 (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) if data.len() >= 16 => {
-                    let addr: [u8; 16] = data[..16].try_into().unwrap_or_default();
-                    out.dst_ip = Some(IpAddr::V6(Ipv6Addr::from(addr)).to_canonical());
+                    out.dst_ip = Some(v6_destination(data[..16].try_into().unwrap_or_default()));
                 }
                 (libc::SOL_UDP, libc::UDP_GRO) if data.len() >= 4 => {
                     let size = i32::from_ne_bytes(data[..4].try_into().unwrap_or_default());
@@ -354,14 +456,48 @@ impl Cmsgs {
                 (libc::IPPROTO_IP, libc::IP_TTL) | (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT)
                     if TTL && data.len() >= 4 =>
                 {
-                    let ttl = i32::from_ne_bytes(data[..4].try_into().unwrap_or_default());
-                    out.ttl = u8::try_from(ttl).ok();
+                    out.ttl = ttl(i32::from_ne_bytes(data[..4].try_into().unwrap_or_default()));
                 }
                 _ => {}
             }
         }
         out
     }
+}
+
+// The headers of the control messages the backend's own sockets receive, and the space each
+// message takes.
+const GRO: u128 = cmsg::header(size_of::<c_int>(), libc::SOL_UDP, libc::UDP_GRO);
+const PKTINFO6: u128 = cmsg::header(
+    size_of::<libc::in6_pktinfo>(),
+    libc::IPPROTO_IPV6,
+    libc::IPV6_PKTINFO,
+);
+const HOPLIMIT: u128 = cmsg::header(size_of::<c_int>(), libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT);
+const TCLASS: u128 = cmsg::header(size_of::<c_int>(), libc::IPPROTO_IPV6, libc::IPV6_TCLASS);
+const PKTINFO4: u128 = cmsg::header(
+    size_of::<libc::in_pktinfo>(),
+    libc::IPPROTO_IP,
+    libc::IP_PKTINFO,
+);
+const TTL4: u128 = cmsg::header(size_of::<c_int>(), libc::IPPROTO_IP, libc::IP_TTL);
+const TOS: u128 = cmsg::header(1, libc::IPPROTO_IP, libc::IP_TOS);
+const INT: usize = cmsg::space(size_of::<c_int>());
+const INFO6: usize = cmsg::space(size_of::<libc::in6_pktinfo>());
+const INFO4: usize = cmsg::space(size_of::<libc::in_pktinfo>());
+const BYTE: usize = cmsg::space(1);
+/// Where a message's data starts.
+const DATA: usize = cmsg::space(0);
+
+/// Returns the destination address in an `in6_pktinfo`, an IPv4 one when it is mapped.
+fn v6_destination(addr: [u8; 16]) -> IpAddr {
+    IpAddr::V6(Ipv6Addr::from(addr)).to_canonical()
+}
+
+/// Returns the TTL or hop limit that IP_TTL or IPV6_HOPLIMIT carries in an int, into which the
+/// kernel copies the header's one-byte field.
+fn ttl(value: i32) -> Option<u8> {
+    Some(value as u8)
 }
 
 /// Returns the ECN codepoint in the low two bits of a TOS byte or traffic class (RFC 3168).
@@ -591,24 +727,15 @@ mod tests {
     }
 
     /// Writes one datagram into header `i` as `recvmmsg` does, through the pointers the header
-    /// holds: the source address into its name, the traffic class into its control space and
-    /// `data` into its buffer, then the lengths and flags the kernel writes back.
-    fn kernel_fill(rx: &mut Rx, i: usize, src: SocketAddr, tos: u8, data: &[u8]) {
+    /// holds: the source address into its name, `control` into its control space and `data` into
+    /// its buffer, then the lengths and flags the kernel writes back.
+    fn kernel_fill(rx: &mut Rx, i: usize, src: SocketAddr, control: &[u8], data: &[u8]) {
         let name = SockAddr::from(src);
-        let mut control = CmsgSpace::default();
-        let mut encoder = Encoder::new(&mut control.0);
-        let pushed = if src.is_ipv4() {
-            encoder.push(libc::IPPROTO_IP, libc::IP_TOS, &[tos])
-        } else {
-            let tclass = i32::from(tos).to_ne_bytes();
-            encoder.push(libc::IPPROTO_IPV6, libc::IPV6_TCLASS, &tclass)
-        };
-        assert!(pushed);
-        let control_len = encoder.len();
         let hdr = &mut rx.hdrs[i];
         let msg = &mut hdr.msg_hdr;
         assert_eq!(msg.msg_namelen, size_of::<libc::sockaddr_storage>() as _);
         assert_eq!(msg.msg_controllen, cmsg::SPACE as _);
+        assert!(control.len() <= cmsg::SPACE);
         // SAFETY: `msg_iov` points at the header's one iovec.
         let iov = unsafe { *msg.msg_iov };
         assert!(data.len() <= iov.iov_len);
@@ -621,32 +748,90 @@ mod tests {
                 msg.msg_name.cast(),
                 name.len() as usize,
             );
-            ptr::copy_nonoverlapping(control.0.as_ptr(), msg.msg_control.cast(), control_len);
+            ptr::copy_nonoverlapping(control.as_ptr(), msg.msg_control.cast(), control.len());
             ptr::copy_nonoverlapping(data.as_ptr(), iov.iov_base.cast(), data.len());
         }
         msg.msg_namelen = name.len();
-        msg.msg_controllen = control_len as _;
+        msg.msg_controllen = control.len() as _;
         msg.msg_flags = 0;
         hdr.msg_len = data.len() as u32;
+    }
+
+    /// Returns the control data that the kernel writes for a datagram from `src` with traffic
+    /// class `tos`, whose ECN codepoint is `ecn`, on a backend socket that reads TTLs, and what it
+    /// holds. An IPv4 datagram's is the known set of an IPv4 socket. An IPv6 datagram's fills the
+    /// whole control space: the receive timestamps that SO_TIMESTAMPNS and SO_TIMESTAMPING put in
+    /// front, a GRO run's UDP_GRO, the IPv6 known set, and the original destination that
+    /// IPV6_RECVORIGDSTADDR puts behind.
+    fn received(src: SocketAddr, tos: u8, ecn: Ecn) -> (Vec<u8>, Cmsgs) {
+        let ttl = 64;
+        let message = |level, ty, data: &[u8]| {
+            let mut space = CmsgSpace::default();
+            let mut encoder = Encoder::new(&mut space.0);
+            assert!(encoder.push(level, ty, data));
+            let len = encoder.len();
+            space.0[..len].to_vec()
+        };
+        if src.is_ipv4() {
+            let dst = IpAddr::from(Ipv4Addr::new(192, 0, 2, 2));
+            let (set, len) = kernel_control(Family::V4, dst, tos, Some(ttl), None);
+            let cmsgs = Cmsgs {
+                dst_ip: Some(dst),
+                ecn,
+                ttl: Some(ttl),
+                gro: None,
+            };
+            return (set.0[..len].to_vec(), cmsgs);
+        }
+        let dst = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2));
+        let stamps = [0x5a; size_of::<[libc::timespec; 3]>()];
+        let mut control = message(
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPNS,
+            &stamps[..size_of::<libc::timespec>()],
+        );
+        control.extend(message(libc::SOL_SOCKET, libc::SO_TIMESTAMPING, &stamps));
+        let (set, len) = kernel_control(Family::V6, dst, tos, Some(ttl), Some(1200));
+        control.extend_from_slice(&set.0[..len]);
+        let origin = [0x5a; size_of::<libc::sockaddr_in6>()];
+        control.extend(message(libc::IPPROTO_IPV6, libc::IPV6_ORIGDSTADDR, &origin));
+        assert_eq!(control.len(), cmsg::SPACE, "the whole control space");
+        let cmsgs = Cmsgs {
+            dst_ip: Some(dst),
+            ecn,
+            ttl: Some(ttl),
+            gro: Some(1200),
+        };
+        (control, cmsgs)
     }
 
     #[test]
     fn the_headers_reach_their_storage_after_rx_moves_and_its_buffers_are_written() {
         // Without a socket, so that it also runs under Miri, which checks that the pointers the
         // headers hold may still write their storage after `Rx` has moved and the driver has
-        // written the buffers in place through `buffers()`.
+        // written the buffers in place through `buffers()`. The IPv6 datagram's control data
+        // fills the whole control space.
         let v4 = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4433));
         let v6 = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 443));
-        let mut rx = moved(Rx::new(2, 64, false));
+        let (control4, cmsgs4) = received(v4, 0b10, Ecn::Ect0);
+        let (control6, cmsgs6) = received(v6, 0b01, Ecn::Ect1);
+        let mut rx = moved(Rx::new(2, 64, true));
         for round in 0..3 {
             rx.rearm();
-            kernel_fill(&mut rx, 0, v4, 0b10, &bytes(round, 10));
-            kernel_fill(&mut rx, 1, v6, 0b01, &bytes(round, 20));
-            assert_eq!(rx.parse::<false>(2), 2);
+            kernel_fill(&mut rx, 0, v4, &control4, &bytes(round, 10));
+            kernel_fill(&mut rx, 1, v6, &control6, &bytes(round, 20));
+            assert_eq!(rx.parse::<true>(2), 2);
             let got: Vec<_> = rx
                 .buffers()
                 .map(|(meta, data)| {
-                    let got = (meta.src, meta.ecn, meta.stride, data.to_vec());
+                    let got = (
+                        meta.src,
+                        meta.dst_ip,
+                        meta.ecn,
+                        meta.ttl,
+                        meta.stride,
+                        data.to_vec(),
+                    );
                     data.fill(0xff);
                     got
                 })
@@ -654,8 +839,22 @@ mod tests {
             assert_eq!(
                 got,
                 vec![
-                    (v4, Ecn::Ect0, 10, bytes(round, 10)),
-                    (v6, Ecn::Ect1, 20, bytes(round, 20)),
+                    (
+                        v4,
+                        cmsgs4.dst_ip,
+                        cmsgs4.ecn,
+                        cmsgs4.ttl,
+                        10,
+                        bytes(round, 10)
+                    ),
+                    (
+                        v6,
+                        cmsgs6.dst_ip,
+                        cmsgs6.ecn,
+                        cmsgs6.ttl,
+                        20,
+                        bytes(round, 20)
+                    ),
                 ],
                 "round {round}"
             );
@@ -665,9 +864,9 @@ mod tests {
 
     /// Reads every header of `rx` and, through its pointers, the whole name, control space, iovec
     /// and buffer it reaches. Checks that every length is whole, that each header reaches its own
-    /// buffer, and that it holds the source and ECN codepoint of the last datagram written into it,
-    /// as `last` records.
-    fn read_every_header(rx: &Rx, last: &[Option<(SocketAddr, Ecn)>], at: &str) {
+    /// buffer, and that it holds the source and control data of the last datagram written into it,
+    /// as `last` records with the length of that control data.
+    fn read_every_header(rx: &Rx, last: &[Option<(SocketAddr, usize, Cmsgs)>], at: &str) {
         for (i, hdr) in rx.hdrs.iter().enumerate() {
             let msg = &hdr.msg_hdr;
             assert_eq!(
@@ -696,13 +895,16 @@ mod tests {
             // SAFETY: the iovec reaches its whole buffer in `rx.buf`, which outlives the slice.
             let data = unsafe { slice::from_raw_parts(iov.iov_base.cast::<u8>(), iov.iov_len) };
             assert_eq!(data, &rx.buf[i * rx.size..][..rx.size], "{at}, header {i}");
-            let (src, ecn) = last[i].unzip();
+            let (src, len, cmsgs) = match last[i] {
+                Some((src, len, cmsgs)) => (Some(src), len, cmsgs),
+                None => (None, cmsg::SPACE, Cmsgs::default()),
+            };
             assert_eq!(
                 (
                     sys::to_socket_addr(&name, msg.msg_namelen),
-                    Cmsgs::parse::<false>(&control.0).ecn
+                    Cmsgs::parse::<true>(&control, len)
                 ),
-                (src, ecn.unwrap_or(Ecn::NotEct)),
+                (src, cmsgs),
                 "{at}, header {i}"
             );
         }
@@ -714,6 +916,7 @@ mod tests {
         // hold whenever the test writes or reads through it. The kernel shortens the name and
         // control lengths of the headers that each batch fills; `rearm` must restore them, and
         // every header, filled or not, must still reach its own storage after `Rx` has moved.
+        // Each IPv6 datagram's control data fills the whole control space.
         const BATCH: usize = 4;
         let v4 = (
             SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4433)),
@@ -728,7 +931,7 @@ mod tests {
         // The source, traffic class and ECN codepoint of each datagram one call fills.
         let batches: [&[(SocketAddr, u8, Ecn)]; 4] =
             [&[v4, v6], &[v6, v4, v6, v4], &[v6], &[v4, v4, v6, v6]];
-        let mut rx = moved(Rx::new(BATCH, 64, false));
+        let mut rx = moved(Rx::new(BATCH, 64, true));
         let mut last = [None; BATCH];
         read_every_header(&rx, &last, "before the first call");
         for (round, batch) in batches.iter().enumerate() {
@@ -736,10 +939,11 @@ mod tests {
             read_every_header(&rx, &last, &format!("round {round}, after rearm"));
             let seed = round as u8;
             for (i, &(src, tos, ecn)) in batch.iter().enumerate() {
-                kernel_fill(&mut rx, i, src, tos, &bytes(seed, 10 + i));
-                last[i] = Some((src, ecn));
+                let (control, cmsgs) = received(src, tos, ecn);
+                kernel_fill(&mut rx, i, src, &control, &bytes(seed, 10 + i));
+                last[i] = Some((src, control.len(), cmsgs));
             }
-            assert_eq!(rx.parse::<false>(batch.len()), batch.len(), "round {round}");
+            assert_eq!(rx.parse::<true>(batch.len()), batch.len(), "round {round}");
             assert_eq!(rx.drained(), batch.len() < BATCH, "round {round}");
             let whole = (size_of::<libc::sockaddr_storage>() as _, cmsg::SPACE as _);
             for (i, hdr) in rx.hdrs.iter().enumerate() {
@@ -753,15 +957,19 @@ mod tests {
             let got: Vec<_> = rx
                 .buffers()
                 .map(|(meta, data)| {
-                    let got = (meta.src, meta.ecn, data.to_vec());
+                    let got = (meta.src, meta.dst_ip, meta.ecn, meta.ttl, data.to_vec());
                     data.fill(0xff);
                     got
                 })
                 .collect();
-            let want: Vec<_> = batch
+            let want: Vec<_> = last[..batch.len()]
                 .iter()
+                .flatten()
                 .enumerate()
-                .map(|(i, &(src, _, ecn))| (src, ecn, bytes(seed, 10 + i)))
+                .map(|(i, &(src, _, cmsgs))| {
+                    let data = bytes(seed, 10 + i);
+                    (src, cmsgs.dst_ip, cmsgs.ecn, cmsgs.ttl, data)
+                })
                 .collect();
             assert_eq!(got, want, "round {round}");
             rx = moved(rx);
@@ -773,17 +981,35 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_datagram_whose_control_data_was_cut_short_is_discarded() {
-        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let socket = crate::socket::open(local, None, &SocketOptions::default()).unwrap();
+        let local = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+        let read_ttl = SocketOptions {
+            read_ttl: true,
+            ..SocketOptions::default()
+        };
+        let socket = crate::socket::open(local, None, &read_ttl).unwrap();
         // The backend's own control messages fit its buffer; these, turned on by whoever made
         // the socket, push the total past it, so the kernel cuts the control data short.
-        for (level, name) in [
-            (libc::SOL_SOCKET, libc::SO_TIMESTAMPNS),
-            (libc::IPPROTO_IP, libc::IP_RECVTTL),
-            (libc::IPPROTO_IP, libc::IP_RECVORIGDSTADDR),
+        let stamps = libc::SOF_TIMESTAMPING_RX_SOFTWARE | libc::SOF_TIMESTAMPING_SOFTWARE;
+        for (level, name, value) in [
+            (libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1),
+            (
+                libc::SOL_SOCKET,
+                libc::SO_TIMESTAMPING,
+                stamps as libc::c_int,
+            ),
+            (libc::IPPROTO_IPV6, libc::IPV6_2292PKTINFO, 1),
+            (libc::IPPROTO_IPV6, libc::IPV6_RECVORIGDSTADDR, 1),
         ] {
-            sys::set_int(&socket, level, name, 1).unwrap();
+            sys::set_int(&socket, level, name, value).unwrap();
         }
+        // The kernel sends IPV6_PKTINFO, IPV6_HOPLIMIT and IPV6_TCLASS, and for these
+        // SCM_TIMESTAMPNS, SCM_TIMESTAMPING, IPV6_2292PKTINFO and IPV6_ORIGDSTADDR.
+        let total = 2 * cmsg::space(size_of::<libc::in6_pktinfo>())
+            + 2 * cmsg::space(size_of::<libc::c_int>())
+            + cmsg::space(size_of::<libc::timespec>())
+            + cmsg::space(size_of::<[libc::timespec; 3]>())
+            + cmsg::space(size_of::<libc::sockaddr_in6>());
+        assert!(total > cmsg::SPACE, "{total} bytes fit the control space");
         let to = socket.local_addr().unwrap().as_socket().unwrap();
         let sender = std::net::UdpSocket::bind(local).unwrap();
         sender.send_to(&[1; 10], to).unwrap();
@@ -798,6 +1024,44 @@ mod tests {
         let mut rx = Rx::new(1, 2048, false);
         assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 0);
         assert_eq!(rx.buffers().count(), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_gro_run_with_its_hop_limit_and_a_software_rx_timestamp_keeps_its_control_data() {
+        // The largest receive set the backend plans for: an IPv6 GRO run with its hop limit,
+        // behind the software receive timestamp that SO_TIMESTAMPING puts in front.
+        let read_ttl = SocketOptions {
+            read_ttl: true,
+            ..SocketOptions::default()
+        };
+        let local = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+        let socket = crate::socket::open(local, None, &read_ttl).unwrap();
+        let stamps = libc::SOF_TIMESTAMPING_RX_SOFTWARE | libc::SOF_TIMESTAMPING_SOFTWARE;
+        sys::set_int(
+            &socket,
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPING,
+            stamps as libc::c_int,
+        )
+        .unwrap();
+        let to = socket.local_addr().unwrap().as_socket().unwrap();
+        let s6 = sender(local, 0b01);
+        sys::set_int(&s6, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, 77).unwrap();
+        gso_send(&s6, to, &bytes(1, 600), 200);
+        await_readable(&socket);
+
+        let mut rx = Rx::new(1, 2048, true);
+        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        let got: Vec<_> = rx
+            .buffers()
+            .map(|(meta, data)| (meta.dst_ip, meta.ecn, meta.ttl, meta.stride, data.to_vec()))
+            .collect();
+        let loop6 = IpAddr::from(Ipv6Addr::LOCALHOST);
+        assert_eq!(
+            got,
+            [(Some(loop6), Ecn::Ect1, Some(77), 200, bytes(1, 600))]
+        );
     }
 
     /// Waits until `socket` has a datagram to read.
@@ -958,7 +1222,7 @@ mod tests {
             assert!(enc.push(libc::SOL_UDP, libc::UDP_GRO, &1200i32.to_ne_bytes()));
             assert!(enc.push(level, ty, data));
             let len = enc.len();
-            Cmsgs::parse::<true>(&space.0[..len]).ttl
+            Cmsgs::parse::<true>(&space, len).ttl
         };
         // Both arrive as ints.
         assert_eq!(
@@ -983,6 +1247,229 @@ mod tests {
             None,
             "a TTL shorter than an int is not read"
         );
+        // The kernel copies the header's one-byte field into the int, so only its low byte is
+        // read, as for the traffic class.
+        assert_eq!(
+            parse(
+                libc::IPPROTO_IP,
+                libc::IP_TTL,
+                &((1i32 << 8) | 200).to_ne_bytes()
+            ),
+            Some(200)
+        );
+    }
+
+    /// The address families whose control messages a backend socket receives.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Family {
+        /// IPv6: IPV6_PKTINFO, IPV6_HOPLIMIT with `read_ttl`, and IPV6_TCLASS.
+        V6,
+        /// IPv4 on a dual-stack socket: IPV6_PKTINFO with a mapped address, and IP_TOS. It never
+        /// carries a TTL.
+        Mapped,
+        /// IPv4 on an IPv4 socket: IP_PKTINFO, IP_TTL with `read_ttl`, and IP_TOS.
+        V4,
+    }
+
+    /// Encodes the control data that the kernel writes for one datagram to `dst` on a backend
+    /// socket, in its order: UDP_GRO for a run of `gro`-byte datagrams, then the family's messages,
+    /// with `ttl` where the family carries one. Returns the control space and its length.
+    fn kernel_control(
+        family: Family,
+        dst: IpAddr,
+        tos: u8,
+        ttl: Option<u8>,
+        gro: Option<u16>,
+    ) -> (CmsgSpace, usize) {
+        let int = |value: u8| i32::from(value).to_ne_bytes();
+        let mut space = CmsgSpace::default();
+        let mut encoder = Encoder::new(&mut space.0);
+        let mut push = |level, ty, data: &[u8]| assert!(encoder.push(level, ty, data));
+        if let Some(gro) = gro {
+            push(libc::SOL_UDP, libc::UDP_GRO, &i32::from(gro).to_ne_bytes());
+        }
+        match (family, dst) {
+            (Family::V4, IpAddr::V4(dst)) => {
+                // struct in_pktinfo { int ipi_ifindex; in_addr ipi_spec_dst; in_addr ipi_addr; }
+                let mut info = [0; 12];
+                info[..4].copy_from_slice(&1i32.to_ne_bytes());
+                info[4..8].copy_from_slice(&dst.octets());
+                info[8..].copy_from_slice(&dst.octets());
+                push(libc::IPPROTO_IP, libc::IP_PKTINFO, &info);
+                if let Some(ttl) = ttl {
+                    push(libc::IPPROTO_IP, libc::IP_TTL, &int(ttl));
+                }
+                push(libc::IPPROTO_IP, libc::IP_TOS, &[tos]);
+            }
+            (Family::V6 | Family::Mapped, dst) => {
+                let dst = match dst {
+                    IpAddr::V4(dst) => dst.to_ipv6_mapped(),
+                    IpAddr::V6(dst) => dst,
+                };
+                // struct in6_pktinfo { in6_addr ipi6_addr; unsigned ipi6_ifindex; }
+                let mut info = [0; 20];
+                info[..16].copy_from_slice(&dst.octets());
+                info[16..].copy_from_slice(&1u32.to_ne_bytes());
+                push(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, &info);
+                if family == Family::Mapped {
+                    push(libc::IPPROTO_IP, libc::IP_TOS, &[tos]);
+                } else {
+                    if let Some(ttl) = ttl {
+                        push(libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT, &int(ttl));
+                    }
+                    push(libc::IPPROTO_IPV6, libc::IPV6_TCLASS, &int(tos));
+                }
+            }
+            (Family::V4, IpAddr::V6(_)) => panic!("an IPv4 socket has no IPv6 destination"),
+        }
+        let len = encoder.len();
+        (space, len)
+    }
+
+    #[test]
+    fn the_receive_sets_of_the_backends_own_sockets_are_read_at_known_offsets() {
+        let v6 = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let v4 = IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
+        for gro in [None, Some(1200)] {
+            for (family, dst) in [(Family::V6, v6), (Family::Mapped, v4), (Family::V4, v4)] {
+                for read_ttl in [false, true] {
+                    let ttl = (read_ttl && family != Family::Mapped).then_some(57);
+                    let (control, len) = kernel_control(family, dst, 0b11, ttl, gro);
+                    let got = if read_ttl {
+                        Cmsgs::known::<true>(&control, len)
+                    } else {
+                        Cmsgs::known::<false>(&control, len)
+                    };
+                    let want = Cmsgs {
+                        dst_ip: Some(dst),
+                        ecn: Ecn::Ce,
+                        ttl,
+                        gro: gro.map(usize::from),
+                    };
+                    assert_eq!(
+                        got,
+                        Some(want),
+                        "{family:?}, GRO {gro:?}, read_ttl {read_ttl}"
+                    );
+                }
+            }
+        }
+
+        // Only the low byte of the TTL's int is read, as the walk reads it.
+        let (mut control, len) = kernel_control(Family::V6, v6, 0b11, Some(57), None);
+        let at = INFO6 + DATA;
+        control.0[at..at + 4].copy_from_slice(&((1i32 << 8) | 200).to_ne_bytes());
+        assert_eq!(
+            Cmsgs::known::<true>(&control, len).and_then(|cmsgs| cmsgs.ttl),
+            Some(200)
+        );
+    }
+
+    #[test]
+    fn control_data_that_differs_from_a_known_set_in_any_header_byte_is_walked() {
+        let v6 = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let v4 = IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
+        let known = |read_ttl: bool, control: &CmsgSpace, len| {
+            if read_ttl {
+                Cmsgs::known::<true>(control, len)
+            } else {
+                Cmsgs::known::<false>(control, len)
+            }
+        };
+        for gro in [None, Some(1200)] {
+            for (family, dst) in [(Family::V6, v6), (Family::Mapped, v4), (Family::V4, v4)] {
+                for read_ttl in [false, true] {
+                    let ttl = (read_ttl && family != Family::Mapped).then_some(57);
+                    let (control, len) = kernel_control(family, dst, 0b11, ttl, gro);
+                    let at = format!("{family:?}, GRO {gro:?}, read_ttl {read_ttl}");
+                    assert!(known(read_ttl, &control, len).is_some(), "{at}");
+
+                    // Every bit of every header: its length, level and type.
+                    let mut start = 0;
+                    for (_, _, data) in Decoder::new(&control.0[..len]) {
+                        for byte in start..start + size_of::<libc::cmsghdr>() {
+                            for bit in 0..8 {
+                                let mut changed = control;
+                                changed.0[byte] ^= 1 << bit;
+                                assert_eq!(
+                                    known(read_ttl, &changed, len),
+                                    None,
+                                    "{at}: bit {bit} of byte {byte}"
+                                );
+                            }
+                        }
+                        start += cmsg::space(data.len());
+                    }
+
+                    // A message in front, as SO_TIMESTAMPNS adds, or behind.
+                    let stamp = [0x5a; size_of::<libc::timespec>()];
+                    let mut front = CmsgSpace::default();
+                    let mut encoder = Encoder::new(&mut front.0);
+                    assert!(encoder.push(libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, &stamp));
+                    let ahead = encoder.len();
+                    front.0[ahead..ahead + len].copy_from_slice(&control.0[..len]);
+                    assert_eq!(known(read_ttl, &front, ahead + len), None, "{at}: in front");
+                    let mut behind = control;
+                    let mut encoder = Encoder::new(&mut behind.0[len..]);
+                    assert!(encoder.push(libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, &stamp));
+                    let after = encoder.len();
+                    assert_eq!(known(read_ttl, &behind, len + after), None, "{at}: behind");
+                }
+            }
+        }
+    }
+
+    /// Lets `send` send `socket` one datagram or GRO run, receives it, and checks that its control
+    /// data takes the known offsets and reads as the walk reads it.
+    fn assert_known<const TTL: bool>(socket: &socket2::Socket, send: impl FnOnce(), at: &str) {
+        send();
+        await_readable(socket);
+        let mut rx = Rx::new(1, 2048, TTL);
+        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1, "{at}");
+        #[allow(clippy::unnecessary_cast, reason = "msg_controllen is u32 on musl")]
+        let len = rx.hdrs[0].msg_hdr.msg_controllen as usize;
+        let walked = Cmsgs::walk::<TTL>(&rx.control[0].0[..len]);
+        assert_eq!(
+            Cmsgs::known::<TTL>(&rx.control[0], len),
+            Some(walked),
+            "{at}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn the_kernel_lays_out_the_backends_receive_sets_at_the_known_offsets() {
+        let loop4 = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let loop6 = IpAddr::from(Ipv6Addr::LOCALHOST);
+        let port =
+            |socket: &socket2::Socket| socket.local_addr().unwrap().as_socket().unwrap().port();
+        for read_ttl in [false, true] {
+            let options = SocketOptions {
+                read_ttl,
+                ..SocketOptions::default()
+            };
+            let dual = socket::open((Ipv6Addr::UNSPECIFIED, 0).into(), None, &options).unwrap();
+            let v4 = socket::open((Ipv4Addr::LOCALHOST, 0).into(), None, &options).unwrap();
+            for (socket, from) in [(&dual, loop6), (&dual, loop4), (&v4, loop4)] {
+                let to = SocketAddr::new(from, port(socket));
+                let sender = sender(SocketAddr::new(from, 0), 0b10);
+                for gso in [false, true] {
+                    let at = format!("{to} from {from}, read_ttl {read_ttl}, GSO {gso}");
+                    let send = || {
+                        if gso {
+                            gso_send(&sender, to, &bytes(1, 600), 200);
+                        } else {
+                            sender.send_to(&bytes(1, 64), to).unwrap();
+                        }
+                    };
+                    if read_ttl {
+                        assert_known::<true>(socket, send, &at);
+                    } else {
+                        assert_known::<false>(socket, send, &at);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -12,16 +12,32 @@ use std::mem::size_of;
 
 use libc::c_int;
 
-/// The room for one message's control data, with slack. A send takes at most UDP_SEGMENT, a TOS
-/// or traffic class, IPV6_PKTINFO and SCM_TXTIME, and a receive at most UDP_GRO, IPV6_PKTINFO,
-/// IPV6_TCLASS and, with `read_ttl`, IPV6_HOPLIMIT: 112 bytes each on 64-bit. A received datagram
-/// whose control data does not fit is discarded, so another receive control message needs more
-/// room.
-pub(crate) const SPACE: usize = 128;
+/// The room for one message's control data, with slack. The largest receive set is an IPv6 GRO
+/// run's: UDP_GRO, IPV6_PKTINFO, IPV6_HOPLIMIT (with `read_ttl`) and IPV6_TCLASS, behind the
+/// software receive timestamp (SCM_TIMESTAMPING) that SO_TIMESTAMPING puts in front, 176 bytes on
+/// 64-bit. The largest send set, UDP_SEGMENT, a TOS or traffic class, IPV6_PKTINFO, SCM_TXTIME and a
+/// per-message SO_TIMESTAMPING request, takes 136. The 80 bytes to spare hold a few more receive
+/// messages that whoever made the socket may turn on, such as SO_TIMESTAMPNS. A received datagram
+/// whose control data does not fit is discarded.
+pub(crate) const SPACE: usize = 256;
 
-// The largest receive set: an IPv6 socket's.
-const _: () =
-    assert!(space(size_of::<libc::in6_pktinfo>()) + 3 * space(size_of::<c_int>()) <= SPACE);
+// The largest receive set.
+const _: () = assert!(
+    space(size_of::<[libc::timespec; 3]>())
+        + space(size_of::<libc::in6_pktinfo>())
+        + 3 * space(size_of::<c_int>())
+        <= SPACE
+);
+
+// The largest send set.
+const _: () = assert!(
+    space(size_of::<u16>())
+        + space(size_of::<c_int>())
+        + space(size_of::<libc::in6_pktinfo>())
+        + space(size_of::<u64>())
+        + space(size_of::<u32>())
+        <= SPACE
+);
 
 /// Control data storage for one message, aligned for `cmsghdr`.
 #[repr(C, align(8))]
@@ -110,8 +126,103 @@ impl<'a> Iterator for Decoder<'a> {
     }
 }
 
+/// Returns the `N` bytes at `at` in `control`, or zeroes past its end.
+pub(crate) fn bytes<const N: usize>(control: &CmsgSpace, at: usize) -> [u8; N] {
+    control
+        .0
+        .get(at..)
+        .and_then(|rest| rest.first_chunk())
+        .copied()
+        .unwrap_or([0; N])
+}
+
+/// Returns whether the 16 bytes at each offset in `control` are the [`header`] paired with it.
+/// All the pairs are compared before the one branch on the result.
+#[inline(always)]
+pub(crate) fn headers_at<const N: usize>(control: &CmsgSpace, headers: [(usize, u128); N]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return headers_at_sse2(control, headers);
+    #[cfg(not(target_arch = "x86_64"))]
+    return headers_at_words(control, headers);
+}
+
+/// [`headers_at`] on 128-bit words. On x86-64, LLVM compares most of these in two general-purpose
+/// registers with a branch per header, which costs the receive loop more instructions than the
+/// SSE2 version.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn headers_at_words<const N: usize>(control: &CmsgSpace, headers: [(usize, u128); N]) -> bool {
+    headers.into_iter().fold(0, |differences, (at, header)| {
+        differences | (u128::from_ne_bytes(bytes(control, at)) ^ header)
+    }) == 0
+}
+
+/// [`headers_at`] in SSE2 registers, which every x86-64 CPU has: a load, an exclusive or and an or
+/// per header, then one test.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn headers_at_sse2<const N: usize>(control: &CmsgSpace, headers: [(usize, u128); N]) -> bool {
+    use std::arch::x86_64::_mm_loadu_si128;
+    use std::arch::x86_64::_mm_or_si128;
+    use std::arch::x86_64::_mm_set_epi64x;
+    use std::arch::x86_64::_mm_setzero_si128;
+    use std::arch::x86_64::_mm_xor_si128;
+
+    // SAFETY: every x86-64 CPU has SSE2.
+    let mut differences = unsafe { _mm_setzero_si128() };
+    for (at, header) in headers {
+        let Some(word) = control.0.get(at..).and_then(<[u8]>::first_chunk::<16>) else {
+            return false;
+        };
+        // SAFETY: every x86-64 CPU has SSE2, and the load reads the 16 bytes of `word`, at any
+        // alignment.
+        differences = unsafe {
+            let word = _mm_loadu_si128(word.as_ptr().cast());
+            let header = _mm_set_epi64x((header >> 64) as i64, header as i64);
+            _mm_or_si128(differences, _mm_xor_si128(word, header))
+        };
+    }
+    #[cfg(target_feature = "sse4.1")]
+    // SAFETY: the build enables SSE4.1.
+    return unsafe { std::arch::x86_64::_mm_testz_si128(differences, differences) } == 1;
+    #[cfg(not(target_feature = "sse4.1"))]
+    {
+        use std::arch::x86_64::_mm_cmpeq_epi8;
+        use std::arch::x86_64::_mm_movemask_epi8;
+        // SAFETY: every x86-64 CPU has SSE2.
+        unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(differences, _mm_setzero_si128())) == 0xffff }
+    }
+}
+
 /// The header size; data starts at `align(HDR)`.
 const HDR: usize = size_of::<libc::cmsghdr>();
+
+/// Whether a header is 16 bytes with an 8-byte length in front, as on every 64-bit Linux, so that
+/// [`header`] gives what the kernel writes.
+pub(crate) const FIXED_HEADER: bool = HDR == 16 && size_of::<usize>() == 8;
+
+/// Returns the header the kernel writes in front of a control message with `len` data bytes on
+/// 64-bit Linux, read as one native-endian word: the length in 8 bytes, then the level and the
+/// type.
+pub(crate) const fn header(len: usize, level: c_int, ty: c_int) -> u128 {
+    let (len, level, ty) = (
+        ((align(HDR) + len) as u64).to_ne_bytes(),
+        level.to_ne_bytes(),
+        ty.to_ne_bytes(),
+    );
+    let mut word = [0; 16];
+    let mut i = 0;
+    while i < 8 {
+        word[i] = len[i];
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 4 {
+        word[8 + i] = level[i];
+        word[12 + i] = ty[i];
+        i += 1;
+    }
+    u128::from_ne_bytes(word)
+}
 
 /// Rounds `len` up to the alignment of `size_t`, as `CMSG_ALIGN` does.
 const fn align(len: usize) -> usize {
@@ -173,6 +284,69 @@ mod tests {
             assert_eq!(libc::CMSG_DATA(c).cast::<i32>().read_unaligned(), 2);
             assert!(libc::CMSG_NXTHDR(&raw mut first, c).is_null());
         }
+    }
+
+    #[test]
+    fn a_header_word_holds_what_the_encoder_writes_in_front_of_a_message() {
+        if !FIXED_HEADER {
+            return;
+        }
+        for (len, level, ty) in [
+            (4, libc::SOL_UDP, libc::UDP_GRO),
+            (20, libc::IPPROTO_IPV6, libc::IPV6_PKTINFO),
+            (12, libc::IPPROTO_IP, libc::IP_PKTINFO),
+            (1, libc::IPPROTO_IP, libc::IP_TOS),
+        ] {
+            let mut space = CmsgSpace::default();
+            assert!(Encoder::new(&mut space.0).push(level, ty, &vec![0xa5; len]));
+            let written: [u8; 16] = space.0[..16].try_into().unwrap();
+            assert_eq!(
+                header(len, level, ty),
+                u128::from_ne_bytes(written),
+                "level {level}, type {ty}, {len} data bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn headers_at_matches_each_whole_header_and_nothing_else() {
+        /// Checks that both versions agree before returning what they found.
+        fn both<const N: usize>(control: &CmsgSpace, headers: [(usize, u128); N]) -> bool {
+            let found = headers_at(control, headers);
+            assert_eq!(found, headers_at_words(control, headers));
+            found
+        }
+
+        if !FIXED_HEADER {
+            return;
+        }
+        let mut control = CmsgSpace::default();
+        let mut enc = Encoder::new(&mut control.0);
+        assert!(enc.push(libc::SOL_UDP, libc::UDP_GRO, &1200i32.to_ne_bytes()));
+        assert!(enc.push(libc::IPPROTO_IP, libc::IP_TOS, &[2]));
+        let len = enc.len();
+        let second = space(4);
+        let headers = [
+            (0, header(4, libc::SOL_UDP, libc::UDP_GRO)),
+            (second, header(1, libc::IPPROTO_IP, libc::IP_TOS)),
+        ];
+        assert!(both(&control, headers));
+        for byte in 0..len {
+            for bit in 0..8 {
+                let mut changed = control;
+                changed.0[byte] ^= 1 << bit;
+                let in_header = byte < HDR || (second..second + HDR).contains(&byte);
+                assert_eq!(
+                    both(&changed, headers),
+                    !in_header,
+                    "bit {bit} of byte {byte}"
+                );
+            }
+        }
+        assert!(
+            !both(&control, [(SPACE - 8, headers[0].1)]),
+            "a header running past the end is not there"
+        );
     }
 
     #[test]
