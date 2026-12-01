@@ -231,12 +231,38 @@ pub(crate) struct SendCx<'a> {
     pub(crate) sent: &'a mut Vec<SentFrame>,
 }
 
-/// A source's candidate, as the admission table and the datagram plan use it.
+/// A source's candidate, as the admission table and the datagram plan use it. The room it needs
+/// is computed only where it is read ([`Sources::min_len`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Candidate {
     pub(crate) class: Class,
-    /// The room for frames a packet needs to carry it ([`FrameSource::min_len`]).
-    pub(crate) min_len: usize,
+    /// What the source's `next` returned besides the class.
+    pub(crate) chosen: Chosen,
+}
+
+impl Candidate {
+    /// Returns the class and the stream slot (or [`scheduled::DATAGRAM`]) of a Scheduled
+    /// candidate.
+    fn scheduled(self) -> Option<(Class, scheduled::ScheduledCand)> {
+        match self.chosen {
+            Chosen::Scheduled(slot) => Some((self.class, slot)),
+            _ => None,
+        }
+    }
+}
+
+/// What a source's [`FrameSource::next`] returned besides the class, tagged with the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Chosen {
+    Close,
+    Ack,
+    Crypto(crypto::CryptoCand),
+    Path(path::PathCand),
+    Control(control::ControlCand),
+    Cid(crate::cid::CidCand),
+    Probe,
+    Scheduled(scheduled::ScheduledCand),
+    Ping,
 }
 
 /// What the sources have written into one packet.
@@ -370,29 +396,41 @@ impl<P: Prioritizer> Sources<P> {
     pub(crate) fn candidate(&self, id: SourceId, cx: &SendCx<'_>) -> Option<Candidate> {
         let space = cx.space.index();
         match id {
-            SourceId::Close => candidate_of(&self.close, cx),
-            SourceId::Ack => candidate_of(&self.ack[space], cx),
-            SourceId::Crypto => candidate_of(&self.crypto[space], cx),
-            SourceId::Path => candidate_of(&self.path, cx),
-            SourceId::Control => control::next(&self.streams, cx)
-                .map(|(class, cand)| Candidate {
-                    class,
-                    min_len: control::min_len(&self.streams, cand),
-                })
-                .or_else(|| candidate_of(&self.cids, cx)),
-            SourceId::Probe => candidate_of(&self.probe, cx),
-            SourceId::Scheduled => {
-                scheduled::next(&self.streams, cx).map(|(class, slot)| Candidate {
-                    class,
-                    min_len: scheduled::min_len(&self.streams, slot, cx),
-                })
-            }
-            SourceId::Ping => candidate_of(&self.ping, cx),
+            SourceId::Close => tag(self.close.next(cx), |()| Chosen::Close),
+            SourceId::Ack => tag(self.ack[space].next(cx), |()| Chosen::Ack),
+            SourceId::Crypto => tag(self.crypto[space].next(cx), Chosen::Crypto),
+            SourceId::Path => tag(self.path.next(cx), Chosen::Path),
+            SourceId::Control => tag(control::next(&self.streams, cx), Chosen::Control)
+                .or_else(|| tag(self.cids.next(cx), Chosen::Cid)),
+            SourceId::Probe => tag(self.probe.next(cx), |()| Chosen::Probe),
+            SourceId::Scheduled => tag(scheduled::next(&self.streams, cx), Chosen::Scheduled),
+            SourceId::Ping => tag(self.ping.next(cx), |()| Chosen::Ping),
+        }
+    }
+
+    /// Returns the room for frames a packet needs to carry `cand` ([`FrameSource::min_len`]), for
+    /// the packet `cx` describes and from the state that gave `cand`.
+    pub(crate) fn min_len(&self, cand: Candidate, cx: &SendCx<'_>) -> usize {
+        #[cfg(test)]
+        min_lens::count();
+        let space = cx.space.index();
+        match cand.chosen {
+            Chosen::Close => self.close.min_len((), cx),
+            Chosen::Ack => self.ack[space].min_len((), cx),
+            Chosen::Crypto(cand) => self.crypto[space].min_len(cand, cx),
+            Chosen::Path(cand) => self.path.min_len(cand, cx),
+            Chosen::Control(cand) => control::min_len(&self.streams, cand),
+            Chosen::Cid(cand) => self.cids.min_len(cand, cx),
+            Chosen::Probe => self.probe.min_len((), cx),
+            Chosen::Scheduled(slot) => scheduled::min_len(&self.streams, slot, cx),
+            Chosen::Ping => self.ping.min_len((), cx),
         }
     }
 
     /// Writes source `id`'s candidates into the packet while `admit` accepts their class and
-    /// they fit.
+    /// they fit. `start` is the candidate that started the datagram, given only for the packet it
+    /// started: if the Scheduled source returned it, that source offers its stream first without
+    /// a walk while the stream still has what gave it its class.
     // The attempt calls this for the active sources of every packet it builds. `#[inline]` here
     // and on `fill_from` puts a copy of both into the attempt's codegen unit, so LLVM can inline
     // them however rustc partitions the crate that instantiates the attempt.
@@ -403,6 +441,7 @@ impl<P: Prioritizer> Sources<P> {
         w: &mut PacketWriter<'_>,
         cx: &mut SendCx<'_>,
         admit: impl Fn(Class) -> bool,
+        start: Option<Candidate>,
     ) {
         #[cfg(test)]
         if w.remaining() == 0 {
@@ -419,7 +458,10 @@ impl<P: Prioritizer> Sources<P> {
                 fill_from(&mut self.cids, w, cx, admit);
             }
             SourceId::Probe => fill_from(&mut self.probe, w, cx, admit),
-            SourceId::Scheduled => fill_from(&mut ScheduledSource(&mut self.streams), w, cx, admit),
+            SourceId::Scheduled => {
+                let first = start.and_then(Candidate::scheduled);
+                fill_from(&mut ScheduledSource(&mut self.streams, first), w, cx, admit);
+            }
             SourceId::Ping => fill_from(&mut self.ping, w, cx, admit),
         }
     }
@@ -663,12 +705,38 @@ fn is_cid_kind(kind: ControlKind) -> bool {
     )
 }
 
-/// Returns a source's candidate, with its class and the room it needs.
-fn candidate_of<S: FrameSource>(source: &S, cx: &SendCx<'_>) -> Option<Candidate> {
-    source.next(cx).map(|(class, cand)| Candidate {
+/// Returns the candidate of what a source's `next` returned, tagged by `chosen`.
+fn tag<C>(next: Option<(Class, C)>, chosen: impl FnOnce(C) -> Chosen) -> Option<Candidate> {
+    next.map(|(class, cand)| Candidate {
         class,
-        min_len: source.min_len(cand, cx),
+        chosen: chosen(cand),
     })
+}
+
+/// Counts the rooms of candidates that [`Sources::min_len`] computes, kept per thread in tests: a
+/// test resets the count, runs an operation and reads how many it computed.
+#[cfg(test)]
+pub(crate) mod min_lens {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Sets the count of this thread to zero.
+    pub(crate) fn reset() {
+        COUNT.set(0);
+    }
+
+    /// Returns the count of this thread.
+    pub(crate) fn read() -> u64 {
+        COUNT.get()
+    }
+
+    /// Counts one computation on this thread.
+    pub(super) fn count() {
+        COUNT.set(COUNT.get() + 1);
+    }
 }
 
 /// Joins `source`'s candidates to the packet while room is left, `admit` accepts their class and
@@ -1020,7 +1088,7 @@ mod tests {
             s.send(id, &mut Bytes::from(vec![7; 1_000]), 1 << 20),
             Ok(1_000)
         );
-        fits_the_room_it_asks_for(&mut ScheduledSource(&mut s), Space::Data, false);
+        fits_the_room_it_asks_for(&mut ScheduledSource(&mut s, None), Space::Data, false);
         let mut sent = Vec::new();
         let mut buf = vec![0; 100 + TAG_LEN];
         let header = HeaderSpec::OneRtt {
@@ -1039,8 +1107,8 @@ mod tests {
             packet: PacketCx::default(),
             sent: &mut sent,
         };
-        let (_, cand) = ScheduledSource(&mut s).next(&cx).expect("new bytes");
-        ScheduledSource(&mut s)
+        let (_, cand) = ScheduledSource(&mut s, None).next(&cx).expect("new bytes");
+        ScheduledSource(&mut s, None)
             .write(cand, &mut w, &mut cx)
             .unwrap();
         let sent_end = |s: &StreamState| {
@@ -1055,9 +1123,9 @@ mod tests {
                 .sent_end()
         };
         assert!(sent_end(&s) > 63, "the next offset takes two bytes");
-        fits_the_room_it_asks_for(&mut ScheduledSource(&mut s), Space::Data, false);
+        fits_the_room_it_asks_for(&mut ScheduledSource(&mut s, None), Space::Data, false);
         s.on_stream_lost(id, 0, 10, false, false);
-        fits_the_room_it_asks_for(&mut ScheduledSource(&mut s), Space::Data, false);
+        fits_the_room_it_asks_for(&mut ScheduledSource(&mut s, None), Space::Data, false);
     }
 
     #[test]
@@ -1094,20 +1162,20 @@ mod tests {
             packet: PacketCx::default(),
             sent: &mut sent,
         };
-        let (_, cand) = ScheduledSource(&mut s).next(&cx).expect("new bytes");
+        let (_, cand) = ScheduledSource(&mut s, None).next(&cx).expect("new bytes");
         // A payload one byte smaller than the candidate's `min_len`, then a full-size packet.
         for payload in [scheduled::min_len(&s, cand, &cx) - 1, 1_200 - overhead] {
             let mut buf = vec![0; overhead + payload];
             let mut w = PacketWriter::new(&mut buf, header, 0, 4, TAG_LEN).unwrap();
             cx.sent.clear();
-            let (_, cand) = ScheduledSource(&mut s).next(&cx).expect("new bytes");
-            ScheduledSource(&mut s)
+            let (_, cand) = ScheduledSource(&mut s, None).next(&cx).expect("new bytes");
+            ScheduledSource(&mut s, None)
                 .write(cand, &mut w, &mut cx)
                 .unwrap();
             assert_eq!(w.remaining(), 0, "the STREAM frame fills the packet");
             // Every later source and every way into the packet, padding included, is refused.
             assert_eq!(
-                ScheduledSource(&mut s).write(cand, &mut w, &mut cx),
+                ScheduledSource(&mut s, None).write(cand, &mut w, &mut cx),
                 Err(Full)
             );
             assert_eq!(ping.write((), &mut w, &mut cx), Err(Full));
@@ -1331,7 +1399,7 @@ mod tests {
             fin,
         };
         assert_eq!(
-            write_all(&mut ScheduledSource(&mut s)),
+            write_all(&mut ScheduledSource(&mut s, None)),
             [stream(0, 1_000, true)]
         );
         let mut sources = sources(s);
@@ -1380,10 +1448,10 @@ mod tests {
             len: 100,
             fin: false,
         };
-        assert_eq!(write_all(&mut ScheduledSource(&mut s)), [frame]);
+        assert_eq!(write_all(&mut ScheduledSource(&mut s, None)), [frame]);
         let mut sources = sources(s);
         sources.on_unsealed(&[frame]);
-        let resent = write_all(&mut ScheduledSource(&mut sources.streams));
+        let resent = write_all(&mut ScheduledSource(&mut sources.streams, None));
         assert_eq!(resent, [frame], "the bytes go again");
         sources.on_frames_sealed(&resent);
         let counts = sources.streams.send_counts(id).expect("a send half");
@@ -1417,7 +1485,7 @@ mod tests {
             Ok(1_000)
         );
         s.finish(id).unwrap();
-        assert_eq!(write_all(&mut ScheduledSource(&mut s)).len(), 1);
+        assert_eq!(write_all(&mut ScheduledSource(&mut s, None)).len(), 1);
         (sources(s), id)
     }
 
@@ -1526,7 +1594,7 @@ mod tests {
             assert_eq!(s.send(id, &mut Bytes::from(vec![7; 400]), 1 << 20), Ok(400));
             id
         });
-        write_all(&mut ScheduledSource(&mut s));
+        write_all(&mut ScheduledSource(&mut s, None));
         let mut sources = sources(s);
         let stream = |id, offset| SentFrame::Stream {
             id,
@@ -1652,7 +1720,7 @@ mod tests {
         let blocked = s.open(Dir::Uni, ORDER).unwrap();
         s.send(blocked, &mut Bytes::from(vec![7; 200]), 1 << 20)
             .unwrap();
-        write_all(&mut ScheduledSource(&mut s));
+        write_all(&mut ScheduledSource(&mut s, None));
         let [finished, reset] = [0, 1].map(|n| StreamId::new(Side::Client, Dir::Bi, n).unwrap());
         for id in [finished, reset] {
             s.on_stream_frame(id, 0, &[0; 10], false, now, srtt)

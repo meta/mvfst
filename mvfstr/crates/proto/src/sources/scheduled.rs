@@ -113,38 +113,56 @@ fn next_stream<P: Prioritizer>(state: &StreamState<P>) -> Option<(Class, Schedul
     }
     let mut blocked = None;
     while let Some(slot) = prioritizer.next(&mut cursor) {
-        let Some(send) = state
-            .streams
-            .get_slot(slot)
-            .and_then(|stream| stream.data().send.as_ref())
-        else {
+        let Some(pending) = pending(state, slot) else {
             continue;
         };
-        match send.buf.pending(send.credit.limit()) {
-            Some(Pending::Retransmit) => return Some((Class::Lost, slot)),
-            // A FIN alone does not take credit, so it is admitted as a control frame is.
-            Some(Pending::Fin) => return Some((Class::Control, slot)),
-            Some(Pending::New { .. }) if conn_credit > 0 => return Some((Class::NewStream, slot)),
-            Some(Pending::New { .. }) => {
+        match class_of(pending, conn_credit) {
+            Some(class) => return Some((class, slot)),
+            None => {
                 blocked.get_or_insert(slot);
             }
-            None => {}
         }
     }
     blocked.map(|slot| (Class::NewStream, slot))
+}
+
+/// Returns what the stream in `slot` has to send within its stream credit.
+fn pending<P: Prioritizer>(state: &StreamState<P>, slot: ScheduledCand) -> Option<Pending> {
+    let send = state.streams.get_slot(slot)?.data().send.as_ref()?;
+    send.buf.pending(send.credit.limit())
+}
+
+/// Returns the class of a stream that has `pending` to send, or `None` when it has only new bytes
+/// and `conn_credit` is spent.
+fn class_of(pending: Pending, conn_credit: u64) -> Option<Class> {
+    match pending {
+        Pending::Retransmit => Some(Class::Lost),
+        // A FIN alone does not take credit, so it is admitted as a control frame is.
+        Pending::Fin => Some(Class::Control),
+        Pending::New { .. } if conn_credit > 0 => Some(Class::NewStream),
+        Pending::New { .. } => None,
+    }
+}
+
+/// Returns whether the stream of `start`, which `next` returned to start the packet, still has
+/// what gave it its class, so that `next` would return it again: between the scan and the fill,
+/// only the frames written ahead of it in the packet change the streams, and those do not make
+/// another stream sendable or move one in the wire order. A RESET_STREAM of its own stream ends
+/// what it has to send.
+fn still_offered<P: Prioritizer>(
+    state: &StreamState<P>,
+    (class, slot): (Class, ScheduledCand),
+) -> bool {
+    pending(state, slot).and_then(|pending| class_of(pending, state.conn_send.available()))
+        == Some(class)
 }
 
 /// Returns the first stream in the wire order with lost bytes to send.
 fn retransmission<P: Prioritizer>(state: &StreamState<P>) -> Option<ScheduledCand> {
     let prioritizer = state.streams.prioritizer();
     let mut cursor = P::Cursor::default();
-    iter::from_fn(|| prioritizer.next(&mut cursor)).find(|&slot| {
-        state
-            .streams
-            .get_slot(slot)
-            .and_then(|stream| stream.data().send.as_ref())
-            .is_some_and(|send| send.buf.pending(send.credit.limit()) == Some(Pending::Retransmit))
-    })
+    iter::from_fn(|| prioritizer.next(&mut cursor))
+        .find(|&slot| pending(state, slot) == Some(Pending::Retransmit))
 }
 
 /// Returns the room the candidate takes: the oldest datagram's whole frame, or the smallest STREAM
@@ -183,13 +201,21 @@ fn count_retransmission<P: Prioritizer>(state: &mut StreamState<P>, len: usize) 
 }
 
 /// The Scheduled source over a connection's streams.
-pub(crate) struct ScheduledSource<'a, P: Prioritizer>(pub(crate) &'a mut StreamState<P>);
+pub(crate) struct ScheduledSource<'a, P: Prioritizer>(
+    pub(crate) &'a mut StreamState<P>,
+    /// The candidate that started the packet, if this source returned it. Until the first write,
+    /// `next` returns it without a walk while its stream still has what gave it its class.
+    pub(crate) Option<(Class, ScheduledCand)>,
+);
 
 impl<P: Prioritizer> FrameSource for ScheduledSource<'_, P> {
     type Cand = ScheduledCand;
 
     fn next(&self, cx: &SendCx<'_>) -> Option<(Class, ScheduledCand)> {
-        next(self.0, cx)
+        match self.1 {
+            Some(start) if still_offered(self.0, start) => Some(start),
+            _ => next(self.0, cx),
+        }
     }
 
     fn min_len(&self, cand: ScheduledCand, cx: &SendCx<'_>) -> usize {
@@ -202,6 +228,7 @@ impl<P: Prioritizer> FrameSource for ScheduledSource<'_, P> {
         w: &mut PacketWriter<'_>,
         cx: &mut SendCx<'_>,
     ) -> Result<(), Full> {
+        self.1 = None;
         let state = &mut *self.0;
         if cand == DATAGRAM {
             // A DATAGRAM frame is not retransmitted, so it leaves no sent-frame record.
@@ -369,7 +396,9 @@ mod tests {
             key_phase: false,
         };
         let mut w = PacketWriter::new(&mut buf, header, 0, 4, TAG_LEN).unwrap();
-        ScheduledSource(s).write(cand, &mut w, &mut cx).unwrap();
+        ScheduledSource(s, None)
+            .write(cand, &mut w, &mut cx)
+            .unwrap();
     }
 
     #[test]
