@@ -198,6 +198,18 @@ pub struct RecvBuffer {
     copy_limit: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The searches of a buffer's page list on this thread, for tests that count them.
+    static PAGE_SEARCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a search of a buffer's page list, in tests.
+fn count_page_search() {
+    #[cfg(test)]
+    PAGE_SEARCHES.with(|searches| searches.set(searches.get() + 1));
+}
+
 /// One page of a stream: it covers offsets `index * PAGE_SIZE..(index + 1) * PAGE_SIZE`.
 #[derive(Debug)]
 struct Page {
@@ -345,8 +357,7 @@ impl RecvBuffer {
                     self.copied_inserts += 1;
                 }
             } else {
-                Self::write(&mut self.pages, at, new, readable_end, pool);
-                self.publish(end);
+                self.append(at, new, pool);
                 #[cfg(test)]
                 {
                     self.direct_inserts += 1;
@@ -519,6 +530,7 @@ impl RecvBuffer {
         while !data.is_empty() {
             let index = offset / PAGE;
             let n = data.len().min(((index + 1) * PAGE - offset) as usize);
+            count_page_search();
             let i = match pages.binary_search_by_key(&index, |page| page.index) {
                 Ok(i) => i,
                 Err(i) => {
@@ -541,9 +553,40 @@ impl RecvBuffer {
         }
     }
 
+    /// Writes `data` at `at`, the readable end, and hands it to the readable queue. Without held
+    /// ranges every byte written is readable, so `data` goes into the back page when that page
+    /// covers the readable end, and into new pages pushed at the back otherwise.
+    fn append(&mut self, mut at: u64, mut data: &[u8], pool: &PagePool) {
+        while !data.is_empty() {
+            let index = at / PAGE;
+            if self.pages.back().is_none_or(|page| page.index < index) {
+                self.pages.push_back(Page {
+                    index,
+                    buf: pool.take(),
+                });
+            }
+            let page = self
+                .pages
+                .back_mut()
+                .expect("the back page covers the readable end");
+            let n = data.len().min(((index + 1) * PAGE - at) as usize);
+            debug_assert_eq!(page.index, index, "the back page covers the readable end");
+            debug_assert!(page.buf.is_empty(), "every byte written is published");
+            debug_assert!(n <= page.buf.capacity(), "a page has room for its offsets");
+            page.buf.extend_from_slice(&data[..n]);
+            self.readable
+                .push_bytes(page.buf.split().freeze())
+                .expect("the readable queue has no limit");
+            at += n as u64;
+            data = &data[n..];
+        }
+        self.oversized |= self.readable.segment_count() > KEPT_SEGMENTS;
+    }
+
     /// Hands the bytes from the readable end up to `end`, all held, to the readable queue.
     fn publish(&mut self, end: u64) {
         let mut at = self.readable_end();
+        count_page_search();
         let mut i = self.pages.partition_point(|page| page.index < at / PAGE);
         while at < end {
             let page = &mut self.pages[i];
@@ -644,6 +687,11 @@ mod tests {
     /// Returns the memory the buffer's range and page containers take.
     fn containers(buf: &RecvBuffer) -> usize {
         buf.pending.capacity() * size_of::<Range<u64>>() + buf.pages.capacity() * size_of::<Page>()
+    }
+
+    /// Returns how many times a page list has been searched on this thread.
+    fn page_searches() -> u64 {
+        PAGE_SEARCHES.with(std::cell::Cell::get)
     }
 
     #[test]
@@ -1391,6 +1439,138 @@ mod tests {
         assert_eq!(readable(&buf), b"abcdefghijklmnopq");
         assert_eq!(buf.buffered(), 17);
         assert_eq!((held, buf.direct_inserts), (0, 1));
+    }
+
+    #[test]
+    fn in_order_frames_find_their_page_without_a_search() {
+        let data: Vec<u8> = (0..59_000u32).map(|i| (i % 251) as u8).collect();
+        let pool = PagePool::new();
+        let mut buf = RecvBuffer::new();
+        let mut last = page_searches();
+        let mut searched = || {
+            let now = page_searches();
+            now - std::mem::replace(&mut last, now)
+        };
+        // 48 frames of 1,200 bytes in order fill pages 0 to 3; three of them cross a page boundary.
+        for k in 0..48 {
+            let at = 1200 * k;
+            buf.insert(at as u64, &data[at..at + 1200], false, &pool)
+                .unwrap();
+        }
+        let in_order = searched();
+        // A frame past a gap and the frame that fills the gap meet a held range: each write
+        // searches for its page, and the publication searches once.
+        buf.insert(57_700, &data[57_700..57_800], false, &pool)
+            .unwrap();
+        buf.insert(57_600, &data[57_600..57_700], false, &pool)
+            .unwrap();
+        let held = searched();
+        // With no range held, the next frame is in order again.
+        buf.insert(57_800, &data[57_800..], false, &pool).unwrap();
+        let resumed = searched();
+        assert_eq!(readable(&buf), data);
+        assert_eq!(buf.direct_inserts, 49);
+        assert_eq!(
+            (in_order, held, resumed),
+            (0, 3, 0),
+            "page searches: by 48 in-order frames, by a frame past a gap and the frame that fills \
+             it, and by an in-order frame after them"
+        );
+    }
+
+    #[test]
+    fn an_in_order_frame_across_a_page_boundary_lands_in_the_last_two_pages() {
+        let data: Vec<u8> = (0..3 * PAGE_SIZE as u32 + 500)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let pool = PagePool::new();
+        let mut buf = RecvBuffer::new();
+        let insert = |buf: &mut RecvBuffer, range: Range<usize>| {
+            let got = buf
+                .insert(range.start as u64, &data[range.clone()], false, &pool)
+                .unwrap();
+            assert_eq!(
+                got,
+                Inserted {
+                    readable: range.len(),
+                    complete: false
+                },
+                "{range:?}"
+            );
+        };
+        // The end of a page's memory, which stays in place as publication splits bytes off.
+        let page_end = |page: &Page| page.buf.as_ptr() as usize + page.buf.capacity();
+        // Page 0 in one frame, then 13 frames of 1,200 bytes into page 1. The next frame crosses
+        // into page 2.
+        insert(&mut buf, 0..PAGE_SIZE);
+        for k in 0..13 {
+            let at = PAGE_SIZE + 1200 * k;
+            insert(&mut buf, at..at + 1200);
+        }
+        let cross = PAGE_SIZE + 1200 * 13;
+        insert(&mut buf, cross..cross + 1200);
+        assert_eq!(readable(&buf), data[..cross + 1200]);
+        let indices: Vec<u64> = buf.pages.iter().map(|page| page.index).collect();
+        assert_eq!(
+            (indices, pool.pages_allocated(), buf.direct_inserts),
+            (vec![0, 1, 2], 3, 15),
+            "(page indices, pages allocated, direct inserts)"
+        );
+        let segments: Vec<&Bytes> = buf.readable().segments().collect();
+        let &[.., before, head, tail] = segments.as_slice() else {
+            panic!("{} segments", segments.len());
+        };
+        assert_eq!(
+            (head.len(), tail.len()),
+            (2 * PAGE_SIZE - cross, cross + 1200 - 2 * PAGE_SIZE),
+            "the frame's bytes in page 1 and in page 2"
+        );
+        assert_eq!(
+            before.as_ptr() as usize + before.len(),
+            head.as_ptr() as usize,
+            "the head follows the bytes before it in page 1"
+        );
+        assert_eq!(
+            head.as_ptr() as usize + head.len(),
+            page_end(&buf.pages[1]),
+            "the head ends at the end of page 1"
+        );
+        assert_eq!(
+            tail.as_ptr() as usize + PAGE_SIZE,
+            page_end(&buf.pages[2]),
+            "the tail starts page 2"
+        );
+
+        // A frame that ends at the end of page 2 does not open a page; the next frame starts
+        // page 3.
+        let full = 3 * PAGE_SIZE;
+        insert(&mut buf, cross + 1200..full);
+        assert_eq!(
+            (buf.held_pages(), pool.pages_allocated()),
+            (3, 3),
+            "(held pages, pages allocated) after a frame up to the end of page 2"
+        );
+        insert(&mut buf, full..full + 500);
+        assert_eq!(readable(&buf), data);
+        assert_eq!(
+            (buf.held_pages(), pool.pages_allocated(), buf.direct_inserts),
+            (4, 4, 17),
+            "(held pages, pages allocated, direct inserts)"
+        );
+        let segments: Vec<&Bytes> = buf.readable().segments().collect();
+        let &[.., last_of_page_2, first_of_page_3] = segments.as_slice() else {
+            panic!("{} segments", segments.len());
+        };
+        assert_eq!(
+            last_of_page_2.as_ptr() as usize + last_of_page_2.len(),
+            page_end(&buf.pages[2]),
+            "the frame up to the end of page 2 fills it"
+        );
+        assert_eq!(
+            first_of_page_3.as_ptr() as usize + PAGE_SIZE,
+            page_end(&buf.pages[3]),
+            "the next frame starts page 3"
+        );
     }
 
     #[test]
