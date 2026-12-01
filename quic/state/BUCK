@@ -1,3 +1,4 @@
+# @oss-disable[end= ]: load("@fbsource//tools/build_defs:fb_native_wrapper.bzl", "fb_native")
 load("@fbsource//xplat/quic:defs.bzl", "mvfst_cpp_library")
 
 oncall("traffic_protocols")
@@ -306,6 +307,13 @@ mvfst_cpp_library(
         ],
     }),
 )
+
+# @oss-disable[end= ]: # For proxygen's check that mvfstr's stats manifest lists every callback method.
+# @oss-disable[end= ]: fb_native.export_file(
+    # @oss-disable[end= ]: name = "stats_callback_header",
+    # @oss-disable[end= ]: src = "QuicTransportStatsCallback.h",
+    # @oss-disable[end= ]: visibility = ["fbcode//proxygen/facebook/revproxy/test/prospect/quic_mvfstr:"],
+# @oss-disable[end= ]: )
 
 mvfst_cpp_library(
     name = "pacing_functions",
