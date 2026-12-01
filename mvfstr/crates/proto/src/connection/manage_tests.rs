@@ -63,6 +63,7 @@ use crate::PathEvent;
 use crate::PathId;
 use crate::Route;
 use crate::RxMeta;
+use crate::RxTime;
 use crate::SealJob;
 use crate::Sealer;
 use crate::SendOrder;
@@ -118,7 +119,7 @@ fn meta(src: std::net::SocketAddr, now: std::time::Instant) -> RxMeta {
         ecn: Ecn::NotEct,
         ttl: None,
         stride: 0,
-        rx_time: now,
+        rx_time: RxTime::at(now),
     }
 }
 

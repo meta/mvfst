@@ -4762,6 +4762,7 @@ fn take_chunk<'a>(
 #[cfg(test)]
 mod tests {
     use mvfstr_proto::Ecn;
+    use mvfstr_proto::RxTime;
 
     use super::*;
     use crate::lab::Bulk;
@@ -4798,7 +4799,7 @@ mod tests {
             ecn: Ecn::NotEct,
             ttl: None,
             stride: 4,
-            rx_time: Instant::now(),
+            rx_time: RxTime::at(Instant::now()),
         };
         let mut data = [0u8; 4];
         let mut full: Vec<RxDatagram<'_>> = Vec::with_capacity(8);
@@ -4846,7 +4847,7 @@ mod tests {
             ecn: Ecn::NotEct,
             ttl: None,
             stride,
-            rx_time: Instant::now(),
+            rx_time: RxTime::at(Instant::now()),
         };
         // Datagram n starts with byte n: three of 10 bytes and a short one of 4, two of 5, three
         // of 1.
@@ -4895,7 +4896,7 @@ mod tests {
             ecn: Ecn::NotEct,
             ttl: None,
             stride: 1,
-            rx_time: Instant::now(),
+            rx_time: RxTime::at(Instant::now()),
         };
         let key = |index| ConnKey {
             index,
@@ -4930,12 +4931,12 @@ mod tests {
             ecn: Ecn::NotEct,
             ttl: None,
             stride: 1200,
-            rx_time: Instant::now(),
+            rx_time: RxTime::at(Instant::now()),
         };
         let waiting = |len| Waiting {
             meta,
             datagram: vec![0; len],
-            entered: meta.rx_time,
+            entered: meta.rx_time.instant(),
         };
         let mut queue = WaitingQueue::default();
         queue.push_back(waiting(20));

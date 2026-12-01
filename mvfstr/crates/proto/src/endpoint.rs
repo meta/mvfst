@@ -1425,6 +1425,7 @@ mod tests {
     use crate::Initiator;
     use crate::MvfstCid;
     use crate::MvfstV2Fields;
+    use crate::RxTime;
     use crate::TxLimits;
     use crate::parse_v2;
     use crate::recovery::test_epoch;
@@ -1454,7 +1455,7 @@ mod tests {
             ecn: Ecn::NotEct,
             ttl: None,
             stride: 0,
-            rx_time: now,
+            rx_time: RxTime::at(now),
         }
     }
 

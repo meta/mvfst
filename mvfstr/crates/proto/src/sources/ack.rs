@@ -24,6 +24,7 @@ use super::FrameSource;
 use super::SendCx;
 use crate::AckPolicy;
 use crate::receive::Ecn;
+use crate::receive::RxTime;
 use crate::recovery::AckDue;
 use crate::recovery::ReceivedPackets;
 use crate::recovery::Space;
@@ -80,9 +81,9 @@ impl AckSource {
         pn: u64,
         ack_eliciting: bool,
         ecn: Ecn,
-        rx_time: Instant,
+        rx_time: RxTime,
     ) -> bool {
-        let fresh = self.received.on_packet(pn, ack_eliciting, ecn, rx_time);
+        let fresh = self.received.on_packet_at(pn, ack_eliciting, ecn, rx_time);
         #[cfg(test)]
         if fresh {
             self.log.received.push(pn);
@@ -127,7 +128,7 @@ impl AckSource {
 
     /// Sends the ACK again, as a due one, if anything was received.
     pub(crate) fn rearm(&mut self) {
-        self.rearmed = self.received.largest().is_some();
+        self.rearmed = self.received.largest_number().is_some();
     }
 
     /// Returns the decision, for the empty-attempt digest.

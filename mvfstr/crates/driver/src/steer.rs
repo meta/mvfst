@@ -294,7 +294,7 @@ impl Member {
         let waiting = Waiting {
             meta: *meta,
             datagram: datagram.to_vec(),
-            entered: meta.rx_time,
+            entered: meta.rx_time.instant(),
         };
         match self.group.hand_off(target, waiting) {
             Ok(()) => Steer::HandedOff,
@@ -428,6 +428,7 @@ mod tests {
     use std::time::Instant;
 
     use mvfstr_proto::Ecn;
+    use mvfstr_proto::RxTime;
 
     use super::*;
 
@@ -438,7 +439,7 @@ mod tests {
             ecn: Ecn::NotEct,
             ttl: None,
             stride: 1200,
-            rx_time: Instant::now(),
+            rx_time: RxTime::at(Instant::now()),
         }
     }
 

@@ -48,6 +48,7 @@ use mvfstr_proto::Random;
 use mvfstr_proto::Route;
 use mvfstr_proto::RxDatagram;
 use mvfstr_proto::RxMeta;
+use mvfstr_proto::RxTime;
 use mvfstr_proto::SegmentSink;
 use mvfstr_proto::SendOrder;
 use mvfstr_proto::ServerConfig;
@@ -223,7 +224,7 @@ fn buffer_copies(pair: &mut Pair) -> usize {
         ecn: Ecn::NotEct,
         ttl: None,
         stride: 0,
-        rx_time: pair.now,
+        rx_time: RxTime::at(pair.now),
     };
     let now = pair.now;
     let server = pair.server.conn_mut();
@@ -252,7 +253,7 @@ fn buffer_client_copies(pair: &mut Pair) -> usize {
         ecn: Ecn::NotEct,
         ttl: None,
         stride: 0,
-        rx_time: pair.now,
+        rx_time: RxTime::at(pair.now),
     };
     let now = pair.now;
     let client = pair.client.conn_mut();
@@ -572,7 +573,7 @@ impl Driver {
                 ecn: Ecn::NotEct,
                 ttl: None,
                 stride: u16::try_from(data.len()).expect("a datagram fits a u16"),
-                rx_time: now,
+                rx_time: RxTime::at(now),
             })
             .collect();
         for (batch, metas) in datagrams.chunks_mut(BATCH).zip(metas.chunks(BATCH)) {
@@ -1088,7 +1089,7 @@ fn census_a_forged_initial_through_route_and_accept() {
         ecn: Ecn::NotEct,
         ttl: None,
         stride: 1200,
-        rx_time: now,
+        rx_time: RxTime::at(now),
     };
     let key = ConnKey {
         index: 1,

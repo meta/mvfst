@@ -60,6 +60,7 @@ use crate::Prioritizer;
 use crate::RecvSummary;
 use crate::RxDatagram;
 use crate::RxMeta;
+use crate::RxTime;
 use crate::TlsInfo;
 use crate::cc::AckEvent;
 use crate::cc::AckPart;
@@ -474,9 +475,7 @@ impl<P: Prioritizer> Connection<P> {
             self.recv_while_closing(now, payload);
             return;
         }
-        // An RTT sample ends when the ACK arrived, not when its batch is processed (RFC 9002).
-        let ack_time = meta.rx_time.min(now);
-        match self.recv_frames(now, ack_time, space, &info, payload) {
+        match self.recv_frames(now, meta.rx_time, space, &info, payload) {
             Err(error) => self.close_on_error(now, error),
             Ok(received) if self.state == State::Open => {
                 self.sources.ack[space.index()].on_packet(
@@ -588,10 +587,7 @@ impl<P: Prioritizer> Connection<P> {
         let truncated = packet[info.pn_offset..info.pn_offset + pn_len]
             .iter()
             .fold(0u32, |acc, &byte| acc << 8 | u32::from(byte));
-        let largest = self.sources.ack[space.index()]
-            .received()
-            .largest()
-            .map(|(pn, _)| pn);
+        let largest = self.sources.ack[space.index()].received().largest_number();
         let pn = decode_packet_number(largest, truncated, pn_len);
         let hdr_len = info.pn_offset + pn_len;
         let first = packet[0];
@@ -626,10 +622,7 @@ impl<P: Prioritizer> Connection<P> {
         let truncated = packet[info.pn_offset..info.pn_offset + pn_len]
             .iter()
             .fold(0u32, |acc, &byte| acc << 8 | u32::from(byte));
-        let largest = self.sources.ack[space.index()]
-            .received()
-            .largest()
-            .map(|(pn, _)| pn);
+        let largest = self.sources.ack[space.index()].received().largest_number();
         let pn = decode_packet_number(largest, truncated, pn_len);
         let first = packet[0];
         let (header, payload) = packet.split_at_mut(info.pn_offset + pn_len);
@@ -712,12 +705,11 @@ impl<P: Prioritizer> Connection<P> {
         Ok(())
     }
 
-    /// Dispatches the frames of a decrypted packet. `ack_time` is when the packet arrived, for
-    /// RTT samples.
+    /// Dispatches the frames of a decrypted packet that arrived at `rx_time`.
     fn recv_frames(
         &mut self,
         now: Instant,
-        ack_time: Instant,
+        rx_time: RxTime,
         space: Space,
         info: &PacketInfo,
         payload: &[u8],
@@ -756,7 +748,7 @@ impl<P: Prioritizer> Connection<P> {
                 // mvfst tells the application of every PING it reads, in any space
                 // (ServerStateMachine.cpp's notifyPingReceived).
                 Frame::Ping => self.push_event(ConnEvent::PingReceived),
-                Frame::Ack(ack) => self.recv_ack(ack_time, space, &ack)?,
+                Frame::Ack(ack) => self.recv_ack(ack_time(rx_time, now), space, &ack)?,
                 Frame::Crypto { offset, data } => self.recv_crypto(space, offset, data)?,
                 Frame::HandshakeDone => self.recv_handshake_done()?,
                 Frame::NewToken { .. } => self.recv_new_token()?,
@@ -1413,6 +1405,14 @@ impl<P: Prioritizer> Connection<P> {
             self.buffered.recycle_queue(queue);
         }
     }
+}
+
+/// Returns when an ACK frame that arrived at `rx_time` and is processed at `now` ends its RTT
+/// sample: when it arrived, not when its batch is processed (RFC 9002). Out of line, because
+/// inlined into the frame loop the time is built ahead of the loop for every packet.
+#[inline(never)]
+fn ack_time(rx_time: RxTime, now: Instant) -> Instant {
+    rx_time.instant().min(now)
 }
 
 /// Returns the connection error for a TLS failure outside any frame, such as a TLS host's alert.

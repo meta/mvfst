@@ -16,13 +16,13 @@ use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
 use std::os::fd::RawFd;
-use std::time::Duration;
 use std::time::Instant;
 
 use libc::c_int;
 use libc::c_long;
 use mvfstr_proto::Ecn;
 use mvfstr_proto::RxMeta;
+use mvfstr_proto::RxTime;
 
 use crate::Reservoir;
 use crate::cmsg;
@@ -47,6 +47,8 @@ struct Entry {
     meta: RxMeta,
     len: usize,
     valid: bool,
+    /// With receive stamps, the kernel's stamp in nanoseconds of CLOCK_REALTIME; 0 without one.
+    stamp: u64,
 }
 
 /// The receive buffers, with one `recvmmsg` header per buffer, built once by `new`. Every pointer
@@ -83,12 +85,22 @@ pub(crate) struct Rx {
     /// The `recvmmsg` calls made, for tests that count them.
     #[cfg(test)]
     pub(crate) calls: usize,
+    /// The receive times built in the receive half, for tests that count them.
+    #[cfg(test)]
+    times_built: usize,
+    /// The reads of a receive stamp from a buffer's control data, for tests that count them.
+    #[cfg(test)]
+    stamp_reads: usize,
+    /// The passes over a call's buffers after its receive loop, for tests that count them.
+    #[cfg(test)]
+    passes: usize,
 }
 
 impl Rx {
     /// Creates `batch` receive buffers of `size` bytes each, for a socket that reports each
     /// datagram's TTL when `read_ttl` is set, and its software receive timestamp when `stamps` is.
     pub(crate) fn new(batch: usize, size: usize, read_ttl: bool, stamps: bool) -> Self {
+        let created = Instant::now();
         let placeholder = Entry {
             meta: RxMeta {
                 src: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
@@ -96,10 +108,11 @@ impl Rx {
                 ecn: Ecn::NotEct,
                 ttl: None,
                 stride: 0,
-                rx_time: Instant::now(),
+                rx_time: RxTime::at(created),
             },
             len: 0,
             valid: false,
+            stamp: 0,
         };
         let mut buf = vec![0; batch * size];
         let mut names = vec![sys::empty_sockaddr(); batch];
@@ -141,12 +154,18 @@ impl Rx {
             hdrs,
             read_ttl,
             stamps,
-            latest: placeholder.meta.rx_time,
+            latest: created,
             delays: Reservoir::new(if stamps { RX_DELAY_SAMPLES } else { 0 }),
             until_sample: RX_DELAY_EVERY,
             truncated: 0,
             #[cfg(test)]
             calls: 0,
+            #[cfg(test)]
+            times_built: 0,
+            #[cfg(test)]
+            stamp_reads: 0,
+            #[cfg(test)]
+            passes: 0,
         }
     }
 
@@ -217,9 +236,13 @@ impl Rx {
         realtime: u64,
     ) -> usize {
         // How far back the next buffer's receive time may go, in nanoseconds: no earlier than the
-        // buffer before it in the call. The first one's is checked against the latest given before
-        // the call after the loop.
-        let mut max_delay = u64::MAX;
+        // valid buffer before it in the call, and the first one no earlier than the latest given,
+        // as mvfst's `largestPacketReceiveTime_`.
+        let mut max_delay = if STAMP {
+            nanos_since(self.latest, now)
+        } else {
+            0
+        };
         let mut valid = 0;
         for i in 0..n {
             let hdr = &self.hdrs[i];
@@ -247,36 +270,34 @@ impl Rx {
             let control_len = hdr.msg_hdr.msg_controllen as usize;
             let meta = &mut entry.meta;
             meta.src = src;
+            #[cfg(test)]
+            {
+                self.stamp_reads += usize::from(STAMP);
+            }
             let (gro, stamp) = Cmsgs::read::<TTL, STAMP>(&self.control[i], control_len, meta);
             // The GRO segment size, clamped so that one short datagram is its own stride.
             meta.stride = gro.map_or(len, |gro| gro.min(len)) as u16;
-            meta.rx_time = if STAMP {
+            if STAMP {
                 // A stamp in the future, or none, wraps past any limit, and then so does a time
-                // earlier than the latest: the buffer takes the call's time.
+                // earlier than the latest: the buffer takes the call's time, and so does every
+                // later buffer.
                 let delay = realtime.wrapping_sub(stamp);
                 let delay = if delay <= max_delay { delay } else { 0 };
                 max_delay = delay;
-                back_dated(now, delay)
+                entry.stamp = stamp;
+                meta.rx_time = RxTime::before(now, delay);
             } else {
-                now
-            };
+                // A receive half without stamps never gives a buffer a delay, so moving the clock
+                // reading alone gives it the call's time.
+                meta.rx_time.set_at(now);
+                debug_assert_eq!(meta.rx_time, RxTime::at(now), "a delay without stamps");
+            }
             entry.valid = true;
             valid += 1;
         }
         self.received = n;
         if STAMP && valid > 0 {
-            // No buffer's time is earlier than the first valid one's. If that one is earlier than
-            // the latest given, as mvfst's `largestPacketReceiveTime_`, so that its delay went
-            // too far back, it takes the call's time, and so does every later buffer.
-            if self.entries[..n]
-                .iter()
-                .find(|entry| entry.valid)
-                .is_some_and(|first| first.meta.rx_time < self.latest)
-            {
-                self.retime(n, now);
-                max_delay = 0;
-            }
-            self.latest = back_dated(now, max_delay);
+            self.latest = self.build(RxTime::before(now, max_delay));
             if valid < self.until_sample {
                 self.until_sample -= valid;
             } else {
@@ -286,13 +307,14 @@ impl Rx {
         valid
     }
 
-    /// Gives each of the first `n` buffers the call's time, `now`.
-    #[cold]
-    #[inline(never)]
-    fn retime(&mut self, n: usize, now: Instant) {
-        for entry in &mut self.entries[..n] {
-            entry.meta.rx_time = now;
+    /// Returns the time `time` gives. Every time the receive half builds is built here, so that
+    /// tests can count them.
+    fn build(&mut self, time: RxTime) -> Instant {
+        #[cfg(test)]
+        {
+            self.times_built += 1;
         }
+        time.instant()
     }
 
     /// Counts the `valid` buffers of the last call down to the receive-delay samples among them,
@@ -321,22 +343,11 @@ impl Rx {
         }
     }
 
-    /// Takes buffer `i`'s receive delay: how long before `realtime` the kernel stamped it, in µs.
-    /// A buffer without a stamp, or with one in the future, gives no sample, as in mvfst.
+    /// Takes buffer `i`'s receive delay: how long before `realtime` the kernel stamped it, in µs,
+    /// from the stamp the receive loop read. A buffer without a stamp, or with one in the future,
+    /// gives no sample, as in mvfst.
     fn offer_delay(&mut self, i: usize, realtime: u64) {
-        #[allow(clippy::unnecessary_cast, reason = "msg_controllen is u32 on musl")]
-        let len = (self.hdrs[i].msg_hdr.msg_controllen as usize).min(cmsg::SPACE);
-        let control = &self.control[i];
-        // The kernel puts the stamp first. A header there with room for the stamp after it was
-        // written by this receive, not left by an earlier one.
-        let stamp = if cmsg::FIXED_HEADER
-            && len >= STAMPED
-            && cmsg::headers_at(control, [(0, TIMESTAMPING)])
-        {
-            cmsg::timestamping_ns(&cmsg::bytes::<TIMESPEC>(control, DATA))
-        } else {
-            Cmsgs::walk::<false, true>(&control.0[..len]).stamp
-        };
+        let stamp = self.entries[i].stamp;
         let delay = realtime.wrapping_sub(stamp) as i64;
         if stamp != 0 && delay >= 0 {
             self.delays.offer(delay / 1000);
@@ -368,17 +379,14 @@ impl Rx {
     }
 }
 
-/// Returns `delay` nanoseconds before `now`. On Linux an `Instant` counts seconds in an `i64`,
-/// so no `u64` of nanoseconds takes it out of range; `now` stands in if one did.
-#[inline(always)]
-fn back_dated(now: Instant, delay: u64) -> Instant {
-    // Under a second, the common case, the delay is its nanoseconds alone.
-    let back = if delay < NANOS_PER_SEC {
-        Duration::new(0, delay as u32)
-    } else {
-        Duration::from_nanos(delay)
-    };
-    now.checked_sub(back).unwrap_or(now)
+/// Returns the nanoseconds from `earlier` to `later`: 0 if `later` is earlier, and `u64::MAX` if
+/// they are further apart than that.
+fn nanos_since(earlier: Instant, later: Instant) -> u64 {
+    let since = later.saturating_duration_since(earlier);
+    since
+        .as_secs()
+        .saturating_mul(NANOS_PER_SEC)
+        .saturating_add(u64::from(since.subsec_nanos()))
 }
 
 /// Gives a header the whole name and control space of its buffers. The kernel shortens both
@@ -1216,7 +1224,9 @@ mod tests {
             rx.parse::<false, true>(delays.len(), now, realtime),
             delays.len()
         );
-        rx.buffers().map(|(meta, _)| meta.rx_time).collect()
+        rx.buffers()
+            .map(|(meta, _)| meta.rx_time.instant())
+            .collect()
     }
 
     #[test]
@@ -1333,6 +1343,335 @@ mod tests {
             (rx.delays.samples().len(), rx.delays.seen()),
             (RX_DELAY_SAMPLES, 1100)
         );
+    }
+
+    /// A CLOCK_REALTIME reading of a receive call, in nanoseconds.
+    const REALTIME: u64 = 1_795_302_827_000_000_000;
+
+    /// Returns the control data of a datagram on an IPv4 socket with receive stamps, behind a
+    /// stamp of `stamp` nanoseconds of CLOCK_REALTIME, or without one for `None`.
+    fn stamped_set(stamp: Option<u64>) -> (CmsgSpace, usize) {
+        let set = kernel_control(
+            Family::V4,
+            Ipv4Addr::new(192, 0, 2, 2).into(),
+            0,
+            None,
+            None,
+        );
+        match stamp {
+            Some(ns) => stamped(
+                set,
+                ((ns / NANOS_PER_SEC) as i64, (ns % NANOS_PER_SEC) as i64),
+            ),
+            None => set,
+        }
+    }
+
+    /// Fills the first headers of `rx` with one datagram each, whose control data is each of
+    /// `controls`.
+    fn fill(rx: &mut Rx, controls: &[(CmsgSpace, usize)]) {
+        let src = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4433));
+        rx.rearm();
+        for (i, (control, len)) in controls.iter().enumerate() {
+            kernel_fill(rx, i, src, &control.0[..*len], &bytes(i as u8, 10));
+        }
+    }
+
+    /// Fills the first headers of `rx` as [`fill`] does, with a receive stamp of each of
+    /// `stamps`.
+    fn fill_stamped(rx: &mut Rx, stamps: &[Option<u64>]) {
+        let controls: Vec<_> = stamps.iter().map(|&stamp| stamped_set(stamp)).collect();
+        fill(rx, &controls);
+    }
+
+    /// Returns the receive time `meta` gives.
+    fn time_of(meta: &RxMeta) -> Instant {
+        meta.rx_time.instant()
+    }
+
+    /// Returns the receive time of each buffer of `rx`'s last call that holds a datagram.
+    fn times(rx: &mut Rx) -> Vec<Instant> {
+        rx.buffers().map(|(meta, _)| time_of(meta)).collect()
+    }
+
+    /// Returns the nanoseconds from `earlier` to `later`.
+    fn nanos(later: Instant, earlier: Instant) -> u64 {
+        u64::try_from(later.duration_since(earlier).as_nanos()).unwrap()
+    }
+
+    #[test]
+    fn the_receive_loop_builds_no_receive_time_per_buffer() {
+        // Buffer k, counted from 1, waited 33 - k µs, so no buffer's time is clamped. Only the
+        // latest time given, which bounds the next call, is built.
+        let mut rx = Rx::new(32, 64, false, true);
+        let stamps: Vec<_> = (1..=32).map(|k| Some(REALTIME - (33 - k) * 1000)).collect();
+        fill_stamped(&mut rx, &stamps);
+        let now = Instant::now() + Duration::from_secs(1);
+        assert_eq!(rx.parse::<false, true>(32, now, REALTIME), 32);
+        assert!(
+            rx.times_built <= 1,
+            "{} receive times built for 32 buffers",
+            rx.times_built
+        );
+        // Each buffer keeps the parts of its time, the call's clock reading and its delay, and
+        // not a time built from them.
+        for (k, (meta, _)) in (1..).zip(rx.buffers()) {
+            assert_eq!(
+                format!("{:?}", meta.rx_time),
+                format!("{:?}", RxTime::before(now, (33 - k) * 1000)),
+                "buffer {k}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_stamps_every_buffer_takes_its_calls_time_call_after_call() {
+        let mut rx = Rx::new(8, 64, false, false);
+        let now = Instant::now() + Duration::from_secs(1);
+        fill_stamped(&mut rx, &[None, None]);
+        assert_eq!(rx.parse::<false, false>(2, now, 0), 2);
+        assert_eq!(times(&mut rx), [now, now]);
+        let now2 = now + Duration::from_millis(1);
+        fill_stamped(&mut rx, &[None]);
+        assert_eq!(rx.parse::<false, false>(1, now2, 0), 1);
+        assert_eq!(times(&mut rx), [now2]);
+    }
+
+    #[test]
+    fn a_receive_delay_sample_uses_the_stamp_the_receive_loop_read() {
+        // Buffer k, counted from 1, waited 33 - k µs. With the countdown at 16, buffers 16 and 32
+        // give the samples, and each buffer's stamp is read from its control data once.
+        let mut rx = Rx::new(32, 64, false, true);
+        assert_eq!(rx.until_sample, 16);
+        let stamps: Vec<_> = (1..=32).map(|k| Some(REALTIME - (33 - k) * 1000)).collect();
+        fill_stamped(&mut rx, &stamps);
+        let now = Instant::now() + Duration::from_secs(1);
+        assert_eq!(rx.parse::<false, true>(32, now, REALTIME), 32);
+        assert_eq!(
+            (rx.delays.samples(), rx.stamp_reads),
+            (&[17, 1][..], 32),
+            "the samples and the stamps read"
+        );
+    }
+
+    #[test]
+    fn the_never_earlier_bound_is_set_before_the_receive_loop_with_no_pass_after_it() {
+        let us = Duration::from_micros;
+        let mut rx = Rx::new(8, 64, false, true);
+        let now = Instant::now() + Duration::from_secs(1);
+        // The first valid buffer stays within the latest time given, the receive half's creation.
+        fill_stamped(
+            &mut rx,
+            &[Some(REALTIME - 300_000), Some(REALTIME - 200_000)],
+        );
+        assert_eq!(rx.parse::<false, true>(2, now, REALTIME), 2);
+        assert_eq!(times(&mut rx), [now - us(300), now - us(200)]);
+        let within = rx.passes;
+        // The next call's first valid buffer goes back past the latest time given, 1 ms + 200 µs
+        // before it, so every buffer of the call takes the call's time.
+        let now2 = now + Duration::from_millis(1);
+        let realtime2 = REALTIME + 1_000_000;
+        fill_stamped(
+            &mut rx,
+            &[Some(realtime2 - 1_300_000), Some(realtime2 - 100_000)],
+        );
+        assert_eq!(rx.parse::<false, true>(2, now2, realtime2), 2);
+        assert_eq!(times(&mut rx), [now2, now2]);
+        let past = rx.passes - within;
+        assert_eq!(
+            (within, past),
+            (0, 0),
+            "passes after the receive loop: within the latest time, then past it"
+        );
+    }
+
+    #[test]
+    fn the_never_earlier_bound_starts_at_the_first_valid_buffer_and_holds_up_to_the_latest_time() {
+        let us = Duration::from_micros;
+        let now = Instant::now() + Duration::from_secs(1);
+        // Returns a receive half whose latest time given is 300 µs before `now`, and that time.
+        let started = || {
+            let mut rx = Rx::new(8, 64, false, true);
+            fill_stamped(&mut rx, &[Some(REALTIME - 300_000)]);
+            assert_eq!(rx.parse::<false, true>(1, now, REALTIME), 1);
+            let latest = times(&mut rx)[0];
+            assert_eq!(latest, now - us(300));
+            (rx, latest)
+        };
+        let now2 = now + Duration::from_millis(1);
+        let realtime2 = REALTIME + 1_000_000;
+
+        // An empty buffer and a cut-short one come first; the first valid buffer goes back 1 ns
+        // past the latest time given, so it and every later buffer take the call's time.
+        let (mut rx, latest) = started();
+        let bound = nanos(now2, latest);
+        fill_stamped(
+            &mut rx,
+            &[
+                Some(realtime2 - 50_000),
+                Some(realtime2 - 50_000),
+                Some(realtime2 - bound - 1),
+                Some(realtime2 - 100_000),
+            ],
+        );
+        rx.hdrs[0].msg_len = 0;
+        rx.hdrs[1].msg_hdr.msg_flags = libc::MSG_TRUNC;
+        assert_eq!(rx.parse::<false, true>(4, now2, realtime2), 2);
+        assert_eq!(times(&mut rx), [now2, now2], "1 ns past the latest time");
+
+        // A first valid buffer that goes back exactly to the latest time keeps its time, and so
+        // do the buffers after it.
+        let (mut rx, latest) = started();
+        fill_stamped(
+            &mut rx,
+            &[Some(realtime2 - bound), Some(realtime2 - 100_000)],
+        );
+        assert_eq!(rx.parse::<false, true>(2, now2, realtime2), 2);
+        assert_eq!(
+            times(&mut rx),
+            [latest, now2 - us(100)],
+            "back to the latest time"
+        );
+
+        // A call without a valid buffer leaves the latest time as it was, so it bounds the call
+        // after: back to it is kept, 1 ns past it takes the call's time.
+        let (mut rx, latest) = started();
+        fill_stamped(
+            &mut rx,
+            &[Some(realtime2 - 50_000), Some(realtime2 - 50_000)],
+        );
+        rx.hdrs[0].msg_len = 0;
+        rx.hdrs[1].msg_len = 0;
+        assert_eq!(rx.parse::<false, true>(2, now2, realtime2), 0);
+        let now3 = now2 + Duration::from_millis(1);
+        let realtime3 = realtime2 + 1_000_000;
+        let bound = nanos(now3, latest);
+        fill_stamped(&mut rx, &[Some(realtime3 - bound)]);
+        assert_eq!(rx.parse::<false, true>(1, now3, realtime3), 1);
+        assert_eq!(times(&mut rx), [latest], "bounded by the call before");
+        let (mut rx, latest) = started();
+        fill_stamped(&mut rx, &[Some(realtime2 - 50_000)]);
+        rx.hdrs[0].msg_len = 0;
+        assert_eq!(rx.parse::<false, true>(1, now2, realtime2), 0);
+        let bound = nanos(now3, latest);
+        fill_stamped(&mut rx, &[Some(realtime3 - bound - 1)]);
+        assert_eq!(rx.parse::<false, true>(1, now3, realtime3), 1);
+        assert_eq!(
+            times(&mut rx),
+            [now3],
+            "1 ns past the latest time of the call before"
+        );
+    }
+
+    #[test]
+    fn a_copy_of_a_buffers_metadata_keeps_its_receive_time_through_later_calls() {
+        let us = Duration::from_micros;
+        let mut rx = Rx::new(8, 64, false, true);
+        let now = Instant::now() + Duration::from_secs(1);
+        fill_stamped(&mut rx, &[Some(REALTIME - 300_000)]);
+        assert_eq!(rx.parse::<false, true>(1, now, REALTIME), 1);
+        let copy = *rx.buffers().next().unwrap().0;
+        let before = time_of(&copy);
+        assert_eq!(before, now - us(300));
+        // A later call with other clock readings.
+        let now2 = now + Duration::from_millis(5);
+        let realtime2 = REALTIME + 7_000_000;
+        fill_stamped(&mut rx, &[Some(realtime2 - 50_000)]);
+        assert_eq!(rx.parse::<false, true>(1, now2, realtime2), 1);
+        assert_eq!(times(&mut rx), [now2 - us(50)]);
+        assert_eq!(time_of(&copy), before);
+    }
+
+    #[test]
+    fn a_sampled_buffer_that_takes_the_calls_time_samples_its_own_stamps_delay() {
+        let mut rx = Rx::new(16, 64, false, true);
+        let now = Instant::now() + Duration::from_secs(1);
+        // Fifteen buffers, the last of which waited 1 µs, leave the countdown at 1.
+        let stamps: Vec<_> = (1..=15).map(|k| Some(REALTIME - (16 - k) * 1000)).collect();
+        fill_stamped(&mut rx, &stamps);
+        assert_eq!(rx.parse::<false, true>(15, now, REALTIME), 15);
+        assert_eq!((rx.until_sample, rx.delays.samples()), (1, &[][..]));
+        // The next call's first buffer is sampled. It goes back 5 µs past the latest time given,
+        // 1 ms + 1 µs before the call, so it takes the call's time; its sample is its own
+        // stamp's delay.
+        let now2 = now + Duration::from_millis(1);
+        let realtime2 = REALTIME + 1_000_000;
+        fill_stamped(
+            &mut rx,
+            &[Some(realtime2 - 1_006_000), Some(realtime2 - 2000)],
+        );
+        assert_eq!(rx.parse::<false, true>(2, now2, realtime2), 2);
+        assert_eq!(times(&mut rx), [now2, now2]);
+        assert_eq!(rx.delays.samples(), [1006]);
+    }
+
+    #[test]
+    fn a_stamp_read_by_the_walk_gives_the_receive_time_and_sample_of_the_known_set() {
+        // The 16th buffer, which gives the sample, waited 40 µs. Without the SO_TIMESTAMPNS
+        // message in front, its control data is the stamped known set; with it, the walk reads it.
+        let us = Duration::from_micros;
+        let now = Instant::now() + Duration::from_secs(1);
+        let stamp = REALTIME - 40_000;
+        for walked in [false, true] {
+            let mut controls: Vec<_> = (1..=15)
+                .map(|k| stamped_set(Some(REALTIME - (100 - k) * 1000)))
+                .collect();
+            let (control, len) = stamped_set(Some(stamp));
+            let last = if walked {
+                let mut front = CmsgSpace::default();
+                let mut encoder = Encoder::new(&mut front.0);
+                let ts = [0x5a; size_of::<libc::timespec>()];
+                assert!(encoder.push(libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, &ts));
+                let ahead = encoder.len();
+                front.0[ahead..ahead + len].copy_from_slice(&control.0[..len]);
+                assert_eq!(
+                    Cmsgs::known::<false, true>(&front, ahead + len),
+                    None,
+                    "the walk reads it"
+                );
+                (front, ahead + len)
+            } else {
+                (control, len)
+            };
+            controls.push(last);
+            let mut rx = Rx::new(16, 64, false, true);
+            fill(&mut rx, &controls);
+            assert_eq!(rx.parse::<false, true>(16, now, REALTIME), 16);
+            assert_eq!(
+                (times(&mut rx)[15], rx.delays.samples()),
+                (now - us(40), &[40][..]),
+                "walked {walked}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_receive_call_reads_clock_realtime_once_with_stamps_and_not_without() {
+        for rx_timestamps in [true, false] {
+            let options = SocketOptions {
+                gro: false,
+                rx_timestamps,
+                ..SocketOptions::default()
+            };
+            let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            let socket = crate::socket::open(local, None, &options).unwrap();
+            let to = socket.local_addr().unwrap().as_socket().unwrap();
+            let sender = std::net::UdpSocket::bind(local).unwrap();
+            for i in 0..32 {
+                sender.send_to(&bytes(i, 10), to).unwrap();
+            }
+            await_readable(&socket);
+            let mut rx = Rx::new(32, 2048, false, rx_timestamps);
+            let mut tx = idle_tx();
+            let before = sys::realtime_reads();
+            assert_eq!(rx.recv(socket.as_raw_fd(), &mut tx).unwrap(), 32);
+            assert_eq!(
+                sys::realtime_reads() - before,
+                usize::from(rx_timestamps),
+                "rx_timestamps {rx_timestamps}"
+            );
+        }
     }
 
     #[test]
@@ -1464,7 +1803,7 @@ mod tests {
         let received = Instant::now();
         let got: Vec<_> = rx
             .buffers()
-            .map(|(meta, data)| (meta.rx_time, meta.ttl, meta.stride, data.to_vec()))
+            .map(|(meta, data)| (meta.rx_time.instant(), meta.ttl, meta.stride, data.to_vec()))
             .collect();
         let [(rx_time, ttl, stride, data)] = &got[..] else {
             panic!("one buffer: {got:?}");

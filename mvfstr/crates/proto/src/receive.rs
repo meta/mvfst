@@ -17,7 +17,11 @@
 
 use std::net::IpAddr;
 use std::net::SocketAddr;
+use std::time::Duration;
 use std::time::Instant;
+
+/// Nanoseconds in a second.
+const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 /// The ECN codepoint of a received datagram (RFC 3168).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -47,7 +51,83 @@ pub struct RxMeta {
     /// The size of each datagram in a GRO run; equal to the buffer length without GRO.
     pub stride: u16,
     /// When the datagrams arrived: the kernel's stamp, or the clock read after the receive call.
-    pub rx_time: Instant,
+    pub rx_time: RxTime,
+}
+
+/// When a buffer's datagrams arrived, kept as the receive loop has it: the clock reading after
+/// the receive call, and how many nanoseconds before it the kernel stamped them. The time itself
+/// is built by [`instant`](Self::instant), only where it is read.
+///
+/// Two receive times are equal when they are the same instant.
+#[derive(Clone, Copy, Debug)]
+pub struct RxTime {
+    /// The clock reading after the receive call.
+    at: Instant,
+    /// How many nanoseconds before `at` the datagrams arrived.
+    back: u64,
+}
+
+impl RxTime {
+    /// Returns the receive time `at`: the clock reading after a receive call on a socket without
+    /// receive stamps, or a time of the caller's choosing.
+    #[inline]
+    pub fn at(at: Instant) -> Self {
+        Self { at, back: 0 }
+    }
+
+    /// Returns the receive time `nanos` nanoseconds before `at`.
+    #[inline]
+    pub fn before(at: Instant, nanos: u64) -> Self {
+        Self { at, back: nanos }
+    }
+
+    /// Moves the clock reading to `at`, keeping how far before it the datagrams arrived. A time
+    /// made by [`at`](Self::at) becomes `RxTime::at(at)`, without its zero delay stored again.
+    #[inline]
+    pub fn set_at(&mut self, at: Instant) {
+        self.at = at;
+    }
+
+    /// Returns the receive time. On Linux an `Instant` counts seconds in an `i64`, so no `u64` of
+    /// nanoseconds takes it out of range; `at` stands in if one did.
+    #[inline]
+    pub fn instant(self) -> Instant {
+        #[cfg(test)]
+        count_time_taken();
+        // Under a second, the common case, the delay is its nanoseconds alone.
+        let back = if self.back < NANOS_PER_SEC {
+            Duration::new(0, self.back as u32)
+        } else {
+            Duration::from_nanos(self.back)
+        };
+        self.at.checked_sub(back).unwrap_or(self.at)
+    }
+}
+
+impl PartialEq for RxTime {
+    fn eq(&self, other: &Self) -> bool {
+        self.instant() == other.instant()
+    }
+}
+
+impl Eq for RxTime {}
+
+#[cfg(test)]
+thread_local! {
+    /// The receive times taken from an [`RxMeta`] on this thread, for tests that count them.
+    static TIMES_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a receive time taken from an [`RxMeta`].
+#[cfg(test)]
+pub(crate) fn count_time_taken() {
+    TIMES_TAKEN.with(|taken| taken.set(taken.get() + 1));
+}
+
+/// Returns how many receive times were taken from an [`RxMeta`] on this thread.
+#[cfg(test)]
+pub(crate) fn times_taken() -> u64 {
+    TIMES_TAKEN.with(std::cell::Cell::get)
 }
 
 /// One received datagram for [`Connection::recv_batch`](crate::Connection::recv_batch).
@@ -201,6 +281,20 @@ mod tests {
         summary.count_drop(PacketDrop::CipherUnavailable);
         assert_eq!(summary.dropped(), 3);
         assert_eq!(summary.dropped_for(PacketDrop::DuplicatePacket), 2);
+    }
+
+    #[test]
+    fn moving_a_receive_times_clock_reading_keeps_its_delay() {
+        let at = crate::recovery::test_epoch();
+        let later = at + Duration::from_millis(5);
+        let mut stamped = RxTime::before(at, 1_500);
+        stamped.set_at(later);
+        let mut unstamped = RxTime::at(at);
+        unstamped.set_at(later);
+        assert_eq!(
+            (stamped.instant(), unstamped.instant()),
+            (later - Duration::from_nanos(1_500), later)
+        );
     }
 
     #[test]

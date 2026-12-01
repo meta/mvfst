@@ -721,6 +721,7 @@ mod tests {
     use crate::SendOrder;
     use crate::TransportConfig;
     use crate::receive::Ecn;
+    use crate::receive::RxTime;
     use crate::recovery::sent::SentFlags;
     use crate::recovery::sent::SentPackets;
     use crate::recovery::test_epoch;
@@ -796,7 +797,7 @@ mod tests {
         // An ACK_ECN frame with a gap: the smallest frame holds the largest range alone.
         let mut ack = AckSource::new(Space::Data, 32);
         for pn in (0..=3).chain(70..=90) {
-            ack.on_packet(pn, true, Ecn::Ect0, test_epoch());
+            ack.on_packet(pn, true, Ecn::Ect0, RxTime::at(test_epoch()));
         }
         ack.decide(
             test_epoch(),

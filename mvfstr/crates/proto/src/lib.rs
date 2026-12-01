@@ -143,6 +143,7 @@ pub use receive::PacketDrop;
 pub use receive::RecvSummary;
 pub use receive::RxDatagram;
 pub use receive::RxMeta;
+pub use receive::RxTime;
 pub use roxygen_bufqueue::BufQueue;
 pub use streams::CreditDue;
 pub use streams::FairShare;

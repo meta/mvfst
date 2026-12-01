@@ -70,6 +70,7 @@ use crate::RecvSummary;
 use crate::Route;
 use crate::RxDatagram;
 use crate::RxMeta;
+use crate::RxTime;
 use crate::SealError;
 use crate::SealJob;
 use crate::Sealer;
@@ -196,7 +197,7 @@ pub(super) fn deliver(
         ecn: Ecn::NotEct,
         ttl: None,
         stride: 0,
-        rx_time: now,
+        rx_time: RxTime::at(now),
     };
     conn.recv_batch(
         now,
@@ -205,6 +206,18 @@ pub(super) fn deliver(
             data: &mut data,
         }],
     )
+}
+
+/// Returns the metadata of a datagram from `src` that arrived at `arrived`.
+fn arrived_from(src: SocketAddr, arrived: Instant) -> RxMeta {
+    RxMeta {
+        src,
+        dst_ip: None,
+        ecn: Ecn::NotEct,
+        ttl: None,
+        stride: 0,
+        rx_time: RxTime::at(arrived),
+    }
 }
 
 /// A client that has sent its first datagram, and a server connection that has processed it
@@ -249,7 +262,7 @@ fn accepted(setup: &Setup) -> Accepted {
         ecn: Ecn::NotEct,
         ttl: None,
         stride: 0,
-        rx_time: now,
+        rx_time: RxTime::at(now),
     };
     let mut endpoint = Endpoint::new(config.endpoint, Some(config.server.clone()));
     let Route::Accept(incoming) = endpoint.route(now, &meta, &datagram) else {
@@ -1444,7 +1457,7 @@ fn discarding_a_space_drops_the_packets_that_wait_for_its_keys() {
         ecn: Ecn::NotEct,
         ttl: None,
         stride: 0,
-        rx_time: now,
+        rx_time: RxTime::at(now),
     };
     // A Handshake packet that came before the server's Initial, and a 1-RTT packet.
     for space in [Space::Handshake, Space::Data] {
@@ -1484,7 +1497,7 @@ fn buffers_1rtt_packets_up_to(setup: Setup, limit: usize) {
         ecn: Ecn::NotEct,
         ttl: None,
         stride: 0,
-        rx_time: pair.now,
+        rx_time: RxTime::at(pair.now),
     };
     let now = pair.now;
     let server = pair.server.conn_mut();
@@ -2123,7 +2136,7 @@ fn rtt_samples_run_to_when_the_ack_arrived() {
         ecn: Ecn::NotEct,
         ttl: None,
         stride: 0,
-        rx_time: now + Duration::from_millis(20),
+        rx_time: RxTime::at(now + Duration::from_millis(20)),
     };
     let summary = client.recv_batch(
         now + Duration::from_millis(100),
@@ -2135,6 +2148,88 @@ fn rtt_samples_run_to_when_the_ack_arrived() {
     assert_eq!(summary.packets, 1);
     // The sample ends when the ACK was received, as RFC 9002 defines it.
     assert_eq!(client.recovery.rtt().latest(), Duration::from_millis(20));
+}
+
+#[test]
+fn an_ack_that_arrived_after_its_batch_time_ends_its_rtt_sample_at_the_batch_time() {
+    let Accepted {
+        now,
+        mut client,
+        server,
+    } = accepted(&Setup::default());
+    let ack = Forge {
+        ack: Some(0..=0),
+        ..Forge::of(&server, Space::Initial, 0, &[])
+    };
+    let mut data = ack.seal(&server);
+    // The ACK of the ClientHello is stamped 120 ms after it, later than its batch is processed.
+    let meta = arrived_from(server_addr(), now + Duration::from_millis(120));
+    let summary = client.recv_batch(
+        now + Duration::from_millis(100),
+        &mut [RxDatagram {
+            meta: &meta,
+            data: &mut data,
+        }],
+    );
+    assert_eq!(summary.packets, 1);
+    assert_eq!(client.recovery.rtt().latest(), Duration::from_millis(100));
+}
+
+#[test]
+fn a_packet_buffered_for_its_keys_keeps_its_arrival_for_the_ack_delay_after_the_replay() {
+    let mut config = Setup::default().pair();
+    // The client's second datagram carries its Finished and, coalesced after it, a 1-RTT PING;
+    // it is held back and delivered in pieces below.
+    config.to_server.loss = Loss::Drop(vec![1]);
+    let (epoch, mut pair) = start(config);
+    pair.client.conn_mut().ping();
+    assert!(pair.run_until(epoch + LIMIT, |pair| pair.to_server.lost() == 1));
+    let datagram = pair.client.sent[1].1.data.clone();
+    let (one_rtt, rest): (Vec<_>, Vec<_>) = packets(&datagram)
+        .into_iter()
+        .partition(|(ty, _)| *ty == PacketType::OneRtt);
+    let mut one_rtt = one_rtt.into_iter().next().unwrap().1;
+    let mut rest: Vec<u8> = rest.into_iter().flat_map(|(_, bytes)| bytes).collect();
+    let client = pair.client.addr;
+    let arrived = pair.now;
+    let later = arrived + Duration::from_millis(3);
+    let server = pair.server.conn_mut();
+    // The PING arrives first and waits for the handshake to complete.
+    let summary = server.recv_batch(
+        arrived,
+        &mut [RxDatagram {
+            meta: &arrived_from(client, arrived),
+            data: &mut one_rtt,
+        }],
+    );
+    assert_eq!(summary.buffered, 1);
+    let summary = server.recv_batch(
+        later,
+        &mut [RxDatagram {
+            meta: &arrived_from(client, later),
+            data: &mut rest,
+        }],
+    );
+    assert!(server.handshake.complete);
+    assert_eq!(summary.packets, 2, "the Handshake packet and the PING");
+    // The server's ACK of the PING, sent then, counts from the PING's arrival, in units of
+    // 2^3 µs, the default ack_delay_exponent.
+    let mut sink = VecSink::new(1500);
+    server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer);
+    let delays: Vec<VarInt> = sink
+        .take()
+        .iter()
+        .flat_map(|datagram| open_own_one_rtt(server, &datagram.data))
+        .flat_map(|plaintext| {
+            Frames::new(&plaintext)
+                .filter_map(|frame| match frame.unwrap() {
+                    Frame::Ack(ack) => Some(ack.delay()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(delays, [VarInt::from_u64(3000 >> 3).unwrap()]);
 }
 
 #[test]

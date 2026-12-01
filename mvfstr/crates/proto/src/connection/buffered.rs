@@ -193,7 +193,7 @@ mod tests {
             ecn: Ecn::NotEct,
             ttl: None,
             stride: 100,
-            rx_time: crate::recovery::test_epoch(),
+            rx_time: crate::RxTime::at(crate::recovery::test_epoch()),
         };
         let mut packets = BufferedPackets::new(pool.clone());
         for &space in spaces {

@@ -18,6 +18,7 @@ use std::time::Instant;
 use super::Space;
 use crate::AckPolicy;
 use crate::receive::Ecn;
+use crate::receive::RxTime;
 
 /// The ECN counts of one space, reported in ACK_ECN frames (RFC 9000).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,13 +64,13 @@ pub struct ReceivedPackets {
     /// Ack-eliciting packets that arrived since the last ACK frame was sent.
     unacked_eliciting: u32,
     /// When the first of those arrived.
-    first_unacked_eliciting: Option<Instant>,
+    first_unacked_eliciting: Option<RxTime>,
     /// Whether a packet that arrived since the last ACK frame is to be acknowledged at once.
     immediate: bool,
     /// The largest ack-eliciting packet number received.
     largest_eliciting: Option<u64>,
     /// The largest packet number received and when it arrived.
-    largest: Option<(u64, Instant)>,
+    largest: Option<(u64, RxTime)>,
     /// Packets recorded with a number other than one past the largest received, since the last
     /// [`take_out_of_order`](Self::take_out_of_order).
     out_of_order: u32,
@@ -104,6 +105,18 @@ impl ReceivedPackets {
 
     /// Records a decrypted packet, or returns `false` without recording it if it is a duplicate.
     pub fn on_packet(&mut self, pn: u64, ack_eliciting: bool, ecn: Ecn, rx_time: Instant) -> bool {
+        self.on_packet_at(pn, ack_eliciting, ecn, RxTime::at(rx_time))
+    }
+
+    /// [`on_packet`](Self::on_packet) with the receive time as the receive half keeps it, which
+    /// is built only where it is read.
+    pub(crate) fn on_packet_at(
+        &mut self,
+        pn: u64,
+        ack_eliciting: bool,
+        ecn: Ecn,
+        rx_time: RxTime,
+    ) -> bool {
         if !self.insert(pn) {
             return false;
         }
@@ -252,8 +265,11 @@ impl ReceivedPackets {
             } else {
                 policy.before_init
             };
-            let deadline = first + delay;
-            if self.immediate || self.unacked_eliciting >= u32::from(threshold) || now >= deadline {
+            if self.immediate || self.unacked_eliciting >= u32::from(threshold) {
+                return AckDue::Now;
+            }
+            let deadline = first.instant() + delay;
+            if now >= deadline {
                 return AckDue::Now;
             }
             return AckDue::At(deadline);
@@ -275,14 +291,20 @@ impl ReceivedPackets {
 
     /// Returns the largest packet number received and when it arrived.
     pub fn largest(&self) -> Option<(u64, Instant)> {
-        self.largest
+        self.largest.map(|(pn, at)| (pn, at.instant()))
+    }
+
+    /// Returns the largest packet number received.
+    pub(crate) fn largest_number(&self) -> Option<u64> {
+        self.largest.map(|(pn, _)| pn)
     }
 
     /// Returns the ACK Delay to report at `now`: the time since the largest packet arrived
     /// (RFC 9000).
     pub fn ack_delay(&self, now: Instant) -> Duration {
-        self.largest
-            .map_or(Duration::ZERO, |(_, at)| now.saturating_duration_since(at))
+        self.largest.map_or(Duration::ZERO, |(_, at)| {
+            now.saturating_duration_since(at.instant())
+        })
     }
 
     /// Returns the ECN counts of the packets processed so far.

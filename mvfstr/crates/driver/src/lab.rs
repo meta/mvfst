@@ -54,6 +54,7 @@ use mvfstr_proto::Ecn;
 use mvfstr_proto::EndpointConfig;
 use mvfstr_proto::Release;
 use mvfstr_proto::RxMeta;
+use mvfstr_proto::RxTime;
 use mvfstr_proto::SegmentSink;
 use mvfstr_proto::ServerConfig;
 use mvfstr_proto::SlotId;
@@ -737,7 +738,7 @@ impl MemBackend {
                 ecn: Ecn::NotEct,
                 ttl: None,
                 stride: arrival.stride,
-                rx_time: now,
+                rx_time: RxTime::at(now),
             };
             self.batch.push((meta, arrival.data));
         }

@@ -206,7 +206,7 @@ fn reports_destination_address_ecn_and_receive_time() {
     let meta = got[0].0;
     assert_eq!(meta.dst_ip, Some(IpAddr::from([127, 0, 0, 3])));
     assert_eq!(meta.ecn, Ecn::Ect0);
-    assert!(meta.rx_time >= before);
+    assert!(meta.rx_time.instant() >= before);
 }
 
 /// Sends `payload` as one GSO send of `segment`-byte datagrams, the last possibly shorter.

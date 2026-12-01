@@ -46,6 +46,7 @@ use crate::Route;
 use crate::RxDatagram;
 use crate::RxDropReason;
 use crate::RxMeta;
+use crate::RxTime;
 use crate::SegmentSink;
 use crate::ServerConfig;
 use crate::SlotId;
@@ -975,7 +976,7 @@ fn rx_meta(src: SocketAddr, dst: SocketAddr, now: Instant, len: usize) -> RxMeta
         ecn: Ecn::NotEct,
         ttl: None,
         stride: u16::try_from(len).unwrap_or(u16::MAX),
-        rx_time: now,
+        rx_time: RxTime::at(now),
     }
 }
 

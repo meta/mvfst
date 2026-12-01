@@ -101,7 +101,21 @@ pub(crate) fn monotonic_ns() -> u64 {
 
 /// Returns CLOCK_REALTIME's reading in nanoseconds since the epoch, 0 before it.
 pub(crate) fn realtime_ns() -> u64 {
+    #[cfg(test)]
+    REALTIME_READS.with(|reads| reads.set(reads.get() + 1));
     clock_ns(libc::CLOCK_REALTIME)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The calls of [`realtime_ns`] on this thread, for tests that count them.
+    static REALTIME_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns how many times [`realtime_ns`] read CLOCK_REALTIME on this thread.
+#[cfg(test)]
+pub(crate) fn realtime_reads() -> usize {
+    REALTIME_READS.with(std::cell::Cell::get)
 }
 
 /// Returns `clock`'s reading in nanoseconds, 0 if it is negative.
