@@ -149,6 +149,7 @@ impl<T> StreamMap<T> {
     }
 
     /// Returns the key of `id`'s value.
+    #[inline]
     pub fn key(&self, id: StreamId) -> Option<StreamKey> {
         let slot = self.windows[type_index(id)].find(id.index())?;
         Some(StreamKey {
@@ -598,17 +599,25 @@ impl Window {
         MIN_WINDOW.max(4 * live)
     }
 
+    #[inline]
     fn find(&self, index: u64) -> Option<u32> {
         if index < self.base {
-            let at = self
-                .stragglers
-                .binary_search_by_key(&index, |&(i, _)| i)
-                .ok()?;
-            return Some(self.stragglers[at].1);
+            return self.find_straggler(index);
         }
         let offset = usize::try_from(index - self.base).ok()?;
         let slot = *self.entries.get(offset)?;
         (slot != EMPTY).then_some(slot)
+    }
+
+    /// Returns the slot of the straggler at `index`, which is below `base`.
+    #[cold]
+    #[inline(never)]
+    fn find_straggler(&self, index: u64) -> Option<u32> {
+        let at = self
+            .stragglers
+            .binary_search_by_key(&index, |&(i, _)| i)
+            .ok()?;
+        Some(self.stragglers[at].1)
     }
 
     /// Records `slot` for `index`, which does not have a live entry.

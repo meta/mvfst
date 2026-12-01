@@ -1364,6 +1364,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stream_frame_never_sealed_counts_as_new_data_and_its_resend_as_a_retransmission() {
+        let mut s = server_streams(TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_uni: VarInt::from_u32(1 << 20),
+            initial_max_streams_uni: VarInt::from_u32(1),
+            ..TransportParameters::default()
+        });
+        let id = s.open(Dir::Uni, ORDER).unwrap();
+        assert_eq!(s.send(id, &mut Bytes::from(vec![7; 100]), 1 << 20), Ok(100));
+        let frame = SentFrame::Stream {
+            id,
+            offset: 0,
+            len: 100,
+            fin: false,
+        };
+        assert_eq!(write_all(&mut ScheduledSource(&mut s)), [frame]);
+        let mut sources = sources(s);
+        sources.on_unsealed(&[frame]);
+        let resent = write_all(&mut ScheduledSource(&mut sources.streams));
+        assert_eq!(resent, [frame], "the bytes go again");
+        sources.on_frames_sealed(&resent);
+        let counts = sources.streams.send_counts(id).expect("a send half");
+        assert_eq!(
+            (counts.new_data_packets, counts.losses),
+            (1, 0),
+            "the frame counts as new data when written, and a packet never sealed is not a loss"
+        );
+        assert_eq!(
+            (
+                sources.streams.streams.counters.retransmissions,
+                sources.retransmitted_bytes()
+            ),
+            (1, 100),
+            "the resend carries bytes that went before"
+        );
+    }
+
     /// Returns the sources of a server whose one unidirectional stream sent its 1,000 bytes and
     /// its FIN in one frame, and that stream.
     fn sent_stream() -> (Sources, StreamId) {

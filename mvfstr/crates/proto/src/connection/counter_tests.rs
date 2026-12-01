@@ -7,6 +7,8 @@
 
 //! Tests of the events a connection counts for the QUIC stats ([`super::ConnCounters`]).
 
+use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -36,9 +38,12 @@ use crate::ConnCounters;
 use crate::DropReason;
 use crate::PacketDrop;
 use crate::RecvSummary;
+use crate::StreamSendCounts;
 use crate::TxReport;
 use crate::TxSeqRange;
 use crate::recovery::Space;
+use crate::recovery::sent::SentFlags;
+use crate::recovery::sent::SentFrame;
 use crate::streams::guard::StreamCounters;
 use crate::testing::Pair;
 use crate::testing::VecSink;
@@ -594,6 +599,306 @@ fn crypto_bytes_sent_again_after_a_loss_count_as_a_retransmission() {
     server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer);
     let counters = server.take_counters();
     assert_eq!((counters.lost, counters.retransmissions), (1, 1));
+}
+
+/// What a server's send path counted for its streams `a` and `b`: what each stream's send half
+/// counted, the counts that `take_counters` handed over since the last reading, and the
+/// retransmitted bytes since the first reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SendCountsRead {
+    a: StreamSendCounts,
+    b: StreamSendCounts,
+    retransmissions: u32,
+    stream_flow_blocked: u32,
+    conn_flow_blocked: u32,
+    retransmitted_bytes: u64,
+}
+
+/// A server with streams `a` and `b` that sends into a sink: a packet reaches the client only as
+/// far as the client's forged packets acknowledge it.
+struct TwoStreams {
+    pair: Pair,
+    a: StreamId,
+    b: StreamId,
+    /// The packets the client forged, so that each takes a packet number of its own.
+    forged: u64,
+    /// The counts taken from the server since the last reading.
+    taken: ConnCounters,
+    first_retransmitted: u64,
+}
+
+impl TwoStreams {
+    /// Opens `a` and `b` on the server of `pair`, after taking its counts.
+    fn new(mut pair: Pair) -> Self {
+        let server = pair.server.conn_mut();
+        let a = server.open_stream(Dir::Uni, ORDER).unwrap();
+        let b = server.open_stream(Dir::Uni, ORDER).unwrap();
+        server.take_counters();
+        let first_retransmitted = server.stats().retransmitted_bytes;
+        Self {
+            pair,
+            a,
+            b,
+            forged: 0,
+            taken: ConnCounters::default(),
+            first_retransmitted,
+        }
+    }
+
+    fn server(&mut self) -> &mut Connection {
+        self.pair.server.conn_mut()
+    }
+
+    /// Offers `len` bytes to stream `id` and returns how many it took.
+    fn send(&mut self, id: StreamId, len: usize) -> usize {
+        let mut data = Bytes::from(vec![7; len]);
+        self.server().stream(id).unwrap().send(&mut data).unwrap()
+    }
+
+    fn finish(&mut self, id: StreamId) {
+        self.server().stream(id).unwrap().finish().unwrap();
+    }
+
+    /// Lets the server send at `at` and returns the numbers of the packets it sent.
+    fn transmit(&mut self, at: Instant) -> Range<u64> {
+        let server = self.server();
+        let first = server.recovery.space(Space::Data).next_pn();
+        let mut sink = VecSink::new(1500);
+        server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+        first..server.recovery.space(Space::Data).next_pn()
+    }
+
+    /// Has the server send three PINGs at `at`; returns the number of the last.
+    fn pings(&mut self, at: Instant) -> u64 {
+        server_ping(&mut self.pair, at);
+        server_ping(&mut self.pair, at);
+        server_ping(&mut self.pair, at)
+    }
+
+    /// Hands the server, at `at`, a client packet with an ACK of `acked`.
+    fn ack(&mut self, at: Instant, acked: RangeInclusive<u64>) {
+        ack_to_server(&mut self.pair, at, self.forged, acked);
+        self.forged += 1;
+    }
+
+    /// Hands the server, at `at`, a client packet that carries `frame`.
+    fn from_client(&mut self, at: Instant, frame: Frame<'_>) {
+        let client = self.pair.client.conn();
+        let pn = client.recovery.space(Space::Data).next_pn() + self.forged;
+        let packet = Forge::of(client, Space::Data, pn, &[frame]).seal(client);
+        self.forged += 1;
+        assert_eq!(deliver(self.server(), at, client_addr(), packet).packets, 1);
+    }
+
+    /// Takes the server's counts and adds them to those taken since the last reading.
+    fn take(&mut self) -> ConnCounters {
+        let counters = self.server().take_counters();
+        self.taken.retransmissions += counters.retransmissions;
+        self.taken.stream_flow_blocked += counters.stream_flow_blocked;
+        self.taken.conn_flow_blocked += counters.conn_flow_blocked;
+        counters
+    }
+
+    /// Fires the server's timers until a probe timeout, and lets the server send after each;
+    /// returns the time of the probe timeout and the packets sent after it.
+    fn probe_timeout(&mut self) -> (Instant, Range<u64>) {
+        for _ in 0..10 {
+            let at = self
+                .server()
+                .next_deadline()
+                .expect("should wait for the probe timeout");
+            self.server().on_deadline(at);
+            let sent = self.transmit(at);
+            if self.take().ptos > 0 {
+                return (at, sent);
+            }
+        }
+        panic!("no probe timeout");
+    }
+
+    fn read(&mut self) -> SendCountsRead {
+        self.take();
+        let taken = std::mem::take(&mut self.taken);
+        let (a, b) = (self.a, self.b);
+        let server = self.server();
+        SendCountsRead {
+            a: server.stream(a).unwrap().send_counts().unwrap(),
+            b: server.stream(b).unwrap().send_counts().unwrap(),
+            retransmissions: taken.retransmissions,
+            stream_flow_blocked: taken.stream_flow_blocked,
+            conn_flow_blocked: taken.conn_flow_blocked,
+            retransmitted_bytes: server.stats().retransmitted_bytes - self.first_retransmitted,
+        }
+    }
+
+    /// Returns the STREAM frames of stream `id` that the server's packet `pn` carried, as
+    /// `(offset, len, fin)`, and whether the packet was a probe.
+    fn frames_of(&mut self, pn: u64, id: StreamId) -> (Vec<(u64, u16, bool)>, bool) {
+        let space = self.server().recovery.space(Space::Data);
+        let packet = space.get(pn).expect("a packet in flight");
+        let frames = packet
+            .frames()
+            .filter_map(|frame| match *frame {
+                SentFrame::Stream {
+                    id: of,
+                    offset,
+                    len,
+                    fin,
+                } if of == id => Some((offset, len, fin)),
+                _ => None,
+            })
+            .collect();
+        (frames, packet.flags.contains(SentFlags::PROBE))
+    }
+}
+
+/// Returns a stream's send counts.
+fn sent(new_data_packets: u32, losses: u32) -> StreamSendCounts {
+    StreamSendCounts {
+        new_data_packets,
+        losses,
+    }
+}
+
+#[test]
+fn two_streams_count_each_new_frame_loss_retransmission_and_block_once() {
+    // Each server stream may take 4,000 bytes, and the connection 6,000.
+    let setup = Setup {
+        client_transport: config(|c| c.max_stream_data_uni(4_000).max_data(6_000)),
+        ..Setup::default()
+    };
+    let (_, mut pair) = handshake(setup.pair());
+    let quiet = pair.now + Duration::from_millis(500);
+    pair.run(quiet);
+    let now = pair.now;
+    let mut s = TwoStreams::new(pair);
+    let (a, b) = (s.a, s.b);
+
+    // New bytes on both streams, interleaved, until `a` spends its stream credit.
+    assert_eq!(s.send(a, 2_500), 2_500);
+    assert_eq!(s.send(b, 400), 400);
+    let first = s.transmit(now);
+    assert_eq!(s.send(a, 1_500), 1_500);
+    s.transmit(now);
+    let (tail, _) = s.frames_of(first.end - 1, a);
+    let (head, _) = s.frames_of(first.end - 1, b);
+    assert!(
+        !tail.is_empty() && head == [(0, 400, false)],
+        "a packet carries the tail of a and all of b"
+    );
+    let expected = SendCountsRead {
+        a: sent(5, 0),
+        b: sent(1, 0),
+        stream_flow_blocked: 1,
+        ..SendCountsRead::default()
+    };
+    assert_eq!(s.read(), expected, "new bytes up to a's stream limit");
+
+    assert_eq!(s.send(a, 100), 0, "a's stream credit is spent");
+    let expected = SendCountsRead {
+        stream_flow_blocked: 0,
+        ..expected
+    };
+    assert_eq!(s.read(), expected, "a refused at the same limit");
+
+    // The packet threshold declares the first two packets lost, and they go again outside a
+    // probe while a is still at its stream limit.
+    let lost: u64 = (first.start..first.start + 2)
+        .flat_map(|pn| s.frames_of(pn, a).0)
+        .map(|(_, len, _)| u64::from(len))
+        .sum();
+    let last = s.pings(now);
+    let later = now + Duration::from_millis(1);
+    s.ack(later, first.start + 2..=last);
+    let resent = s.transmit(later);
+    let expected = SendCountsRead {
+        a: sent(5, 2),
+        retransmissions: 2,
+        retransmitted_bytes: lost,
+        ..expected
+    };
+    assert_eq!(s.read(), expected, "the first packets lost and sent again");
+
+    // The probes carry the bytes in flight again, and the first of b's new bytes ride in the
+    // last probe, the rest in the packet after it.
+    assert_eq!(s.send(b, 200), 200);
+    let (at, probes) = s.probe_timeout();
+    let carried_b = probes.clone().any(|pn| {
+        let (frames, probe) = s.frames_of(pn, b);
+        probe && !frames.is_empty()
+    });
+    assert!(carried_b, "b's new bytes went in a probe");
+    let expected = SendCountsRead {
+        b: sent(3, 0),
+        retransmissions: 0,
+        ..expected
+    };
+    assert_eq!(s.read(), expected, "a probe timeout");
+
+    // Once every packet in flight is acknowledged, a takes more bytes at a raised limit.
+    let at = at + Duration::from_millis(1);
+    s.ack(at, resent.start..=probes.end - 1);
+    s.from_client(
+        at,
+        Frame::MaxStreamData {
+            id: a,
+            max: VarInt::from_u32(5_000),
+        },
+    );
+    assert_eq!(s.send(a, 1_000), 1_000);
+    let raised = s.transmit(at);
+    let expected = SendCountsRead {
+        a: sent(6, 2),
+        stream_flow_blocked: 1,
+        ..expected
+    };
+    assert_eq!(s.read(), expected, "a blocked at a raised limit");
+
+    // b's bytes spend the connection credit with bytes still staged.
+    assert_eq!(s.send(b, 1_000), 1_000);
+    let blocked = s.transmit(at);
+    let expected = SendCountsRead {
+        b: sent(4, 0),
+        stream_flow_blocked: 0,
+        conn_flow_blocked: 1,
+        ..expected
+    };
+    assert_eq!(s.read(), expected, "the connection blocked");
+
+    // a's FIN goes alone; b's goes with its last bytes once the connection credit rises.
+    let at = at + Duration::from_millis(1);
+    s.ack(at, raised.start..=blocked.end - 1);
+    s.finish(a);
+    let fin_alone = s.transmit(at);
+    assert_eq!(s.frames_of(fin_alone.start, a).0, [(5_000, 0, true)]);
+    let expected = SendCountsRead {
+        a: sent(7, 2),
+        conn_flow_blocked: 0,
+        ..expected
+    };
+    assert_eq!(s.read(), expected, "a's FIN alone");
+    s.finish(b);
+    s.from_client(at, Frame::MaxData(VarInt::from_u32(7_000)));
+    let last_bytes = s.transmit(at);
+    assert_eq!(s.frames_of(last_bytes.start, b).0, [(1_000, 600, true)]);
+    let expected = SendCountsRead {
+        b: sent(5, 0),
+        ..expected
+    };
+    assert_eq!(s.read(), expected, "b's FIN with its last bytes");
+
+    // The packet threshold declares the packet with a's FIN alone lost, and the FIN goes again.
+    let last = s.pings(at);
+    let later = at + Duration::from_millis(1);
+    s.ack(later, last_bytes.start..=last);
+    let again = s.transmit(later);
+    assert_eq!(s.frames_of(again.start, a).0, [(5_000, 0, true)]);
+    let expected = SendCountsRead {
+        a: sent(7, 3),
+        retransmissions: 1,
+        ..expected
+    };
+    assert_eq!(s.read(), expected, "a's lost FIN alone sent again");
 }
 
 /// Returns the streams `counters` counted as opened and as closed.

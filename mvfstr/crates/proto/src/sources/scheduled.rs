@@ -175,6 +175,13 @@ pub(crate) fn min_len<P: Prioritizer>(
     .encoded_len()
 }
 
+/// Counts a STREAM frame that carried `len` lost bytes, or a lost FIN, outside a probe.
+#[cold]
+fn count_retransmission<P: Prioritizer>(state: &mut StreamState<P>, len: usize) {
+    bump(&mut state.streams.counters.retransmissions);
+    state.retransmitted_bytes += len as u64;
+}
+
 /// The Scheduled source over a connection's streams.
 pub(crate) struct ScheduledSource<'a, P: Prioritizer>(pub(crate) &'a mut StreamState<P>);
 
@@ -218,9 +225,6 @@ impl<P: Prioritizer> FrameSource for ScheduledSource<'_, P> {
                 credit_end,
             )
             .ok_or(Full)?;
-        if !emitted.retransmit {
-            bump(&mut send.counts.new_data_packets);
-        }
         let new = send.buf.sent_end() - before;
         send.credit.consume(new);
         state.conn_send.consume(new);
@@ -233,21 +237,20 @@ impl<P: Prioritizer> FrameSource for ScheduledSource<'_, P> {
         if send.buf.take_sent() {
             stream.mark(Edge::Sent);
         }
-        if blocked {
-            stream.owe(Owed::STREAM_DATA_BLOCKED);
-        }
         let sent = stream.on_sent(emitted.fin);
         debug_assert!(sent.is_ok(), "a scheduled stream may send STREAM frames");
-        drop(stream);
+        if blocked {
+            stream.owe(Owed::STREAM_DATA_BLOCKED);
+            drop(stream);
+            bump(&mut state.streams.counters.stream_flow_blocked);
+        } else {
+            drop(stream);
+        }
         // A probe marks the oldest packet's frames lost to send them again, and the send buffer
         // keeps those bytes like any others declared lost, so a STREAM frame in a probe packet
         // does not count.
         if emitted.retransmit && cx.probes_due == 0 {
-            bump(&mut state.streams.counters.retransmissions);
-            state.retransmitted_bytes += emitted.len as u64;
-        }
-        if blocked {
-            bump(&mut state.streams.counters.stream_flow_blocked);
+            count_retransmission(state, emitted.len);
         }
         state.note_conn_blocked();
         cx.sent.push(SentFrame::Stream {

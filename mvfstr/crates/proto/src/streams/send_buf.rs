@@ -210,6 +210,8 @@ pub struct SendBuffer {
     end: u64,
     /// The offset after the highest byte ever sent; `sent..end` is staged.
     sent: u64,
+    /// The frames [`emit`](Self::emit) wrote with new bytes or the FIN for the first time.
+    new_frames: u64,
     /// Sent bytes declared lost and not yet retransmitted.
     lost: RangeSet,
     /// Every byte below this offset is acknowledged.
@@ -418,6 +420,17 @@ impl SendBuffer {
         self.sent
     }
 
+    /// Returns the number of frames [`emit`](Self::emit) wrote with new bytes or the FIN for the
+    /// first time.
+    pub(crate) fn new_frames(&self) -> u64 {
+        self.new_frames
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_new_frames(&mut self, frames: u64) {
+        self.new_frames = frames;
+    }
+
     /// Returns [`sent_end`](Self::sent_end) plus one once the FIN was sent, the FIN counting as
     /// the byte at the final size: the end an offset given to [`track_sent`](Self::track_sent) is
     /// reached at. A reset after the FIN was sent keeps counting it.
@@ -559,6 +572,7 @@ impl SendBuffer {
         let fin = self.fin == FinState::Staged && offset + len as u64 == self.end;
         let frame_len = self.write_frame(w, header, len, fin);
         self.sent += len as u64;
+        self.new_frames += 1;
         Some(Emitted {
             offset,
             len,

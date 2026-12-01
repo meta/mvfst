@@ -115,8 +115,9 @@ pub(crate) struct SendPart {
     /// The value armed by `notify_credit_above`, or [`NO_LIMIT`]: a raise of the credit limit
     /// above it marks a `CreditRaised` edge and disarms it.
     credit_armed: u64,
-    /// What the send half counted for mvfst's per-stream transport info.
-    pub(crate) counts: StreamSendCounts,
+    /// Packets loss detection declared lost that made the stream's bytes or FIN pending again,
+    /// for [`StreamSendCounts::losses`]; it stays at its maximum once there.
+    pub(crate) losses: u32,
 }
 
 impl SendPart {
@@ -302,7 +303,7 @@ impl PartsConfig {
                 push_blocked: false,
                 blocked_delivered: NO_LIMIT,
                 credit_armed: NO_LIMIT,
-                counts: StreamSendCounts::default(),
+                losses: 0,
             }),
             recv: recv.map(|window| RecvPart {
                 buf: RecvBuffer::new(),
@@ -1049,7 +1050,10 @@ impl<P: Prioritizer> StreamState<P> {
         self.streams
             .get(id)
             .and_then(|stream| stream.data().send.as_ref())
-            .map(|send| send.counts)
+            .map(|send| StreamSendCounts {
+                new_data_packets: u32::try_from(send.buf.new_frames()).unwrap_or(u32::MAX),
+                losses: send.losses,
+            })
     }
 
     /// Returns the in-order bytes of stream `id` not yet consumed.
@@ -1493,7 +1497,7 @@ impl<P: Prioritizer> StreamState<P> {
         stream.data_mut().send.as_mut().is_some_and(|send| {
             let pending = send.buf.on_lost(offset, usize::from(len), fin);
             if pending && count {
-                bump(&mut send.counts.losses);
+                bump(&mut send.losses);
             }
             pending
         })
@@ -2387,6 +2391,32 @@ mod tests {
         let result = s.send_parts_within(id, &mut allowance, push, Bytes::new(), 1_000);
         assert_eq!(result, Ok(()), "within both");
         assert_eq!((allowance, s.staged), (4_000, 1_000));
+    }
+
+    #[test]
+    fn a_new_data_count_reads_as_u32_max_once_it_reaches_it() {
+        let mut s = state();
+        s.on_peer_params(&TransportParameters {
+            initial_max_streams_uni: VarInt::from_u32(1),
+            ..TransportParameters::default()
+        })
+        .unwrap();
+        let id = s.open(Dir::Uni, PEER_ORDER).unwrap();
+        let max = u64::from(u32::MAX);
+        for (frames, read) in [
+            (7, 7),
+            (max - 1, u32::MAX - 1),
+            (max, u32::MAX),
+            (max + 1, u32::MAX),
+            (1 << 40 | 5, u32::MAX),
+        ] {
+            let mut stream = s.streams.stream(id).unwrap();
+            let send = stream.data_mut().send.as_mut().unwrap();
+            send.buf.set_new_frames(frames);
+            drop(stream);
+            let counts = s.send_counts(id).unwrap();
+            assert_eq!(counts.new_data_packets, read, "{frames} frames written");
+        }
     }
 
     /// Returns a client's streams after the server's transport parameters, which give the send
