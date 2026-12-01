@@ -41,6 +41,8 @@ mod lab;
 #[cfg(test)]
 mod loss_tests;
 #[cfg(test)]
+mod random_tests;
+#[cfg(test)]
 mod receive_tests;
 mod slab;
 mod stats;

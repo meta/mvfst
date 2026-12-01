@@ -29,6 +29,7 @@ use mvfstr_tls::ManualTimeProvider;
 use mvfstr_tls::ServerVerification;
 use rustls::NamedGroup;
 use rustls::crypto::CryptoProvider;
+use rustls::crypto::SecureRandom;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::pki_types::UnixTime;
 
@@ -71,7 +72,18 @@ fn configs_listing(
     let key = rcgen::KeyPair::generate().expect("rcgen makes a key");
     let params =
         rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("rcgen takes the name");
-    configs_of(params, &key, (server, client), transport)
+    configs_of(params, &key, (server, client), transport, None)
+}
+
+/// Like [`configs`], with a server whose crypto provider draws its random bytes from `random`.
+/// The client keeps the plain provider.
+pub(crate) fn configs_drawing_from(
+    random: &'static dyn SecureRandom,
+) -> (Arc<ClientConfig>, Arc<ServerConfig>, Arc<EndpointConfig>) {
+    let key = rcgen::KeyPair::generate().expect("rcgen makes a key");
+    let params =
+        rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("rcgen takes the name");
+    configs_of(params, &key, (&[b"h3"], &[b"h3"]), None, Some(random))
 }
 
 /// Returns the configs of [`configs`] for the certificate that `params` describes, signed by
@@ -80,21 +92,26 @@ pub(crate) fn configs_with(
     params: rcgen::CertificateParams,
     key: &rcgen::KeyPair,
 ) -> (Arc<ClientConfig>, Arc<ServerConfig>, Arc<EndpointConfig>) {
-    configs_of(params, key, (&[b"h3"], &[b"h3"]), None)
+    configs_of(params, key, (&[b"h3"], &[b"h3"]), None, None)
 }
 
-/// Like [`configs_with`], with the server's and the client's ALPN protocols and with `transport`,
-/// if any, for both sides.
+/// Like [`configs_with`], with the server's and the client's ALPN protocols, with `transport`, if
+/// any, for both sides, and with `server_random`, if any, as the server provider's random source.
 fn configs_of(
     params: rcgen::CertificateParams,
     key: &rcgen::KeyPair,
     (server_alpn, client_alpn): (&[&[u8]], &[&[u8]]),
     transport: Option<Arc<TransportConfig>>,
+    server_random: Option<&'static dyn SecureRandom>,
 ) -> (Arc<ClientConfig>, Arc<ServerConfig>, Arc<EndpointConfig>) {
     let cert = params.self_signed(key).expect("rcgen makes a certificate");
     let time = Arc::new(ManualTimeProvider::new(UnixTime::now()));
+    let mut server_provider = provider();
+    if let Some(random) = server_random {
+        server_provider.secure_random = random;
+    }
     let server_tls = mvfstr_tls::server_config(
-        provider(),
+        server_provider,
         time.clone(),
         vec![cert.der().clone()],
         PrivatePkcs8KeyDer::from(key.serialize_der()).into(),

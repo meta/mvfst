@@ -1051,6 +1051,14 @@ impl Random for SecureRng {
     }
 }
 
+/// Draws 32 bytes, as many as a connection's seed, from `random` and discards them. A crypto
+/// library may seed its generator at the first draw in the process, which takes tens of
+/// milliseconds with aws-lc, and a driver that draws as it starts keeps that out of its turns. A
+/// failure is ignored: the source fails again at the first connection's draw.
+fn draw_at_start(random: &dyn SecureRandom) {
+    let _ = random.fill(&mut [0; 32]);
+}
+
 impl<A: QuicApplication, B: Backend> Core<A, B> {
     pub(crate) fn new(
         worker: &WorkerContext,
@@ -1076,7 +1084,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         });
         let src_port_drops = endpoint.src_port_drops();
         let wheel_tick = timers.wheel_tick();
-        Self {
+        let core = Self {
             worker: worker.clone(),
             shared,
             endpoint: RefCell::new(endpoint),
@@ -1162,7 +1170,16 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             issued: RefCell::default(),
             #[cfg(test)]
             record: RefCell::default(),
-        }
+        };
+        // Without a server, each connect brings its own config, and the default provider's source
+        // stands in for theirs.
+        draw_at_start(core.server.as_ref().map_or_else(
+            || ClientTls::External.secure_random(),
+            |server| server.config().tls().secure_random(),
+        ));
+        #[cfg(test)]
+        core.record.borrow_mut().marks.push(Mark::BuildDraw);
+        core
     }
 
     /// Runs the driver's polls under `budget`, which also caps every transmit attempt at
@@ -4423,6 +4440,8 @@ pub(crate) struct TxRecord {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mark {
+    /// The driver drew from the random source of its connection IDs as it was built.
+    BuildDraw,
     /// A poll began.
     Poll,
     /// A phase began.

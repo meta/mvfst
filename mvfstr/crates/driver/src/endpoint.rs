@@ -254,7 +254,9 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
 
     /// Binds the sockets and starts the driver on `worker`, as a task polled only when woken and
     /// registered with the worker's cleanup scope, so worker shutdown drains it. Must run on the
-    /// worker's thread.
+    /// worker's thread. It draws once from the random source of the driver's connection IDs (the
+    /// server config's, or else the default crypto provider's), so that a crypto library's
+    /// one-time seeding runs at start rather than in a turn.
     pub fn spawn(self, worker: &WorkerContext) -> Result<EndpointHandle<A, B>, DriverError> {
         let steering = match self.steering {
             None => None,
