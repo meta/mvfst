@@ -29,6 +29,7 @@ use mvfstr_wire::PacketType;
 use mvfstr_wire::ResetToken;
 use mvfstr_wire::RetryHeader;
 use mvfstr_wire::Side;
+use mvfstr_wire::StreamId;
 use mvfstr_wire::TransportErrorCode;
 use mvfstr_wire::TransportParameters;
 use mvfstr_wire::VarInt;
@@ -833,21 +834,7 @@ impl<P: Prioritizer> Connection<P> {
                             ..e
                         })?;
                 }
-                Frame::StopSending { id, error_code } => {
-                    let code = crate::AppCode(error_code);
-                    let reset = self
-                        .sources
-                        .streams
-                        .on_stop_sending(id, code)
-                        .map_err(|e| ConnError {
-                            frame_type: Some(frame_type(kind)),
-                            ..e
-                        })?;
-                    // mvfst counts the reset its application sends in answer.
-                    if reset {
-                        self.counters.local_resets.add(code);
-                    }
-                }
+                Frame::StopSending { id, error_code } => self.recv_stop_sending(id, error_code)?,
                 Frame::MaxStreams { dir, max } => {
                     let available = self
                         .sources
@@ -1365,6 +1352,26 @@ impl<P: Prioritizer> Connection<P> {
                 frame_type: Some(frame_type(FrameKind::NewToken)),
                 reason: "NEW_TOKEN from a client",
             });
+        }
+        Ok(())
+    }
+
+    /// Handles STOP_SENDING for stream `id`. Kept out of the frame loop in
+    /// [`recv_frames`](Self::recv_frames), which runs for every packet, as the frame is rare.
+    #[inline(never)]
+    fn recv_stop_sending(&mut self, id: StreamId, error_code: VarInt) -> Result<(), ConnError> {
+        let code = crate::AppCode(error_code);
+        let reset = self
+            .sources
+            .streams
+            .on_stop_sending(id, code)
+            .map_err(|e| ConnError {
+                frame_type: Some(frame_type(FrameKind::StopSending)),
+                ..e
+            })?;
+        // mvfst counts the reset its application sends in answer.
+        if reset {
+            self.counters.local_resets.add(code);
         }
         Ok(())
     }

@@ -582,15 +582,14 @@ impl Collector {
         let Some(slot) = self.side.get_mut(index as usize) else {
             return;
         };
-        let stats = conn.stats();
-        let inflight = u32::try_from(stats.bytes_in_flight).unwrap_or(u32::MAX);
+        let inflight = u32::try_from(conn.bytes_in_flight()).unwrap_or(u32::MAX);
         // A connection whose bytes in flight fall to zero has likely finished a burst of work, so
         // its counts reach the next take even if it is not touched again before it.
         let due = marks.epoch != self.epoch || (inflight == 0 && slot.inflight != 0);
         slot.inflight = inflight;
         slot.bandwidth_complement = !bandwidth(conn);
         if marks.confirmed {
-            slot.rtt_ms = rtt_ms(stats.smoothed_rtt);
+            slot.rtt_ms = rtt_ms(conn.smoothed_rtt());
         }
         // A connection with bytes in flight is marked without looking, since the acknowledgment
         // that empties them harvests it.
@@ -607,13 +606,12 @@ impl Collector {
     /// in flight may be its last touch for a while, since no acknowledgment is on its way, so it
     /// harvests the connection then if it holds counts, as when the harvest is due.
     pub(crate) fn visit(&mut self, index: u32, marks: &mut ConnMarks, conn: &mut Connection) {
-        let stats = conn.stats();
-        let inflight = u32::try_from(stats.bytes_in_flight).unwrap_or(u32::MAX);
+        let inflight = u32::try_from(conn.bytes_in_flight()).unwrap_or(u32::MAX);
         if std::mem::take(&mut marks.resample)
             && let Some(slot) = self.side.get_mut(index as usize)
         {
             slot.inflight = inflight;
-            slot.rtt_ms = rtt_ms(stats.smoothed_rtt);
+            slot.rtt_ms = rtt_ms(conn.smoothed_rtt());
             slot.bandwidth_complement = !bandwidth(conn);
         }
         if marks.epoch != self.epoch {
@@ -805,9 +803,9 @@ impl Collector {
     }
 
     /// Counts datagrams read from a socket and their bytes.
-    pub(crate) fn received(&mut self, datagrams: usize, bytes: usize) {
+    pub(crate) fn received(&mut self, datagrams: usize, bytes: u64) {
         self.block.datagrams_received += datagrams as u64;
-        self.block.bytes_received += bytes as u64;
+        self.block.bytes_received += bytes;
     }
 
     /// Counts what a receive batch processed and dropped.
@@ -1031,6 +1029,7 @@ pub(crate) fn add_tx(total: &mut TxCounters, counted: &TxCounters) {
 mod tests {
     use std::time::Duration;
 
+    use mvfstr_proto::ConnStats;
     use mvfstr_proto::Dir;
     use mvfstr_proto::testing::Pair;
 
@@ -1211,6 +1210,43 @@ mod tests {
         assert_eq!(pair.server.conn().stats().bytes_in_flight, 0);
         collector.sample(0, &mut marks, pair.server.conn_mut());
         assert_eq!(take(&mut collector).conn.streams_opened, 1);
+    }
+
+    /// Returns the bytes in flight and the RTT samples a take hands over for one confirmed
+    /// connection whose stats are `stats`.
+    fn samples_of(stats: &ConnStats) -> (Vec<u32>, Vec<u32>) {
+        let inflight = u32::try_from(stats.bytes_in_flight).expect("a small flight");
+        let rtt = u32::try_from(stats.smoothed_rtt.as_millis()).expect("a short RTT");
+        let inflight = if inflight > 0 { vec![inflight] } else { vec![] };
+        (inflight, vec![rtt])
+    }
+
+    #[test]
+    fn a_touch_samples_the_bytes_in_flight_and_the_smoothed_rtt_the_connection_reports() {
+        let mut pair = in_flight();
+        let mut collector = Collector::default();
+        collector.grow(0);
+        let mut marks = ConnMarks {
+            confirmed: true,
+            ..ConnMarks::default()
+        };
+        let mut delta = StatsDelta::default();
+        collector.sample(0, &mut marks, pair.server.conn_mut());
+        let stats = pair.server.conn().stats();
+        assert!(stats.bytes_in_flight > 0 && stats.smoothed_rtt >= Duration::from_millis(1));
+        collector.take(&mut delta);
+        assert_eq!((delta.inflight_bytes, delta.rtt_ms), samples_of(&stats));
+        // A visit after the handshake is confirmed samples again, here after the acknowledgments
+        // came.
+        let quiet = pair.now + Duration::from_secs(1);
+        pair.run(quiet);
+        marks.resample = true;
+        let mut delta = StatsDelta::default();
+        collector.visit(0, &mut marks, pair.server.conn_mut());
+        let later = pair.server.conn().stats();
+        assert_ne!(later.bytes_in_flight, stats.bytes_in_flight);
+        collector.take(&mut delta);
+        assert_eq!((delta.inflight_bytes, delta.rtt_ms), samples_of(&later));
     }
 
     /// Takes what `collector` counted as the driver's take does, first harvesting the connection

@@ -29,6 +29,7 @@ use mvfstr_proto::ConnKey;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::Dir;
 use mvfstr_proto::EndpointConfig;
+use mvfstr_proto::PacketDrop;
 use mvfstr_proto::PathId;
 use mvfstr_proto::Release;
 use mvfstr_proto::SegmentSink;
@@ -2421,6 +2422,57 @@ fn a_200_datagram_gro_batch_on_a_connections_own_socket_arrives_in_chunks_of_64_
         200,
         "every datagram of the batch reached the connection"
     );
+}
+
+#[test]
+fn a_gro_batch_taken_in_chunks_across_polls_counts_each_datagram_and_byte_once() {
+    let budget = WorkBudget::per_poll(SLICE);
+    let mut scene = Scene::new(ServerPlan {
+        len: Some(400_000),
+        client_budget: Some(budget),
+        ..ServerPlan::default()
+    });
+    scene.connect(0, Some(0));
+    scene.settle_connected();
+    let own = nth_socket(0);
+    scene.lab.net.hold(own);
+    scene.servers()[0].open_streams(1);
+    scene.lab.settle_except(Some(scene.client_task));
+    let mut batch = coalesce(&scene.lab.net.take_held());
+    // The run ends in a segment shorter than the others, a short header too short to parse.
+    batch.data.push(0x40);
+    let bytes = batch.data.len() as u64;
+    let take = || {
+        let mut delta = StatsDelta::default();
+        scene.client.take_stats(&mut delta);
+        delta.counters
+    };
+    take();
+    scene.lab.net.set_costs(Costs {
+        chunk: SLICE * 2,
+        ..Costs::default()
+    });
+    scene.lab.net.inject(own, batch);
+    let mut polls = vec![scene.poll_client()];
+    while scene.lab.queued(scene.client_task) {
+        assert!(polls.len() < 50, "the client keeps waking: {polls:?}");
+        polls.push(scene.poll_client());
+    }
+    let delivered: Vec<(u32, usize, usize)> =
+        polls.iter().flat_map(|marks| own_receives(marks)).collect();
+    assert_eq!(
+        delivered,
+        [(0, 0, 64), (0, 64, 128), (0, 128, 192), (0, 192, 201)],
+        "one chunk a poll: {polls:?}"
+    );
+    let counters = take();
+    assert_eq!(
+        (counters.datagrams_received, counters.bytes_received),
+        (201, bytes)
+    );
+    assert_eq!(counters.packets_processed, 200);
+    assert_eq!(counters.drops[PacketDrop::ParseErrorShortHeader.index()], 1);
+    assert_eq!(counters.drops.iter().sum::<u64>(), 1);
 }
 
 #[test]

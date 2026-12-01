@@ -1304,6 +1304,24 @@ impl<P: Prioritizer> Connection<P> {
         self.stats.sent_packets
     }
 
+    /// Returns the bytes received in UDP payloads, the `recv_bytes` of [`stats`](Self::stats),
+    /// without building the other stats.
+    pub fn recv_bytes(&self) -> u64 {
+        self.stats.recv_bytes
+    }
+
+    /// Returns the bytes in flight, the `bytes_in_flight` of [`stats`](Self::stats), without
+    /// building the other stats.
+    pub fn bytes_in_flight(&self) -> u64 {
+        self.recovery.bytes_in_flight()
+    }
+
+    /// Returns the smoothed RTT, the `smoothed_rtt` of [`stats`](Self::stats), without building
+    /// the other stats.
+    pub fn smoothed_rtt(&self) -> Duration {
+        self.recovery.rtt().smoothed()
+    }
+
     /// Returns whether the connection has counted anything since its counters were last taken.
     pub fn has_counts(&mut self) -> bool {
         self.gather_counters();

@@ -328,3 +328,42 @@ fn the_sent_packet_count_is_the_stats_count_through_coalesced_handshake_datagram
     assert_eq!(packets_per_datagram(&pair.client), [1, 3]);
     assert_eq!(packets_per_datagram(&pair.server), [2, 1]);
 }
+
+#[test]
+fn the_received_bytes_bytes_in_flight_and_smoothed_rtt_are_the_stats_values_at_every_step() {
+    let (epoch, mut pair) = start(Setup::default().pair());
+    let mut seen = Vec::new();
+    let confirmed = pair.run_until(epoch + LIMIT, |pair| {
+        for (side, peer) in [("client", &pair.client), ("server", &pair.server)] {
+            let Some(conn) = &peer.conn else {
+                continue;
+            };
+            let at = pair.now - epoch;
+            let stats = conn.stats();
+            let read = (
+                conn.recv_bytes(),
+                conn.bytes_in_flight(),
+                conn.smoothed_rtt(),
+            );
+            assert_eq!(
+                read,
+                (stats.recv_bytes, stats.bytes_in_flight, stats.smoothed_rtt),
+                "the {side} at {at:?}"
+            );
+            seen.push(read);
+        }
+        pair.client.has_event(&ConnEvent::Confirmed) && pair.server.has_event(&ConnEvent::Confirmed)
+    });
+    assert!(confirmed, "the handshake completes");
+    // Each value changes during the handshake, so the steps check more than one of each.
+    let steps = || seen.windows(2);
+    assert!(
+        steps().any(|w| w[0].0 != w[1].0),
+        "received bytes: {seen:?}"
+    );
+    assert!(
+        steps().any(|w| w[0].1 != w[1].1),
+        "bytes in flight: {seen:?}"
+    );
+    assert!(steps().any(|w| w[0].2 != w[1].2), "smoothed RTT: {seen:?}");
+}

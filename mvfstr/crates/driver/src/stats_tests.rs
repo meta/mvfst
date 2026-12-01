@@ -49,9 +49,11 @@ use crate::lab::Arrival;
 use crate::lab::Bulk;
 use crate::lab::Costs;
 use crate::lab::Lab;
+use crate::lab::LabApp;
 use crate::lab::MemBackend;
 use crate::lab::MemOptions;
 use crate::lab::Net;
+use crate::lab::NetEvent;
 use crate::lab::Probe;
 use crate::lab::SERVER;
 use crate::lab::lab_configs;
@@ -481,6 +483,33 @@ fn datagrams_read_and_their_bytes_are_counted_per_segment() {
     assert_eq!(
         (counters.datagrams_received, counters.bytes_received),
         (3, 120)
+    );
+}
+
+#[test]
+fn a_client_receive_that_finds_only_datagrams_cut_short_counts_nothing() {
+    let rig = Rig::new(Plan::default());
+    rig.establish();
+    rig.lab.run_quiet(Duration::from_millis(500));
+    rig.take_client();
+    rig.lab.net.clear_events();
+    let own = nth_socket(0);
+    rig.lab.net.cut_short(own, 2);
+    rig.lab.settle();
+    let events = rig.lab.net.events();
+    assert!(
+        events.contains(&NetEvent::Recv(own, 0)) && events.contains(&NetEvent::Chunk(own)),
+        "the client took an empty batch: {events:?}"
+    );
+    let c = rig.take_client().counters;
+    assert_eq!(
+        (
+            c.datagrams_received,
+            c.bytes_received,
+            c.packets_processed,
+            c.drops.iter().sum::<u64>()
+        ),
+        (0, 0, 0, 0)
     );
 }
 
@@ -1281,4 +1310,88 @@ fn datagrams_the_server_socket_found_cut_short_count_as_invalid_packet_size() {
     assert_eq!(first.drops[PacketDrop::InvalidPacketSize.index()], 2);
     let second = rig.take_server().counters;
     assert_eq!(second.drops[PacketDrop::InvalidPacketSize.index()], 0);
+}
+
+/// Reads a microbenchmark's setting from the environment variable `name`, else `default`.
+fn bench_setting(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// A microbenchmark of a client's receive turns, the shape of tperf's client: a server sends one
+/// stream of `MVFSTR_CLIENT_RECV_BYTES` bytes (4 MiB by default) under a congestion window held at
+/// `MVFSTR_CLIENT_RECV_BURST` datagrams (16 by default), so each of the client's turns reads one
+/// window's burst, and the client's connection window starts at 1 MiB and autotunes, as tperf's
+/// does, so the client sends MAX_DATA as it reads. The client driver runs `Watch` and the server
+/// `LabApp`, so an instruction counter can collect the client's turns alone; the test prints the
+/// packets the client received, and the cost of one is the difference between two runs of
+/// different lengths divided by the difference of their packets.
+#[test]
+#[ignore = "a microbenchmark, run alone under an instruction counter"]
+fn client_receive_turns() {
+    let total = bench_setting("MVFSTR_CLIENT_RECV_BYTES", 4 << 20);
+    let burst = u32::try_from(bench_setting("MVFSTR_CLIENT_RECV_BURST", 16)).expect("a burst");
+    let lab = Lab::new();
+    let (client_config, server_config, endpoint) = lab_configs();
+    let server_transport = TransportConfig::builder()
+        .initial_window(burst)
+        .max_window(burst)
+        .initial_rtt(Duration::from_millis(1))
+        .max_data(1 << 30)
+        .max_stream_data_uni(1 << 30)
+        .max_streams_uni(1 << 20)
+        .pacing(false)
+        .build()
+        .expect("a transport config");
+    let net = lab.net.clone();
+    let app = LabApp::new(&lab.net, move |_, options| {
+        options.transport = Some(Arc::clone(&server_transport));
+        Bulk::new(&net, 1, Some(total)).0
+    });
+    let options = MemOptions {
+        net: Some(lab.net.clone()),
+        ..MemOptions::default()
+    };
+    let _server = EndpointDriver::builder(Arc::clone(&endpoint), app)
+        .serve(
+            MemBackend::bind(SERVER, &options).expect("the lab binds"),
+            server_config,
+        )
+        .backend_options(options)
+        .host_timers(Lab::timers())
+        .spawn(lab.ctx())
+        .expect("the server starts");
+    let client: Handle = EndpointDriver::builder(endpoint, Watch::client())
+        .backend_options(MemOptions {
+            net: Some(lab.net.clone()),
+            ..MemOptions::default()
+        })
+        .host_timers(Lab::timers())
+        .spawn(lab.ctx())
+        .expect("the client starts");
+    let client_transport = TransportConfig::builder()
+        .initial_rtt(Duration::from_millis(1))
+        .max_data(1 << 20)
+        .max_data_autotune(Some(32 << 20))
+        .max_stream_data_uni(u64::from(u32::MAX))
+        .pacing(false)
+        .build()
+        .expect("a transport config");
+    let (session, probe, _) = Watched::new(&lab.net, 0, Some(0));
+    client
+        .connect(
+            SERVER,
+            ServerName::try_from("localhost").expect("a name"),
+            client_config,
+            ConnOptions {
+                transport: Some(client_transport),
+            },
+            session,
+        )
+        .expect("the client connects");
+    lab.run_until(|| probe.finished.get() == 1);
+    assert_eq!(probe.received.get(), total as u64);
+    println!("recv_packets={}", probe.stats.get().recv_packets);
 }

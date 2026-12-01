@@ -549,6 +549,17 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         }
     }
 
+    /// Counts peer stream `id` opened by a frame, and the peer reaching its stream limit if `id`
+    /// took it there. Kept out of [`peer_frame`](Self::peer_frame), which runs for each STREAM
+    /// frame, so that it stays small enough to inline.
+    #[cold]
+    fn count_peer_opened(&mut self, id: StreamId) {
+        self.count_opened();
+        if self.table.saturates(id) {
+            bump(&mut self.counters.saturated[dir_index(id.dir())]);
+        }
+    }
+
     /// Opens a local stream at `order` with data parts `data`.
     pub(crate) fn open_local(
         &mut self,
@@ -581,10 +592,7 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         Ok(match found {
             PeerStream::Live(key) => Some(self.guard(key.slot(), id)),
             PeerStream::Opened(key) => {
-                self.count_opened();
-                if self.table.saturates(id) {
-                    bump(&mut self.counters.saturated[dir_index(id.dir())]);
-                }
+                self.count_peer_opened(id);
                 self.entry_mut(key.slot()).stream.edges.0 |= Edges::OPENED;
                 Some(self.guard(key.slot(), id))
             }

@@ -3520,7 +3520,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             at.within = 0;
         }
         drop(endpoint);
-        self.stats.borrow_mut().received(received, bytes);
+        self.stats.borrow_mut().received(received, bytes as u64);
         by_connection(&mut routed);
         let mut datagrams: Vec<RxDatagram<'_>> = recycle(mem::take(&mut scratch.datagrams));
         for group in routed.chunk_by_mut(|a, b| a.0 == b.0) {
@@ -3748,8 +3748,10 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 start: start.handled,
                 end: at.handled,
             });
-            let bytes = datagrams.iter().map(|d| d.data.len()).sum();
+            // The connection counts the bytes of every datagram it takes, dropped ones too.
+            let before = conn.recv_bytes();
             let summary = conn.recv_batch(now, &mut datagrams);
+            let bytes = conn.recv_bytes() - before;
             tls_due = summary.tls_due;
             self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
             let mut stats = self.stats.borrow_mut();
