@@ -57,6 +57,11 @@ struct CongestionControlConfig {
   // packet in a loss episode is explicitly acknowledged as spurious.
   bool enableSpuriousLossRecovery{true};
 
+  // Used by: Cuback
+  // Whether cwnd grows faster when the RTT shows bandwidth that cwnd does not
+  // use (draft-kazuho-ccwg-abba).
+  bool enableAbba{false};
+
   // These parameters control how BBR sends ACK_FREQUENCY frames every new RTT.
   //  The first controls how many ack eliciting packets have to be received
   //  to trigger an ACK.

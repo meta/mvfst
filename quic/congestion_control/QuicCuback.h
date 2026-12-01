@@ -10,6 +10,7 @@
 #include <quic/congestion_control/CongestionController.h>
 #include <quic/state/StateData.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -37,11 +38,38 @@ cubackAckedBytes(const CubackEpoch& epoch, double w, double smss);
 [[nodiscard]] double
 cubackIncreaseBytes(const CubackEpoch& epoch, double w, double smss);
 
+// ABBA (draft-kazuho-ccwg-abba) predicts rtt = slope * cwnd + intercept from
+// two points of a congestion epoch. Windows are in bytes and RTTs in
+// microseconds.
+struct AbbaPoint {
+  double cwnd{0};
+  double rtt{0};
+};
+
+struct AbbaLine {
+  double slope{0};
+  double intercept{0};
+};
+
+// The line through the cwnd and RTT at a congestion event and the low point of
+// the epoch that follows.
+[[nodiscard]] AbbaLine abbaFit(const AbbaPoint& high, const AbbaPoint& low);
+
+// The bytes that ABBA adds to cwnd when ackedBytes are acknowledged at the
+// given cwnd and latest RTT.
+[[nodiscard]] double abbaIncrease(
+    const AbbaLine& line,
+    const AbbaPoint& latest,
+    double ackedBytes,
+    const CubackEpoch& epoch);
+
 // Cuback, as specified in draft-kazuho-ccwg-cuback-01: CUBIC (RFC 9438) whose
 // congestion avoidance is driven by acknowledged bytes. Slow start is HyStart++
 // (RFC 9406). On an L4S path, its response to CE marks follows Prague
 // (draft-briscoe-iccrg-prague-congestion-control-04). On other paths, a CE mark
-// outside slow start reduces cwnd by the ABE factor (RFC 8511).
+// outside slow start reduces cwnd by the ABE factor (RFC 8511). With
+// ccaConfig.enableAbba, cwnd also grows faster in congestion avoidance when the
+// RTT shows bandwidth that cwnd does not use (draft-kazuho-ccwg-abba).
 class Cuback : public CongestionController {
  public:
   enum class State : uint8_t {
@@ -78,6 +106,32 @@ class Cuback : public CongestionController {
   [[nodiscard]] State getState() const noexcept;
 
  private:
+  // The high point is the cwnd and RTT at a congestion event; after a loss, its
+  // RTT falls to the lowest RTT of the recovery. The low point is the cwnd at
+  // the end of the recovery and the lowest RTT since.
+  struct Abba {
+    AbbaPoint high;
+    bool lossEvent{false};
+    Optional<AbbaPoint> low;
+    AbbaLine line;
+    bool throughOrigin{false};
+  };
+
+  // The lowest RTT over the last min RTT, kept in four slots so that the
+  // window advances without dropping every recent sample at once.
+  class RttFloor {
+   public:
+    void onSample(
+        std::chrono::microseconds rtt,
+        TimePoint now,
+        std::chrono::microseconds minRtt);
+    [[nodiscard]] Optional<std::chrono::microseconds> get() const;
+
+   private:
+    std::array<std::chrono::microseconds, 4> slots_{};
+    Optional<TimePoint> newestSlotEnd_;
+  };
+
   // The state before the latest loss-triggered congestion event, kept until
   // its losses turn out spurious or real.
   struct UndoState {
@@ -88,6 +142,7 @@ class Cuback : public CongestionController {
     State state;
     PacketNum recoveryEndPacketNum;
     bool l4sEpoch;
+    Optional<Abba> abba;
     // Packets of the event that are declared lost and not acknowledged.
     uint64_t lostPackets;
   };
@@ -108,6 +163,13 @@ class Cuback : public CongestionController {
   void startHystartRound();
   void growInCongestionAvoidance(uint64_t ackedBytes);
   void enterCongestionAvoidance(std::string_view trigger);
+
+  void startAbba(bool ce);
+  void lowerAbbaHighRtt();
+  void startAbbaLowPoint();
+  void updateAbba();
+  void accelerate(uint64_t cwndBytes, uint64_t ackedBytes);
+  [[nodiscard]] std::chrono::microseconds latestRtt() const;
 
   [[nodiscard]] Optional<UndoState> undoState(const LossEvent& loss) const;
   [[nodiscard]] bool isCwndLimited(const AckEvent& ack) const;
@@ -156,6 +218,8 @@ class Cuback : public CongestionController {
   // The window at the L4S mark that ended slow start, until the recovery ends.
   Optional<uint64_t> l4sExitCwndBytes_;
   Optional<UndoState> undo_;
+  Optional<Abba> abba_;
+  RttFloor rttFloor_;
 
   PacketNum hystartRoundEndPacketNum_{0};
   std::chrono::microseconds lastRoundMinRtt_{std::chrono::microseconds::max()};

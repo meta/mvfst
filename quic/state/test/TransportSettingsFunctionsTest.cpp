@@ -69,6 +69,7 @@ TEST_F(TransportSettingsFunctionsTest, FullConfig) {
       "\"drainToTarget\": \"1\", "
       "\"leaveHeadroomForCwndLimited\": \"1\", "
       "\"enableSpuriousLossRecovery\": false, "
+      "\"enableAbba\": true, "
       "\"ackFrequencyConfig\": {"
       "\"ackElicitingThreshold\": 99, "
       "\"reorderingThreshold\": \"88\", "
@@ -98,6 +99,7 @@ TEST_F(TransportSettingsFunctionsTest, FullConfig) {
   EXPECT_EQ(config.onlyGrowCwndWhenLimited, true);
   EXPECT_EQ(config.leaveHeadroomForCwndLimited, true);
   EXPECT_EQ(config.enableSpuriousLossRecovery, false);
+  EXPECT_EQ(config.enableAbba, true);
   EXPECT_EQ(config.ignoreInflightLongTerm, true);
   EXPECT_EQ(config.ignoreShortTerm, true);
   EXPECT_EQ(config.exitStartupOnLoss, false);
@@ -133,6 +135,7 @@ TEST_F(TransportSettingsFunctionsTest, UnspecifiedFieldsAreDefaulted) {
   EXPECT_EQ(config.probeRttDisabledIfAppLimited, false);
   EXPECT_EQ(config.drainToTarget, false);
   EXPECT_EQ(config.enableSpuriousLossRecovery, true);
+  EXPECT_EQ(config.enableAbba, false);
   EXPECT_EQ(config.ignoreInflightLongTerm, false);
   EXPECT_EQ(config.ignoreShortTerm, false);
   EXPECT_EQ(config.exitStartupOnLoss, true);

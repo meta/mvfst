@@ -174,6 +174,70 @@ TEST(CubackCurveTest, IncreaseStaysFiniteAtExtremes) {
   }
 }
 
+// A line on which the RTT in microseconds equals cwnd in bytes.
+constexpr AbbaLine kUnitLine{.slope = 1, .intercept = 0};
+
+TEST(CubackAbbaTest, FitIsFlatBelowAFiveMsSpan) {
+  const auto line =
+      abbaFit({.cwnd = 50000, .rtt = 104900}, {.cwnd = 35000, .rtt = 100000});
+  EXPECT_EQ(line.slope, 0);
+  EXPECT_EQ(line.intercept, 100000);
+}
+
+TEST(CubackAbbaTest, FitKeepsTwoThirdsOfTheSlope) {
+  // 30 ms over 15000 bytes is 2 us per byte, below the line through the origin.
+  const auto line =
+      abbaFit({.cwnd = 50000, .rtt = 150000}, {.cwnd = 35000, .rtt = 120000});
+  EXPECT_NEAR(line.slope, 2.0 * 2 / 3, 1e-9);
+  EXPECT_NEAR(line.intercept, 120000 - 35000 * 2.0 * 2 / 3, 1e-6);
+}
+
+TEST(CubackAbbaTest, FitStopsAtTheLineThroughTheOrigin) {
+  const auto line =
+      abbaFit({.cwnd = 50000, .rtt = 300000}, {.cwnd = 35000, .rtt = 100000});
+  EXPECT_NEAR(line.slope, 100000.0 / 35000 * 2 / 3, 1e-9);
+  EXPECT_NEAR(line.intercept, 100000.0 / 3, 1e-6);
+}
+
+TEST(CubackAbbaTest, NoIncreaseAtOrAboveTheLine) {
+  const CubackEpoch epoch{.cwndPrior = 10000};
+  EXPECT_EQ(
+      abbaIncrease(kUnitLine, {.cwnd = 20000, .rtt = 20000}, 1000, epoch), 0);
+  EXPECT_EQ(
+      abbaIncrease(kUnitLine, {.cwnd = 20000, .rtt = 25000}, 1000, epoch), 0);
+  const AbbaLine flat{.slope = 0, .intercept = 30000};
+  EXPECT_EQ(abbaIncrease(flat, {.cwnd = 20000, .rtt = 10000}, 1000, epoch), 0);
+}
+
+TEST(CubackAbbaTest, IncreaseTakesThreeFifthsOfTheRoom) {
+  // The RTT predicts a window of 18000 against 20000 in hand, a 10% room.
+  const CubackEpoch epoch{.cwndPrior = 10000};
+  EXPECT_NEAR(
+      abbaIncrease(kUnitLine, {.cwnd = 20000, .rtt = 18000}, 1000, epoch),
+      1000 * 0.1 * 3 / 5,
+      1e-9);
+}
+
+TEST(CubackAbbaTest, IncreaseIsCappedBelowCwndPriorOverBeta) {
+  const AbbaPoint latest{.cwnd = 20000, .rtt = 2000};
+  CubackEpoch epoch{.cwndPrior = 30000};
+  EXPECT_NEAR(
+      abbaIncrease(kUnitLine, latest, 1000, epoch),
+      1000 * (std::pow(kBeta, -2.0 / 3) - 1),
+      1e-9);
+  epoch.abe = true;
+  EXPECT_NEAR(
+      abbaIncrease(kUnitLine, latest, 1000, epoch),
+      1000 * (std::pow(kBetaAbe, -2.0 / 3) - 1),
+      1e-9);
+}
+
+TEST(CubackAbbaTest, IncreaseIsAtMostHalfTheAckedBytes) {
+  const CubackEpoch epoch{.cwndPrior = 10000};
+  EXPECT_EQ(
+      abbaIncrease(kUnitLine, {.cwnd = 20000, .rtt = 100}, 1000, epoch), 500);
+}
+
 class CubackTest : public Test {
  public:
   void SetUp() override {
@@ -222,12 +286,13 @@ class CubackTest : public Test {
   void ack(
       Cuback& cuback,
       const std::vector<PacketNum>& packetNums,
-      std::chrono::microseconds rtt = 100ms) {
+      std::chrono::microseconds rtt = 100ms,
+      std::chrono::microseconds ackDelay = 0us) {
     now_ += 1ms;
     auto ackEvent = AckEvent::Builder()
                         .setAckTime(now_)
                         .setAdjustedAckTime(now_)
-                        .setAckDelay(0us)
+                        .setAckDelay(ackDelay)
                         .setPacketNumberSpace(PacketNumberSpace::AppData)
                         .setLargestAckedPacket(std::ranges::max(packetNums))
                         .build();
@@ -248,7 +313,7 @@ class CubackTest : public Test {
       outstanding_.erase(packetNum);
     }
     ackEvent.rttSample = rtt;
-    updateRtt(*conn_, rtt, 0us);
+    updateRtt(*conn_, rtt, ackDelay);
     onPacketAckOrLossWrapper(conn_.get(), &cuback, ackEvent, std::nullopt);
     // The transport passes each ACK to the L4S tracker after the congestion
     // controller.
@@ -387,6 +452,38 @@ class CubackTest : public Test {
     }
     ack(cuback, {send(cuback)}, rtt);
     return kPacketSize;
+  }
+
+  // Acks whole flights at `rtt` until cwnd reaches `cwnd`. Returns the bytes
+  // acked.
+  uint64_t
+  growTo(Cuback& cuback, uint64_t cwnd, std::chrono::microseconds rtt = 100ms) {
+    uint64_t acked = 0;
+    while (cuback.getCongestionWindow() < cwnd) {
+      const auto flight = fillCwnd(cuback);
+      ack(cuback, flight, rtt);
+      acked += flight.size() * kPacketSize;
+    }
+    return acked;
+  }
+
+  struct AbbaStart {
+    CubackEpoch epoch;
+    uint64_t reduced{0};
+    // The bytes acknowledged since the recovery ended.
+    uint64_t acked{0};
+  };
+
+  // Turns ABBA on, reduces cwnd with a loss at 50 packets, ends the recovery
+  // and grows one packet past the reduced window, all at 100 ms.
+  AbbaStart startAbbaEpoch(Cuback& cuback) {
+    conn_->transportSettings.ccaConfig.enableAbba = true;
+    const auto cwndPrior = reduceAt(cuback, 50 * kPacketSize);
+    const auto epoch = epochAfterReduction(cwndPrior, conn_->lossState.srtt);
+    const auto reduced = cuback.getCongestionWindow();
+    auto acked = endRecovery(cuback);
+    acked += growTo(cuback, reduced + kPacketSize);
+    return {.epoch = epoch, .reduced = reduced, .acked = acked};
   }
 
   // Runs the first two flights of HyStart++ on a new connection, the second
@@ -1316,6 +1413,219 @@ TEST_F(CubackTest, L4sCeIsIgnoredBeforeValidation) {
   const auto flight = fillCwnd(cuback);
   ackL4s(cuback, {flight[0]}, 1);
   EXPECT_EQ(cuback.getState(), State::SlowStart);
+}
+
+TEST_F(CubackTest, AbbaAcceleratesWhenTheRttFallsBelowTheLine) {
+  Cuback cuback(*conn_);
+  const auto start = startAbbaEpoch(cuback);
+  const auto flight = fillCwnd(cuback);
+  const auto cwnd = cuback.getCongestionWindow();
+  ack(cuback, {flight[0]}, 90ms);
+  // The low point keeps the reduced window and takes the lower RTT.
+  const auto line = abbaFit(
+      {.cwnd = start.epoch.cwndPrior, .rtt = 100000},
+      {.cwnd = static_cast<double>(start.reduced), .rtt = 90000});
+  const auto increase = abbaIncrease(
+      line,
+      {.cwnd = static_cast<double>(cwnd), .rtt = 90000},
+      kPacketSize,
+      start.epoch);
+  ASSERT_GT(increase, 1);
+  ASSERT_EQ(
+      cwndAfterAcking(start.epoch, start.reduced, start.acked + kPacketSize),
+      cwnd);
+  EXPECT_EQ(
+      cuback.getCongestionWindow(), cwnd + static_cast<uint64_t>(increase));
+}
+
+TEST_F(CubackTest, AbbaWaitsForAFiveMsSpan) {
+  Cuback cuback(*conn_);
+  const auto start = startAbbaEpoch(cuback);
+  ack(cuback, {fillCwnd(cuback)[0]}, 96ms);
+  EXPECT_EQ(
+      cuback.getCongestionWindow(),
+      cwndAfterAcking(start.epoch, start.reduced, start.acked + kPacketSize));
+}
+
+TEST_F(CubackTest, AbbaHighPointOfALossTakesTheLowestRttOfTheRecovery) {
+  conn_->transportSettings.ccaConfig.enableAbba = true;
+  Cuback cuback(*conn_);
+  const auto cwndPrior = reduceAt(cuback, 50 * kPacketSize);
+  const auto epoch = epochAfterReduction(cwndPrior, conn_->lossState.srtt);
+  const auto reduced = cuback.getCongestionWindow();
+  // The RTT falls from 100 ms to 94 ms during the recovery, so a 90 ms sample
+  // after it stays within 5 ms of the high point and the line stays flat.
+  const auto rest = inFlight();
+  ack(cuback, {rest[0]}, 94ms);
+  ack(cuback, {rest.begin() + 1, rest.end()}, 120ms);
+  ack(cuback, {send(cuback)}, 120ms);
+  const auto acked = kPacketSize + growTo(cuback, reduced + kPacketSize, 120ms);
+  ack(cuback, {fillCwnd(cuback)[0]}, 90ms);
+  EXPECT_EQ(
+      cuback.getCongestionWindow(),
+      cwndAfterAcking(epoch, reduced, acked + kPacketSize));
+}
+
+TEST_F(CubackTest, AbbaHighPointOfACeMarkTakesTheRttFloor) {
+  conn_->ecnState = ECNState::ValidatedECN;
+  conn_->transportSettings.ccaConfig.enableAbba = true;
+  Cuback cuback(*conn_);
+  while (cuback.getCongestionWindow() < 50 * kPacketSize) {
+    ack(cuback, fillCwnd(cuback));
+  }
+  // The RTT rises to 130 ms with the mark. The high point keeps the 100 ms
+  // floor from before it, and the 90 ms samples of the recovery do not lower
+  // it. The ACK that ends the recovery puts the low point at 87 ms.
+  const auto flight = fillCwnd(cuback);
+  ack(cuback, {flight[0]}, 130ms);
+  const auto cwndPrior = cuback.getCongestionWindow();
+  conn_->ackStates.appDataAckState.ecnCECountEchoed = 1;
+  ack(cuback, {flight[1]}, 130ms);
+  ASSERT_EQ(cuback.getState(), State::Recovery);
+  const auto epoch = epochAfterReduction(cwndPrior, conn_->lossState.srtt);
+  const auto reduced = cuback.getCongestionWindow();
+  ack(cuback, inFlight(), 90ms);
+  ack(cuback, {send(cuback)}, 87ms);
+  const auto acked = kPacketSize + growTo(cuback, reduced + kPacketSize);
+  // Above the low point, the increase depends on the slope of the line.
+  const auto next = fillCwnd(cuback);
+  const auto cwnd = cuback.getCongestionWindow();
+  ack(cuback, {next[0]}, 87300us);
+  const auto line = abbaFit(
+      {.cwnd = static_cast<double>(cwndPrior), .rtt = 100000},
+      {.cwnd = static_cast<double>(reduced), .rtt = 87000});
+  const auto increase = abbaIncrease(
+      line,
+      {.cwnd = static_cast<double>(cwnd), .rtt = 87300},
+      kPacketSize,
+      epoch);
+  ASSERT_GT(increase, 1);
+  ASSERT_EQ(cwndAfterAcking(epoch, reduced, acked + kPacketSize), cwnd);
+  EXPECT_EQ(
+      cuback.getCongestionWindow(), cwnd + static_cast<uint64_t>(increase));
+}
+
+TEST_F(CubackTest, AbbaAcceleratesAtAFlatRttWellPastTheReducedWindow) {
+  // The cwnd after each flight following a loss at 20 packets, all at 100 ms.
+  uint64_t cwndPrior = 0;
+  const auto cwnds = [this, &cwndPrior](bool abba) {
+    outstanding_.clear();
+    SetUp();
+    conn_->transportSettings.ccaConfig.enableAbba = abba;
+    Cuback cuback(*conn_);
+    cwndPrior = reduceAt(cuback, 20 * kPacketSize);
+    endRecovery(cuback);
+    std::vector<uint64_t> result;
+    for (int i = 0; i < 60; i++) {
+      ack(cuback, fillCwnd(cuback));
+      result.push_back(cuback.getCongestionWindow());
+    }
+    return result;
+  };
+  const auto plain = cwnds(false);
+  const auto accelerated = cwnds(true);
+  // ABBA starts only after cwnd passes 1.3 times the window that met the loss,
+  // and then cwnd grows faster.
+  const auto [diverged, _] = std::ranges::mismatch(plain, accelerated);
+  ASSERT_NE(diverged, plain.end());
+  const auto index = std::distance(plain.begin(), diverged);
+  ASSERT_GT(index, 0);
+  EXPECT_GT(
+      static_cast<double>(plain[index - 1]),
+      static_cast<double>(cwndPrior) * (2 - kBeta));
+  EXPECT_GT(accelerated[index], plain[index]);
+}
+
+TEST_F(CubackTest, AbbaModelReturnsWhenTheLossWasSpurious) {
+  conn_->transportSettings.ccaConfig.enableAbba = true;
+  Cuback cuback(*conn_);
+  const auto cwndPrior = reduceAt(cuback, 50 * kPacketSize);
+  const auto epoch = epochAfterReduction(cwndPrior, conn_->lossState.srtt);
+  const auto reduced = cuback.getCongestionWindow();
+  // The ACK that ends the recovery moves the low point to 90 ms.
+  ack(cuback, inFlight());
+  ack(cuback, {send(cuback)}, 90ms);
+  auto acked = kPacketSize;
+  // The loss of the first event is settled, so the next event can be undone.
+  conn_->outstandings.declaredLostCount = 0;
+  const auto flight = fillCwnd(cuback);
+  lose(cuback, {flight[0]});
+  ackSpurious(cuback, 1);
+  ack(cuback, {flight.begin() + 1, flight.end()});
+  acked += (flight.size() - 1) * kPacketSize;
+  acked += growTo(cuback, reduced + kPacketSize);
+  const auto next = fillCwnd(cuback);
+  const auto cwnd = cuback.getCongestionWindow();
+  ack(cuback, {next[0]}, 90ms);
+  const auto line = abbaFit(
+      {.cwnd = static_cast<double>(cwndPrior), .rtt = 100000},
+      {.cwnd = static_cast<double>(reduced), .rtt = 90000});
+  const auto increase = abbaIncrease(
+      line,
+      {.cwnd = static_cast<double>(cwnd), .rtt = 90000},
+      kPacketSize,
+      epoch);
+  ASSERT_GT(increase, 1);
+  ASSERT_EQ(cwndAfterAcking(epoch, reduced, acked + kPacketSize), cwnd);
+  EXPECT_EQ(
+      cuback.getCongestionWindow(), cwnd + static_cast<uint64_t>(increase));
+}
+
+TEST_F(CubackTest, PersistentCongestionClearsTheAbbaModel) {
+  // The cwnd after the same ACKs with ABBA on or off. The model has a low point
+  // at 90 ms when a packet of the recovery is lost to persistent congestion,
+  // and the samples that follow are at 50 ms.
+  const auto cwnd = [this](bool abba) {
+    outstanding_.clear();
+    SetUp();
+    conn_->transportSettings.ccaConfig.enableAbba = abba;
+    Cuback cuback(*conn_);
+    reduceAt(cuback, 50 * kPacketSize);
+    const auto rest = inFlight();
+    ack(cuback, {send(cuback)}, 90ms);
+    lose(cuback, {rest[0]}, /* persistentCongestion= */ true);
+    ack(cuback, {rest.begin() + 1, rest.end()}, 50ms);
+    for (int i = 0; i < 30; i++) {
+      ack(cuback, fillCwnd(cuback), 50ms);
+    }
+    return cuback.getCongestionWindow();
+  };
+  EXPECT_EQ(cwnd(true), cwnd(false));
+}
+
+TEST_F(CubackTest, AbbaRemovesTheAckDelayFromTheLatestRtt) {
+  // The cwnd after an ACK at `rtt` with `ackDelay`, once both points are at
+  // 130 ms. The min RTT is 100 ms.
+  const auto cwnd = [this](
+                        std::chrono::microseconds rtt,
+                        std::chrono::microseconds ackDelay) {
+    outstanding_.clear();
+    SetUp();
+    conn_->transportSettings.ccaConfig.enableAbba = true;
+    Cuback cuback(*conn_);
+    while (cuback.getCongestionWindow() < 50 * kPacketSize) {
+      ack(cuback, fillCwnd(cuback));
+    }
+    const auto flight = fillCwnd(cuback);
+    ack(cuback, {flight[0]}, 130ms);
+    lose(cuback, {flight[1]});
+    const auto reduced = cuback.getCongestionWindow();
+    endRecovery(cuback, 130ms);
+    growTo(cuback, reduced + kPacketSize, 130ms);
+    ack(cuback, {fillCwnd(cuback)[0]}, rtt, ackDelay);
+    return cuback.getCongestionWindow();
+  };
+  EXPECT_EQ(cwnd(130ms, 25ms), cwnd(105ms, 0us));
+  EXPECT_LT(cwnd(130ms, 0us), cwnd(105ms, 0us));
+}
+
+TEST_F(CubackTest, AbbaNeedsACwndLimitedSender) {
+  Cuback cuback(*conn_);
+  startAbbaEpoch(cuback);
+  const auto cwnd = cuback.getCongestionWindow();
+  cuback.setAppLimited();
+  ack(cuback, send(cuback, 2), 90ms);
+  EXPECT_EQ(cuback.getCongestionWindow(), cwnd);
 }
 
 } // namespace quic::test

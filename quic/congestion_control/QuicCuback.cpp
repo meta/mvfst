@@ -46,6 +46,10 @@ constexpr double kL4sPacingGain = 1;
 // The window at the end of the L4S slow-start exit, as a fraction of the
 // window at the mark.
 constexpr double kBetaL4sExit = 0.85;
+// ABBA leaves its line flat until the two points differ by this much RTT, and
+// keeps this share of the fitted slope.
+constexpr std::chrono::microseconds kAbbaRttSpanThresh = 5ms;
+constexpr double kAbbaMaxSlopeRatio = 2.0 / 3;
 
 constexpr auto kEcnTrigger = "ecn";
 constexpr auto kL4sTrigger = "l4s";
@@ -94,6 +98,43 @@ double cubackIncreaseBytes(const CubackEpoch& epoch, double w, double smss) {
           cubackAckedBytes(epoch, w, smss));
 }
 
+AbbaLine abbaFit(const AbbaPoint& high, const AbbaPoint& low) {
+  if (high.rtt - low.rtt < static_cast<double>(kAbbaRttSpanThresh.count())) {
+    return {.slope = 0, .intercept = low.rtt};
+  }
+  // The slope stops at the line through the origin, on which cwnd is the
+  // bandwidth times the RTT.
+  const double originSlope = low.rtt / low.cwnd;
+  const double span = high.cwnd - low.cwnd;
+  const double slope = kAbbaMaxSlopeRatio *
+      (span > 0 ? std::min((high.rtt - low.rtt) / span, originSlope)
+                : originSlope);
+  return {.slope = slope, .intercept = low.rtt - slope * low.cwnd};
+}
+
+double abbaIncrease(
+    const AbbaLine& line,
+    const AbbaPoint& latest,
+    double ackedBytes,
+    const CubackEpoch& epoch) {
+  if (line.slope <= 0 || latest.rtt <= 0 ||
+      latest.rtt >= line.slope * latest.cwnd + line.intercept) {
+    return 0;
+  }
+  // Each round trip takes 1 / (1 + 2/3) of the room that the RTT shows. With
+  // feedback a round trip late, the run stays within the margin that the
+  // flattened slope leaves.
+  const double windowAtRtt = (latest.rtt - line.intercept) / line.slope;
+  double gain = (1 - windowAtRtt / latest.cwnd) / (1 + kAbbaMaxSlopeRatio);
+  const double beta = epoch.abe ? kBetaAbe : kBetaCubic;
+  if (latest.cwnd < epoch.cwndPrior / beta) {
+    // A round trip grows cwnd by at most beta^(-2/3) here, so the reduction
+    // that follows leaves cwnd below the window that met congestion.
+    gain = std::min(gain, std::pow(beta, -2.0 / 3) - 1);
+  }
+  return std::min(ackedBytes * gain, ackedBytes / 2);
+}
+
 Cuback::Cuback(QuicConnectionStateBase& conn)
     : conn_(conn),
       cwndBytes_(boundedCwnd(
@@ -140,6 +181,9 @@ void Cuback::onPacketAckOrLoss(
   }
 
   if (ack) {
+    if (ack->rttSample && conn_.transportSettings.ccaConfig.enableAbba) {
+      rttFloor_.onSample(latestRtt(), ack->ackTime, conn_.lossState.mrtt);
+    }
     if (l4sEpoch_ && !isL4s()) {
       endL4sEpoch();
     }
@@ -233,6 +277,7 @@ void Cuback::onSpuriousLosses(const AckEvent& ack) {
     pendingBytes_ = undo_->pendingBytes;
     recoveryEndPacketNum_ = undo_->recoveryEndPacketNum;
     l4sEpoch_ = undo_->l4sEpoch;
+    abba_ = undo_->abba;
     setState(undo_->state, kSpuriousLossTrigger);
   }
   undo_.reset();
@@ -281,6 +326,7 @@ void Cuback::onL4sCe(const AckEvent& ack) {
   ssthreshBytes_ = cwndBytes_;
   pendingBytes_ = 0;
   l4sEpoch_ = true;
+  abba_.reset();
   ignoreCeUntil_ = ack.ackTime + conn_.ecnL4sTracker->getRttVirt();
   if (slowStart) {
     // The packets in flight left during the overshoot of slow start, so their
@@ -331,10 +377,12 @@ void Cuback::onLoss(const LossEvent& loss) {
 void Cuback::onAck(const AckEvent& ack) {
   if (state_ == State::Recovery) {
     if (*ack.largestNewlyAckedPacket < recoveryEndPacketNum_) {
+      lowerAbbaHighRtt();
       return;
     }
     setState(State::CongestionAvoidance, kRecoveryEndTrigger);
     finishL4sSlowStartExit();
+    startAbbaLowPoint();
   }
   const uint64_t ackedBytes = ackedBytesAfterRecovery(ack);
   const bool grow = isCwndLimited(ack);
@@ -344,9 +392,12 @@ void Cuback::onAck(const AckEvent& ack) {
       onSlowStartAck(ack, ackedBytes, grow);
       break;
     case State::CongestionAvoidance:
+      updateAbba();
       if (grow) {
+        const uint64_t cwnd = cwndBytes_;
         growInCongestionAvoidance(
             l4sEpoch_ ? unmarkedBytes(ackedBytes) : ackedBytes);
+        accelerate(cwnd, ackedBytes);
       }
       break;
     case State::Recovery:
@@ -399,6 +450,7 @@ void Cuback::onCongestionEvent(std::string_view trigger, bool ce) {
   epoch_.cwndEpoch = static_cast<double>(cwndBytes_);
   pendingBytes_ = 0;
   recoveryEndPacketNum_ = nextPacketNum();
+  startAbba(ce);
   setState(State::Recovery, trigger);
 }
 
@@ -407,6 +459,7 @@ void Cuback::onPersistentCongestion() {
   setCwnd(conn_.transportSettings.minCwndInMss * conn_.udpSendPacketLen);
   pendingBytes_ = 0;
   l4sEpoch_ = false;
+  abba_.reset();
   // The packets that were in flight still belong to the congestion event, so
   // their losses do not reduce cwnd again.
   recoveryEndPacketNum_ = nextPacketNum();
@@ -515,6 +568,118 @@ void Cuback::enterCongestionAvoidance(std::string_view trigger) {
   setState(State::CongestionAvoidance, trigger);
 }
 
+void Cuback::startAbba(bool ce) {
+  if (!conn_.transportSettings.ccaConfig.enableAbba) {
+    return;
+  }
+  // A CE mark reports a queue that formed before it, so its RTT comes from the
+  // round trip before the mark. After a loss, the queue stays full until the
+  // recovery ends.
+  const auto rtt = ce ? rttFloor_.get().value_or(latestRtt()) : latestRtt();
+  abba_.emplace();
+  abba_->high = {
+      .cwnd = epoch_.cwndPrior, .rtt = static_cast<double>(rtt.count())};
+  abba_->lossEvent = !ce;
+}
+
+void Cuback::lowerAbbaHighRtt() {
+  if (abba_ && abba_->lossEvent) {
+    abba_->high.rtt =
+        std::min(abba_->high.rtt, static_cast<double>(latestRtt().count()));
+  }
+}
+
+void Cuback::startAbbaLowPoint() {
+  if (!abba_) {
+    return;
+  }
+  abba_->low = AbbaPoint{
+      .cwnd = static_cast<double>(cwndBytes_), .rtt = abba_->high.rtt};
+  abba_->line = abbaFit(abba_->high, *abba_->low);
+}
+
+void Cuback::updateAbba() {
+  if (!abba_ || !abba_->low) {
+    return;
+  }
+  auto& abba = *abba_;
+  const auto latest = static_cast<double>(latestRtt().count());
+  // A lower RTT at a larger window shows that jitter inflated the RTT of the
+  // low point.
+  if (!abba.throughOrigin && latest > 0 && latest < abba.low->rtt) {
+    abba.low->rtt = latest;
+    abba.line = abbaFit(abba.high, *abba.low);
+  }
+  const double beta = epoch_.abe ? kBetaAbe : kBetaCubic;
+  const auto cwnd = static_cast<double>(cwndBytes_);
+  if (abba.throughOrigin || cwnd <= abba.high.cwnd * (2 - beta)) {
+    return;
+  }
+  // Well past the window that met congestion, the line runs from the origin
+  // through the current window, and growth stays fast until the RTT rises to
+  // meet it.
+  const auto rtt =
+      static_cast<double>(rttFloor_.get().value_or(latestRtt()).count());
+  abba.line = {
+      .slope =
+          std::max(rtt, abba.line.slope * cwnd + abba.line.intercept) / cwnd,
+      .intercept = 0};
+  abba.throughOrigin = true;
+}
+
+void Cuback::accelerate(uint64_t cwndBytes, uint64_t ackedBytes) {
+  if (!abba_) {
+    return;
+  }
+  const auto increase = abbaIncrease(
+      abba_->line,
+      {.cwnd = static_cast<double>(cwndBytes),
+       .rtt = static_cast<double>(latestRtt().count())},
+      static_cast<double>(ackedBytes),
+      epoch_);
+  const auto accelerated = cwndBytes + static_cast<uint64_t>(increase);
+  if (accelerated > cwndBytes_) {
+    setCwnd(accelerated);
+  }
+}
+
+std::chrono::microseconds Cuback::latestRtt() const {
+  // The sample keeps its ACK delay when removing it would take the sample below
+  // the min RTT.
+  const auto& lossState = conn_.lossState;
+  const auto withoutAckDelay =
+      lossState.lrtt - lossState.maybeLrttAckDelay.value_or(0us);
+  return withoutAckDelay > lossState.mrtt ? withoutAckDelay : lossState.lrtt;
+}
+
+void Cuback::RttFloor::onSample(
+    std::chrono::microseconds rtt,
+    TimePoint now,
+    std::chrono::microseconds minRtt) {
+  const auto slotLength =
+      std::max<std::chrono::microseconds>(minRtt / std::ssize(slots_), 1us);
+  if (!newestSlotEnd_) {
+    slots_.fill(std::chrono::microseconds::max());
+    newestSlotEnd_ = now + slotLength;
+  } else if (now >= *newestSlotEnd_) {
+    const auto endedSlots = (now - *newestSlotEnd_) / slotLength + 1;
+    const auto shift = std::min<std::ptrdiff_t>(endedSlots, std::ssize(slots_));
+    std::ranges::copy_backward(
+        slots_.begin(), slots_.end() - shift, slots_.end());
+    std::ranges::fill_n(
+        slots_.begin(), shift, std::chrono::microseconds::max());
+    *newestSlotEnd_ += slotLength * endedSlots;
+  }
+  slots_[0] = std::min(slots_[0], rtt);
+}
+
+Optional<std::chrono::microseconds> Cuback::RttFloor::get() const {
+  if (!newestSlotEnd_) {
+    return std::nullopt;
+  }
+  return *std::ranges::min_element(slots_);
+}
+
 Optional<Cuback::UndoState> Cuback::undoState(const LossEvent& loss) const {
   // While losses of an earlier event are pending, the spurious ACK counts of
   // the two events are indistinguishable.
@@ -530,6 +695,7 @@ Optional<Cuback::UndoState> Cuback::undoState(const LossEvent& loss) const {
       .state = state_,
       .recoveryEndPacketNum = recoveryEndPacketNum_,
       .l4sEpoch = l4sEpoch_,
+      .abba = abba_,
       .lostPackets = loss.lostPackets};
 }
 
