@@ -436,7 +436,7 @@ class QuicClientTransportTestBase : public virtual testing::Test {
       : eventbase_(std::make_unique<folly::EventBase>()),
         qEvb_(std::make_shared<FollyQuicEventBase>(eventbase_.get())) {}
 
-  virtual ~QuicClientTransportTestBase() = default;
+  ~QuicClientTransportTestBase() override = default;
 
   struct TestReadData {
     ReceivedUdpPacket udpPacket;
@@ -479,7 +479,7 @@ class QuicClientTransportTestBase : public virtual testing::Test {
     return false;
   }
 
-  void SetUp() {
+  void SetUp() override {
     auto socket =
         std::make_unique<testing::NiceMock<quic::test::MockAsyncUDPSocket>>(
             qEvb_);
