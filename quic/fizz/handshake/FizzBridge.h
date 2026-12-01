@@ -87,7 +87,7 @@ class FizzAead final : public Aead {
     if (result.has_value()) {
       return Optional<BufPtr>(std::move(result.value()));
     } else {
-      return Optional<BufPtr>();
+      return {};
     }
   }
 
