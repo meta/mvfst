@@ -10,13 +10,14 @@
 //! parts or an attempt that seals a PING. Census tests count what one side of a connected pair
 //! allocates on a steady path after a warm-up: bulk send with ACK processing, bulk receive with
 //! consume, DATAGRAM receive, and a loss and retransmit cycle, plus a forged Initial through route
-//! and accept. Stream censuses count what a receive buffer allocates for in-order read cycles and
-//! for a short request, whose bytes the application either drops or holds, and what a send buffer
-//! allocates for in-order ACKs and for a first push after a reaped stream. Key censuses count what
-//! one level's key set and one key update built from raw traffic secrets allocate. The census of a
-//! path that is already clean asserts 0, the short-request and first-push censuses pin their
-//! count, and the other censuses assert their count as an upper bound. A global allocator counts
-//! every allocation on each test's thread, and the binary holds only these tests.
+//! and accept. Stream censuses count what a receive buffer allocates for in-order read cycles,
+//! published at each insert or once per batch, and for a short request, whose bytes the application
+//! either drops or holds, and what a send buffer allocates for in-order ACKs and for a first push
+//! after a reaped stream. Key censuses count what one level's key set and one key update built from
+//! raw traffic secrets allocate. The census of a path that is already clean asserts 0, the
+//! short-request and first-push censuses pin their count, and the other censuses assert their count
+//! as an upper bound. A global allocator counts every allocation on each test's thread, and the
+//! binary holds only these tests.
 
 use std::alloc::GlobalAlloc;
 use std::alloc::Layout;
@@ -798,6 +799,54 @@ fn census_in_order_read_cycles_allocate_nothing_once_warm() {
     // A cycle spans 4 and 5 pages in turn, so the first two warm up.
     assert_eq!(pool.pages_allocated(), 5);
     assert_eq!(counts[2..], [0, 0], "in-order read cycles: {counts:?}");
+}
+
+/// Inserts [`CYCLE_FRAMES`] in-order frames into `buf` from `offset` as a receive batch does,
+/// publishing them once at its end, then consumes every byte. Returns what that allocated, the
+/// readable segments the batch published and the offset after the cycle.
+fn batch_read_cycle(buf: &mut RecvBuffer, pool: &PagePool, offset: u64) -> (usize, usize, u64) {
+    let before = ALLOCATIONS.with(Cell::get);
+    for k in 0..CYCLE_FRAMES {
+        let at = offset + k * FRAME_LEN as u64;
+        let got = buf
+            .insert_deferred(at, &PAYLOAD[..FRAME_LEN], false, pool)
+            .expect("an in-order frame");
+        assert_eq!(got.readable, FRAME_LEN);
+    }
+    buf.flush();
+    let segments = buf.readable().segment_count();
+    let n = buf.readable().chain_length();
+    buf.consume(n, pool)
+        .expect("the readable bytes are consumed");
+    let allocations = ALLOCATIONS.with(Cell::get) - before;
+    (
+        allocations,
+        segments,
+        offset + CYCLE_FRAMES * FRAME_LEN as u64,
+    )
+}
+
+#[test]
+fn census_in_order_read_cycles_published_once_per_batch_allocate_nothing_once_warm() {
+    let pool = PagePool::new();
+    let mut buf = RecvBuffer::new();
+    let mut offset = 0;
+    let mut counts = [0; 4];
+    let mut segments = [0; 4];
+    for (count, published) in counts.iter_mut().zip(&mut segments) {
+        (*count, *published, offset) = batch_read_cycle(&mut buf, &pool, offset);
+    }
+    assert_eq!(
+        segments,
+        [4, 5, 4, 5],
+        "the readable segments of each cycle: one per page it spans"
+    );
+    assert_eq!(pool.pages_allocated(), 5);
+    assert_eq!(
+        counts[2..],
+        [0, 0],
+        "in-order read cycles published once per batch: {counts:?}"
+    );
 }
 
 /// Receives a short request, one frame of `request` with the FIN, on a new receive buffer, and

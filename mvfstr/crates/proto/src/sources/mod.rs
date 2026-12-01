@@ -1075,6 +1075,7 @@ mod tests {
         let read = client(Dir::Bi, 0);
         s.on_stream_frame(read, 0, &[0; 600], false, now, srtt)
             .unwrap();
+        s.flush_received();
         assert_eq!(s.consume(read, 600, now, srtt), Ok(CreditDue::Due));
         let reaped = client(Dir::Uni, 0);
         s.on_stream_frame(reaped, 0, &[0; 10], true, now, srtt)

@@ -10,10 +10,11 @@
 //! Per-stream mutations go through the one crate-private guard. Its `Drop` runs the stream's
 //! `reindex()`, which recomputes membership of every per-stream intrusive list (readable,
 //! writable and pull-ready, control-pending, demand, scheduler) from state.
-//! [`StreamMut`](crate::StreamMut) is its public face. Taking an `Opened`, `Readable` or
-//! `Finished` edge, or all of a stream's pending ones at once while coalescing is on, is the one
-//! mutation without a guard, as it changes only the readiness list (see
-//! [`Streams::take_list_edge`]).
+//! [`StreamMut`](crate::StreamMut) is its public face. Two mutations go without a guard. Taking an
+//! `Opened`, `Readable` or `Finished` edge, or all of a stream's pending ones at once while
+//! coalescing is on, changes only the readiness list (see [`Streams::take_list_edge`]). The flush
+//! that ends a receive batch only publishes received bytes, which no list reads (see
+//! [`Streams::flush`]).
 //!
 //! [`Streams`] owns the stream table, the lists and the prioritizer, and hands out a stream only
 //! as a [`StreamGuard`], so a mutation cannot skip the reindex. A stream's state is its two half
@@ -32,6 +33,10 @@
 //! - the scheduler, the prioritizer's wire order: the send half may send STREAM frames and the
 //!   data parts have bytes or a FIN for the wire. Connection credit is not considered; it is
 //!   checked when frames are written.
+//!
+//! The flush list is apart from these: a STREAM frame that leaves received bytes unpublished puts
+//! its stream on it, and the flush that ends the receive batch takes every stream off it. It is
+//! singly linked, through one `u32` per stream, since the flush takes the whole list at once.
 //!
 //! The reindex schedules, moves or unschedules a stream in the prioritizer only where that can
 //! change something: each stream keeps whether the prioritizer schedules it, and whether at its
@@ -238,6 +243,9 @@ struct Entry<D> {
     /// stream that changes its order and stops sending before one reindex is still scheduled, and
     /// that reindex has to unschedule it.
     placed: bool,
+    /// The next stream on the flush list, the stream's own slot at the end of the list, or
+    /// [`NIL`] while the stream is not on it.
+    flush: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -402,6 +410,8 @@ pub(crate) struct Streams<D, P = MvfstOrder> {
     /// data edges at once (see
     /// [`Connection::coalesce_data_edges`](crate::Connection::coalesce_data_edges)).
     coalesce: bool,
+    /// The first stream on the flush list, or [`NIL`].
+    flush_head: u32,
     /// The stream events counted since the connection last took them.
     pub(crate) counters: StreamCounters,
     /// Whether [`close_counts`](Self::close_counts) counted every stream left as closed, after
@@ -491,6 +501,7 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
             lost: 0,
             fin_only: 0,
             coalesce: false,
+            flush_head: NIL,
             counters: StreamCounters::default(),
             counts_closed: false,
             #[cfg(test)]
@@ -717,6 +728,50 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         );
     }
 
+    /// Takes every stream off the flush list and hands `publish` its data parts, without a guard.
+    /// `publish` only publishes received bytes, which changes no input of list membership,
+    /// scheduling or the shares, so a reindex would not change anything.
+    pub(crate) fn flush(&mut self, mut publish: impl FnMut(&mut D)) {
+        let mut slot = std::mem::replace(&mut self.flush_head, NIL);
+        while slot != NIL {
+            let entry = self.entry_mut(slot);
+            let next = std::mem::replace(&mut entry.flush, NIL);
+            #[cfg(debug_assertions)]
+            let before = entry.stream.membership();
+            publish(&mut entry.stream.data);
+            #[cfg(debug_assertions)]
+            assert_eq!(
+                entry.stream.membership(),
+                before,
+                "publishing received bytes does not change the membership of the stream in slot \
+                 {slot}"
+            );
+            slot = if next == slot { NIL } else { next };
+        }
+    }
+
+    /// Takes the stream in `slot` off the flush list. A stream is reaped on the list only where
+    /// its receive batch did not end in a flush, as in tests that drive the streams directly.
+    #[cold]
+    fn unqueue_flush(&mut self, slot: u32) {
+        let next = std::mem::replace(&mut self.entry_mut(slot).flush, NIL);
+        let after = if next == slot { NIL } else { next };
+        if self.flush_head == slot {
+            self.flush_head = after;
+            return;
+        }
+        let mut at = self.flush_head;
+        while at != NIL {
+            let entry = self.entry_mut(at);
+            if entry.flush == slot {
+                entry.flush = if after == NIL { at } else { after };
+                return;
+            }
+            at = if entry.flush == at { NIL } else { entry.flush };
+        }
+        unreachable!("stream {slot} links into the flush list but is not on it");
+    }
+
     /// Returns the first stream on `list`.
     pub(crate) fn first(&self, list: List) -> Option<u32> {
         let head = self.lists[list as usize].head;
@@ -841,6 +896,7 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         let want = entry.stream.membership();
         let (have, alone) = (entry.member, entry.alone);
         let (scheduled, placed) = (entry.scheduled, entry.placed);
+        let queued = entry.flush != NIL;
         debug_assert_eq!(
             scheduled,
             self.plug.order(slot).is_some(),
@@ -914,6 +970,9 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         }
         if want.reap {
             debug_assert!(want.lists == 0 && want.scheduled.is_none());
+            if queued {
+                self.unqueue_flush(slot);
+            }
             self.plug.forget(slot);
             self.table.reap(id);
             if !self.counts_closed {
@@ -1011,6 +1070,7 @@ impl<D> Entry<D> {
             alone: false,
             scheduled: false,
             placed: false,
+            flush: NIL,
         }
     }
 }
@@ -1046,6 +1106,17 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
     /// been woken since the stream opened. A pending producer's stream is not pull-ready.
     pub(crate) fn set_producer_pending(&mut self, pending: bool) {
         self.stream_mut().producer_pending = pending;
+    }
+
+    /// Puts the stream on the flush list, unless it is on it: its receive buffer holds bytes for
+    /// the flush that ends the receive batch.
+    pub(crate) fn queue_flush(&mut self) {
+        let (slot, head) = (self.slot, self.streams.flush_head);
+        let entry = self.streams.entry_mut(slot);
+        if entry.flush == NIL {
+            entry.flush = if head == NIL { slot } else { head };
+            self.streams.flush_head = slot;
+        }
     }
 
     /// Records that a STREAM frame (with the FIN bit if `fin`) or a STREAM_DATA_BLOCKED frame
@@ -1581,6 +1652,24 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
                 .iter()
                 .filter(|(_, _, e)| e.stream.membership().scheduled.is_some())
                 .count()
+        );
+        let mut flushed = 0;
+        let mut at = self.flush_head;
+        while at != NIL {
+            let entry = self.entry(at).expect("flush list members are live");
+            flushed += 1;
+            assert!(flushed <= self.table.map().len(), "the flush list ends");
+            at = if entry.flush == at { NIL } else { entry.flush };
+        }
+        let linked = self
+            .table
+            .map()
+            .iter()
+            .filter(|(_, _, e)| e.flush != NIL)
+            .count();
+        assert_eq!(
+            flushed, linked,
+            "the flush list holds the streams that link into it"
         );
         let lost = self
             .table

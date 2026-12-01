@@ -45,6 +45,8 @@ mod manage_tests;
 mod params;
 mod path;
 #[cfg(test)]
+mod publish_tests;
+#[cfg(test)]
 mod rate_tests;
 mod recv;
 mod send;

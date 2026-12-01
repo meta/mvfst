@@ -114,7 +114,8 @@ struct PacketInfo {
 }
 
 impl<P: Prioritizer> Connection<P> {
-    /// Processes one receive batch.
+    /// Processes one receive batch and the buffered packets that it makes processable, then
+    /// publishes the STREAM bytes that they carried.
     pub(super) fn receive(
         &mut self,
         now: Instant,
@@ -153,15 +154,18 @@ impl<P: Prioritizer> Connection<P> {
             self.recv_datagram(now, datagram.meta, datagram.data, &mut summary);
         }
         self.replay_buffered(now, &mut summary);
+        self.sources.streams.flush_received();
         summary.tls_due = self.tls_due();
         self.decide_acks(now);
         summary
     }
 
-    /// Opens the buffered packets whose keys a TLS host's step installed, as a batch of their own.
+    /// Opens the buffered packets whose keys a TLS host's step installed, as a batch of their own,
+    /// and publishes their STREAM bytes.
     pub(super) fn replay_after_tls(&mut self, now: Instant) {
         let mut summary = RecvSummary::default();
         self.replay_buffered(now, &mut summary);
+        self.sources.streams.flush_received();
         self.counters.count_replay(&summary);
         if summary.packets > 0 {
             self.decide_acks(now);

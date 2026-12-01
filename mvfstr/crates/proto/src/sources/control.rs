@@ -395,6 +395,7 @@ mod tests {
             let mut s = state();
             s.on_stream_frame(a, 0, &[0; 600], false, now, SRTT)
                 .unwrap();
+            s.flush_received();
             assert_eq!(s.consume(a, 600, now, SRTT), Ok(CreditDue::Due));
             let updates = [write(&mut s), write(&mut s)];
             assert_eq!(
@@ -424,6 +425,7 @@ mod tests {
         let mut s = state();
         s.on_stream_frame(a, 0, &[0; 600], false, now, SRTT)
             .unwrap();
+        s.flush_received();
         assert_eq!(s.consume(a, 600, now, SRTT), Ok(CreditDue::Due));
         let counted = |s: &StreamState| {
             let counters = &s.streams.counters;

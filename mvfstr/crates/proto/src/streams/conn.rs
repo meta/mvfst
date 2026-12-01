@@ -405,6 +405,9 @@ pub(crate) struct StreamState<P: Prioritizer = MvfstOrder> {
     /// Whether a peer's RESET_STREAM after every byte arrived gives a reset edge
     /// ([`TransportConfig::reset_after_end`]).
     reset_after_end: bool,
+    /// The streams that [`flush_received`](Self::flush_received) has taken off the flush list.
+    #[cfg(test)]
+    flushed: u64,
 }
 
 /// Growths of acknowledged prefixes in the order they happened, one entry per stream with the
@@ -499,6 +502,8 @@ impl<P: Prioritizer> StreamState<P> {
                 .then(AckedProgress::default),
             hold_stop_sending_reset: config.hold_stop_sending_reset(),
             reset_after_end: config.reset_after_end(),
+            #[cfg(test)]
+            flushed: 0,
         }
     }
 
@@ -1056,6 +1061,29 @@ impl<P: Prioritizer> StreamState<P> {
             })
     }
 
+    /// Publishes the bytes that STREAM frames left in their streams' receive buffers, one readable
+    /// segment per page, at the end of a receive batch.
+    pub(crate) fn flush_received(&mut self) {
+        #[cfg(test)]
+        let flushed = &mut self.flushed;
+        self.streams.flush(|data| {
+            #[cfg(test)]
+            {
+                *flushed += 1;
+            }
+            if let Some(recv) = data.recv.as_mut() {
+                recv.buf.flush();
+            }
+        });
+    }
+
+    /// Returns how many streams the flushes that end receive batches have visited, for tests that
+    /// count them.
+    #[cfg(test)]
+    pub(crate) fn flushed_streams(&self) -> u64 {
+        self.flushed
+    }
+
     /// Returns the in-order bytes of stream `id` not yet consumed.
     pub(crate) fn readable(&self, id: StreamId) -> &BufQueue {
         self.streams
@@ -1203,7 +1231,9 @@ impl<P: Prioritizer> StreamState<P> {
         Ok(refused || self.every_rise)
     }
 
-    /// Takes a STREAM frame for stream `id`: `data` at `offset`, with the FIN if `fin`.
+    /// Takes a STREAM frame for stream `id`: `data` at `offset`, with the FIN if `fin`. Its
+    /// in-order bytes count as received at once and are readable from the next
+    /// [`flush_received`](Self::flush_received).
     pub(crate) fn on_stream_frame(
         &mut self,
         id: StreamId,
@@ -1233,7 +1263,7 @@ impl<P: Prioritizer> StreamState<P> {
         let held = recv.buf.ranges();
         let inserted = recv
             .buf
-            .insert(offset, data, fin, &self.pool)
+            .insert_deferred(offset, data, fin, &self.pool)
             .map_err(|e| ConnError::new(e.code(), "STREAM data the receive buffer refuses"))?;
         self.ranges = self.ranges - held + recv.buf.ranges();
         if self.ranges > MAX_CONN_RANGES {
@@ -1244,8 +1274,12 @@ impl<P: Prioritizer> StreamState<P> {
         }
         // Every byte before the FIN was read already, if the stream had any.
         let read = recv.buf.is_finished();
+        let unpublished = recv.buf.has_unpublished();
         if inserted.readable > 0 {
             stream.mark(Edge::Readable);
+        }
+        if unpublished {
+            stream.queue_flush();
         }
         if fin {
             stream.on_fin();
@@ -2435,8 +2469,8 @@ mod tests {
         s
     }
 
-    /// Delivers `frames` STREAM frames of 1,200 bytes in order on peer stream `id` from offset 0,
-    /// and returns what the census counted for them.
+    /// Delivers `frames` STREAM frames of 1,200 bytes in order on peer stream `id` from offset 0
+    /// in one receive batch, and returns what the census counted for them.
     fn receive(s: &mut StreamState, id: StreamId, frames: u64) -> census::Census {
         let (now, srtt) = (test_epoch(), Duration::from_millis(20));
         census::reset();
@@ -2444,6 +2478,7 @@ mod tests {
             s.on_stream_frame(id, frame * 1200, &[0; 1200], false, now, srtt)
                 .unwrap();
         }
+        s.flush_received();
         census::read()
     }
 
@@ -2520,6 +2555,41 @@ mod tests {
             "reading a stream without demand does not reshare it"
         );
         s.streams.assert_indexed();
+    }
+
+    #[test]
+    fn a_stream_reaped_before_the_flush_leaves_the_flush_list() {
+        let (now, srtt) = (test_epoch(), Duration::from_millis(20));
+        let ids = [0, 1, 2].map(|index| StreamId::new(Side::Client, Dir::Uni, index).unwrap());
+        // The streams join the flush list in turn, so the one reaped is at its end, in its middle
+        // and at its head.
+        for reaped in 0..ids.len() {
+            let mut s = state();
+            for id in ids {
+                s.on_stream_frame(id, 0, &[7; 100], false, now, srtt)
+                    .unwrap();
+            }
+            // The peer resets one stream, and taking its edges reaps it.
+            s.on_reset_stream(ids[reaped], AppCode::from_u32(1), 100, now, srtt)
+                .unwrap();
+            while s.next_edge().is_some() {}
+            assert!(
+                s.streams.get(ids[reaped]).is_none(),
+                "stream {reaped} is reaped"
+            );
+            s.streams.assert_indexed();
+            s.flush_received();
+            assert_eq!(
+                s.flushed_streams(),
+                2,
+                "reaped {reaped}: the flush visits the others"
+            );
+            let readable = ids.map(|id| s.readable(id).chain_length());
+            let mut expected = [100; 3];
+            expected[reaped] = 0;
+            assert_eq!(readable, expected, "reaped {reaped}");
+            s.streams.assert_indexed();
+        }
     }
 
     /// Opens sequential streams of class 1 at urgencies 0 and 7 on a server whose streams `P`

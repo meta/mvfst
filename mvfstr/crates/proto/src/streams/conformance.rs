@@ -1474,6 +1474,7 @@ fn edge_run<P: Prioritizer>(seed: u64, list_edges: bool, coalesce: bool) -> (Vec
         let data = &ZEROS[..(end - offset) as usize];
         s.on_stream_frame(id, offset, data, fin, now, srtt)
             .expect("a frame within the limits");
+        s.flush_received();
     };
     census::reset();
     let mut steps = Vec::new();

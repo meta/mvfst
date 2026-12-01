@@ -943,6 +943,51 @@ fn a_client_opens_no_1rtt_packet_before_its_host_reports_success() {
     assert!(!pair.client.has_event(&ConnEvent::Confirmed));
 }
 
+#[test]
+fn stream_bytes_that_wait_for_a_hosts_step_are_published_by_the_step() {
+    let setup = Setup {
+        server_transport: config(|c| c.buffered_packets(64)),
+        ..Setup::default()
+    };
+    let (_, mut pair, step) = held_at(&setup, Level::Handshake);
+    // 16 in-order frames of 1,200 bytes on a client stream, which wait for the handshake.
+    let id = StreamId::new(Side::Client, Dir::Uni, 0).expect("a valid stream index");
+    let data = pattern(16 * 1200);
+    let client = pair.client.conn();
+    let next = client.recovery.space(Space::Data).next_pn() + 10;
+    let packets: Vec<Vec<u8>> = (next..)
+        .zip(data.chunks(1200).enumerate())
+        .map(|(pn, (k, chunk))| {
+            let frames = [Frame::Stream {
+                id,
+                offset: VarInt::from_u64(1200 * k as u64).expect("a valid offset"),
+                data: chunk,
+                fin: false,
+            }];
+            Forge::of(client, Space::Data, pn, &frames).seal(client)
+        })
+        .collect();
+    let (now, src) = (pair.now, pair.client.addr);
+    let server = pair.server.conn_mut();
+    for packet in packets {
+        assert_eq!(deliver(server, now, src, packet).buffered, 1);
+    }
+    assert_eq!(server.tls_deliver(now, step), Ok(()));
+    assert!(server.handshake.complete);
+    let stream = server.stream(id).expect("the client's stream is open");
+    let segments = stream.readable().segment_count();
+    assert_eq!(
+        segments, 2,
+        "19,200 bytes from offset 0 span 2 pages, one readable segment each"
+    );
+    let readable: Vec<u8> = stream
+        .readable()
+        .segments()
+        .flat_map(|s| s.to_vec())
+        .collect();
+    assert_eq!(readable, data);
+}
+
 /// An External server whose host holds its step for the client's Finished, and what the step
 /// will open.
 struct Held {

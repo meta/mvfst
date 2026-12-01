@@ -14,10 +14,12 @@
 //! own, which is shared from birth so that slicing it does not allocate. In-order bytes are
 //! readable as slices of those pages in a `roxygen_bufqueue::BufQueue` until consumed; out-of-order
 //! bytes are held in at most [`MAX_RANGES`] disjoint ranges, each byte once whatever the duplicates
-//! and overlaps. Pages are never shared between streams, so unread bytes keep only their own
-//! stream's pages alive. A page goes back to the endpoint's [`PagePool`] once consumed, or once the
-//! buffer is empty and every slice of it has been dropped. Final sizes are checked as RFC 9000
-//! requires; flow control is counted separately by
+//! and overlaps. [`RecvBuffer::insert_deferred`] leaves the in-order bytes it writes in their pages
+//! until [`RecvBuffer::flush`] publishes them, one slice per page, so the frames of a receive batch
+//! share their pages' slices. Pages are never shared between streams, so unread bytes keep only
+//! their own stream's pages alive. A page goes back to the endpoint's [`PagePool`] once consumed,
+//! or once the buffer is empty and every slice of it has been dropped. Final sizes are checked as
+//! RFC 9000 requires; flow control is counted separately by
 //! [`StreamRecvFlow`](crate::flow_control::StreamRecvFlow).
 
 use std::collections::VecDeque;
@@ -65,7 +67,8 @@ const _: () = assert!(
 const KEPT_SLOTS: usize = 4;
 
 /// The most segments that an emptied readable queue may have held and still keep its container.
-/// Each in-order frame takes a slot, so the cap keeps 1-byte frames from pinning more than 32 KiB.
+/// Each publication takes a slot for every page it covers, so the cap keeps 1-byte frames
+/// published one at a time from pinning more than 32 KiB.
 const KEPT_SEGMENTS: usize = 1024;
 
 /// Free receive pages, shared by the STREAM and CRYPTO receive buffers of every connection of an
@@ -151,10 +154,10 @@ impl PagePool {
     }
 }
 
-/// What one [`RecvBuffer::insert`] changed.
+/// What one [`RecvBuffer::insert`] or [`RecvBuffer::insert_deferred`] changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Inserted {
-    /// Bytes that became readable (in order).
+    /// Bytes that became readable (in order), whether published at once or at the next flush.
     pub readable: usize,
     /// Whether this call completed the stream: every byte up to the final size has arrived
     /// (the Data Recvd state of RFC 9000).
@@ -187,7 +190,10 @@ pub struct RecvBuffer {
     /// Whether the readable queue has held more than [`KEPT_SEGMENTS`] segments since it was last
     /// replaced.
     oversized: bool,
-    /// The inserts that wrote and published in-order bytes without touching `pending`.
+    /// The in-order bytes written to pages after the readable queue's end, which the next flush
+    /// publishes. They end at the written end; the readable queue ends at the published end.
+    unpublished: u32,
+    /// The inserts that wrote in-order bytes without touching `pending`.
     #[cfg(test)]
     direct_inserts: usize,
     /// The inserts that copied a short frame completing the stream, without a page.
@@ -214,7 +220,7 @@ fn count_page_search() {
 #[derive(Debug)]
 struct Page {
     index: u64,
-    /// The page's bytes from the larger of its first offset and the readable end; the bytes
+    /// The page's bytes from the larger of its first offset and the published end; the bytes
     /// before have been handed to the readable queue. Gaps not yet received hold zeros.
     buf: BytesMut,
 }
@@ -277,6 +283,7 @@ impl RecvBuffer {
             discarding: false,
             tracking: false,
             oversized: false,
+            unpublished: 0,
             #[cfg(test)]
             direct_inserts: 0,
             #[cfg(test)]
@@ -287,16 +294,59 @@ impl RecvBuffer {
     }
 
     /// Takes the data of a STREAM or CRYPTO frame at `offset` (with the FIN if `fin`; CRYPTO
-    /// frames never carry one). Bytes already held or consumed are dropped and the rest copied.
-    /// A short frame that completes the stream of an empty buffer is copied to a buffer of its
-    /// size class instead of a page, shared from birth (see [`readable`](Self::readable)). On
-    /// error the buffer is unchanged and the connection closes with [`RecvError::code`].
+    /// frames never carry one). Bytes already held or consumed are dropped and the rest copied,
+    /// and the in-order bytes are published at once. A short frame that completes the stream of an
+    /// empty buffer is copied to a buffer of its size class instead of a page, shared from birth
+    /// (see [`readable`](Self::readable)). On error the buffer is unchanged and the connection
+    /// closes with [`RecvError::code`].
     pub fn insert(
         &mut self,
         offset: u64,
         data: &[u8],
         fin: bool,
         pool: &PagePool,
+    ) -> Result<Inserted, RecvError> {
+        self.insert_with(offset, data, fin, pool, false)
+    }
+
+    /// Takes the data of a STREAM frame as [`insert`](Self::insert) does, but leaves the in-order
+    /// bytes that it writes to pages unpublished. They count as received at once, in the returned
+    /// [`Inserted`], in [`buffered`](Self::buffered) and in [`is_complete`](Self::is_complete),
+    /// and [`readable`](Self::readable) shows them from the next [`flush`](Self::flush). A stop
+    /// or reset drops them with the other held bytes.
+    pub fn insert_deferred(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        fin: bool,
+        pool: &PagePool,
+    ) -> Result<Inserted, RecvError> {
+        self.insert_with(offset, data, fin, pool, true)
+    }
+
+    /// Hands the bytes that [`insert_deferred`](Self::insert_deferred) left unpublished to the
+    /// readable queue, one segment per page they span.
+    pub fn flush(&mut self) {
+        if self.unpublished > 0 {
+            self.publish_written(self.written_end());
+        }
+    }
+
+    /// Returns whether [`insert_deferred`](Self::insert_deferred) left bytes for the next
+    /// [`flush`](Self::flush).
+    pub(crate) fn has_unpublished(&self) -> bool {
+        self.unpublished > 0
+    }
+
+    /// Takes a frame for [`insert`](Self::insert), or for
+    /// [`insert_deferred`](Self::insert_deferred) if `defer`.
+    fn insert_with(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        fin: bool,
+        pool: &PagePool,
+        defer: bool,
     ) -> Result<Inserted, RecvError> {
         let end = offset
             .checked_add(data.len() as u64)
@@ -311,13 +361,14 @@ impl RecvBuffer {
         if fin && end < self.highest {
             return Err(RecvError::FinalSize);
         }
-        let readable_end = self.readable_end();
-        let at = offset.max(readable_end);
-        // A frame that neither continues the readable bytes nor touches a held range adds one;
-        // `at > readable_end` keeps `at - 1` from underflowing.
+        let published = self.published_end();
+        let written = published + u64::from(self.unpublished);
+        let at = offset.max(written);
+        // A frame that neither continues the in-order bytes nor touches a held range adds one;
+        // `at > written` keeps `at - 1` from underflowing.
         if (!self.discarding || self.tracking)
             && at < end
-            && at > readable_end
+            && at > written
             && self.pending.len() == MAX_RANGES
             && self.pending.overlapping(at - 1..end + 1).next().is_none()
         {
@@ -331,7 +382,7 @@ impl RecvBuffer {
         if self.discarding {
             if self.tracking && at < end {
                 self.pending.insert(at..end);
-                if let Some(first) = self.pending.first().filter(|r| r.start == readable_end) {
+                if let Some(first) = self.pending.first().filter(|r| r.start == written) {
                     self.pending.pop_first();
                     self.read_offset = first.end;
                 }
@@ -342,9 +393,9 @@ impl RecvBuffer {
                 complete: !was_complete && self.is_complete(),
             });
         }
-        if at == readable_end && at < end && self.pending.is_empty() {
-            // After the copy or the publish the buffer holds unread bytes, its pages lie at or
-            // above the read offset and its empty ranges keep at most `KEPT_SLOTS` of room, so
+        if at == written && at < end && self.pending.is_empty() {
+            // After the copy or the write the buffer holds unread bytes, its pages lie at or above
+            // the read offset and its empty ranges keep at most `KEPT_SLOTS` of room, so
             // `release_pages` would not change anything.
             let new = &data[(at - offset) as usize..];
             if fin && self.pages.is_empty() && new.len() <= self.copy_limit() {
@@ -358,6 +409,7 @@ impl RecvBuffer {
                 }
             } else {
                 self.append(at, new, pool);
+                self.written_to(end, defer);
                 #[cfg(test)]
                 {
                     self.direct_inserts += 1;
@@ -373,7 +425,7 @@ impl RecvBuffer {
             let pages = &mut self.pages;
             let mut copy = |gap: Range<u64>| {
                 let bytes = &data[(gap.start - offset) as usize..(gap.end - offset) as usize];
-                Self::write(pages, gap.start, bytes, readable_end, pool);
+                Self::write(pages, gap.start, bytes, published, pool);
                 bytes.len()
             };
             let mut from = at;
@@ -390,14 +442,18 @@ impl RecvBuffer {
             self.pending_bytes += stored;
             self.pending.insert(at..end);
         }
-        if let Some(first) = self.pending.first().filter(|r| r.start == readable_end) {
+        if let Some(first) = self.pending.first().filter(|r| r.start == written) {
             self.pending.pop_first();
             self.pending_bytes -= (first.end - first.start) as usize;
-            self.publish(first.end);
+            if defer {
+                self.written_to(first.end, true);
+            } else {
+                self.publish(first.end);
+            }
         }
         self.release_pages(pool);
         Ok(Inserted {
-            readable: (self.readable_end() - readable_end) as usize,
+            readable: (self.written_end() - written) as usize,
             complete: !was_complete && self.is_complete(),
         })
     }
@@ -423,9 +479,10 @@ impl RecvBuffer {
         self.tracking = true;
     }
 
-    /// Returns the in-order bytes not yet consumed. A segment copied from a short frame is shared
-    /// from birth, so a handle to it is never unique: `try_into_mut` on it returns `Err`, and
-    /// `BytesMut::from` copies it.
+    /// Returns the in-order bytes not yet consumed, apart from those that wait for a
+    /// [`flush`](Self::flush). A segment copied from a short frame is shared from birth, so a
+    /// handle to it is never unique: `try_into_mut` on it returns `Err`, and `BytesMut::from`
+    /// copies it.
     pub fn readable(&self) -> &BufQueue {
         &self.readable
     }
@@ -455,7 +512,7 @@ impl RecvBuffer {
 
     /// Returns whether every byte up to the final size has arrived (Data Recvd), also after `stop`.
     pub fn is_complete(&self) -> bool {
-        (!self.discarding || self.tracking) && self.final_size == Some(self.readable_end())
+        (!self.discarding || self.tracking) && self.final_size == Some(self.written_end())
     }
 
     /// Returns whether every byte up to the final size has been consumed (Data Read).
@@ -472,6 +529,7 @@ impl RecvBuffer {
             self.final_size,
             &self.pending,
             self.readable.chain_length(),
+            self.unpublished,
             self.discarding,
             self.tracking,
         )
@@ -482,9 +540,10 @@ impl RecvBuffer {
         self.pending.len()
     }
 
-    /// Returns the number of bytes held, readable and out of order.
+    /// Returns the number of bytes held: readable, written and not yet published, and out of
+    /// order.
     pub fn buffered(&self) -> usize {
-        self.readable.chain_length() + self.pending_bytes
+        self.readable.chain_length() + self.unpublished as usize + self.pending_bytes
     }
 
     /// Returns the number of pages that the buffer has not released.
@@ -513,18 +572,23 @@ impl RecvBuffer {
         self.copy_limit
     }
 
-    /// Returns the offset after the last readable byte.
-    fn readable_end(&self) -> u64 {
+    /// Returns the published end: the offset after the last readable byte.
+    fn published_end(&self) -> u64 {
         self.read_offset + self.readable.chain_length() as u64
     }
 
+    /// Returns the written end: the offset after the last in-order byte, published or not.
+    fn written_end(&self) -> u64 {
+        self.published_end() + u64::from(self.unpublished)
+    }
+
     /// Copies `data`, bytes not held yet, to their place at `offset` in `pages`, taking pages
-    /// from `pool` as needed.
+    /// from `pool` as needed. `published` is the published end, where the pages' bytes start.
     fn write(
         pages: &mut VecDeque<Page>,
         mut offset: u64,
         mut data: &[u8],
-        readable_end: u64,
+        published: u64,
         pool: &PagePool,
     ) {
         while !data.is_empty() {
@@ -540,7 +604,7 @@ impl RecvBuffer {
                 }
             };
             let buf = &mut pages[i].buf;
-            let at = (offset - readable_end.max(index * PAGE)) as usize;
+            let at = (offset - published.max(index * PAGE)) as usize;
             debug_assert!(at + n <= buf.capacity(), "a page has room for its offsets");
             if buf.len() < at {
                 buf.resize(at, 0);
@@ -553,10 +617,11 @@ impl RecvBuffer {
         }
     }
 
-    /// Writes `data` at `at`, the readable end, and hands it to the readable queue. Without held
-    /// ranges every byte written is readable, so `data` goes into the back page when that page
-    /// covers the readable end, and into new pages pushed at the back otherwise.
+    /// Writes `data` at `at`, the written end. Without held ranges every byte written is in
+    /// order, so `data` goes into the back page when that page covers the written end, and into new
+    /// pages pushed at the back otherwise.
     fn append(&mut self, mut at: u64, mut data: &[u8], pool: &PagePool) {
+        let published = self.published_end();
         while !data.is_empty() {
             let index = at / PAGE;
             if self.pages.back().is_none_or(|page| page.index < index) {
@@ -568,29 +633,63 @@ impl RecvBuffer {
             let page = self
                 .pages
                 .back_mut()
-                .expect("the back page covers the readable end");
+                .expect("the back page covers the written end");
             let n = data.len().min(((index + 1) * PAGE - at) as usize);
-            debug_assert_eq!(page.index, index, "the back page covers the readable end");
-            debug_assert!(page.buf.is_empty(), "every byte written is published");
-            debug_assert!(n <= page.buf.capacity(), "a page has room for its offsets");
+            debug_assert_eq!(page.index, index, "the back page covers the written end");
+            debug_assert_eq!(
+                page.buf.len() as u64,
+                at - published.max(index * PAGE),
+                "the back page ends at the written end"
+            );
+            debug_assert!(
+                page.buf.len() + n <= page.buf.capacity(),
+                "a page has room for its offsets"
+            );
             page.buf.extend_from_slice(&data[..n]);
-            self.readable
-                .push_bytes(page.buf.split().freeze())
-                .expect("the readable queue has no limit");
             at += n as u64;
             data = &data[n..];
         }
-        self.oversized |= self.readable.segment_count() > KEPT_SEGMENTS;
     }
 
-    /// Hands the bytes from the readable end up to `end`, all held, to the readable queue.
+    /// Records that the in-order bytes now end at `written`, all in pages, and leaves the ones
+    /// after the published end unpublished if `defer`, or publishes them. The count of
+    /// unpublished bytes fits in 32 bits; bytes past that are published at once.
+    fn written_to(&mut self, written: u64, defer: bool) {
+        match u32::try_from(written - self.published_end()) {
+            Ok(unpublished) if defer => self.unpublished = unpublished,
+            _ => self.publish_written(written),
+        }
+    }
+
+    /// Hands the bytes from the published end up to `end`, all written, to the readable queue,
+    /// after a search for the first page.
     fn publish(&mut self, end: u64) {
-        let mut at = self.readable_end();
+        let at = self.published_end();
         count_page_search();
-        let mut i = self.pages.partition_point(|page| page.index < at / PAGE);
+        let i = self.pages.partition_point(|page| page.index < at / PAGE);
+        self.publish_from(i, end);
+    }
+
+    /// Hands the bytes from the published end up to `written`, the written end, to the readable
+    /// queue. The buffer holds a page for every offset from the read offset to the written end and
+    /// none before the read offset's page, so the first page is found without a search.
+    fn publish_written(&mut self, written: u64) {
+        let at = self.published_end();
+        let first = self
+            .pages
+            .front()
+            .expect("written bytes have their pages")
+            .index;
+        self.publish_from((at / PAGE - first) as usize, written);
+    }
+
+    /// Hands the bytes from the published end up to `end`, starting in `self.pages[i]`, to the
+    /// readable queue, one segment per page.
+    fn publish_from(&mut self, mut i: usize, end: u64) {
+        let mut at = self.published_end();
         while at < end {
             let page = &mut self.pages[i];
-            debug_assert_eq!(page.index, at / PAGE, "held bytes have their page");
+            debug_assert_eq!(page.index, at / PAGE, "written bytes have their page");
             let n = (end.min((page.index + 1) * PAGE) - at) as usize;
             self.readable
                 .push_bytes(page.buf.split_to(n).freeze())
@@ -598,6 +697,7 @@ impl RecvBuffer {
             at += n as u64;
             i += 1;
         }
+        self.unpublished = 0;
         self.oversized |= self.readable.segment_count() > KEPT_SEGMENTS;
     }
 
@@ -610,7 +710,7 @@ impl RecvBuffer {
     /// room at the end of the stream, or once it grew past [`KEPT_SLOTS`].
     fn release_pages(&mut self, pool: &PagePool) {
         let all = self.is_finished();
-        let empty = self.readable.is_empty() && self.pending.is_empty();
+        let empty = self.readable.is_empty() && self.unpublished == 0 && self.pending.is_empty();
         let read_offset = self.read_offset;
         // `try_reclaim` succeeds only once every slice of the page has been dropped.
         while let Some(page) = self.pages.pop_front_if(|page| {
@@ -633,9 +733,10 @@ impl RecvBuffer {
 
     /// Drops every held byte and all later ingress.
     fn discard(&mut self, pool: &PagePool) {
-        self.read_offset += self.readable.chain_length() as u64;
+        self.read_offset = self.written_end();
         self.readable = BufQueue::new(usize::MAX);
         self.oversized = false;
+        self.unpublished = 0;
         self.pending = RangeSet::default();
         self.pending_bytes = 0;
         for page in std::mem::take(&mut self.pages) {
@@ -2071,5 +2172,399 @@ mod tests {
         // its page back.
         let emptied = check_reads_against_a_byte_map(0x9e37_79b9_7f4a_7c15, Some(1200));
         assert!(emptied >= 10, "the buffer emptied {emptied} times");
+    }
+
+    #[test]
+    fn in_order_frames_of_one_batch_are_published_once_per_page() {
+        let data: Vec<u8> = (0..48 * 1200u32).map(|i| (i % 251) as u8).collect();
+        let pool = PagePool::new();
+        let mut buf = RecvBuffer::new();
+        // 48 in-order frames of 1,200 bytes span pages 0 to 3.
+        for (k, frame) in data.chunks(1200).enumerate() {
+            let got = buf
+                .insert_deferred(1200 * k as u64, frame, false, &pool)
+                .unwrap();
+            assert_eq!(
+                got,
+                Inserted {
+                    readable: 1200,
+                    complete: false
+                },
+                "frame {k}"
+            );
+        }
+        let before = (
+            buf.readable().chain_length(),
+            buf.buffered(),
+            buf.direct_inserts,
+        );
+        buf.flush();
+        assert_eq!(
+            buf.readable().segment_count(),
+            4,
+            "one readable segment per page the frames wrote to"
+        );
+        assert_eq!(
+            before,
+            (0, data.len(), 48),
+            "(readable, buffered, direct inserts) before the flush: the bytes are written, not \
+             published"
+        );
+        assert_eq!(readable(&buf), data);
+        let lens: Vec<usize> = buf.readable().segments().map(Bytes::len).collect();
+        assert_eq!(
+            lens,
+            [PAGE_SIZE, PAGE_SIZE, PAGE_SIZE, data.len() - 3 * PAGE_SIZE]
+        );
+        buf.flush();
+        assert_eq!(
+            buf.readable().segment_count(),
+            4,
+            "a second flush does not publish anything"
+        );
+        buf.consume(data.len(), &pool).unwrap();
+        assert_eq!(
+            (buf.read_offset(), buf.held_pages()),
+            (data.len() as u64, 0)
+        );
+    }
+
+    #[test]
+    fn bytes_written_and_not_yet_published_count_as_received() {
+        let data: Vec<u8> = (0..6000u32).map(|i| (i % 251) as u8).collect();
+        let pool = PagePool::new();
+        let mut buf = RecvBuffer::new();
+        let insert = |buf: &mut RecvBuffer, range: Range<usize>, fin: bool| {
+            buf.insert_deferred(range.start as u64, &data[range], fin, &pool)
+                .unwrap()
+        };
+        // The second frame continues from the bytes the first wrote, so it is in order too.
+        assert_eq!(insert(&mut buf, 0..1000, false).readable, 1000);
+        assert_eq!(insert(&mut buf, 1000..2000, false).readable, 1000);
+        // A retransmission of written bytes adds nothing; a frame past a gap is held.
+        assert_eq!(insert(&mut buf, 500..1500, false), Inserted::default());
+        assert_eq!(insert(&mut buf, 3000..4000, false), Inserted::default());
+        assert_eq!(
+            (buf.ranges(), buf.buffered(), buf.direct_inserts),
+            (1, 3000, 2),
+            "(ranges, buffered, direct inserts)"
+        );
+        // The frame that fills the gap makes the held range readable with it.
+        assert_eq!(insert(&mut buf, 2000..3000, false).readable, 2000);
+        let got = insert(&mut buf, 4000..6000, true);
+        assert_eq!(
+            got,
+            Inserted {
+                readable: 2000,
+                complete: true
+            }
+        );
+        let published = buf.readable().chain_length();
+        assert!(
+            published <= 4000,
+            "the last frame is not published before the flush: {published} bytes readable"
+        );
+        assert_eq!(
+            (
+                buf.is_complete(),
+                buf.is_finished(),
+                buf.buffered(),
+                buf.ranges()
+            ),
+            (true, false, 6000, 0),
+            "(complete, finished, buffered, ranges) before the flush"
+        );
+        buf.flush();
+        assert_eq!(readable(&buf), data);
+        buf.consume(6000, &pool).unwrap();
+        assert!(buf.is_finished());
+        assert_eq!(buf.held_pages(), 0);
+    }
+
+    #[test]
+    fn a_stop_or_reset_drops_bytes_written_and_not_yet_published() {
+        let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+        let pool = PagePool::new();
+
+        let mut stopped = RecvBuffer::new();
+        stopped
+            .insert_deferred(0, &data[..2000], false, &pool)
+            .unwrap();
+        let unpublished = stopped.readable().chain_length();
+        stopped.stop(&pool);
+        stopped.flush();
+        assert_eq!(
+            (
+                unpublished,
+                stopped.readable().chain_length(),
+                stopped.read_offset(),
+                stopped.buffered(),
+                stopped.held_pages()
+            ),
+            (0, 0, 2000, 0, 0),
+            "(readable before the stop, readable after the flush, read offset, buffered, held \
+             pages)"
+        );
+        // The stopped buffer still records which offsets arrive.
+        assert_eq!(
+            stopped.insert_deferred(2000, &data[2000..], true, &pool),
+            Ok(Inserted {
+                readable: 0,
+                complete: true
+            })
+        );
+        stopped.flush();
+        assert!(stopped.readable().is_empty());
+
+        let mut reset = RecvBuffer::new();
+        reset
+            .insert_deferred(0, &data[..2000], false, &pool)
+            .unwrap();
+        let unpublished = reset.readable().chain_length();
+        assert_eq!(reset.on_reset(3000, &pool), Ok(()));
+        reset.flush();
+        assert_eq!(
+            (
+                unpublished,
+                reset.readable().chain_length(),
+                reset.read_offset(),
+                reset.buffered(),
+                reset.held_pages()
+            ),
+            (0, 0, 2000, 0, 0),
+            "(readable before the reset, readable after the flush, read offset, buffered, held \
+             pages)"
+        );
+        assert_eq!(
+            reset.insert_deferred(2000, &data[2000..], true, &pool),
+            Ok(Inserted::default())
+        );
+        reset.flush();
+        assert!(reset.readable().is_empty());
+        assert_eq!(
+            (pool.pages_allocated(), pool.memory()),
+            (1, PAGE_SIZE),
+            "(pages allocated, pool memory): each buffer gave its page back"
+        );
+    }
+
+    #[test]
+    fn one_frame_batches_give_up_a_readable_container_grown_past_1024_segments() {
+        let pool = PagePool::new();
+        let mut buf = RecvBuffer::new();
+        // As in the test of `insert` above, but each single-byte frame is a batch of its own,
+        // published by the flush that ends it: one readable segment each.
+        let cycle = |buf: &mut RecvBuffer, frames: u64| {
+            let from = buf.read_offset();
+            for k in from..from + frames {
+                buf.insert_deferred(k, b"x", false, &pool).unwrap();
+                buf.flush();
+            }
+            assert_eq!(buf.readable().segment_count(), frames as usize);
+            buf.consume(frames as usize, &pool).unwrap();
+            buf.readable().segment_growth_hint()
+        };
+        assert_eq!(cycle(&mut buf, 1024), 64, "1,024 segments");
+        assert_eq!(cycle(&mut buf, 1025), 0, "1,025 segments");
+        assert!(cycle(&mut buf, 10) >= 10, "a new queue keeps its room");
+        assert_eq!(cycle(&mut buf, 65_536), 0, "65,536 segments");
+    }
+
+    #[test]
+    fn a_batch_of_2000_single_byte_frames_keeps_its_readable_container() {
+        let pool = PagePool::new();
+        let mut buf = RecvBuffer::new();
+        // Ten single-byte frames, each a batch of its own, give the readable queue a container.
+        for k in 0..10u64 {
+            buf.insert_deferred(k, b"x", false, &pool).unwrap();
+            buf.flush();
+        }
+        buf.consume(10, &pool).unwrap();
+        let kept = buf.readable().segment_growth_hint();
+        assert!(kept >= 10, "room kept for {kept} segments");
+        // The next batch's bytes take one page, so it publishes one segment.
+        for k in 10..2010u64 {
+            buf.insert_deferred(k, b"x", false, &pool).unwrap();
+        }
+        buf.flush();
+        let segments = buf.readable().segment_count();
+        buf.consume(2000, &pool).unwrap();
+        assert_eq!(
+            (segments, buf.readable().segment_growth_hint()),
+            (1, kept),
+            "(segments, room kept): the bound counts the segments published, not the frames"
+        );
+    }
+
+    /// How a run of [`check_batches_against_eager_inserts`] ends the reading of its stream.
+    #[derive(Clone, Copy, Debug)]
+    enum Discard {
+        None,
+        Stop,
+        Reset,
+    }
+
+    /// What a buffer reports, apart from its readable bytes.
+    #[derive(Debug, PartialEq)]
+    struct Report {
+        read_offset: u64,
+        highest: u64,
+        final_size: Option<u64>,
+        complete: bool,
+        finished: bool,
+        buffered: usize,
+        ranges: usize,
+        held_pages: usize,
+    }
+
+    impl Report {
+        fn of(buf: &RecvBuffer) -> Self {
+            Self {
+                read_offset: buf.read_offset(),
+                highest: buf.highest(),
+                final_size: buf.final_size(),
+                complete: buf.is_complete(),
+                finished: buf.is_finished(),
+                buffered: buf.buffered(),
+                ranges: buf.ranges(),
+                held_pages: buf.held_pages(),
+            }
+        }
+    }
+
+    /// Feeds two buffers the same seeded random frames, cut into batches of 1 to 16 frames. Half
+    /// the frames continue the bytes received; the others start from 1,200 bytes before to 300
+    /// past the first missing byte, as a peer's retransmissions and reordered packets do. One
+    /// buffer takes each frame with `insert`. The other takes it with `insert_deferred` and is
+    /// flushed at the end of each batch, where the application reads a random part of both.
+    /// With `discard`, both are stopped or reset after a frame that made bytes readable partway
+    /// through a batch, once a third of the bytes have arrived.
+    ///
+    /// After every frame the two report the same outcome and state, and the deferred buffer's
+    /// readable bytes are a prefix of the other's. After every flush their readable bytes are
+    /// equal and are what a byte map of the frames predicts, and the deferred buffer holds them
+    /// in no more segments.
+    fn check_batches_against_eager_inserts(mut seed: u64, discard: Discard) {
+        let data: Vec<u8> = (0..3 * PAGE_SIZE as u32 + 1000)
+            .map(|i| (i * 7 % 251) as u8)
+            .collect();
+        let len = data.len();
+        let mut next = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let (eager_pool, deferred_pool) = (PagePool::new(), PagePool::new());
+        let mut eager = RecvBuffer::new();
+        let mut deferred = RecvBuffer::new();
+        let mut have = vec![false; len];
+        let mut fin_sent = false;
+        let mut discarded = false;
+        let mut read = 0;
+        let mut batches = 0;
+        loop {
+            let prefix = have.iter().position(|h| !h).unwrap_or(len);
+            if prefix == len && fin_sent && (discarded || read == len) {
+                break;
+            }
+            batches += 1;
+            assert!(batches < 10_000, "the run does not end");
+            for _ in 0..1 + next(16) {
+                let prefix = have.iter().position(|h| !h).unwrap_or(len);
+                let (start, end) = if prefix == len || next(2) == 0 {
+                    (prefix, (prefix + 1 + next(1200)).min(len))
+                } else {
+                    let first = (prefix + next(1500)) as isize - 1200;
+                    let end = first + 1 + next(1200) as isize;
+                    (
+                        first.clamp(0, len as isize) as usize,
+                        end.clamp(0, len as isize) as usize,
+                    )
+                };
+                // The FIN comes with a frame that ends at the final size, or alone at the end.
+                let fin = end == len && (prefix == len || next(2) == 0);
+                let frame = &data[start..end];
+                let step = format!("batch {batches}, frame {start}..{end}, fin {fin}");
+                let got = eager.insert(start as u64, frame, fin, &eager_pool);
+                assert_eq!(
+                    deferred.insert_deferred(start as u64, frame, fin, &deferred_pool),
+                    got,
+                    "{step}"
+                );
+                have[start..end].iter_mut().for_each(|h| *h = true);
+                fin_sent |= fin;
+                let in_order = got.is_ok_and(|got| got.readable > 0);
+                if !discarded && in_order && have.iter().filter(|h| **h).count() >= len / 3 {
+                    match discard {
+                        Discard::None => {}
+                        Discard::Stop => {
+                            eager.stop(&eager_pool);
+                            deferred.stop(&deferred_pool);
+                            discarded = true;
+                        }
+                        Discard::Reset => {
+                            let got = eager.on_reset(len as u64, &eager_pool);
+                            assert_eq!(deferred.on_reset(len as u64, &deferred_pool), got);
+                            discarded = true;
+                        }
+                    }
+                }
+                assert_eq!(Report::of(&deferred), Report::of(&eager), "{step}");
+                assert!(
+                    readable(&eager).starts_with(&readable(&deferred)),
+                    "{step}: the published bytes are a prefix of the readable ones"
+                );
+            }
+            deferred.flush();
+            let prefix = have.iter().position(|h| !h).unwrap_or(len);
+            let expected = if discarded {
+                &[][..]
+            } else {
+                &data[read..prefix]
+            };
+            assert_eq!(
+                readable(&eager),
+                expected,
+                "batch {batches}: the readable bytes"
+            );
+            assert_eq!(
+                readable(&deferred),
+                expected,
+                "batch {batches}: the published bytes"
+            );
+            assert_eq!(Report::of(&deferred), Report::of(&eager), "batch {batches}");
+            let segments = [&eager, &deferred].map(|buf| buf.readable().segment_count());
+            assert!(
+                segments[1] <= segments[0],
+                "batch {batches}: (segments when published at each insert, when deferred) \
+                 {segments:?}"
+            );
+            let available = eager.readable().chain_length();
+            let n = match next(4) {
+                0 => available,
+                _ => next(available + 1),
+            };
+            assert_eq!(
+                deferred.consume(n, &deferred_pool),
+                eager.consume(n, &eager_pool)
+            );
+            read += n;
+        }
+        assert_eq!(Report::of(&deferred), Report::of(&eager));
+    }
+
+    #[test]
+    fn seeded_random_batches_publish_what_inserts_publish() {
+        for (seed, discard) in [
+            (0x2545_f491_4f6c_dd1d, Discard::None),
+            (0x9e37_79b9_7f4a_7c15, Discard::None),
+            (0x0f1e_2d3c_4b5a_6978, Discard::Stop),
+            (0x5851_f42d_4c95_7f2d, Discard::Stop),
+            (0x1405_7b7e_f767_814f, Discard::Reset),
+            (0x6c07_8965_d5a8_e1c3, Discard::Reset),
+        ] {
+            check_batches_against_eager_inserts(seed, discard);
+        }
     }
 }
