@@ -51,6 +51,10 @@ pub struct SocketOptions {
     pub send_buffer: Option<usize>,
     /// Turns on UDP_GRO, so the kernel may hand over runs of datagrams in one buffer. Default on.
     pub gro: bool,
+    /// Turns on IP_RECVTTL on an IPv4 socket, or IPV6_RECVHOPLIMIT on an IPv6 one, so that each
+    /// buffer's [`RxMeta`](mvfstr_proto::RxMeta) carries the TTL or hop limit, as mvfst's
+    /// `readTtlOnIngress` does. Default off.
+    pub read_ttl: bool,
 }
 
 impl Default for SocketOptions {
@@ -61,6 +65,7 @@ impl Default for SocketOptions {
             recv_buffer: None,
             send_buffer: None,
             gro: true,
+            read_ttl: false,
         }
     }
 }
@@ -87,7 +92,7 @@ pub fn open(
         socket.set_send_buffer_size(bytes)?;
     }
     // Before binding, so that every datagram arrives with its control messages.
-    prepare(&socket, options.gro, false);
+    prepare(&socket, options, false);
     socket.bind(&local.into())?;
     if let Some(remote) = remote {
         socket.connect(&remote.into())?;
@@ -188,7 +193,7 @@ fn jump(code: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
 /// messages the backend parses. Without `recv_errors`, the socket keeps its own error options.
 /// [`probe`] reports which of the control messages took effect, and [`queues_errors`] whether the
 /// error options did.
-pub(crate) fn prepare(socket: &Socket, gro: bool, recv_errors: bool) {
+pub(crate) fn prepare(socket: &Socket, options: &SocketOptions, recv_errors: bool) {
     // Failures are not errors. A socket that refuses a control message lacks that capability, and
     // `probe` reports it; the other settings are best effort.
     let set = |level, name, value| {
@@ -229,11 +234,19 @@ pub(crate) fn prepare(socket: &Socket, gro: bool, recv_errors: bool) {
         // IPv4 datagrams on a dual-stack socket carry IPV6_PKTINFO with a mapped address, but
         // their TOS byte only with IP_RECVTOS.
         on(libc::IPPROTO_IP, libc::IP_RECVTOS);
+        // Not IP_RECVTTL: mvfst turns on the TTL by the socket's family, so IPv4 datagrams on a
+        // dual-stack socket carry none, and client signals read the same on both stacks.
+        if options.read_ttl {
+            on(libc::IPPROTO_IPV6, libc::IPV6_RECVHOPLIMIT);
+        }
     } else {
         on(libc::IPPROTO_IP, libc::IP_PKTINFO);
         on(libc::IPPROTO_IP, libc::IP_RECVTOS);
+        if options.read_ttl {
+            on(libc::IPPROTO_IP, libc::IP_RECVTTL);
+        }
     }
-    if gro {
+    if options.gro {
         on(libc::SOL_UDP, libc::UDP_GRO);
     }
 }

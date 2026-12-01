@@ -507,6 +507,7 @@ fn info() -> ConnInfo {
         remote: SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 50_000)),
         local_ip: None,
         version: Version::V1,
+        initial_ttl: None,
         tls_id: TlsConnId(0),
     }
 }

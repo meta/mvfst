@@ -114,6 +114,7 @@ fn meta(src: std::net::SocketAddr, now: std::time::Instant) -> RxMeta {
         src,
         dst_ip: None,
         ecn: Ecn::NotEct,
+        ttl: None,
         stride: 0,
         rx_time: now,
     }

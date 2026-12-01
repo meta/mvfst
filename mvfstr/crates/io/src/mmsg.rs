@@ -340,7 +340,7 @@ fn poll_io<R>(
 /// for its capabilities.
 pub(crate) fn ready(socket: &Socket, options: &MmsgOptions) -> io::Result<(Tx, Rx)> {
     socket.set_nonblocking(true)?;
-    socket::prepare(socket, options.socket.gro, options.recv_errors);
+    socket::prepare(socket, &options.socket, options.recv_errors);
     let mut caps = socket::probe(socket, options.max_datagram);
     if options.txtime {
         caps.release = socket::kernel_release(socket, options.txtime_horizon)?;
@@ -355,8 +355,12 @@ pub(crate) fn ready(socket: &Socket, options: &MmsgOptions) -> io::Result<(Tx, R
     };
     Ok((
         Tx::new(caps, config),
-        Rx::new(options.rx_batch as usize, options.rx_buffer as usize)
-            .with_error_queue(socket::queues_errors(socket)),
+        Rx::new(
+            options.rx_batch as usize,
+            options.rx_buffer as usize,
+            options.socket.read_ttl,
+        )
+        .with_error_queue(socket::queues_errors(socket)),
     ))
 }
 

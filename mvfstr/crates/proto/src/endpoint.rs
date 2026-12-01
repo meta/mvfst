@@ -243,6 +243,12 @@ impl Incoming {
     pub fn version(&self) -> Version {
         self.version
     }
+
+    /// Returns the IPv4 TTL or IPv6 hop limit of the client's first datagram, when the socket
+    /// reports it.
+    pub fn ttl(&self) -> Option<u8> {
+        self.meta.ttl
+    }
 }
 
 impl fmt::Debug for Incoming {
@@ -1010,6 +1016,7 @@ mod tests {
             src: client_addr(),
             dst_ip: Some(server_addr().ip()),
             ecn: Ecn::NotEct,
+            ttl: None,
             stride: 0,
             rx_time: now,
         }

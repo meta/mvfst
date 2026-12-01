@@ -191,6 +191,7 @@ mod tests {
             src: SocketAddr::from((Ipv4Addr::LOCALHOST, 4433)),
             dst_ip: None,
             ecn: Ecn::NotEct,
+            ttl: None,
             stride: 100,
             rx_time: crate::recovery::test_epoch(),
         };

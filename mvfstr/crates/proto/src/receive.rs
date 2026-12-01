@@ -42,6 +42,8 @@ pub struct RxMeta {
     pub dst_ip: Option<IpAddr>,
     /// The ECN codepoint.
     pub ecn: Ecn,
+    /// The IPv4 TTL or IPv6 hop limit, when the socket reports it.
+    pub ttl: Option<u8>,
     /// The size of each datagram in a GRO run; equal to the buffer length without GRO.
     pub stride: u16,
     /// When the datagrams arrived: the kernel's stamp, or the clock read after the receive call.

@@ -12,9 +12,16 @@ use std::mem::size_of;
 
 use libc::c_int;
 
-/// The room for one message's control data: enough for UDP_SEGMENT or UDP_GRO, a TOS or traffic
-/// class, IPV6_PKTINFO and SCM_TXTIME, 112 bytes together on 64-bit, with slack.
+/// The room for one message's control data, with slack. A send takes at most UDP_SEGMENT, a TOS
+/// or traffic class, IPV6_PKTINFO and SCM_TXTIME, and a receive at most UDP_GRO, IPV6_PKTINFO,
+/// IPV6_TCLASS and, with `read_ttl`, IPV6_HOPLIMIT: 112 bytes each on 64-bit. A received datagram
+/// whose control data does not fit is discarded, so another receive control message needs more
+/// room.
 pub(crate) const SPACE: usize = 128;
+
+// The largest receive set: an IPv6 socket's.
+const _: () =
+    assert!(space(size_of::<libc::in6_pktinfo>()) + 3 * space(size_of::<c_int>()) <= SPACE);
 
 /// Control data storage for one message, aligned for `cmsghdr`.
 #[repr(C, align(8))]

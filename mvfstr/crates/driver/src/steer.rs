@@ -436,6 +436,7 @@ mod tests {
             src: SocketAddr::from(([127, 0, 0, 1], 50_000)),
             dst_ip: None,
             ecn: Ecn::NotEct,
+            ttl: None,
             stride: 1200,
             rx_time: Instant::now(),
         }

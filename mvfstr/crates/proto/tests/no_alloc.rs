@@ -221,6 +221,7 @@ fn buffer_copies(pair: &mut Pair) -> usize {
         src: pair.client.addr,
         dst_ip: Some(pair.server.addr.ip()),
         ecn: Ecn::NotEct,
+        ttl: None,
         stride: 0,
         rx_time: pair.now,
     };
@@ -249,6 +250,7 @@ fn buffer_client_copies(pair: &mut Pair) -> usize {
         src: pair.server.addr,
         dst_ip: Some(pair.client.addr.ip()),
         ecn: Ecn::NotEct,
+        ttl: None,
         stride: 0,
         rx_time: pair.now,
     };
@@ -568,6 +570,7 @@ impl Driver {
                 src,
                 dst_ip: Some(peer.addr.ip()),
                 ecn: Ecn::NotEct,
+                ttl: None,
                 stride: u16::try_from(data.len()).expect("a datagram fits a u16"),
                 rx_time: now,
             })
@@ -1083,6 +1086,7 @@ fn census_a_forged_initial_through_route_and_accept() {
         src: "10.0.0.1:50000".parse().expect("an address"),
         dst_ip: Some("10.0.0.2".parse().expect("an address")),
         ecn: Ecn::NotEct,
+        ttl: None,
         stride: 1200,
         rx_time: now,
     };

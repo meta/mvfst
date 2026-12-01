@@ -75,6 +75,13 @@ Optional<ConnectionId> QuicTransportBase::getClientChosenDestConnectionId()
   return conn_->clientChosenDestConnectionId;
 }
 
+QuicSocket::PeerSignals QuicTransportBase::getPeerSignals() const {
+  PeerSignals signals;
+  signals.version = conn_->version;
+  signals.initialTtl = conn_->initialPeerTtl;
+  return signals;
+}
+
 QuicTransportBase::~QuicTransportBase() = default;
 
 bool QuicTransportBase::replaySafe() const {

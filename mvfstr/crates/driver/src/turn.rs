@@ -3421,6 +3421,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             remote: incoming.remote_address(),
             local_ip: incoming.local_ip(),
             version: incoming.version(),
+            initial_ttl: incoming.ttl(),
             tls_id: tls_id(key),
         };
         let mut options = ConnOptions::default();
@@ -4440,6 +4441,7 @@ mod tests {
             src: SocketAddr::from(([127, 0, 0, 1], 1)),
             dst_ip: None,
             ecn: Ecn::NotEct,
+            ttl: None,
             stride: 4,
             rx_time: Instant::now(),
         };
@@ -4487,6 +4489,7 @@ mod tests {
             src: SocketAddr::from(([127, 0, 0, 1], 1)),
             dst_ip: None,
             ecn: Ecn::NotEct,
+            ttl: None,
             stride,
             rx_time: Instant::now(),
         };
@@ -4535,6 +4538,7 @@ mod tests {
             src: SocketAddr::from(([127, 0, 0, 1], 1)),
             dst_ip: None,
             ecn: Ecn::NotEct,
+            ttl: None,
             stride: 1,
             rx_time: Instant::now(),
         };
@@ -4569,6 +4573,7 @@ mod tests {
             src: SocketAddr::from(([127, 0, 0, 1], 1)),
             dst_ip: None,
             ecn: Ecn::NotEct,
+            ttl: None,
             stride: 1200,
             rx_time: Instant::now(),
         };

@@ -706,6 +706,7 @@ impl MemBackend {
                 src: arrival.src,
                 dst_ip: None,
                 ecn: Ecn::NotEct,
+                ttl: None,
                 stride: arrival.stride,
                 rx_time: now,
             };

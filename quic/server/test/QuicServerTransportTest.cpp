@@ -234,6 +234,40 @@ TEST_F(QuicServerTransportTest, CapturesFirstAvailablePeerTtl) {
   EXPECT_EQ(*server->getConn().initialPeerTtl, 42);
 }
 
+TEST_F(QuicServerTransportTest, PeerSignalsAreTheStatesVersionAndLatchedTtl) {
+  auto deliverPingWithTtl = [&](uint8_t ttl) {
+    ShortHeader header(
+        ProtectionType::KeyPhaseZero,
+        *server->getConn().serverConnectionId,
+        clientNextAppDataPacketNum++);
+    RegularQuicPacketBuilder builder(
+        static_cast<uint32_t>(server->getConn().udpSendPacketLen),
+        std::move(header),
+        0 /* largestAcked */);
+    ASSERT_FALSE(builder.encodePacketHeader().hasError());
+    ASSERT_FALSE(writeFrame(PingFrame(), builder).hasError());
+
+    ReceivedUdpPacket udpPacket(packetToBuf(std::move(builder).buildPacket()));
+    udpPacket.ttlValue = ttl;
+    deliverData(NetworkData(std::move(udpPacket)));
+  };
+  auto expectTheState = [&] {
+    const auto* state = server->getState();
+    ASSERT_NE(state, nullptr);
+    const auto signals = server->getPeerSignals();
+    EXPECT_EQ(signals.version, state->version);
+    EXPECT_EQ(signals.initialTtl, state->initialPeerTtl);
+  };
+
+  ASSERT_TRUE(server->getConn().version.has_value());
+  ASSERT_FALSE(server->getConn().initialPeerTtl.has_value());
+  expectTheState();
+
+  deliverPingWithTtl(42);
+  ASSERT_TRUE(server->getConn().initialPeerTtl.has_value());
+  expectTheState();
+}
+
 TEST_F(QuicServerTransportTest, TestReadMultipleStreams) {
   PacketNum clientPacketNum = clientNextAppDataPacketNum++;
   ShortHeader header(

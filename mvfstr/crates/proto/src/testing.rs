@@ -973,6 +973,7 @@ fn rx_meta(src: SocketAddr, dst: SocketAddr, now: Instant, len: usize) -> RxMeta
         src,
         dst_ip: Some(dst.ip()),
         ecn: Ecn::NotEct,
+        ttl: None,
         stride: u16::try_from(len).unwrap_or(u16::MAX),
         rx_time: now,
     }

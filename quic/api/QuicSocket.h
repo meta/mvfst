@@ -64,6 +64,19 @@ class QuicSocket : virtual public QuicSocketLite {
   [[nodiscard]] virtual Optional<ConnectionId> getClientChosenDestConnectionId()
       const = 0;
 
+  /**
+   * What the transport learned of its peer from the datagrams it received:
+   * the connection's QUIC version, once known, and the IPv4 TTL or IPv6 hop
+   * limit of the first datagram that carried one, which needs
+   * TransportSettings::readTtlOnIngress.
+   */
+  struct PeerSignals {
+    Optional<QuicVersion> version;
+    OptionalIntegral<uint8_t> initialTtl;
+  };
+
+  [[nodiscard]] virtual PeerSignals getPeerSignals() const = 0;
+
   [[nodiscard]] virtual bool replaySafe() const = 0;
 
   /**

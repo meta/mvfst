@@ -191,6 +191,7 @@ pub(super) fn deliver(
         src,
         dst_ip: None,
         ecn: Ecn::NotEct,
+        ttl: None,
         stride: 0,
         rx_time: now,
     };
@@ -243,6 +244,7 @@ fn accepted(setup: &Setup) -> Accepted {
         src: client_addr(),
         dst_ip: None,
         ecn: Ecn::NotEct,
+        ttl: None,
         stride: 0,
         rx_time: now,
     };
@@ -1407,6 +1409,7 @@ fn discarding_a_space_drops_the_packets_that_wait_for_its_keys() {
         src: server_addr(),
         dst_ip: None,
         ecn: Ecn::NotEct,
+        ttl: None,
         stride: 0,
         rx_time: now,
     };
@@ -1446,6 +1449,7 @@ fn buffers_1rtt_packets_up_to(setup: Setup, limit: usize) {
         src: pair.client.addr,
         dst_ip: Some(pair.server.addr.ip()),
         ecn: Ecn::NotEct,
+        ttl: None,
         stride: 0,
         rx_time: pair.now,
     };
@@ -2005,6 +2009,7 @@ fn rtt_samples_run_to_when_the_ack_arrived() {
         src: server_addr(),
         dst_ip: None,
         ecn: Ecn::NotEct,
+        ttl: None,
         stride: 0,
         rx_time: now + Duration::from_millis(20),
     };

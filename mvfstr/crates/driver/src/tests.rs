@@ -3454,6 +3454,80 @@ fn a_panic_outside_every_connection_ends_the_driver_and_spares_the_worker() {
 }
 
 #[test]
+fn the_accept_info_carries_the_ttl_of_the_clients_first_datagram() {
+    let harness = Harness::<MmsgBackend>::with_options(MmsgOptions {
+        socket: SocketOptions {
+            read_ttl: true,
+            ..SocketOptions::default()
+        },
+        ..MmsgOptions::default()
+    });
+    let (tx, rx) = mpsc::channel();
+    let (ttls, ttl) = mpsc::channel();
+    let server_reports = tx.clone();
+    let addr = harness.serve(move || {
+        App::new(move |info| {
+            let _ = ttls.send(info.initial_ttl);
+            Ok(Recorder {
+                name: "server",
+                reports: server_reports.clone(),
+            })
+        })
+    });
+    let _conn = harness.connect(addr, move || Recorder {
+        name: "client",
+        reports: tx,
+    });
+    await_reports(&rx, vec![Report::Event("client", ConnEvent::Connected)]);
+    // The client's socket sends with the host's default TTL, which a fresh socket reads back.
+    let default_ttl = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|socket| socket.ttl())
+        .expect("the host's default TTL");
+    assert_eq!(
+        ttl.recv_timeout(WAIT).expect("the attempt was accepted"),
+        Some(u8::try_from(default_ttl).expect("a TTL fits in a byte"))
+    );
+    harness.shutdown();
+}
+
+#[test]
+fn a_later_datagram_with_another_ttl_does_not_change_the_accept_info() {
+    let harness = Harness::<MmsgBackend>::with_options(MmsgOptions {
+        socket: SocketOptions {
+            read_ttl: true,
+            ..SocketOptions::default()
+        },
+        ..MmsgOptions::default()
+    });
+    let (tx, rx) = mpsc::channel();
+    let (ttls, ttl) = mpsc::channel();
+    let server_reports = tx.clone();
+    let addr = harness.serve(move || {
+        App::new(move |info| {
+            let _ = ttls.send(info.initial_ttl);
+            Ok(Recorder {
+                name: "server",
+                reports: server_reports.clone(),
+            })
+        })
+    });
+    // The client's Initial arrives with TTL 50 and at once again with 60, and the rest of its
+    // datagrams with 60.
+    let relay = Relay::with_ttls(addr, 50, 60);
+    let _conn = harness.connect(relay.addr, move || Recorder {
+        name: "client",
+        reports: tx,
+    });
+    await_reports(&rx, vec![Report::Event("client", ConnEvent::Connected)]);
+    assert_eq!(
+        ttl.recv_timeout(WAIT).expect("the attempt was accepted"),
+        Some(50)
+    );
+    assert!(ttl.try_recv().is_err(), "one attempt");
+    harness.shutdown();
+}
+
+#[test]
 fn a_panic_in_accept_drops_only_that_attempt() {
     let harness = Harness::new();
     let (tx, rx) = mpsc::channel();
@@ -6698,6 +6772,9 @@ struct RelayShared {
     passed_down: AtomicUsize,
     /// Where the relay sends the new outside address when it rebinds the client.
     rebound: Mutex<Option<mpsc::Sender<SocketAddr>>>,
+    /// The TTL of the client's first datagram and of every later one. The first datagram also
+    /// goes again with the later TTL right after it.
+    ttls: Option<(u32, u32)>,
     stop: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -6716,17 +6793,28 @@ struct Relay {
 impl Relay {
     /// Creates a relay to `server` over a link that delays each datagram by `delay` each way.
     fn delayed(server: SocketAddr, delay: Duration) -> Self {
-        Self::new(server, delay, None)
+        Self::new(server, delay, None, None)
+    }
+
+    /// Creates a relay to `server` that sends the client's first datagram with TTL `first`, and
+    /// then again, with every later one, with TTL `later`.
+    fn with_ttls(server: SocketAddr, first: u32, later: u32) -> Self {
+        Self::new(server, Duration::ZERO, None, Some((first, later)))
     }
 
     /// Creates a relay to `server` that, once it has passed `datagrams` datagrams from the server,
     /// moves the client to a new outside port as a NAT rebinding does: the client's next datagram
     /// leaves from there, and what the server sends to the old port is dropped.
     fn rebinding(server: SocketAddr, datagrams: usize) -> Self {
-        Self::new(server, Duration::ZERO, Some(datagrams))
+        Self::new(server, Duration::ZERO, Some(datagrams), None)
     }
 
-    fn new(server: SocketAddr, delay: Duration, rebind_after: Option<usize>) -> Self {
+    fn new(
+        server: SocketAddr,
+        delay: Duration,
+        rebind_after: Option<usize>,
+        ttls: Option<(u32, u32)>,
+    ) -> Self {
         let front = relay_socket();
         let addr = front.local_addr().expect("a bound socket");
         let outside = Arc::new(relay_socket());
@@ -6743,6 +6831,7 @@ impl Relay {
             rebind_after,
             passed_down: AtomicUsize::new(0),
             rebound: Mutex::new(Some(rebound_tx)),
+            ttls,
             stop: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         });
@@ -6821,6 +6910,7 @@ impl RelayShared {
     /// once it is time.
     fn pass_up(self: &Arc<Self>) {
         let mut buf = [0; 65_536];
+        let mut first = true;
         while !self.stop.load(Ordering::SeqCst) {
             let Ok((len, from)) = self.front.recv_from(&mut buf) else {
                 continue;
@@ -6837,6 +6927,13 @@ impl RelayShared {
                 self.spawn_down(socket);
             }
             let outside = Arc::clone(&relay_lock(&self.outside));
+            if let Some((first_ttl, later_ttl)) = self.ttls
+                && mem::take(&mut first)
+            {
+                outside.set_ttl(first_ttl).expect("a TTL");
+                self.pass(&buf[..len], &outside, self.server);
+                outside.set_ttl(later_ttl).expect("a TTL");
+            }
             self.pass(&buf[..len], &outside, self.server);
         }
     }

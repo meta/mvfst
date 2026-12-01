@@ -49,6 +49,8 @@ class QuicTransportBase : public QuicSocket,
   [[nodiscard]] Optional<ConnectionId> getClientChosenDestConnectionId()
       const override;
 
+  [[nodiscard]] PeerSignals getPeerSignals() const override;
+
   // QuicSocket interface
   [[nodiscard]] bool replaySafe() const override;
 

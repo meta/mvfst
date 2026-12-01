@@ -39,6 +39,9 @@ pub struct ConnInfo {
     pub local_ip: Option<IpAddr>,
     /// The QUIC version the client offered.
     pub version: Version,
+    /// The IPv4 TTL or IPv6 hop limit of the client's first datagram, when the socket reports it
+    /// ([`SocketOptions::read_ttl`](mvfstr_io::SocketOptions::read_ttl)).
+    pub initial_ttl: Option<u8>,
     /// The ID the connection's inputs carry at the driver's TLS host, for an application whose
     /// sessions share state with the host.
     pub tls_id: TlsConnId,

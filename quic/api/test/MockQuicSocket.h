@@ -40,6 +40,7 @@ class MockQuicSocket : public QuicSocket {
       getClientChosenDestConnectionId,
       (),
       (const));
+  MOCK_METHOD(PeerSignals, getPeerSignals, (), (const));
   MOCK_METHOD(const quic::SocketAddress&, getPeerAddress, (), (const));
   MOCK_METHOD(const quic::SocketAddress&, getOriginalPeerAddress, (), (const));
   MOCK_METHOD(const quic::SocketAddress&, getLocalAddress, (), (const));

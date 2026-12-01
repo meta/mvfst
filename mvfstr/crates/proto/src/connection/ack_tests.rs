@@ -96,6 +96,7 @@ impl Receiver {
             src: client_addr(),
             dst_ip: None,
             ecn: Ecn::NotEct,
+            ttl: None,
             stride: 0,
             rx_time: self.now,
         };

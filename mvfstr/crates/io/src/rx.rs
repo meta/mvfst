@@ -52,6 +52,7 @@ pub(crate) struct Rx {
     )]
     iovs: Vec<libc::iovec>,
     hdrs: Vec<libc::mmsghdr>,
+    read_ttl: bool,
     /// Whether the socket queues errors (IP_RECVERR or IPV6_RECVERR), whose queue `recv` then
     /// drains.
     error_queue: bool,
@@ -69,13 +70,15 @@ pub(crate) struct Rx {
 }
 
 impl Rx {
-    /// Creates `batch` receive buffers of `size` bytes each.
-    pub(crate) fn new(batch: usize, size: usize) -> Self {
+    /// Creates `batch` receive buffers of `size` bytes each, for a socket that reports each
+    /// datagram's TTL when `read_ttl` is set.
+    pub(crate) fn new(batch: usize, size: usize, read_ttl: bool) -> Self {
         let placeholder = Entry {
             meta: RxMeta {
                 src: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
                 dst_ip: None,
                 ecn: Ecn::NotEct,
+                ttl: None,
                 stride: 0,
                 rx_time: Instant::now(),
             },
@@ -120,6 +123,7 @@ impl Rx {
             control,
             iovs,
             hdrs,
+            read_ttl,
             error_queue: false,
             icmp_errors: 0,
             #[cfg(test)]
@@ -173,7 +177,13 @@ impl Rx {
                 }
             }
         };
-        Ok(self.parse(n))
+        // Chosen once per batch, so that a socket that does not read TTLs does no TTL work per
+        // datagram.
+        Ok(if self.read_ttl {
+            self.parse::<true>(n)
+        } else {
+            self.parse::<false>(n)
+        })
     }
 
     /// Reads every entry of the socket's error queue, counting each, until the read that finds it
@@ -205,7 +215,7 @@ impl Rx {
 
     /// Reads the metadata of the `n` headers a call filled. Returns how many buffers hold
     /// datagrams.
-    fn parse(&mut self, n: usize) -> usize {
+    fn parse<const TTL: bool>(&mut self, n: usize) -> usize {
         let rx_time = Instant::now();
         let mut valid = 0;
         for i in 0..n {
@@ -226,15 +236,18 @@ impl Rx {
             #[allow(clippy::unnecessary_cast, reason = "msg_controllen is u32 on musl")]
             let control_len = hdr.msg_hdr.msg_controllen as usize;
             let control = &self.control[i].0[..control_len.min(cmsg::SPACE)];
-            let cmsgs = Cmsgs::parse(control);
-            entry.meta = RxMeta {
-                src,
-                dst_ip: cmsgs.dst_ip,
-                ecn: cmsgs.ecn,
-                // The GRO segment size, clamped so that one short datagram is its own stride.
-                stride: cmsgs.gro.map_or(len, |gro| gro.min(len)) as u16,
-                rx_time,
-            };
+            let cmsgs = Cmsgs::parse::<TTL>(control);
+            let meta = &mut entry.meta;
+            meta.src = src;
+            meta.dst_ip = cmsgs.dst_ip;
+            meta.ecn = cmsgs.ecn;
+            // Without TTLs, the field keeps the `None` every entry starts with.
+            if TTL {
+                meta.ttl = cmsgs.ttl;
+            }
+            // The GRO segment size, clamped so that one short datagram is its own stride.
+            meta.stride = cmsgs.gro.map_or(len, |gro| gro.min(len)) as u16;
+            meta.rx_time = rx_time;
             entry.valid = true;
             valid += 1;
         }
@@ -304,11 +317,13 @@ fn icmp_error(error: &io::Error) -> bool {
 struct Cmsgs {
     dst_ip: Option<IpAddr>,
     ecn: Ecn,
+    ttl: Option<u8>,
     gro: Option<usize>,
 }
 
 impl Cmsgs {
-    fn parse(control: &[u8]) -> Self {
+    /// Parses `control`, reading the TTL only when `TTL` is set.
+    fn parse<const TTL: bool>(control: &[u8]) -> Self {
         let mut out = Self::default();
         for (level, ty, data) in Decoder::new(control) {
             match (level, ty) {
@@ -334,6 +349,13 @@ impl Cmsgs {
                 (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) if data.len() >= 4 => {
                     let tclass = i32::from_ne_bytes(data[..4].try_into().unwrap_or_default());
                     out.ecn = ecn(tclass as u8);
+                }
+                // IP_TTL and IPV6_HOPLIMIT both arrive as an int.
+                (libc::IPPROTO_IP, libc::IP_TTL) | (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT)
+                    if TTL && data.len() >= 4 =>
+                {
+                    let ttl = i32::from_ne_bytes(data[..4].try_into().unwrap_or_default());
+                    out.ttl = u8::try_from(ttl).ok();
                 }
                 _ => {}
             }
@@ -472,7 +494,7 @@ mod tests {
         // One receiver with two slots serves every socket in turn. Each kernel call shortens
         // the name and control lengths of the slots it fills to what it wrote, so a slot reused
         // without restoring them cuts the next address short or loses its control messages.
-        let mut rx = Rx::new(2, 2048);
+        let mut rx = Rx::new(2, 2048, false);
 
         // Both slots: an IPv4 name and no control data.
         s4.send_to(&bytes(1, 10), to_plain).unwrap();
@@ -544,7 +566,7 @@ mod tests {
 
         // The headers are built by `new`, not by each call: every header points at its own name,
         // control space and iovec with their whole lengths, and every iovec at its own buffer.
-        let fresh = Rx::new(2, 2048);
+        let fresh = Rx::new(2, 2048, false);
         assert_eq!(fresh.hdrs.len(), 2, "new builds every header");
         for (i, hdr) in fresh.hdrs.iter().enumerate() {
             let msg = &hdr.msg_hdr;
@@ -615,12 +637,12 @@ mod tests {
         // written the buffers in place through `buffers()`.
         let v4 = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4433));
         let v6 = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 443));
-        let mut rx = moved(Rx::new(2, 64));
+        let mut rx = moved(Rx::new(2, 64, false));
         for round in 0..3 {
             rx.rearm();
             kernel_fill(&mut rx, 0, v4, 0b10, &bytes(round, 10));
             kernel_fill(&mut rx, 1, v6, 0b01, &bytes(round, 20));
-            assert_eq!(rx.parse(2), 2);
+            assert_eq!(rx.parse::<false>(2), 2);
             let got: Vec<_> = rx
                 .buffers()
                 .map(|(meta, data)| {
@@ -678,7 +700,7 @@ mod tests {
             assert_eq!(
                 (
                     sys::to_socket_addr(&name, msg.msg_namelen),
-                    Cmsgs::parse(&control.0).ecn
+                    Cmsgs::parse::<false>(&control.0).ecn
                 ),
                 (src, ecn.unwrap_or(Ecn::NotEct)),
                 "{at}, header {i}"
@@ -706,7 +728,7 @@ mod tests {
         // The source, traffic class and ECN codepoint of each datagram one call fills.
         let batches: [&[(SocketAddr, u8, Ecn)]; 4] =
             [&[v4, v6], &[v6, v4, v6, v4], &[v6], &[v4, v4, v6, v6]];
-        let mut rx = moved(Rx::new(BATCH, 64));
+        let mut rx = moved(Rx::new(BATCH, 64, false));
         let mut last = [None; BATCH];
         read_every_header(&rx, &last, "before the first call");
         for (round, batch) in batches.iter().enumerate() {
@@ -717,7 +739,7 @@ mod tests {
                 kernel_fill(&mut rx, i, src, tos, &bytes(seed, 10 + i));
                 last[i] = Some((src, ecn));
             }
-            assert_eq!(rx.parse(batch.len()), batch.len(), "round {round}");
+            assert_eq!(rx.parse::<false>(batch.len()), batch.len(), "round {round}");
             assert_eq!(rx.drained(), batch.len() < BATCH, "round {round}");
             let whole = (size_of::<libc::sockaddr_storage>() as _, cmsg::SPACE as _);
             for (i, hdr) in rx.hdrs.iter().enumerate() {
@@ -773,9 +795,194 @@ mod tests {
         // SAFETY: one live `pollfd`; the timeout only guards against a hang.
         assert_eq!(unsafe { libc::poll(&raw mut ready, 1, 20_000) }, 1);
 
-        let mut rx = Rx::new(1, 2048);
+        let mut rx = Rx::new(1, 2048, false);
         assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 0);
         assert_eq!(rx.buffers().count(), 0);
+    }
+
+    /// Waits until `socket` has a datagram to read.
+    fn await_readable(socket: &socket2::Socket) {
+        let mut ready = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live `pollfd`; the timeout only guards against a hang.
+        assert_eq!(unsafe { libc::poll(&raw mut ready, 1, 20_000) }, 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_datagrams_ttl_reaches_its_metadata() {
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let socket = crate::socket::open(local, None, &SocketOptions::default()).unwrap();
+        sys::set_int(&socket, libc::IPPROTO_IP, libc::IP_RECVTTL, 1).unwrap();
+        let to = socket.local_addr().unwrap().as_socket().unwrap();
+        let sender = std::net::UdpSocket::bind(local).unwrap();
+        sender.set_ttl(77).unwrap();
+        sender.send_to(&[1; 10], to).unwrap();
+        await_readable(&socket);
+
+        let mut rx = Rx::new(1, 2048, true);
+        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        let ttls: Vec<_> = rx.buffers().map(|(meta, _)| meta.ttl).collect();
+        assert_eq!(ttls, [Some(77)], "the sender's TTL, which loopback keeps");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn without_read_ttl_a_ttl_the_kernel_sends_is_not_read() {
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let socket = crate::socket::open(local, None, &SocketOptions::default()).unwrap();
+        // Turned on by whoever made the socket, not by the backend's options.
+        sys::set_int(&socket, libc::IPPROTO_IP, libc::IP_RECVTTL, 1).unwrap();
+        let to = socket.local_addr().unwrap().as_socket().unwrap();
+        let sender = std::net::UdpSocket::bind(local).unwrap();
+        sender.set_ttl(77).unwrap();
+        sender.send_to(&[1; 10], to).unwrap();
+        await_readable(&socket);
+
+        let mut rx = Rx::new(1, 2048, false);
+        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        let ttls: Vec<_> = rx.buffers().map(|(meta, _)| meta.ttl).collect();
+        assert_eq!(ttls, [None]);
+    }
+
+    /// Returns the TTLs a socket bound to `local` with `options` reports for a datagram that
+    /// `sender`, bound to `local`'s address, sends it once `prepare` has set the sender up. The
+    /// receiver reads any TTL the kernel sends, so the result shows what the socket options
+    /// asked the kernel for.
+    fn ttls_received(
+        local: SocketAddr,
+        options: &SocketOptions,
+        prepare: impl FnOnce(&std::net::UdpSocket),
+    ) -> Vec<Option<u8>> {
+        let socket = crate::socket::open(local, None, options).unwrap();
+        let to = socket.local_addr().unwrap().as_socket().unwrap();
+        let sender = std::net::UdpSocket::bind(local).unwrap();
+        prepare(&sender);
+        sender.send_to(&[1; 10], to).unwrap();
+        await_readable(&socket);
+        let mut rx = Rx::new(1, 2048, true);
+        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        rx.buffers().map(|(meta, _)| meta.ttl).collect()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn an_ipv4_socket_reports_the_ttl_only_with_read_ttl() {
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let ttl_77 = |sender: &std::net::UdpSocket| sender.set_ttl(77).unwrap();
+        assert_eq!(
+            ttls_received(local, &SocketOptions::default(), ttl_77),
+            [None]
+        );
+        let read_ttl = SocketOptions {
+            read_ttl: true,
+            ..SocketOptions::default()
+        };
+        assert_eq!(ttls_received(local, &read_ttl, ttl_77), [Some(77)]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn an_ipv6_socket_reports_the_hop_limit_only_with_read_ttl_and_no_ttl_for_ipv4() {
+        let local = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+        let hops_77 = |sender: &std::net::UdpSocket| {
+            sys::set_int(sender, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, 77).unwrap();
+        };
+        assert_eq!(
+            ttls_received(local, &SocketOptions::default(), hops_77),
+            [None]
+        );
+        let read_ttl = SocketOptions {
+            read_ttl: true,
+            ..SocketOptions::default()
+        };
+        assert_eq!(ttls_received(local, &read_ttl, hops_77), [Some(77)]);
+
+        // mvfst turns on only IPV6_RECVHOPLIMIT on an IPv6 socket, so the IPv4 datagrams a
+        // dual-stack socket takes carry no TTL there either. Only the unspecified address takes
+        // both families.
+        let any = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+        let socket = crate::socket::open(any, None, &read_ttl).unwrap();
+        let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+        let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sender.set_ttl(77).unwrap();
+        sender
+            .send_to(&[1; 10], (Ipv4Addr::LOCALHOST, port))
+            .unwrap();
+        await_readable(&socket);
+        let mut rx = Rx::new(1, 2048, true);
+        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        let ttls: Vec<_> = rx.buffers().map(|(meta, _)| meta.ttl).collect();
+        assert_eq!(ttls, [None]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_batch_has_the_whole_control_buffer_whatever_the_batch_before_used() {
+        // The kernel shortens a header's control length to what it wrote. An IPv4 datagram on a
+        // dual-stack socket takes less control data than an IPv6 one with its hop limit.
+        let read_ttl = SocketOptions {
+            read_ttl: true,
+            ..SocketOptions::default()
+        };
+        let any = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+        let socket = crate::socket::open(any, None, &read_ttl).unwrap();
+        let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+        let mut rx = Rx::new(1, 2048, true);
+
+        let v4 = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        v4.send_to(&[1; 10], (Ipv4Addr::LOCALHOST, port)).unwrap();
+        await_readable(&socket);
+        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+
+        let v6 = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        sys::set_int(&v6, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, 77).unwrap();
+        v6.send_to(&[2; 10], (Ipv6Addr::LOCALHOST, port)).unwrap();
+        await_readable(&socket);
+        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        let got: Vec<_> = rx
+            .buffers()
+            .map(|(meta, data)| (meta.ttl, data.to_vec()))
+            .collect();
+        assert_eq!(got, [(Some(77), vec![2; 10])]);
+    }
+
+    #[test]
+    fn the_ttl_and_the_hop_limit_come_from_their_control_messages() {
+        let parse = |level, ty, data: &[u8]| {
+            let mut space = CmsgSpace::default();
+            let mut enc = Encoder::new(&mut space.0);
+            assert!(enc.push(libc::SOL_UDP, libc::UDP_GRO, &1200i32.to_ne_bytes()));
+            assert!(enc.push(level, ty, data));
+            let len = enc.len();
+            Cmsgs::parse::<true>(&space.0[..len]).ttl
+        };
+        // Both arrive as ints.
+        assert_eq!(
+            parse(libc::IPPROTO_IP, libc::IP_TTL, &57i32.to_ne_bytes()),
+            Some(57)
+        );
+        assert_eq!(
+            parse(
+                libc::IPPROTO_IPV6,
+                libc::IPV6_HOPLIMIT,
+                &255i32.to_ne_bytes()
+            ),
+            Some(255)
+        );
+        assert_eq!(
+            parse(libc::IPPROTO_IP, libc::IP_TOS, &[2]),
+            None,
+            "no TTL without its control message"
+        );
+        assert_eq!(
+            parse(libc::IPPROTO_IP, libc::IP_TTL, &[57]),
+            None,
+            "a TTL shorter than an int is not read"
+        );
     }
 
     #[test]
