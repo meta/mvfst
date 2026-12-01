@@ -11,6 +11,7 @@
 use std::mem::size_of;
 
 use libc::c_int;
+use libc::c_long;
 
 /// The room for one message's control data, with slack. The largest receive set is an IPv6 GRO
 /// run's: UDP_GRO, IPV6_PKTINFO, IPV6_HOPLIMIT (with `read_ttl`) and IPV6_TCLASS, behind the
@@ -18,7 +19,9 @@ use libc::c_int;
 /// 64-bit. The largest send set, UDP_SEGMENT, a TOS or traffic class, IPV6_PKTINFO, SCM_TXTIME and a
 /// per-message SO_TIMESTAMPING request, takes 136. The 80 bytes to spare hold a few more receive
 /// messages that whoever made the socket may turn on, such as SO_TIMESTAMPNS. A received datagram
-/// whose control data does not fit is discarded.
+/// whose control data does not fit is discarded. The largest error-queue entry, an ICMPv6 error
+/// with the receive messages of the packet that carried it and IPV6_RECVERR with the offender's
+/// address, takes 216, and a TX timestamp report, SCM_TIMESTAMPING and IPV6_RECVERR, 128.
 pub(crate) const SPACE: usize = 256;
 
 // The largest receive set.
@@ -26,6 +29,15 @@ const _: () = assert!(
     space(size_of::<[libc::timespec; 3]>())
         + space(size_of::<libc::in6_pktinfo>())
         + 3 * space(size_of::<c_int>())
+        <= SPACE
+);
+
+// The largest error-queue entry.
+const _: () = assert!(
+    space(size_of::<[libc::timespec; 3]>())
+        + space(size_of::<libc::in6_pktinfo>())
+        + 2 * space(size_of::<c_int>())
+        + space(size_of::<libc::sock_extended_err>() + size_of::<libc::sockaddr_in6>())
         <= SPACE
 );
 
@@ -124,6 +136,21 @@ impl<'a> Iterator for Decoder<'a> {
         self.buf = &self.buf[align(len).min(self.buf.len())..];
         Some((hdr.cmsg_level, hdr.cmsg_type, data))
     }
+}
+
+/// Returns the stamp of an SCM_TIMESTAMPING message, its first timespec, the software one, in
+/// nanoseconds of CLOCK_REALTIME; 0 when the message is too short to hold it. The kernel writes
+/// each timespec as two `long`s.
+pub(crate) fn timestamping_ns(data: &[u8]) -> u64 {
+    let Some((sec, rest)) = data.split_first_chunk::<{ size_of::<c_long>() }>() else {
+        return 0;
+    };
+    let Some(nsec) = rest.first_chunk::<{ size_of::<c_long>() }>() else {
+        return 0;
+    };
+    (c_long::from_ne_bytes(*sec) as u64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(c_long::from_ne_bytes(*nsec) as u64)
 }
 
 /// Returns the `N` bytes at `at` in `control`, or zeroes past its end.

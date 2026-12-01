@@ -55,6 +55,11 @@ pub struct SocketOptions {
     /// buffer's [`RxMeta`](mvfstr_proto::RxMeta) carries the TTL or hop limit, as mvfst's
     /// `readTtlOnIngress` does. Default off.
     pub read_ttl: bool,
+    /// Turns on software receive timestamps (SO_TIMESTAMPING), so that each buffer's
+    /// [`RxMeta::rx_time`](mvfstr_proto::RxMeta::rx_time) is back-dated to when the kernel
+    /// received the datagram, as mvfst's server sockets do, and the backend samples how long
+    /// datagrams wait in the socket. Default off.
+    pub rx_timestamps: bool,
 }
 
 impl Default for SocketOptions {
@@ -66,6 +71,7 @@ impl Default for SocketOptions {
             send_buffer: None,
             gro: true,
             read_ttl: false,
+            rx_timestamps: false,
         }
     }
 }
@@ -249,6 +255,10 @@ pub(crate) fn prepare(socket: &Socket, options: &SocketOptions, recv_errors: boo
     if options.gro {
         on(libc::SOL_UDP, libc::UDP_GRO);
     }
+    if options.rx_timestamps {
+        let stamps = libc::SOF_TIMESTAMPING_SOFTWARE | libc::SOF_TIMESTAMPING_RX_SOFTWARE;
+        set(libc::SOL_SOCKET, libc::SO_TIMESTAMPING, stamps as c_int);
+    }
 }
 
 /// Probes what `socket` can do. `max_datagram` is the backend's slot size.
@@ -310,6 +320,30 @@ pub(crate) fn kernel_release(socket: &Socket, horizon: Duration) -> io::Result<R
         horizon,
         epoch: ClockEpoch { instant, tick },
     })
+}
+
+/// Turns on software TX timestamps on `socket`, which has kernel release, for each message that
+/// requests one: it comes back on the error queue with the message's key (OPT_ID) and without its
+/// datagram (OPT_TSONLY). With `rx_timestamps`, receive stamps stay on. Without, the receive
+/// filter (OPT_RX_FILTER) keeps the receive stamps that another socket may turn on for the whole
+/// host out of the receive control data. Fails if the kernel refuses a flag, as kernels before
+/// the filter refuse it.
+pub(crate) fn tx_timestamps(socket: &Socket, rx_timestamps: bool) -> io::Result<()> {
+    let rx = if rx_timestamps {
+        libc::SOF_TIMESTAMPING_RX_SOFTWARE
+    } else {
+        libc::SOF_TIMESTAMPING_OPT_RX_FILTER
+    };
+    let flags = libc::SOF_TIMESTAMPING_SOFTWARE
+        | libc::SOF_TIMESTAMPING_OPT_ID
+        | libc::SOF_TIMESTAMPING_OPT_TSONLY
+        | rx;
+    sys::set_int(
+        socket,
+        libc::SOL_SOCKET,
+        libc::SO_TIMESTAMPING,
+        flags as c_int,
+    )
 }
 
 /// A refused SO_TXTIME: the backend cannot hold datagrams until their release.
@@ -397,6 +431,30 @@ mod tests {
     use super::*;
 
     const WORKERS: u16 = 4;
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn rx_timestamps_turn_on_software_receive_timestamps() {
+        let stamps = |options: &SocketOptions, local: SocketAddr| {
+            let socket = open(local, None, options).unwrap();
+            sys::get_int(&socket, libc::SOL_SOCKET, libc::SO_TIMESTAMPING).unwrap() as u32
+        };
+        let on = SocketOptions {
+            rx_timestamps: true,
+            ..SocketOptions::default()
+        };
+        for local in [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        ] {
+            assert_eq!(
+                stamps(&on, local),
+                libc::SOF_TIMESTAMPING_SOFTWARE | libc::SOF_TIMESTAMPING_RX_SOFTWARE,
+                "{local}"
+            );
+            assert_eq!(stamps(&SocketOptions::default(), local), 0, "{local}");
+        }
+    }
 
     /// Binds [`WORKERS`] sockets one after another to one loopback port, so the socket at index
     /// `i` of the SO_REUSEPORT group is element `i`, and attaches the steering program.

@@ -542,7 +542,7 @@ fn a_clean_run_makes_no_error_queue_reads(family: Family) {
     assert!(echoes == sent, "{family:?}: every datagram came back once");
     assert!(quiet, "{family:?}: nothing more to read");
     assert_eq!(
-        backend.rx.errqueue_reads, 0,
+        backend.tx.errqueue_reads, 0,
         "{family:?}: a clean run makes no error-queue reads"
     );
     assert_eq!(backend.icmp_errors(), 0, "{family:?}");

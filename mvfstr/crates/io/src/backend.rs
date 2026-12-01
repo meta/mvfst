@@ -118,6 +118,118 @@ pub struct TxCounters {
     /// Calls that returned fewer messages than they were given, because a later message failed and
     /// `sendmmsg` lost its error; the backend sends again from the failed message.
     pub tx_partial: u64,
+    /// Failed `sendmmsg` calls, indexed by [`SendError`]. Each failed call counts once, by its
+    /// errno, a refused GSO send and an interrupted call included.
+    pub send_errors: [u64; SendError::ALL.len()],
+    /// Sampled messages with a kernel release that left more than 100 µs before it, as they do
+    /// where an fq qdisc does not hold them (`quic_mvfstr_txtime_early`).
+    pub txtime_early: u64,
+    /// Sampled messages with a kernel release that left more than 1 ms after it
+    /// (`quic_mvfstr_txtime_held`).
+    pub txtime_held: u64,
+    /// Sockets that stopped sampling TX timestamps for good, because the message sampled alone
+    /// after a refused sampled send stopped waiting without its report: at most one per socket.
+    pub txtime_sampling_stopped: u64,
+}
+
+/// The bucket of a failed `sendmmsg` call's errno in [`TxCounters::send_errors`], in the order of
+/// mvfst's `SocketErrorType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// EAGAIN: the send buffer is full.
+    Again,
+    /// EINVAL.
+    Inval,
+    /// EMSGSIZE.
+    MsgSize,
+    /// ENOBUFS.
+    NoBufs,
+    /// ENOMEM.
+    NoMem,
+    /// Any other errno, EINTR included.
+    Other,
+}
+
+impl SendError {
+    /// Every bucket, in index order.
+    pub const ALL: [SendError; 6] = [
+        Self::Again,
+        Self::Inval,
+        Self::MsgSize,
+        Self::NoBufs,
+        Self::NoMem,
+        Self::Other,
+    ];
+}
+
+/// A bounded, uniform sample of the values offered to it since it was last cleared (Vitter's
+/// Algorithm R), for quantiles of values too frequent to keep.
+#[derive(Clone, Debug)]
+pub struct Reservoir {
+    samples: Vec<i64>,
+    capacity: usize,
+    /// Values offered since the last clear.
+    seen: u64,
+    /// The xorshift64 state that picks the sample a value replaces; any value but 0.
+    random: u64,
+}
+
+impl Default for Reservoir {
+    /// A reservoir that does not keep samples.
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl Reservoir {
+    /// Creates a reservoir that keeps at most `capacity` samples, allocated here.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            samples: Vec::with_capacity(capacity),
+            capacity,
+            seen: 0,
+            random: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    /// Offers one value. Once the reservoir is full, the n-th value offered replaces a random
+    /// sample with probability `capacity / n`, so every value is kept with the same probability.
+    pub fn offer(&mut self, sample: i64) {
+        self.seen += 1;
+        if self.samples.len() < self.capacity {
+            self.samples.push(sample);
+            return;
+        }
+        if self.capacity == 0 {
+            return;
+        }
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        let slot = self.random % self.seen;
+        if let Some(kept) = usize::try_from(slot)
+            .ok()
+            .and_then(|slot| self.samples.get_mut(slot))
+        {
+            *kept = sample;
+        }
+    }
+
+    /// Returns the samples kept, in no particular order.
+    pub fn samples(&self) -> &[i64] {
+        &self.samples
+    }
+
+    /// Returns how many values were offered since the reservoir was last cleared.
+    pub fn seen(&self) -> u64 {
+        self.seen
+    }
+
+    /// Drops every sample and starts counting again, keeping the allocation.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.seen = 0;
+    }
 }
 
 /// The transmit half of a backend.
@@ -205,4 +317,65 @@ pub trait Backend: TxBackend + RxBackend + Sized + 'static {
 
     /// Returns the local address the socket is bound to.
     fn local_addr(&self) -> io::Result<SocketAddr>;
+
+    /// Lends the backend's sample reservoirs, which keep filling until the caller clears them. A
+    /// backend that does not sample returns `None`.
+    fn stats(&mut self) -> Option<IoSamples<'_>> {
+        None
+    }
+}
+
+/// The sample reservoirs of a backend, from [`Backend::stats`].
+pub struct IoSamples<'a> {
+    /// How long sampled datagrams waited in the socket, in µs, from their software receive
+    /// stamps (`quic_rx_delay_us`): one buffer in 16 with
+    /// [`SocketOptions::rx_timestamps`](crate::SocketOptions::rx_timestamps), and empty without.
+    pub rx_delay_us: &'a mut Reservoir,
+    /// How late sampled messages with a kernel release left the host, in µs, negative for early
+    /// (`quic_mvfstr_txtime_lateness_us`); empty unless the socket samples TX timestamps.
+    pub txtime_lateness_us: &'a mut Reservoir,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reservoir_keeps_a_uniform_sample_of_at_most_its_capacity_and_counts_every_offer() {
+        let mut reservoir = Reservoir::new(100);
+        for value in 0..10_000 {
+            reservoir.offer(value);
+        }
+        assert_eq!(reservoir.samples().len(), 100);
+        assert_eq!(reservoir.seen(), 10_000);
+        let mut kept = reservoir.samples().to_vec();
+        kept.sort_unstable();
+        kept.dedup();
+        assert_eq!(
+            kept.len(),
+            100,
+            "each value offered once is kept at most once"
+        );
+        assert!(kept.iter().all(|value| (0..10_000).contains(value)));
+        let early = kept.iter().filter(|&&value| value < 5_000).count();
+        assert!(
+            (30..=70).contains(&early),
+            "{early} of 100 from the first half of the values"
+        );
+
+        reservoir.clear();
+        assert_eq!((reservoir.samples(), reservoir.seen()), (&[][..], 0));
+        for value in 0..3 {
+            reservoir.offer(value);
+        }
+        assert_eq!(
+            reservoir.samples(),
+            [0, 1, 2],
+            "fewer offers than its capacity"
+        );
+
+        let mut none = Reservoir::new(0);
+        none.offer(1);
+        assert_eq!((none.samples(), none.seen()), (&[][..], 1));
+    }
 }

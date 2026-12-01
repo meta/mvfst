@@ -95,16 +95,29 @@ pub(crate) fn set_txtime(fd: &impl AsRawFd, clockid: libc::clockid_t) -> io::Res
 
 /// Returns CLOCK_MONOTONIC's reading in nanoseconds.
 pub(crate) fn monotonic_ns() -> u64 {
+    // The clock counts from boot, so it is never negative.
+    clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+/// Returns CLOCK_REALTIME's reading in nanoseconds since the epoch, 0 before it.
+pub(crate) fn realtime_ns() -> u64 {
+    clock_ns(libc::CLOCK_REALTIME)
+}
+
+/// Returns `clock`'s reading in nanoseconds, 0 if it is negative.
+fn clock_ns(clock: libc::clockid_t) -> u64 {
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: the kernel writes one `timespec` into `now`, which is live. CLOCK_MONOTONIC always
-    // exists, so the call cannot fail with a valid pointer.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
-    // The clock counts from boot, so both fields are non-negative.
-    (now.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
+    // SAFETY: the kernel writes one `timespec` into `now`, which is live. CLOCK_MONOTONIC and
+    // CLOCK_REALTIME always exist, so the call cannot fail with a valid pointer.
+    unsafe { libc::clock_gettime(clock, &raw mut now) };
+    let Ok(secs) = u64::try_from(now.tv_sec) else {
+        return 0;
+    };
+    // `tv_nsec` is 0 to 999,999,999.
+    secs.saturating_mul(1_000_000_000)
         .saturating_add(now.tv_nsec as u64)
 }
 
@@ -176,20 +189,24 @@ pub(crate) unsafe fn recvmmsg(fd: RawFd, msgs: &mut [libc::mmsghdr]) -> io::Resu
     }
 }
 
-/// Reads one entry of the socket's error queue (`recvmsg` with MSG_ERRQUEUE) and discards it with
-/// its payload and control data. Fails with EAGAIN when the queue is empty.
+/// Reads one entry of the socket's error queue (`recvmsg` with MSG_ERRQUEUE) without blocking: its
+/// control data into `control`, whose length it returns, without its payload. Fails with EAGAIN
+/// when the queue is empty.
 ///
 /// Only for a socket that queues errors: on a socket without an error queue, such as a Unix
 /// datagram socket, the call reads and discards an ordinary datagram.
-pub(crate) fn recv_error(fd: RawFd) -> io::Result<()> {
+pub(crate) fn recv_error(fd: RawFd, control: &mut [u8]) -> io::Result<usize> {
     let mut msg = empty_mmsghdr().msg_hdr;
-    // SAFETY: the header has no name, iovecs or control data, so the kernel writes only its flags
-    // and its control length (0), both into `msg`, which is live.
-    let rc = unsafe { libc::recvmsg(fd, &raw mut msg, libc::MSG_ERRQUEUE) };
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = control.len() as _;
+    // SAFETY: the header points only at `control`, which is live and writable for the length
+    // given; without iovecs the kernel writes no data.
+    let rc = unsafe { libc::recvmsg(fd, &raw mut msg, libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT) };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
-        Ok(())
+        #[allow(clippy::unnecessary_cast, reason = "msg_controllen is u32 on musl")]
+        Ok(msg.msg_controllen as usize)
     }
 }
 

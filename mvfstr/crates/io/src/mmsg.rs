@@ -33,6 +33,7 @@ use tokio::task::coop;
 
 use crate::Backend;
 use crate::FlushOutcome;
+use crate::IoSamples;
 use crate::RxBackend;
 use crate::SocketOptions;
 use crate::TxBackend;
@@ -90,7 +91,13 @@ pub struct MmsgOptions {
     /// send was a later message of a `sendmmsg` call, which loses its error
     /// ([`TxCounters::tx_partial`](crate::TxCounters::tx_partial)); the backend then sends that
     /// message again. Every byte waiting in fq stays charged to the socket's send buffer, which
-    /// must hold the connections' built-ahead bytes. Default off.
+    /// must hold the connections' built-ahead bytes.
+    ///
+    /// [`HostBackend`](crate::HostBackend) reads the software TX timestamps that one stamped
+    /// message in 1,024 requests from the socket's error queue, so it samples how late messages
+    /// leave ([`Backend::stats`]), with [`recv_errors`](Self::recv_errors) too, whose ICMP errors
+    /// share the queue. This backend does not request them: tokio takes an error-queue
+    /// report on a writable socket for its write side closing and never clears it. Default off.
     pub txtime: bool,
     /// With `txtime`, the furthest ahead of now a release may be, which bounds every
     /// connection's build horizon; at most 1 s, far inside fq's 10 s drop horizon. Default
@@ -179,7 +186,9 @@ impl MmsgBackend {
                 "MmsgBackend needs a tokio runtime with I/O enabled on this thread",
             ));
         }
-        let (tx, rx) = ready(&socket, options)?;
+        // tokio takes an error-queue report on a writable socket for its write side closing, which
+        // it never clears, so this backend does not request TX timestamps.
+        let (tx, rx) = ready(&socket, options, false)?;
         // SAFETY: the socket owns its descriptor, which stays open until the `AsyncFd` drops it,
         // and `as_raw_fd` always returns that descriptor.
         let io = unsafe { AsyncFd::register(socket) }.map_err(io::Error::from)?;
@@ -250,10 +259,10 @@ impl RxBackend for MmsgBackend {
         // A batch that fills every buffer reads on, also when every datagram in it was discarded;
         // a shorter one ends the reads. Each batch spends budget, so a flood of datagrams that
         // are all discarded still yields.
-        let rx = &mut self.rx;
+        let (rx, tx) = (&mut self.rx, &mut self.tx);
         loop {
             let n = ready!(poll_io(&self.io, cx, Interest::READABLE, |fd| {
-                let n = rx.recv(fd.as_raw_fd())?;
+                let n = rx.recv(fd.as_raw_fd(), tx)?;
                 Ok((n, rx.drained()))
             }))?;
             if n > 0 {
@@ -269,7 +278,7 @@ impl RxBackend for MmsgBackend {
         if !coop::has_budget_remaining() {
             drop(ready!(coop::poll_proceed(cx)));
         }
-        match self.rx.recv(self.io.get_ref().as_raw_fd()) {
+        match self.rx.recv(self.io.get_ref().as_raw_fd(), &mut self.tx) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
             result => {
                 if result.is_ok()
@@ -337,13 +346,21 @@ fn poll_io<R>(
 
 /// Readies a socket for a backend opened with valid `options`, as
 /// [`MmsgBackend::from_socket`] describes, and builds the backend's transmit and receive halves
-/// for its capabilities.
-pub(crate) fn ready(socket: &Socket, options: &MmsgOptions) -> io::Result<(Tx, Rx)> {
+/// for its capabilities. With kernel release, the socket reports the TX timestamps the transmit
+/// half samples if `sample_tx`; only a backend that drains the error queue may request them.
+pub(crate) fn ready(
+    socket: &Socket,
+    options: &MmsgOptions,
+    sample_tx: bool,
+) -> io::Result<(Tx, Rx)> {
     socket.set_nonblocking(true)?;
     socket::prepare(socket, &options.socket, options.recv_errors);
     let mut caps = socket::probe(socket, options.max_datagram);
+    let mut sampling = false;
     if options.txtime {
         caps.release = socket::kernel_release(socket, options.txtime_horizon)?;
+        // Without TX timestamps the backend only does not sample how late messages leave.
+        sampling = sample_tx && socket::tx_timestamps(socket, options.socket.rx_timestamps).is_ok();
     }
     let config = TxConfig {
         slots: options.tx_slots,
@@ -352,15 +369,16 @@ pub(crate) fn ready(socket: &Socket, options: &MmsgOptions) -> io::Result<(Tx, R
         batch: usize::from(options.tx_batch),
         connected: socket.peer_addr().is_ok(),
         ipv6: socket.local_addr()?.is_ipv6(),
+        sample_tx: sampling,
     };
     Ok((
-        Tx::new(caps, config),
+        Tx::new(caps, config).with_error_queue(socket::queues_errors(socket)),
         Rx::new(
             options.rx_batch as usize,
             options.rx_buffer as usize,
             options.socket.read_ttl,
-        )
-        .with_error_queue(socket::queues_errors(socket)),
+            options.socket.rx_timestamps,
+        ),
     ))
 }
 
@@ -404,6 +422,13 @@ impl Backend for MmsgBackend {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         MmsgBackend::local_addr(self)
     }
+
+    fn stats(&mut self) -> Option<IoSamples<'_>> {
+        Some(IoSamples {
+            rx_delay_us: self.rx.delays(),
+            txtime_lateness_us: self.tx.lateness(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -412,6 +437,12 @@ mod tests {
     use std::net::UdpSocket;
     use std::ops::Range;
 
+    use mvfstr_proto::PathId;
+    use mvfstr_proto::Release;
+    use mvfstr_proto::SegmentSink;
+    use mvfstr_proto::TxClass;
+    use mvfstr_proto::TxMeta;
+    use mvfstr_proto::TxSeqRange;
     use tokio::runtime::Runtime;
 
     use super::*;
@@ -569,6 +600,86 @@ mod tests {
                 Poll::Pending => panic!("the budget ran out early"),
             }
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn stats_lend_the_receive_delays_of_a_socket_with_receive_stamps() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let options = MmsgOptions {
+            socket: SocketOptions {
+                rx_timestamps: true,
+                ..SocketOptions::default()
+            },
+            ..MmsgOptions::default()
+        };
+        let mut backend =
+            MmsgBackend::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), &options).unwrap();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let sent = send(&sender, &backend, 0..16);
+        std::thread::sleep(Duration::from_millis(2));
+        let mut got = Vec::new();
+        while got.len() < sent.len() {
+            got.extend(recv(&rt, &mut backend, |_| {}).0);
+        }
+        assert_eq!(got, sent);
+
+        let stats = backend.stats().expect("an MmsgBackend lends its samples");
+        let delays = stats.rx_delay_us.samples().to_vec();
+        assert_eq!(delays.len(), 1, "one buffer in 16: {delays:?}");
+        assert!(delays[0] >= 2000, "it waited at least 2 ms: {delays:?}");
+        assert!(stats.txtime_lateness_us.samples().is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_sampled_message_on_tokio_gets_no_tx_timestamp() {
+        // tokio takes an error-queue report on a writable socket for its write side closing, which
+        // it never clears, so writes would be retried without waiting.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let options = MmsgOptions {
+            txtime: true,
+            ..MmsgOptions::default()
+        };
+        let mut backend =
+            MmsgBackend::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), &options).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let epoch = backend.caps().release.epoch().expect("kernel release");
+        backend.tx.sample_next();
+        let mut sink = backend.sink(ConnKey {
+            index: 1,
+            generation: 1,
+        });
+        let (_, slot) = sink.next_segment(100, TxClass::Data).expect("a slot");
+        slot.fill(1);
+        sink.end_segment(100);
+        sink.end_run(TxMeta {
+            path: PathId(0),
+            dst: peer.local_addr().unwrap(),
+            src_ip: None,
+            tos: 0,
+            segment_size: 100,
+            segments: 1,
+            release: Release::At(epoch.tick_at(Instant::now())),
+            class: TxClass::Data,
+            tx: TxSeqRange { start: 0, end: 1 },
+            sealed: true,
+        });
+        drop(sink);
+        assert_eq!(backend.flush(Instant::now()).datagrams, 1);
+        peer.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        peer.recv(&mut [0; 100]).unwrap();
+
+        let mut errors = libc::pollfd {
+            fd: backend.io.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one live `pollfd`.
+        let ready = unsafe { libc::poll(&raw mut errors, 1, 50) };
+        assert_eq!(ready, 0, "no report");
     }
 
     #[test]
@@ -900,8 +1011,8 @@ mod tests {
         assert_eq!(recv(&rt, &mut backend, |_| {}).0, sent);
         assert_eq!(
             (
-                backend.rx.icmp_errors,
-                backend.rx.errqueue_reads,
+                backend.tx.icmp_errors,
+                backend.tx.errqueue_reads,
                 backend.rx.calls
             ),
             (1, 2, 2),

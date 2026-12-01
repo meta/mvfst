@@ -22,8 +22,11 @@
 //! tokio runtime; [`ManualHost`] is an epoll host run by hand. [`socket`] holds the socket setup
 //! both use. With [`MmsgOptions::recv_errors`], a server socket gets IP_RECVERR: a send whose
 //! datagram a qdisc drops fails with ENOBUFS, so the datagram is not reported sent, and the receive
-//! half drains the ICMP errors that the kernel queues. Backends do not support userspace or NIC
-//! release, recalling queued datagrams or TX timestamps.
+//! half drains the ICMP errors that the kernel queues. On a kernel-release socket, [`HostBackend`]
+//! samples how late messages leave from their software TX timestamps, which it reads from the
+//! socket's error queue in the same reads that count the ICMP errors there; [`MmsgBackend`] does
+//! not, since tokio takes a report on that queue for the socket's write side closing. Backends do
+//! not support userspace or NIC release or recalling queued datagrams.
 
 pub mod backend;
 #[cfg(target_os = "linux")]
@@ -45,8 +48,11 @@ mod tx;
 
 pub use backend::Backend;
 pub use backend::FlushOutcome;
+pub use backend::IoSamples;
 pub use backend::ReleaseSupport;
+pub use backend::Reservoir;
 pub use backend::RxBackend;
+pub use backend::SendError;
 pub use backend::TxBackend;
 pub use backend::TxCaps;
 pub use backend::TxCounters;

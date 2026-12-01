@@ -25,6 +25,7 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::fmt;
 use std::io;
+use std::mem;
 use std::net::SocketAddr;
 use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
@@ -47,6 +48,7 @@ use socket2::Socket;
 
 use crate::Backend;
 use crate::FlushOutcome;
+use crate::IoSamples;
 use crate::MmsgOptions;
 use crate::RxBackend;
 use crate::TxBackend;
@@ -175,7 +177,12 @@ impl<H> fmt::Debug for HostOptions<H> {
 ///
 /// It sends and receives as [`MmsgBackend`](crate::MmsgBackend) does, kernel release with
 /// [`MmsgOptions::txtime`] included. Each [`poll_recv`](RxBackend::poll_recv) makes at most one
-/// `recvmmsg` call, so the caller's batch budget bounds a busy socket.
+/// `recvmmsg` call, so the caller's batch budget bounds a busy socket. On a kernel-release socket
+/// it also samples TX timestamps: a poll whose wake did not bring a datagram reads the error
+/// queue, as a report there raises the wake, and every receive, a full batch included, reads the
+/// reports of sampled messages that are due. With IP_RECVERR, the reports share that queue with
+/// ICMP errors, and every read of it, by either half, hands each report to its sampled message and
+/// counts each error in [`icmp_errors`](Self::icmp_errors).
 pub struct HostBackend<H: IoHost> {
     // Declared before `socket`, so the socket is deregistered before it closes.
     registration: H::Registration,
@@ -183,6 +190,9 @@ pub struct HostBackend<H: IoHost> {
     readiness: Readiness,
     /// Whether write readiness was requested from the host since the last EAGAIN.
     watching: bool,
+    /// Whether a receive since the host last reported read readiness returned a full batch. An
+    /// empty read then leaves any error-queue report to the wake that it causes without datagrams.
+    read_full: bool,
     socket: Socket,
     tx: Tx,
     rx: Rx,
@@ -198,7 +208,7 @@ impl<H: IoHost> HostBackend<H> {
     /// cannot register the socket.
     pub fn from_socket(socket: Socket, host: H, options: &MmsgOptions) -> io::Result<Self> {
         options.validate()?;
-        let (tx, rx) = ready(&socket, options)?;
+        let (tx, rx) = ready(&socket, options, true)?;
         let readiness = Readiness::default();
         let registration = host.register(socket.as_fd(), readiness.clone())?;
         Ok(Self {
@@ -206,6 +216,7 @@ impl<H: IoHost> HostBackend<H> {
             host,
             readiness,
             watching: false,
+            read_full: false,
             socket,
             tx,
             rx,
@@ -215,9 +226,9 @@ impl<H: IoHost> HostBackend<H> {
     /// Returns how many ICMP errors the backend has read from the socket's error queue since it
     /// opened, one per queued error, and always 0 on a socket that does not queue errors. A send
     /// the kernel refuses with EMSGSIZE, as larger than the path allows, also queues an error,
-    /// which counts here too.
+    /// which counts here too. TX timestamp reports, which share the queue, do not count.
     pub fn icmp_errors(&self) -> u64 {
-        self.rx.icmp_errors
+        self.tx.icmp_errors
     }
 }
 
@@ -286,13 +297,24 @@ impl<H: IoHost> RxBackend for HostBackend<H> {
     /// first drain the socket's error queue, which counts in [`icmp_errors`](Self::icmp_errors).
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         if self.readiness.is_set(Interest::Read) {
-            match self.rx.recv(self.socket.as_raw_fd()) {
+            match self.rx.recv(self.socket.as_raw_fd(), &mut self.tx) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // A wake without datagrams is the one a report on the error queue causes. On a
+                    // socket that queues errors, the receive read the whole queue already.
+                    if !mem::take(&mut self.read_full) && !self.tx.queues_errors() {
+                        self.tx.drain_errors(self.socket.as_fd());
+                    }
                     self.readiness.clear(Interest::Read);
                 }
                 result => {
-                    if result.is_ok() && self.rx.drained() {
-                        self.readiness.clear(Interest::Read);
+                    if result.is_ok() {
+                        self.tx.drain_due(self.socket.as_fd());
+                        if self.rx.drained() {
+                            self.read_full = false;
+                            self.readiness.clear(Interest::Read);
+                        } else {
+                            self.read_full = true;
+                        }
                     }
                     return Poll::Ready(result);
                 }
@@ -304,7 +326,7 @@ impl<H: IoHost> RxBackend for HostBackend<H> {
 
     /// Makes one `recvmmsg` call whatever the readiness says, and leaves the readiness as it is.
     fn poll_recv_now(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        match self.rx.recv(self.socket.as_raw_fd()) {
+        match self.rx.recv(self.socket.as_raw_fd(), &mut self.tx) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
             result => Poll::Ready(result),
         }
@@ -342,6 +364,13 @@ impl<H: IoHost + Clone> Backend for HostBackend<H> {
             .local_addr()?
             .as_socket()
             .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "not an IP socket"))
+    }
+
+    fn stats(&mut self) -> Option<IoSamples<'_>> {
+        Some(IoSamples {
+            rx_delay_us: self.rx.delays(),
+            txtime_lateness_us: self.tx.lateness(),
+        })
     }
 }
 
@@ -634,11 +663,18 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::task::Wake;
 
+    use mvfstr_proto::PathId;
+    use mvfstr_proto::Release;
+    use mvfstr_proto::SegmentSink;
+    use mvfstr_proto::TxClass;
+    use mvfstr_proto::TxMeta;
+    use mvfstr_proto::TxSeqRange;
     use socket2::Domain;
     use socket2::Protocol;
     use socket2::Type;
 
     use super::*;
+    use crate::SocketOptions;
     use crate::sys;
 
     /// A waker that counts its wakes.
@@ -820,6 +856,302 @@ mod tests {
             host.poll(Some(HANG_GUARD)).unwrap();
         }
         panic!("no batch within 8 host polls");
+    }
+
+    /// Binds a backend on `host` to an IPv4 loopback port, with kernel release when `txtime` is
+    /// set and receive stamps when `rx_timestamps` is.
+    fn bind_with(host: &ManualHost, txtime: bool, rx_timestamps: bool) -> HostBackend<ManualHost> {
+        let options = HostOptions {
+            host: Some(host.clone()),
+            mmsg: MmsgOptions {
+                socket: SocketOptions {
+                    rx_timestamps,
+                    ..SocketOptions::default()
+                },
+                txtime,
+                ..MmsgOptions::default()
+            },
+        };
+        HostBackend::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), &options).unwrap()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_socket_with_kernel_release_reports_tx_timestamps_by_key_without_their_datagrams() {
+        let host = ManualHost::new().unwrap();
+        let flags = |backend: &HostBackend<ManualHost>| {
+            crate::sys::get_int(&backend.socket, libc::SOL_SOCKET, libc::SO_TIMESTAMPING).unwrap()
+                as u32
+        };
+        let tx = libc::SOF_TIMESTAMPING_SOFTWARE
+            | libc::SOF_TIMESTAMPING_OPT_ID
+            | libc::SOF_TIMESTAMPING_OPT_TSONLY;
+        // Without receive stamps, the filter keeps receive stamps that another socket turned on
+        // for the host out of the receive sets. Kernels before the filter refuse it, and the
+        // backend then does not sample.
+        let probe = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        let filter = socket::tx_timestamps(&probe, false).is_ok();
+        let without = bind_with(&host, true, false);
+        assert_eq!(without.tx.samples_tx(), filter);
+        assert_eq!(
+            flags(&without),
+            if filter {
+                tx | libc::SOF_TIMESTAMPING_OPT_RX_FILTER
+            } else {
+                0
+            }
+        );
+        let with = bind_with(&host, true, true);
+        assert!(with.tx.samples_tx());
+        assert_eq!(flags(&with), tx | libc::SOF_TIMESTAMPING_RX_SOFTWARE);
+        assert_eq!(flags(&bind_with(&host, false, false)), 0, "the timer path");
+        assert_eq!(
+            flags(&bind_with(&host, false, true)),
+            libc::SOF_TIMESTAMPING_SOFTWARE | libc::SOF_TIMESTAMPING_RX_SOFTWARE
+        );
+    }
+
+    /// Sends `dst` one datagram from `backend` released at `release`, after which the backend
+    /// samples the next stamped message.
+    fn send_sampled(backend: &mut HostBackend<ManualHost>, dst: SocketAddr, release: Instant) {
+        let epoch = backend.caps().release.epoch().expect("kernel release");
+        backend.tx.sample_next();
+        let conn = ConnKey {
+            index: 1,
+            generation: 1,
+        };
+        let mut sink = backend.sink(conn);
+        let (_, slot) = sink.next_segment(100, TxClass::Data).expect("a slot");
+        slot.fill(1);
+        sink.end_segment(100);
+        sink.end_run(TxMeta {
+            path: PathId(0),
+            dst,
+            src_ip: None,
+            tos: 0,
+            segment_size: 100,
+            segments: 1,
+            release: Release::At(epoch.tick_at(release)),
+            class: TxClass::Data,
+            tx: TxSeqRange { start: 0, end: 1 },
+            sealed: true,
+        });
+        drop(sink);
+        assert_eq!(backend.flush(Instant::now()).datagrams, 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_tx_timestamp_on_the_error_queue_is_drained_by_the_poll_it_wakes_and_wakes_no_more() {
+        let host = ManualHost::new().unwrap();
+        let mut backend = bind_with(&host, true, true);
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // Loopback does not have fq, so the datagram leaves at once, 10 ms early.
+        send_sampled(
+            &mut backend,
+            peer.local_addr().unwrap(),
+            Instant::now() + Duration::from_millis(10),
+        );
+        assert_eq!(
+            host.poll(Some(HANG_GUARD)).unwrap(),
+            1,
+            "the report makes the socket report an error, as read readiness"
+        );
+        assert!(
+            backend
+                .poll_recv(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+            "no datagram to receive"
+        );
+        assert_eq!(
+            host.poll(Some(Duration::ZERO)).unwrap(),
+            0,
+            "the poll drained the report"
+        );
+        let lateness = backend
+            .stats()
+            .unwrap()
+            .txtime_lateness_us
+            .samples()
+            .to_vec();
+        assert!(
+            matches!(lateness[..], [late] if late < -8_000),
+            "{lateness:?}"
+        );
+        assert_eq!(backend.take_counters().txtime_early, 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_receive_that_empties_the_socket_drains_a_due_tx_timestamp() {
+        let host = ManualHost::new().unwrap();
+        let mut backend = bind_with(&host, true, true);
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // Released 2 ms ago, so its report is due as soon as it arrives.
+        send_sampled(
+            &mut backend,
+            peer.local_addr().unwrap(),
+            Instant::now() - Duration::from_millis(2),
+        );
+        assert_eq!(host.poll(Some(HANG_GUARD)).unwrap(), 1, "the report");
+        peer.send_to(&[7; 10], backend.local_addr().unwrap())
+            .unwrap();
+        assert!(matches!(
+            backend.poll_recv(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(1))
+        ));
+        assert_eq!(
+            host.poll(Some(Duration::ZERO)).unwrap(),
+            0,
+            "the receive drained the report"
+        );
+        let lateness = backend
+            .stats()
+            .unwrap()
+            .txtime_lateness_us
+            .samples()
+            .to_vec();
+        assert!(
+            matches!(lateness[..], [late] if late >= 2_000),
+            "{lateness:?}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_full_batch_drains_a_due_tx_timestamp() {
+        let host = ManualHost::new().unwrap();
+        let options = HostOptions {
+            host: Some(host.clone()),
+            mmsg: MmsgOptions {
+                rx_batch: 1,
+                txtime: true,
+                socket: SocketOptions {
+                    rx_timestamps: true,
+                    ..SocketOptions::default()
+                },
+                ..MmsgOptions::default()
+            },
+        };
+        let mut backend =
+            HostBackend::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), &options).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // Released 2 ms ago, so its report is due as soon as it arrives.
+        send_sampled(
+            &mut backend,
+            peer.local_addr().unwrap(),
+            Instant::now() - Duration::from_millis(2),
+        );
+        assert_eq!(host.poll(Some(HANG_GUARD)).unwrap(), 1, "the report");
+        for _ in 0..2 {
+            peer.send_to(&[7; 10], backend.local_addr().unwrap())
+                .unwrap();
+        }
+        assert!(
+            matches!(
+                backend.poll_recv(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(1))
+            ),
+            "a full batch"
+        );
+        assert_eq!(
+            backend.stats().unwrap().txtime_lateness_us.samples().len(),
+            1,
+            "the full batch drained the report"
+        );
+        assert_eq!(
+            crate::sys::recv_error(backend.socket.as_raw_fd(), &mut [0; 256])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock,
+            "the error queue is empty"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn an_empty_read_after_a_full_batch_leaves_a_report_to_the_wake_it_causes() {
+        let host = ManualHost::new().unwrap();
+        let options = HostOptions {
+            host: Some(host.clone()),
+            mmsg: MmsgOptions {
+                rx_batch: 1,
+                txtime: true,
+                socket: SocketOptions {
+                    rx_timestamps: true,
+                    ..SocketOptions::default()
+                },
+                ..MmsgOptions::default()
+            },
+        };
+        let mut backend =
+            HostBackend::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), &options).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // Released 10 ms ahead, so its report is not due yet.
+        send_sampled(
+            &mut backend,
+            peer.local_addr().unwrap(),
+            Instant::now() + Duration::from_millis(10),
+        );
+        assert_eq!(host.poll(Some(HANG_GUARD)).unwrap(), 1, "the report");
+        peer.send_to(&[7; 10], backend.local_addr().unwrap())
+            .unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(backend.poll_recv(&mut cx), Poll::Ready(Ok(1))),
+            "a full batch"
+        );
+        assert!(backend.poll_recv(&mut cx).is_pending(), "an empty read");
+        assert_eq!(
+            host.poll(Some(Duration::ZERO)).unwrap(),
+            1,
+            "the report wakes the socket again"
+        );
+        assert!(backend.poll_recv(&mut cx).is_pending());
+        assert_eq!(
+            host.poll(Some(Duration::ZERO)).unwrap(),
+            0,
+            "the wake without datagrams drained it"
+        );
+        assert_eq!(
+            backend.stats().unwrap().txtime_lateness_us.samples().len(),
+            1
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn stats_lend_the_receive_delays_of_a_socket_with_receive_stamps() {
+        let host = ManualHost::new().unwrap();
+        let options = HostOptions {
+            host: Some(host.clone()),
+            mmsg: MmsgOptions {
+                socket: SocketOptions {
+                    rx_timestamps: true,
+                    ..SocketOptions::default()
+                },
+                ..MmsgOptions::default()
+            },
+        };
+        let mut backend =
+            HostBackend::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), &options).unwrap();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // Of different lengths, growing, so GRO keeps each datagram in a buffer of its own.
+        let sent = send(&sender, &backend, 0..16);
+        std::thread::sleep(Duration::from_millis(2));
+        let mut got = Vec::new();
+        while got.len() < sent.len() {
+            got.extend(recv(&host, &mut backend));
+        }
+        assert_eq!(got, sent);
+
+        let stats = backend.stats().expect("a HostBackend lends its samples");
+        let delays = stats.rx_delay_us.samples().to_vec();
+        assert_eq!(delays.len(), 1, "one buffer in 16: {delays:?}");
+        assert!(delays[0] >= 2000, "it waited at least 2 ms: {delays:?}");
+        assert!(stats.txtime_lateness_us.samples().is_empty());
+        stats.rx_delay_us.clear();
+        assert!(backend.stats().unwrap().rx_delay_us.samples().is_empty());
     }
 
     #[test]
@@ -1131,7 +1463,7 @@ mod tests {
         assert_eq!(
             (
                 backend.icmp_errors(),
-                backend.rx.errqueue_reads,
+                backend.tx.errqueue_reads,
                 backend.rx.calls
             ),
             (1, 2, 2),
@@ -1157,7 +1489,7 @@ mod tests {
         assert_eq!(
             (
                 backend.icmp_errors(),
-                backend.rx.errqueue_reads,
+                backend.tx.errqueue_reads,
                 backend.rx.calls
             ),
             (2, 4, 3),
@@ -1184,7 +1516,7 @@ mod tests {
         let mut udp = bind_queueing_errors(&host, 32);
         udp.readiness.set(Interest::Read);
         assert!(udp.poll_recv(&mut cx).is_pending());
-        assert_eq!((udp.rx.calls, udp.rx.errqueue_reads), (1, 1), "UDP");
+        assert_eq!((udp.rx.calls, udp.tx.errqueue_reads), (1, 1), "UDP");
 
         // A Unix datagram socket refuses the option and has no error queue: a read with
         // MSG_ERRQUEUE would take one of its datagrams.
@@ -1193,7 +1525,7 @@ mod tests {
         let mut unix = HostBackend::from_socket(socket, host.clone(), &queueing).unwrap();
         unix.readiness.set(Interest::Read);
         assert!(unix.poll_recv(&mut cx).is_pending());
-        assert_eq!((unix.rx.calls, unix.rx.errqueue_reads), (1, 0), "Unix");
+        assert_eq!((unix.rx.calls, unix.tx.errqueue_reads), (1, 0), "Unix");
     }
 
     /// Returns `socket`'s value of the integer option `name` at `level`.
@@ -1218,7 +1550,7 @@ mod tests {
                 .is_pending()
         );
         assert_eq!(
-            (backend.rx.calls, backend.rx.errqueue_reads),
+            (backend.rx.calls, backend.tx.errqueue_reads),
             (1, 0),
             "the receive that met EAGAIN made no other system call"
         );
@@ -1285,7 +1617,7 @@ mod tests {
                 .is_pending()
         );
         assert_eq!(
-            (client.rx.calls, client.rx.errqueue_reads),
+            (client.rx.calls, client.tx.errqueue_reads),
             (1, 0),
             "the receive that met EAGAIN read no error queue"
         );
@@ -1317,9 +1649,177 @@ mod tests {
                 .is_pending()
         );
         assert_eq!(
-            (backend.rx.calls, backend.rx.errqueue_reads),
+            (backend.rx.calls, backend.tx.errqueue_reads),
             (1, 1),
             "the receive that met EAGAIN read the empty error queue"
+        );
+    }
+
+    /// Binds a backend on `host` to an IPv4 loopback port with kernel release, receive stamps and
+    /// [`MmsgOptions::recv_errors`], so that its error queue holds both TX timestamp reports and
+    /// ICMP errors.
+    fn bind_sampling_with_recv_errors(host: &ManualHost) -> HostBackend<ManualHost> {
+        let options = HostOptions {
+            host: Some(host.clone()),
+            mmsg: MmsgOptions {
+                socket: SocketOptions {
+                    rx_timestamps: true,
+                    ..SocketOptions::default()
+                },
+                txtime: true,
+                recv_errors: true,
+                ..MmsgOptions::default()
+            },
+        };
+        HostBackend::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), &options).unwrap()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn with_ip_recverr_a_tx_timestamp_reaches_its_message_and_is_not_an_icmp_error() {
+        let host = ManualHost::new().unwrap();
+        let mut backend = bind_sampling_with_recv_errors(&host);
+        assert!(backend.tx.samples_tx());
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // Loopback does not have fq, so the datagram leaves at once, 10 ms early.
+        send_sampled(
+            &mut backend,
+            peer.local_addr().unwrap(),
+            Instant::now() + Duration::from_millis(10),
+        );
+        assert_eq!(host.poll(Some(HANG_GUARD)).unwrap(), 1, "the report");
+        // The receive meets EAGAIN, which reads the error queue on a socket with IP_RECVERR.
+        assert!(
+            backend
+                .poll_recv(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let lateness = backend
+            .stats()
+            .unwrap()
+            .txtime_lateness_us
+            .samples()
+            .to_vec();
+        assert!(
+            matches!(lateness[..], [late] if late < -8_000),
+            "{lateness:?}"
+        );
+        assert_eq!(backend.take_counters().txtime_early, 1);
+        assert_eq!(backend.icmp_errors(), 0, "a report is not an ICMP error");
+        assert_eq!(
+            host.poll(Some(Duration::ZERO)).unwrap(),
+            0,
+            "the error queue is empty"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn with_tx_sampling_an_icmp_error_counts_once_and_gives_no_sample() {
+        let host = ManualHost::new().unwrap();
+        let mut backend = bind_sampling_with_recv_errors(&host);
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // A port unreachable queues an error and sets the pending error, which a send takes, so
+        // the receive below meets neither and only the due drain reads the queued error.
+        draw_port_unreachable(&backend);
+        let refused = backend
+            .socket
+            .send_to(&[2; 10], &peer.local_addr().unwrap().into())
+            .unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::ECONNREFUSED));
+        // Released 2 ms ago, so its report, queued behind the error, is due as soon as it arrives.
+        // Loopback takes the TX timestamp within the send.
+        send_sampled(
+            &mut backend,
+            peer.local_addr().unwrap(),
+            Instant::now() - Duration::from_millis(2),
+        );
+        peer.send_to(&[7; 10], backend.local_addr().unwrap())
+            .unwrap();
+        assert_eq!(host.poll(Some(HANG_GUARD)).unwrap(), 1);
+        assert!(matches!(
+            backend.poll_recv(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(1))
+        ));
+        assert_eq!(backend.icmp_errors(), 1, "the error counts once");
+        let lateness = backend
+            .stats()
+            .unwrap()
+            .txtime_lateness_us
+            .samples()
+            .to_vec();
+        assert!(
+            matches!(lateness[..], [late] if late >= 2_000),
+            "only the report gives a sample: {lateness:?}"
+        );
+        assert_eq!(
+            sys::recv_error(backend.socket.as_raw_fd(), &mut [0; 256])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock,
+            "the error queue is empty"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn with_tx_sampling_an_icmp_error_behind_a_report_is_read_and_fails_no_send() {
+        let host = ManualHost::new().unwrap();
+        let mut backend = bind_sampling_with_recv_errors(&host);
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // Released 2 ms ago, so its report is due as soon as it arrives. Loopback takes the TX
+        // timestamp within the send.
+        send_sampled(
+            &mut backend,
+            peer.local_addr().unwrap(),
+            Instant::now() - Duration::from_millis(2),
+        );
+        // A port unreachable queues behind the report and sets the pending error, which is taken
+        // here as a send would take it.
+        let closed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let to = closed.local_addr().unwrap();
+        drop(closed);
+        backend.socket.send_to(&[1; 10], &to.into()).unwrap();
+        let deadline = Instant::now() + ICMP_WAIT;
+        let taken = loop {
+            if let Some(error) = backend.socket.take_error().unwrap() {
+                break error;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the port unreachable never reached the socket"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(taken.raw_os_error(), Some(libc::ECONNREFUSED));
+
+        // The receive's due drain reads the report, after which no message waits, and the error.
+        peer.send_to(&[7; 10], backend.local_addr().unwrap())
+            .unwrap();
+        assert_eq!(host.poll(Some(HANG_GUARD)).unwrap(), 1);
+        assert!(matches!(
+            backend.poll_recv(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(1))
+        ));
+        assert_eq!(
+            backend
+                .socket
+                .take_error()
+                .unwrap()
+                .map(|error| error.raw_os_error()),
+            None,
+            "taking the report set the pending error again, and reading the error cleared it"
+        );
+        assert_eq!(backend.icmp_errors(), 1, "the error counts once");
+        let lateness = backend
+            .stats()
+            .unwrap()
+            .txtime_lateness_us
+            .samples()
+            .to_vec();
+        assert!(
+            matches!(lateness[..], [late] if late >= 2_000),
+            "the report gives its sample: {lateness:?}"
         );
     }
 }

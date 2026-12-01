@@ -15,6 +15,7 @@ use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
+use std::os::fd::RawFd;
 
 use libc::c_int;
 use mvfstr_proto::ConnKey;
@@ -22,6 +23,7 @@ use mvfstr_proto::DropReason;
 use mvfstr_proto::Release;
 use mvfstr_proto::SegmentSink;
 use mvfstr_proto::SlotId;
+use mvfstr_proto::Tick;
 use mvfstr_proto::TxClass;
 use mvfstr_proto::TxMeta;
 use mvfstr_proto::TxReport;
@@ -29,9 +31,13 @@ use mvfstr_proto::TxSeqRange;
 use socket2::SockAddr;
 
 use crate::ReleaseSupport;
+use crate::Reservoir;
+use crate::SendError;
 use crate::TxCaps;
 use crate::TxCounters;
+use crate::cmsg;
 use crate::cmsg::CmsgSpace;
+use crate::cmsg::Decoder;
 use crate::cmsg::Encoder;
 use crate::sys;
 
@@ -43,6 +49,40 @@ const MAX_SEND_BYTES: usize = 65_507;
 /// before the socket sends without GSO.
 const GSO_REFUSALS: u8 = 3;
 
+/// Stamped messages per sampled one on a socket that samples TX timestamps. The countdown runs as
+/// each message is prepared for a call, so a message prepared again after EAGAIN, EINTR or a
+/// partial accept counts again, and a sampled message that the kernel does not take does not give
+/// a sample: under send-buffer pressure, fewer than one message in 1,024 sent is sampled.
+const TX_STAMP_EVERY: u32 = 1024;
+
+/// The lateness samples a transmit half keeps between reads of its reservoir.
+const TX_LATENESS_SAMPLES: usize = 256;
+
+/// The sampled messages that may wait for their TX timestamp at once; while this many wait,
+/// messages do not request one, so that a message waits for every report that comes.
+const AWAITING: usize = 16;
+
+/// How far ahead of its release, in ns, a sampled message leaves to count as early: an fq qdisc
+/// did not hold it.
+const EARLY_NS: i64 = 100_000;
+
+/// How far behind its release, in ns, a sampled message leaves to count as held.
+const HELD_NS: i64 = 1_000_000;
+
+/// How long after its release, in ns, a sampled message's report is looked for.
+const DUE_NS: u64 = 100_000;
+
+/// How long, in ns, a due drain that does not find a report waits before the next; the wait
+/// doubles after each further one.
+const RETRY_NS: u64 = 1_000_000;
+
+/// How long after its release, in ns, a sampled message waits for its report at most; one that
+/// has not come by then was lost with its datagram.
+const EXPIRY_NS: u64 = 1_000_000_000;
+
+/// SCM_TSTAMP_SND, `ee_info` of a timestamp taken as the datagram leaves for the device.
+const SCM_TSTAMP_SND: u32 = 0;
+
 /// How the transmit half is sized, from [`MmsgOptions`](crate::MmsgOptions).
 pub(crate) struct TxConfig {
     pub(crate) slots: u32,
@@ -51,6 +91,85 @@ pub(crate) struct TxConfig {
     pub(crate) batch: usize,
     pub(crate) connected: bool,
     pub(crate) ipv6: bool,
+    /// Whether the socket has kernel release and reports TX timestamps, so the backend samples
+    /// how late messages leave.
+    pub(crate) sample_tx: bool,
+}
+
+/// [`Settle::flags`]: the front message is the first datagram of a refused GSO send. If the kernel
+/// takes it, GSO caused the refusal, which counts toward turning GSO off; if not, the cause was
+/// something the datagrams share, such as their destination.
+const REFUSED: u8 = 1;
+
+/// [`Settle::flags`]: `prepare` picked a message for a TX timestamp, which waits for its report
+/// if the kernel takes it.
+const PICKED: u8 = 2;
+
+/// The rare work of a call that the kernel accepts, beyond retiring the messages it sent, and the
+/// TX timestamp sampling that `prepare` runs: one stamped message in [`TX_STAMP_EVERY`] requests
+/// a software TX timestamp. The work raises flags, so that a call without any tests one byte.
+struct Settle {
+    /// [`REFUSED`] and [`PICKED`].
+    flags: u8,
+    /// Whether the socket reports TX timestamps.
+    sample_tx: bool,
+    /// Whether sampling pauses: [`AWAITING`] sampled messages wait for their reports, one waits
+    /// after a refused sampled send, or sampling stopped for good.
+    full: bool,
+    /// Stamped messages until the next sampled one, that one included.
+    until_sample: u32,
+    /// The message picked in this call.
+    picked: Option<Picked>,
+}
+
+/// A message picked for a TX timestamp.
+struct Picked {
+    conn: ConnKey,
+    /// The number of its first datagram.
+    seq: u64,
+    release: Tick,
+}
+
+impl Settle {
+    fn new(sample_tx: bool) -> Self {
+        Self {
+            flags: 0,
+            sample_tx,
+            full: false,
+            until_sample: TX_STAMP_EVERY,
+            picked: None,
+        }
+    }
+
+    /// Starts the countdown again and, if the socket reports TX timestamps and sampling does not
+    /// pause, requests one for `msg`, released at `release`, whose control data `enc` writes.
+    #[cold]
+    #[inline(never)]
+    fn pick(&mut self, enc: &mut Encoder<'_>, msg: &Msg, release: Tick) {
+        self.until_sample = TX_STAMP_EVERY;
+        if self.sample_tx && !self.full {
+            let tx_software = libc::SOF_TIMESTAMPING_TX_SOFTWARE.to_ne_bytes();
+            let requested = enc.push(libc::SOL_SOCKET, libc::SO_TIMESTAMPING, &tx_software);
+            debug_assert!(
+                requested,
+                "a TX timestamp request does not fit in the control space"
+            );
+            if requested {
+                self.picked = Some(Picked {
+                    conn: msg.conn,
+                    seq: msg.tx.start,
+                    release,
+                });
+                self.flags |= PICKED;
+            }
+        }
+    }
+
+    /// Forgets the message picked in a call, and returns it.
+    fn unpick(&mut self) -> Option<Picked> {
+        self.flags &= !PICKED;
+        self.picked.take()
+    }
 }
 
 /// A slot lent to a sink.
@@ -81,10 +200,6 @@ pub(crate) struct Tx {
     max_segments: u16,
     /// GSO sends the kernel refused and then took as single datagrams.
     gso_refusals: u8,
-    /// Whether the front message is the first datagram of a refused GSO send. If the kernel takes
-    /// it, GSO caused the refusal, which counts toward turning GSO off; if not, the cause was
-    /// something the datagrams share, such as their destination.
-    refused: bool,
     connected: bool,
     ipv6: bool,
     batch: usize,
@@ -116,13 +231,58 @@ pub(crate) struct Tx {
     names: Vec<SockAddr>,
     control: Vec<CmsgSpace>,
     counters: TxCounters,
-    /// Errors that the next calls with a GSO send at the front fail with, without reaching the
-    /// kernel.
+    settle: Settle,
+    /// The lowest key the kernel may give the next sampled message it takes: OPT_ID numbers the
+    /// messages that request a timestamp from 0.
+    next_key: u32,
+    /// The keys that sampled messages the kernel refused may have taken since the count was last
+    /// exact: the kernel takes a message's key before some of its checks, such as those of a GSO
+    /// send, and keeps it when they refuse the message. The next sampled message it takes has a
+    /// key from `next_key` to `next_key + slack`.
+    slack: u32,
+    /// Whether the message in `awaiting` was sampled alone after a refused sampled send. Keys are
+    /// exact until the kernel refuses a sampled send. After that, messages are not sampled until
+    /// every message sampled before the refusal has had its report or has stopped waiting, and
+    /// then one is sampled alone: older reports have lower keys, so a report with a key in its
+    /// range is its own, and that key makes the count exact again. If it stops waiting without
+    /// its report, the socket stops sampling for good, so that a sample is recorded only for the
+    /// message its report belongs to.
+    lone: bool,
+    /// Whether sampling stopped for good.
+    stopped: bool,
+    /// The key and release of each sampled message the kernel took that waits for its TX
+    /// timestamp, oldest first.
+    awaiting: VecDeque<(u32, Tick)>,
+    /// CLOCK_MONOTONIC time, in ns, before which a due drain does not read, after one that did
+    /// not find a report, and the wait after the next that does not.
+    retry_at: u64,
+    retry_ns: u64,
+    /// How late sampled messages with a kernel release left, in µs.
+    lateness: Reservoir,
+    /// Whether the socket queues errors (IP_RECVERR or IPV6_RECVERR).
+    error_queue: bool,
+    /// Errors read from the socket's error queue, by either half, one per queued error: the ICMP
+    /// errors the kernel queues on a socket with IP_RECVERR, and the local error it also queues
+    /// for a send it refuses with EMSGSIZE, which that send's report already covers. TX timestamp
+    /// reports are not errors and do not count.
+    pub(crate) icmp_errors: u64,
+    /// Errors that the next calls fail with, without reaching the kernel.
     #[cfg(test)]
     injected: VecDeque<i32>,
     /// The clock reads `send` made, for tests that count them.
     #[cfg(test)]
     clock_reads: u64,
+    /// Control data that the next error-queue reads return instead of the kernel's, for every
+    /// read while there is any.
+    #[cfg(test)]
+    injected_reports: VecDeque<Vec<u8>>,
+    /// The error-queue reads made, by either half, those that found the queue empty included, for
+    /// tests that count them.
+    #[cfg(test)]
+    pub(crate) errqueue_reads: usize,
+    /// The SCM_TXTIME stamp of each message of each call that reached the kernel.
+    #[cfg(test)]
+    stamps_sent: Vec<Vec<Option<u64>>>,
 }
 
 impl Tx {
@@ -132,7 +292,6 @@ impl Tx {
         Self {
             max_segments: caps.max_segments.max(1),
             gso_refusals: 0,
-            refused: false,
             caps,
             connected: config.connected,
             ipv6: config.ipv6,
@@ -157,11 +316,45 @@ impl Tx {
             names: Vec::with_capacity(config.batch),
             control: vec![CmsgSpace::default(); config.batch],
             counters: TxCounters::default(),
+            settle: Settle::new(config.sample_tx),
+            next_key: 0,
+            slack: 0,
+            lone: false,
+            stopped: false,
+            awaiting: VecDeque::with_capacity(if config.sample_tx { AWAITING } else { 0 }),
+            retry_at: 0,
+            retry_ns: RETRY_NS,
+            lateness: Reservoir::new(if config.sample_tx {
+                TX_LATENESS_SAMPLES
+            } else {
+                0
+            }),
+            error_queue: false,
+            icmp_errors: 0,
             #[cfg(test)]
             injected: VecDeque::new(),
             #[cfg(test)]
             clock_reads: 0,
+            #[cfg(test)]
+            injected_reports: VecDeque::new(),
+            #[cfg(test)]
+            errqueue_reads: 0,
+            #[cfg(test)]
+            stamps_sent: Vec::new(),
         }
+    }
+
+    /// Marks the socket as one that queues errors, so that the receive half drains its error queue
+    /// and every drain reads to the end of it. Only for one: on a socket without an error queue,
+    /// such as a Unix datagram socket, a read of the error queue takes an ordinary datagram.
+    pub(crate) fn with_error_queue(mut self, queues_errors: bool) -> Self {
+        self.error_queue = queues_errors;
+        self
+    }
+
+    /// Returns whether the socket queues errors, so that the receive half drains its error queue.
+    pub(crate) fn queues_errors(&self) -> bool {
+        self.error_queue
     }
 
     pub(crate) fn caps(&self) -> &TxCaps {
@@ -208,42 +401,44 @@ impl Tx {
                     for _ in 0..accepted {
                         sent += self.retire_front(Retire::Flushed);
                     }
-                    if accepted > 0 && mem::take(&mut self.refused) {
-                        self.gso_refusals += 1;
-                        if self.gso_refusals == GSO_REFUSALS {
-                            self.max_segments = 1;
-                            self.counters.gso_disabled += 1;
-                            self.split(self.queue.len());
-                        }
+                    if self.settle.flags != 0 {
+                        self.settle_call(accepted);
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                // After EAGAIN the rest stays queued until the socket is writable.
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.blocked = true;
-                    return sent;
-                }
-                // A GSO send the kernel refuses goes again as single datagrams. Once the kernel
-                // has taken the first datagram of a few such sends, every send does, those
-                // already queued included.
-                Err(e)
-                    if matches!(e.raw_os_error(), Some(libc::EIO | libc::EINVAL))
-                        && self.queue.front().is_some_and(|msg| msg.segments > 1) =>
-                {
-                    self.counters.gso_retries += 1;
-                    self.refused = true;
-                    self.split(1);
-                }
-                // `sendmmsg` reports an error only for the first message it was given.
                 Err(e) => {
                     if e.raw_os_error() == Some(libc::ENOBUFS) {
                         self.counters.tx_enobufs += 1;
                     }
-                    self.refused = false;
-                    self.retire_front(match did_not_leave(&e) {
-                        Some(reason) => Retire::Dropped(reason),
-                        None => Retire::Unknown,
-                    });
+                    self.counters.send_errors[bucket(&e) as usize] += 1;
+                    if self.settle.flags & PICKED != 0 {
+                        self.refused_pick();
+                    }
+                    match e {
+                        e if e.kind() == io::ErrorKind::Interrupted => {}
+                        // After EAGAIN the rest stays queued until the socket is writable.
+                        e if e.kind() == io::ErrorKind::WouldBlock => {
+                            self.blocked = true;
+                            return sent;
+                        }
+                        // A GSO send the kernel refuses goes again as single datagrams. Once the
+                        // kernel has taken the first datagram of a few such sends, every send
+                        // does, those already queued included.
+                        e if matches!(e.raw_os_error(), Some(libc::EIO | libc::EINVAL))
+                            && self.queue.front().is_some_and(|msg| msg.segments > 1) =>
+                        {
+                            self.counters.gso_retries += 1;
+                            self.settle.flags |= REFUSED;
+                            self.split(1);
+                        }
+                        // `sendmmsg` reports an error only for the first message it was given.
+                        e => {
+                            self.settle.flags &= !REFUSED;
+                            self.retire_front(match did_not_leave(&e) {
+                                Some(reason) => Retire::Dropped(reason),
+                                None => Retire::Unknown,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -252,14 +447,85 @@ impl Tx {
         sent
     }
 
+    /// Does the work that the flags of [`Settle`] mark for a call that the kernel accepted,
+    /// `accepted` messages long, after it retired them.
+    #[cold]
+    #[inline(never)]
+    fn settle_call(&mut self, accepted: usize) {
+        if let Some(picked) = self.settle.picked.take() {
+            match self
+                .queue
+                .iter()
+                .position(|msg| msg.conn == picked.conn && msg.tx.start == picked.seq)
+            {
+                // The kernel took it, as it left the queue.
+                None => {
+                    self.lone = self.slack != 0;
+                    debug_assert!(!self.lone || self.awaiting.is_empty(), "sampled alone");
+                    self.awaiting.push_back((self.next_key, picked.release));
+                    self.next_key = self.next_key.wrapping_add(1);
+                }
+                // The kernel refused it, the first message it did not take.
+                Some(0) => self.slack = self.slack.saturating_add(1),
+                // The kernel stopped before it.
+                Some(_) => {}
+            }
+            self.pause_sampling();
+        }
+        self.settle.flags &= !PICKED;
+        if accepted > 0 && self.settle.flags & REFUSED != 0 {
+            self.settle.flags &= !REFUSED;
+            self.gso_refusals += 1;
+            if self.gso_refusals == GSO_REFUSALS {
+                self.max_segments = 1;
+                self.counters.gso_disabled += 1;
+                self.split(self.queue.len());
+            }
+        }
+    }
+
+    /// Forgets the message picked in a call that failed. The failure is the front message's, so
+    /// the kernel may have taken the key of a picked front message.
+    #[cold]
+    #[inline(never)]
+    fn refused_pick(&mut self) {
+        if let Some(picked) = self.settle.unpick()
+            && self
+                .queue
+                .front()
+                .is_some_and(|msg| msg.conn == picked.conn && msg.tx.start == picked.seq)
+        {
+            self.slack = self.slack.saturating_add(1);
+            self.pause_sampling();
+        }
+    }
+
+    /// Pauses sampling while [`AWAITING`] sampled messages wait, while any waits after a refused
+    /// sampled send, and for good once sampling stopped.
+    fn pause_sampling(&mut self) {
+        self.settle.full = self.stopped
+            || self.awaiting.len() == AWAITING
+            || (self.slack != 0 && !self.awaiting.is_empty());
+    }
+
     /// Sends the `n` messages `prepare` built in one call.
     fn sendmmsg(&mut self, fd: BorrowedFd<'_>, n: usize) -> io::Result<usize> {
         #[cfg(test)]
-        if self.queue.front().is_some_and(|msg| msg.segments > 1)
-            && let Some(errno) = self.injected.pop_front()
-        {
+        if let Some(errno) = self.injected.pop_front() {
             return Err(io::Error::from_raw_os_error(errno));
         }
+        #[cfg(test)]
+        self.stamps_sent.push(
+            self.control
+                .iter()
+                .zip(&self.hdrs[..n])
+                .map(|(control, hdr)| {
+                    Decoder::new(&control.0[..hdr.msg_hdr.msg_controllen])
+                        .find(|&(level, ty, _)| (level, ty) == (libc::SOL_SOCKET, sys::SCM_TXTIME))
+                        .map(|(_, _, data)| u64::from_ne_bytes(data.try_into().unwrap()))
+                })
+                .collect(),
+        );
         // SAFETY: `prepare` pointed every header at names, iovecs, control data and slot bytes
         // owned by `self`, and these do not change until the call returns.
         unsafe { sys::sendmmsg(fd.as_raw_fd(), &mut self.hdrs[..n]) }
@@ -292,6 +558,182 @@ impl Tx {
         for tick in ticks {
             self.counters.release_lateness[lateness_bucket(read, tick)] += 1;
         }
+    }
+
+    /// Reads entries of the socket's error queue with [`read_error`](Self::read_error), with
+    /// CLOCK_REALTIME and CLOCK_MONOTONIC read as `clocks` nanoseconds, or read once an entry
+    /// arrives when `None`. After each entry it reads on only while a message that waits is due:
+    /// the report of one that is not has likely not come, and one that came early wakes the socket
+    /// again. On a socket that queues errors it reads to the end: taking an entry with an ICMP
+    /// error behind it sets the socket's pending error again, which the next send would fail with
+    /// until that error is read. Returns whether it read an entry.
+    fn drain(&mut self, fd: BorrowedFd<'_>, mut clocks: Option<(u64, u64)>) -> bool {
+        let mut read = false;
+        while self.read_error(fd.as_raw_fd(), &mut clocks).is_ok() {
+            read = true;
+            if self.error_queue {
+                continue;
+            }
+            let (_, monotonic) = *clocks.get_or_insert_with(read_clocks);
+            match self.awaiting.front() {
+                Some(&(_, release)) if release.0.saturating_add(DUE_NS) <= monotonic => {}
+                _ => break,
+            }
+        }
+        read
+    }
+
+    /// Reads one entry of the socket's error queue, which both halves read only through this, and
+    /// hands it on by the origin of its extended error: a timestamping report to the sampled
+    /// message that waits for it, and any other entry, an ICMP error or a local one, to
+    /// [`icmp_errors`](Self::icmp_errors). CLOCK_REALTIME and CLOCK_MONOTONIC are `clocks`
+    /// nanoseconds, read into it once a report needs them. Fails with EAGAIN once the queue is
+    /// empty.
+    fn read_error(&mut self, fd: RawFd, clocks: &mut Option<(u64, u64)>) -> io::Result<()> {
+        let mut control = CmsgSpace::default();
+        let len = self.read_entry(fd, &mut control)?;
+        let ErrorEntry::Timestamping(report) = error_entry(&control.0[..len]) else {
+            self.icmp_errors += 1;
+            return Ok(());
+        };
+        let (realtime, monotonic) = *clocks.get_or_insert_with(read_clocks);
+        if let Some((key, departure)) = report
+            && let Some(release) = self.take_awaiting(key)
+        {
+            // The departure in the release's clock, CLOCK_MONOTONIC.
+            let departure = departure.wrapping_sub(realtime).wrapping_add(monotonic);
+            let lateness = departure.wrapping_sub(release.0) as i64;
+            self.lateness.offer(lateness / 1000);
+            if lateness < -EARLY_NS {
+                self.counters.txtime_early += 1;
+            } else if lateness > HELD_NS {
+                self.counters.txtime_held += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops the wait of the sampled message whose report has `key`, and returns its release.
+    /// A report whose key does not match a message that waits, such as the late report of one that
+    /// stopped waiting, gives `None`.
+    fn take_awaiting(&mut self, key: u32) -> Option<Tick> {
+        if self.lone {
+            let &(low, release) = self.awaiting.front()?;
+            if key.wrapping_sub(low) > self.slack {
+                return None;
+            }
+            self.next_key = key.wrapping_add(1);
+            self.slack = 0;
+            self.lone = false;
+            self.awaiting.clear();
+            self.pause_sampling();
+            return Some(release);
+        }
+        let at = self.awaiting.iter().position(|&(k, _)| k == key)?;
+        let (_, release) = self.awaiting.remove(at)?;
+        self.pause_sampling();
+        Some(release)
+    }
+
+    /// Reads the socket's error queue when it can hold TX timestamps, at least one entry and on
+    /// while a sampled message that waits is due, so that a report that arrived cannot wake the
+    /// socket again once its receive queue is empty. A read restarts the wait of the due drain.
+    pub(crate) fn drain_errors(&mut self, fd: BorrowedFd<'_>) {
+        if self.settle.sample_tx && self.drain(fd, None) {
+            self.retry_at = 0;
+            self.retry_ns = RETRY_NS;
+        }
+    }
+
+    /// Reads every entry of the socket's error queue, for the receive half of a socket that queues
+    /// errors, which a queued entry keeps reported readable until it is read. Does nothing on a
+    /// socket that does not queue errors. A read restarts the wait of the due drain, as in
+    /// [`drain_errors`](Self::drain_errors).
+    pub(crate) fn drain_queue(&mut self, fd: RawFd) {
+        if !self.error_queue {
+            return;
+        }
+        let mut clocks = None;
+        let mut read = false;
+        while self.read_error(fd, &mut clocks).is_ok() {
+            read = true;
+        }
+        if read {
+            self.retry_at = 0;
+            self.retry_ns = RETRY_NS;
+        }
+    }
+
+    /// Reads the error queue once the oldest sampled message that waits for its report was released
+    /// long enough ago for the report to have come.
+    #[inline]
+    pub(crate) fn drain_due(&mut self, fd: BorrowedFd<'_>) {
+        if !self.awaiting.is_empty() {
+            self.drain_due_at(fd, sys::monotonic_ns());
+        }
+    }
+
+    /// [`Tx::drain_due`] at CLOCK_MONOTONIC `now`, in nanoseconds.
+    #[cold]
+    #[inline(never)]
+    fn drain_due_at(&mut self, fd: BorrowedFd<'_>, now: u64) {
+        // A message stops waiting only after a read that empties the queue, so that a report that
+        // came finds its message.
+        if let Some(&(_, release)) = self.awaiting.front()
+            && release.0.saturating_add(DUE_NS) <= now
+            && (now >= self.retry_at || release.0.saturating_add(EXPIRY_NS) < now)
+        {
+            if self.drain(fd, None) {
+                self.retry_ns = RETRY_NS;
+            } else {
+                self.retry_at = now.saturating_add(self.retry_ns);
+                self.retry_ns = self.retry_ns.saturating_mul(2);
+            }
+        }
+        while let Some(&(_, release)) = self.awaiting.front()
+            && release.0.saturating_add(EXPIRY_NS) < now
+        {
+            self.awaiting.pop_front();
+            // Its report may still come, with a key that the next message sampled alone may have.
+            if mem::take(&mut self.lone) {
+                self.stopped = true;
+                self.counters.txtime_sampling_stopped += 1;
+            }
+            self.pause_sampling();
+            self.retry_at = 0;
+            self.retry_ns = RETRY_NS;
+        }
+    }
+
+    /// Reads one entry of the socket's error queue into `control`, and returns the length of its
+    /// control data.
+    fn read_entry(&mut self, fd: RawFd, control: &mut CmsgSpace) -> io::Result<usize> {
+        #[cfg(test)]
+        {
+            self.errqueue_reads += 1;
+            if let Some(report) = self.injected_reports.pop_front() {
+                control.0[..report.len()].copy_from_slice(&report);
+                return Ok(report.len());
+            }
+        }
+        sys::recv_error(fd, &mut control.0)
+    }
+
+    /// Makes the next stamped message the sampled one, for tests of the backends.
+    #[cfg(test)]
+    pub(crate) fn sample_next(&mut self) {
+        self.settle.until_sample = 1;
+    }
+
+    /// Returns whether the socket reports TX timestamps, for tests of the backends.
+    #[cfg(test)]
+    pub(crate) fn samples_tx(&self) -> bool {
+        self.settle.sample_tx
+    }
+
+    /// Returns the transmit lateness sampled since the reservoir was last cleared.
+    pub(crate) fn lateness(&mut self) -> &mut Reservoir {
+        &mut self.lateness
     }
 
     pub(crate) fn take_counters(&mut self) -> TxCounters {
@@ -564,7 +1006,7 @@ impl Tx {
             hdr.msg_hdr.msg_iov = self.iovs[iov..].as_mut_ptr();
             hdr.msg_hdr.msg_iovlen = usize::from(msg.segments) as _;
             iov += usize::from(msg.segments);
-            let len = encode_cmsgs(&mut control.0, msg, self.ipv6);
+            let len = encode_cmsgs(&mut control.0, msg, self.ipv6, &mut self.settle);
             if len > 0 {
                 hdr.msg_hdr.msg_control = control.0.as_mut_ptr().cast();
                 hdr.msg_hdr.msg_controllen = len as _;
@@ -608,6 +1050,71 @@ enum Retire {
     /// It may have left: it is not reported, so its packets stay in flight and loss detection
     /// recovers them.
     Unknown,
+}
+
+/// Returns CLOCK_REALTIME and CLOCK_MONOTONIC, in nanoseconds.
+fn read_clocks() -> (u64, u64) {
+    (sys::realtime_ns(), sys::monotonic_ns())
+}
+
+/// What an error-queue entry reports, by the origin (`ee_origin`) of its extended error.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+enum ErrorEntry {
+    /// A timestamping report (SO_EE_ORIGIN_TIMESTAMPING): the key and the departure, in
+    /// nanoseconds of CLOCK_REALTIME, of a software TX timestamp, or `None` for a report without
+    /// both.
+    Timestamping(Option<(u32, u64)>),
+    /// Any other entry: an ICMP or ICMPv6 error, or a local error. An entry whose extended error
+    /// did not fit its control data, which the kernel puts last, is one too.
+    Error,
+}
+
+/// Returns what the error-queue entry with `control` reports. An ICMP error's control data may
+/// hold the receive stamp of the packet that carried it, so the origin, not a stamp, tells a TX
+/// timestamp apart.
+fn error_entry(control: &[u8]) -> ErrorEntry {
+    let word = |data: &[u8], at: usize| {
+        data.get(at..at + 4)
+            .and_then(|word| word.try_into().ok())
+            .map(u32::from_ne_bytes)
+    };
+    let (mut timestamping, mut key, mut departure) = (false, None, 0);
+    for (level, ty, data) in Decoder::new(control) {
+        match (level, ty) {
+            (libc::SOL_SOCKET, libc::SCM_TIMESTAMPING) => {
+                departure = cmsg::timestamping_ns(data);
+            }
+            // struct sock_extended_err { u32 ee_errno; u8 ee_origin, ee_type, ee_code, ee_pad;
+            // u32 ee_info; u32 ee_data; }, which IP_RECVERR or IPV6_RECVERR carries.
+            (libc::SOL_IP, libc::IP_RECVERR) | (libc::SOL_IPV6, libc::IPV6_RECVERR)
+                if data.get(4) == Some(&libc::SO_EE_ORIGIN_TIMESTAMPING) =>
+            {
+                timestamping = true;
+                if word(data, 0) == Some(libc::ENOMSG as u32)
+                    && word(data, 8) == Some(SCM_TSTAMP_SND)
+                {
+                    key = word(data, 12);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !timestamping {
+        return ErrorEntry::Error;
+    }
+    ErrorEntry::Timestamping(key.map(|key| (key, departure)).filter(|&(_, at)| at != 0))
+}
+
+/// Returns the bucket of a failed send's errno, as mvfst's `errnoToSocketErrorType` maps it.
+fn bucket(error: &io::Error) -> SendError {
+    match error.raw_os_error() {
+        Some(libc::EAGAIN) => SendError::Again,
+        Some(libc::EINVAL) => SendError::Inval,
+        Some(libc::EMSGSIZE) => SendError::MsgSize,
+        Some(libc::ENOBUFS) => SendError::NoBufs,
+        Some(libc::ENOMEM) => SendError::NoMem,
+        _ => SendError::Other,
+    }
 }
 
 /// Returns the drop reason for a send error that proves the datagram did not leave, as the kernel
@@ -658,8 +1165,9 @@ fn messages_per_call_bucket(messages: usize) -> usize {
 }
 
 /// Writes a message's control data: UDP_SEGMENT for a GSO send, its TOS byte, its source
-/// address and its release. Returns the length.
-fn encode_cmsgs(buf: &mut [u8], msg: &Msg, ipv6_socket: bool) -> usize {
+/// address and its release, counting it toward the TX timestamp samples of `settle`. Returns the
+/// length.
+fn encode_cmsgs(buf: &mut [u8], msg: &Msg, ipv6_socket: bool, settle: &mut Settle) -> usize {
     let mut enc = Encoder::new(buf);
     if msg.segments > 1 {
         enc.push(
@@ -688,6 +1196,10 @@ fn encode_cmsgs(buf: &mut [u8], msg: &Msg, ipv6_socket: bool) -> usize {
     if let Release::At(tick) = msg.release {
         let stamped = enc.push(libc::SOL_SOCKET, sys::SCM_TXTIME, &tick.0.to_ne_bytes());
         debug_assert!(stamped, "SCM_TXTIME does not fit in the control space");
+        settle.until_sample -= 1;
+        if settle.until_sample == 0 {
+            settle.pick(&mut enc, msg, tick);
+        }
     }
     enc.len()
 }
@@ -760,11 +1272,9 @@ mod tests {
 
     use mvfstr_proto::ClockEpoch;
     use mvfstr_proto::PathId;
-    use mvfstr_proto::Tick;
     use socket2::SockRef;
 
     use super::*;
-    use crate::cmsg::Decoder;
 
     /// Returns a 44-segment GSO send to `dst` from `src` with a DSCP and ECN byte.
     fn gso_msg(dst: SocketAddr, src: IpAddr, release: Release) -> Msg {
@@ -786,7 +1296,7 @@ mod tests {
 
     fn decoded(msg: &Msg, ipv6_socket: bool) -> Vec<(c_int, c_int, Vec<u8>)> {
         let mut space = CmsgSpace::default();
-        let len = encode_cmsgs(&mut space.0, msg, ipv6_socket);
+        let len = encode_cmsgs(&mut space.0, msg, ipv6_socket, &mut Settle::new(false));
         Decoder::new(&space.0[..len])
             .map(|(level, ty, data)| (level, ty, data.to_vec()))
             .collect()
@@ -843,7 +1353,48 @@ mod tests {
         // One byte short of the 112 bytes the full IPv6 set takes: an unstamped run would leave
         // at once, ahead of the connection's runs still waiting in fq.
         let mut buf = [0u8; 111];
-        encode_cmsgs(&mut buf, &msg, true);
+        encode_cmsgs(&mut buf, &msg, true, &mut Settle::new(false));
+    }
+
+    #[test]
+    fn one_stamped_message_in_1024_requests_a_software_tx_timestamp_and_the_others_do_not() {
+        let dst = SocketAddr::from((Ipv4Addr::new(10, 77, 2, 2), 6666));
+        let src = IpAddr::from(Ipv4Addr::new(10, 77, 1, 1));
+        let requests = |on: bool| {
+            let mut settle = Settle::new(on);
+            let mut stamped = 0;
+            let mut requested = Vec::new();
+            for k in 0..3200 {
+                // Every third message leaves as soon as possible, and does not count.
+                let release = if k % 3 == 2 {
+                    Release::Asap
+                } else {
+                    stamped += 1;
+                    Release::At(Tick(1))
+                };
+                let mut space = CmsgSpace::default();
+                let msg = gso_msg(dst, src, release);
+                let len = encode_cmsgs(&mut space.0, &msg, false, &mut settle);
+                let requests: Vec<Vec<u8>> = Decoder::new(&space.0[..len])
+                    .filter(|&(level, ty, _)| {
+                        (level, ty) == (libc::SOL_SOCKET, libc::SO_TIMESTAMPING)
+                    })
+                    .map(|(_, _, data)| data.to_vec())
+                    .collect();
+                if !requests.is_empty() {
+                    let tx_software = libc::SOF_TIMESTAMPING_TX_SOFTWARE.to_ne_bytes();
+                    assert_eq!(requests, [tx_software.to_vec()], "message {k}");
+                    requested.push(stamped);
+                }
+            }
+            requested
+        };
+        assert_eq!(
+            requests(true),
+            [1024, 2048],
+            "the 1,024th and 2,048th stamped messages"
+        );
+        assert!(requests(false).is_empty(), "a socket without TX timestamps");
     }
 
     /// Returns a transmit half whose GSO sends hold at most `max_segments` segments, with
@@ -859,6 +1410,7 @@ mod tests {
                 batch: 64,
                 connected: false,
                 ipv6: false,
+                sample_tx: false,
             },
         )
     }
@@ -934,6 +1486,7 @@ mod tests {
                 batch,
                 connected,
                 ipv6: false,
+                sample_tx: false,
             },
         )
     }
@@ -1137,9 +1690,498 @@ mod tests {
                 messages: 3,
                 gso_retries: 1,
                 messages_per_call: [0, 1, 0, 0, 0, 0, 0, 0],
+                send_errors: send_errors(&[(SendError::Other, 1)]),
                 ..TxCounters::default()
             },
-            "the refused GSO send, then one call with its three datagrams, in the bucket of 2-3"
+            "the refused GSO send, counted by its EIO, then one call with its three datagrams, in \
+             the bucket of 2-3"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn an_interrupted_call_counts_as_other_and_goes_again() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let mut tx = tx(4, ReleaseSupport::None);
+        tx.injected.push_back(libc::EINTR);
+        let conn = ConnKey {
+            index: 5,
+            generation: 1,
+        };
+        queue_run(&mut tx, fd, conn, peer.local_addr().unwrap(), &[100]);
+        assert_eq!(tx.send(fd), 1);
+        assert_eq!(
+            tx.take_counters(),
+            TxCounters {
+                calls: 2,
+                messages: 1,
+                messages_per_call: [1, 0, 0, 0, 0, 0, 0, 0],
+                send_errors: send_errors(&[(SendError::Other, 1)]),
+                ..TxCounters::default()
+            }
+        );
+    }
+
+    /// Returns `send_errors` with `count` in each bucket of `kinds`.
+    fn send_errors(kinds: &[(SendError, u64)]) -> [u64; SendError::ALL.len()] {
+        let mut errors = [0; SendError::ALL.len()];
+        for &(kind, count) in kinds {
+            errors[kind as usize] = count;
+        }
+        errors
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn an_eagain_counts_in_the_again_bucket_and_still_blocks() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let mut tx = tx(4, ReleaseSupport::None);
+        tx.injected.push_back(libc::EAGAIN);
+        let conn = ConnKey {
+            index: 5,
+            generation: 1,
+        };
+        queue_run(&mut tx, fd, conn, peer.local_addr().unwrap(), &[100]);
+        assert_eq!(tx.send(fd), 0);
+        assert!(tx.blocked(), "the run waits for the socket to be writable");
+        assert_eq!(
+            tx.take_counters(),
+            TxCounters {
+                calls: 1,
+                send_errors: send_errors(&[(SendError::Again, 1)]),
+                ..TxCounters::default()
+            }
+        );
+        assert_eq!(tx.send(fd), 1, "the next flush sends the run");
+        assert!(!tx.blocked());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn each_failed_call_counts_once_in_the_bucket_of_its_errno() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let mut tx = tx(4, ReleaseSupport::None);
+        // Each failure retires the front datagram; the last one is sent.
+        let errnos = [
+            libc::EMSGSIZE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::EINVAL,
+            libc::EPERM,
+        ];
+        tx.injected.extend(errnos);
+        let conn = ConnKey {
+            index: 5,
+            generation: 1,
+        };
+        for _ in 0..=errnos.len() {
+            queue_run(&mut tx, fd, conn, peer.local_addr().unwrap(), &[100]);
+        }
+        assert_eq!(tx.send(fd), 1);
+        assert_eq!(
+            tx.take_counters(),
+            TxCounters {
+                calls: 6,
+                messages: 1,
+                messages_per_call: [1, 0, 0, 0, 0, 0, 0, 0],
+                tx_enobufs: 1,
+                send_errors: send_errors(&[
+                    (SendError::Inval, 1),
+                    (SendError::MsgSize, 1),
+                    (SendError::NoBufs, 1),
+                    (SendError::NoMem, 1),
+                    (SendError::Other, 1),
+                ]),
+                ..TxCounters::default()
+            },
+            "EPERM is in no bucket of its own"
+        );
+    }
+
+    /// Returns the control data that the kernel queues on the error queue of an IPv4 socket for
+    /// the software TX timestamp of the sampled message with `key`, which left at `departure`
+    /// nanoseconds of CLOCK_REALTIME.
+    fn tx_report(key: u32, departure: u64) -> Vec<u8> {
+        let mut stamps = [0; size_of::<[libc::timespec; 3]>()];
+        stamps[..8].copy_from_slice(&((departure / 1_000_000_000) as i64).to_ne_bytes());
+        stamps[8..16].copy_from_slice(&((departure % 1_000_000_000) as i64).to_ne_bytes());
+        // struct sock_extended_err { u32 ee_errno; u8 ee_origin, ee_type, ee_code, ee_pad;
+        // u32 ee_info; u32 ee_data; }, with SCM_TSTAMP_SND (0) in ee_info.
+        let mut error = [0; size_of::<libc::sock_extended_err>()];
+        error[..4].copy_from_slice(&(libc::ENOMSG as u32).to_ne_bytes());
+        error[4] = libc::SO_EE_ORIGIN_TIMESTAMPING;
+        error[12..].copy_from_slice(&key.to_ne_bytes());
+        let mut space = CmsgSpace::default();
+        let mut encoder = Encoder::new(&mut space.0);
+        assert!(encoder.push(libc::SOL_SOCKET, libc::SCM_TIMESTAMPING, &stamps));
+        assert!(encoder.push(libc::SOL_IP, libc::IP_RECVERR, &error));
+        let len = encoder.len();
+        space.0[..len].to_vec()
+    }
+
+    /// CLOCK_REALTIME and CLOCK_MONOTONIC at once, in nanoseconds, for drains with injected
+    /// reports.
+    const CLOCKS: (u64, u64) = (1_795_302_827_000_000_000, 9_000_000_000);
+
+    /// Returns the CLOCK_REALTIME time of the monotonic tick `at`, by [`CLOCKS`].
+    fn realtime_of(at: u64) -> u64 {
+        CLOCKS.0 - CLOCKS.1 + at
+    }
+
+    /// Returns a function that gives CLOCK_REALTIME and CLOCK_MONOTONIC, in nanoseconds, at a
+    /// CLOCK_MONOTONIC time by the host's clocks, for injected reports of messages whose sends
+    /// read the host's clock.
+    fn host_clocks() -> impl Fn(u64) -> (u64, u64) {
+        let (realtime, monotonic) = (sys::realtime_ns(), sys::monotonic_ns());
+        move |at| (realtime - monotonic + at, at)
+    }
+
+    /// Returns a transmit half with kernel release that samples TX timestamps, on `socket`, which
+    /// gets SO_TXTIME.
+    fn sampling_tx(socket: &impl AsRawFd) -> Tx {
+        sys::set_txtime(socket, libc::CLOCK_MONOTONIC).unwrap();
+        let caps = TxCaps {
+            max_segments: 1,
+            max_datagram: 1500,
+            gro: false,
+            ecn: true,
+            pktinfo: true,
+            release: ReleaseSupport::Kernel {
+                horizon: Duration::from_millis(100),
+                epoch: ClockEpoch {
+                    instant: Instant::now(),
+                    tick: Tick(sys::monotonic_ns()),
+                },
+            },
+            send_buffer: 212_992,
+        };
+        Tx::new(
+            caps,
+            TxConfig {
+                slots: 64,
+                urgent_slots: 4,
+                max_unsent: 128 * 1024,
+                batch: 64,
+                connected: false,
+                ipv6: false,
+                sample_tx: true,
+            },
+        )
+    }
+
+    /// Queues one sealed single-datagram run of `conn` to `dst` with `release`, its datagram
+    /// numbered `seq`.
+    fn queue_stamped(
+        tx: &mut Tx,
+        fd: BorrowedFd<'_>,
+        (conn, seq): (ConnKey, u64),
+        dst: SocketAddr,
+        release: Tick,
+    ) {
+        queue_stamped_run(tx, fd, (conn, seq), dst, release, 1);
+    }
+
+    /// Queues one sealed run of `segments` 100-byte datagrams of `conn` to `dst` with `release`,
+    /// its first datagram numbered `seq`.
+    fn queue_stamped_run(
+        tx: &mut Tx,
+        fd: BorrowedFd<'_>,
+        (conn, seq): (ConnKey, u64),
+        dst: SocketAddr,
+        release: Tick,
+        segments: u16,
+    ) {
+        tx.begin_sink(conn);
+        for _ in 0..segments {
+            let (_, slot) = tx.lend(fd, conn, 100, TxClass::Data).expect("a slot");
+            slot.fill(1);
+            tx.end_segment(conn, 100);
+        }
+        tx.end_run(
+            fd,
+            conn,
+            TxMeta {
+                path: PathId(0),
+                dst,
+                src_ip: None,
+                tos: 0,
+                segment_size: 100,
+                segments,
+                release: Release::At(release),
+                class: TxClass::Data,
+                tx: TxSeqRange {
+                    start: seq,
+                    end: seq + u64::from(segments),
+                },
+                sealed: true,
+            },
+        );
+        tx.end_sink(conn);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_tx_report_lands_as_the_lateness_of_the_sampled_message_with_its_key() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        // Messages 0 and 2 are sampled, so the kernel gives them keys 0 and 1.
+        let releases = [8_000_000_000, 8_200_000_000, 8_500_000_000];
+        tx.settle.until_sample = 1;
+        queue_stamped(&mut tx, fd, (conn, 0), dst, Tick(releases[0]));
+        assert_eq!(tx.send(fd), 1);
+        tx.settle.until_sample = 2;
+        queue_stamped(&mut tx, fd, (conn, 1), dst, Tick(releases[1]));
+        queue_stamped(&mut tx, fd, (conn, 2), dst, Tick(releases[2]));
+        assert_eq!(tx.send(fd), 2);
+
+        // Message 2 left 50 µs before its release, message 0 300 µs after it. A second report with
+        // key 1, like the late report of a message that stopped waiting, is read and dropped.
+        tx.injected_reports.extend([
+            tx_report(1, realtime_of(releases[2] - 50_000)),
+            tx_report(1, realtime_of(releases[1])),
+            tx_report(0, realtime_of(releases[0] + 300_000)),
+        ]);
+        tx.drain(fd, Some(CLOCKS));
+        assert!(tx.injected_reports.is_empty(), "every entry is read");
+        assert_eq!(tx.lateness().samples(), [-50, 300]);
+    }
+
+    /// Returns the control data that the kernel queues on the error queue of a socket with
+    /// IP_RECVERR or IPV6_RECVERR, as `level` and `ty` say, for an error of `origin` with `errno`:
+    /// the receive stamp of the packet that carried it, then the extended error with an offender's
+    /// address.
+    fn error_report(level: c_int, ty: c_int, origin: u8, errno: c_int) -> Vec<u8> {
+        let offender = if level == libc::SOL_IP {
+            size_of::<libc::sockaddr_in>()
+        } else {
+            size_of::<libc::sockaddr_in6>()
+        };
+        let mut error = vec![0; size_of::<libc::sock_extended_err>() + offender];
+        error[..4].copy_from_slice(&(errno as u32).to_ne_bytes());
+        error[4] = origin;
+        let mut space = CmsgSpace::default();
+        let mut encoder = Encoder::new(&mut space.0);
+        let stamp = [1; size_of::<[libc::timespec; 3]>()];
+        assert!(encoder.push(libc::SOL_SOCKET, libc::SCM_TIMESTAMPING, &stamp));
+        assert!(encoder.push(level, ty, &error));
+        let len = encoder.len();
+        space.0[..len].to_vec()
+    }
+
+    #[test]
+    fn an_error_queue_entry_goes_to_the_reader_of_its_origin() {
+        let departure = realtime_of(8_000_000_000);
+        let report = tx_report(7, departure);
+        assert_eq!(
+            error_entry(&report),
+            ErrorEntry::Timestamping(Some((7, departure)))
+        );
+        // ICMP errors on either family, with the receive stamp of the packet that carried them,
+        // and the local error of a send the kernel refused as too big.
+        for (level, ty, origin, errno) in [
+            (
+                libc::SOL_IP,
+                libc::IP_RECVERR,
+                libc::SO_EE_ORIGIN_ICMP,
+                libc::ECONNREFUSED,
+            ),
+            (
+                libc::SOL_IPV6,
+                libc::IPV6_RECVERR,
+                libc::SO_EE_ORIGIN_ICMP6,
+                libc::ECONNREFUSED,
+            ),
+            (
+                libc::SOL_IPV6,
+                libc::IPV6_RECVERR,
+                libc::SO_EE_ORIGIN_ICMP,
+                libc::EHOSTUNREACH,
+            ),
+            (
+                libc::SOL_IP,
+                libc::IP_RECVERR,
+                libc::SO_EE_ORIGIN_LOCAL,
+                libc::EMSGSIZE,
+            ),
+        ] {
+            assert_eq!(
+                error_entry(&error_report(level, ty, origin, errno)),
+                ErrorEntry::Error,
+                "origin {origin}"
+            );
+        }
+        // The report without its stamp, and an entry cut short before its extended error.
+        let stamp = cmsg::space(size_of::<[libc::timespec; 3]>());
+        assert_eq!(
+            error_entry(&report[stamp..]),
+            ErrorEntry::Timestamping(None)
+        );
+        assert_eq!(error_entry(&report[..stamp]), ErrorEntry::Error);
+    }
+
+    /// Returns a transmit half like [`sampling_tx`] on `socket`, which gets IP_RECVERR as well.
+    fn sampling_tx_queueing_errors(socket: &impl AsRawFd) -> Tx {
+        sys::set_int(socket, libc::IPPROTO_IP, libc::IP_RECVERR, 1).unwrap();
+        sampling_tx(socket).with_error_queue(true)
+    }
+
+    /// Returns the control data of a port unreachable on the error queue of an IPv4 socket.
+    fn port_unreachable() -> Vec<u8> {
+        error_report(
+            libc::SOL_IP,
+            libc::IP_RECVERR,
+            libc::SO_EE_ORIGIN_ICMP,
+            libc::ECONNREFUSED,
+        )
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn an_icmp_error_read_with_tx_reports_counts_once_and_takes_no_message() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx_queueing_errors(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        let icmp = port_unreachable();
+
+        // The due drain reads an ICMP error in front of the report, and the report.
+        let first = 8_000_000_000;
+        send_sampled(&mut tx, &socket, (conn, 0), dst, first);
+        tx.injected_reports
+            .extend([icmp.clone(), tx_report(0, realtime_of(first))]);
+        assert!(tx.drain(fd, Some(CLOCKS)));
+        assert!(tx.injected_reports.is_empty(), "both entries are read");
+        assert_eq!(tx.icmp_errors, 1);
+        assert_eq!(tx.lateness().samples(), [0]);
+
+        // The receive half's drain reads every entry, an error behind a report included.
+        let second = first + 10_000_000;
+        send_sampled(&mut tx, &socket, (conn, 1), dst, second);
+        tx.injected_reports
+            .extend([tx_report(1, realtime_of(second)), icmp]);
+        let reads = tx.errqueue_reads;
+        tx.drain_queue(socket.as_raw_fd());
+        assert_eq!(
+            tx.errqueue_reads - reads,
+            3,
+            "both entries, then the read that finds the queue empty"
+        );
+        assert_eq!(tx.icmp_errors, 2);
+        assert_eq!(tx.lateness().seen(), 2, "each report gave its sample");
+        assert!(tx.awaiting.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_drain_on_a_socket_that_queues_errors_reads_to_the_end_of_the_queue() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx_queueing_errors(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        // No message waits once the report is read. Taking the report sets the socket's pending
+        // error again for the ICMP error behind it, and only the read of that error clears it.
+        let release = 8_000_000_000;
+        send_sampled(&mut tx, &socket, (conn, 0), dst, release);
+        tx.injected_reports
+            .extend([tx_report(0, realtime_of(release)), port_unreachable()]);
+        let reads = tx.errqueue_reads;
+        assert!(tx.drain(fd, Some(CLOCKS)));
+        assert_eq!(
+            (tx.errqueue_reads - reads, tx.icmp_errors),
+            (3, 1),
+            "the report, the error, then the read that finds the queue empty"
+        );
+        assert_eq!(tx.lateness().samples(), [0]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_message_that_left_over_100_us_early_or_over_1_ms_late_is_counted() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        // Each message leaves this many ns after its release: early, held, and either bound.
+        let late: [i64; 4] = [-200_000, 2_000_000, -100_000, 1_000_000];
+        let releases: Vec<u64> = (0..4).map(|i| 8_000_000_000 + i * 100_000_000).collect();
+        for (seq, &release) in releases.iter().enumerate() {
+            tx.settle.until_sample = 1;
+            queue_stamped(&mut tx, fd, (conn, seq as u64), dst, Tick(release));
+            assert_eq!(tx.send(fd), 1);
+        }
+        tx.take_counters();
+        tx.injected_reports.extend((0..4).map(|key| {
+            let departure = releases[key].wrapping_add_signed(late[key]);
+            tx_report(key as u32, realtime_of(departure))
+        }));
+        tx.drain(fd, Some(CLOCKS));
+        assert_eq!(tx.lateness().samples(), [-200, 2000, -100, 1000]);
+        assert_eq!(
+            tx.take_counters(),
+            TxCounters {
+                txtime_early: 1,
+                txtime_held: 1,
+                ..TxCounters::default()
+            }
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_drain_reads_on_only_while_a_message_that_waits_is_due() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        // By CLOCKS, message 0 was released 1 s ago and message 1 is released in 0.5 s.
+        let releases = [8_000_000_000, 9_500_000_000];
+        for (seq, &release) in releases.iter().enumerate() {
+            tx.settle.until_sample = 1;
+            queue_stamped(&mut tx, fd, (conn, seq as u64), dst, Tick(release));
+            assert_eq!(tx.send(fd), 1);
+        }
+        let early = tx_report(1, realtime_of(releases[1] - 600_000_000));
+        tx.injected_reports
+            .extend([tx_report(0, realtime_of(releases[0])), early.clone()]);
+        tx.drain(fd, Some(CLOCKS));
+        assert_eq!(tx.lateness().samples(), [0]);
+        assert_eq!(
+            tx.injected_reports,
+            [early],
+            "message 1 is not due, so its report is not looked for"
         );
     }
 
@@ -1205,11 +2247,710 @@ mod tests {
                 messages: 1,
                 messages_per_call: [1, 0, 0, 0, 0, 0, 0, 0],
                 tx_enobufs: 1,
+                send_errors: send_errors(&[(SendError::NoBufs, 1)]),
                 ..TxCounters::default()
             },
-            "the call refused with ENOBUFS, which is neither a GSO retry nor partial, then the \
-             single datagram's call"
+            "the call refused with ENOBUFS, which is neither a GSO retry nor partial and counts \
+             by its errno, then the single datagram's call"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_due_drain_that_finds_no_report_waits_1_ms_and_twice_as_long_after_each_further_one() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        let release = 8_000_000_000;
+        tx.settle.until_sample = 1;
+        queue_stamped(&mut tx, fd, (conn, 0), dst, Tick(release));
+        assert_eq!(tx.send(fd), 1);
+        let report = tx_report(0, realtime_of(release));
+        // The kernel's own report is dropped, so that only injected ones come.
+        let mut control = CmsgSpace::default();
+        while sys::recv_error(socket.as_raw_fd(), &mut control.0).is_ok() {}
+
+        // The report has not come when the message is due, nor 1 ms later.
+        let due = release + DUE_NS;
+        tx.drain_due_at(fd, due);
+        tx.injected_reports.push_back(report.clone());
+        tx.drain_due_at(fd, due + 999_999);
+        assert_eq!(tx.injected_reports.len(), 1, "no read within 1 ms");
+        tx.injected_reports.clear();
+        tx.drain_due_at(fd, due + 1_000_000);
+        tx.injected_reports.push_back(report);
+        tx.drain_due_at(fd, due + 2_999_999);
+        assert_eq!(tx.injected_reports.len(), 1, "no read within 2 ms more");
+        tx.drain_due_at(fd, due + 3_000_000);
+        assert!(tx.injected_reports.is_empty(), "the report is read");
+        assert_eq!(tx.lateness().seen(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn equal_releases_then_an_ack_only_run_reach_sendmmsg_in_build_order_with_stamps_that_never_decrease()
+     {
+        // fq keeps ties in a flow first in first out, so the socket must keep build order.
+        let release = Tick(9_000_000_000);
+        for (batch, calls) in [(64, vec![3]), (2, vec![2, 1])] {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let fd = socket.as_fd();
+            let mut tx = sampling_tx(&socket);
+            tx.batch = batch;
+            let conn = ConnKey {
+                index: 3,
+                generation: 1,
+            };
+            tx.begin_sink(conn);
+            for (seq, class) in [TxClass::Data, TxClass::Data, TxClass::Urgent]
+                .into_iter()
+                .enumerate()
+            {
+                let (_, slot) = tx.lend(fd, conn, 100, class).expect("a slot");
+                slot.fill(seq as u8);
+                tx.end_segment(conn, 100);
+                tx.end_run(
+                    fd,
+                    conn,
+                    TxMeta {
+                        path: PathId(0),
+                        dst: peer.local_addr().unwrap(),
+                        src_ip: None,
+                        tos: 0,
+                        segment_size: 100,
+                        segments: 1,
+                        release: Release::At(release),
+                        class,
+                        tx: TxSeqRange {
+                            start: seq as u64,
+                            end: seq as u64 + 1,
+                        },
+                        sealed: true,
+                    },
+                );
+            }
+            tx.end_sink(conn);
+            // With a batch of 2, the second run's end sent the first two.
+            tx.send(fd);
+
+            let stamps: Vec<Vec<Option<u64>>> =
+                calls.iter().map(|&n| vec![Some(release.0); n]).collect();
+            assert_eq!(tx.stamps_sent, stamps, "batch {batch}");
+            let mut buf = [0; 100];
+            let order: Vec<u8> = (0..3)
+                .map(|_| {
+                    peer.recv(&mut buf).unwrap();
+                    buf[0]
+                })
+                .collect();
+            assert_eq!(order, [0, 1, 2], "batch {batch}");
+        }
+    }
+
+    /// Queues and sends a sampled message of `conn` numbered `seq` with `release` on `tx`, and
+    /// drops the kernel's report for it, so that only injected ones come.
+    fn send_sampled(
+        tx: &mut Tx,
+        socket: &UdpSocket,
+        (conn, seq): (ConnKey, u64),
+        dst: SocketAddr,
+        release: u64,
+    ) {
+        let fd = socket.as_fd();
+        tx.settle.until_sample = 1;
+        queue_stamped(tx, fd, (conn, seq), dst, Tick(release));
+        assert_eq!(tx.send(fd), 1);
+        let mut control = CmsgSpace::default();
+        while sys::recv_error(socket.as_raw_fd(), &mut control.0).is_ok() {}
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_report_read_restarts_the_wait_after_a_due_drain_that_finds_none_at_1_ms() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        // Message 0's report comes after two due drains that do not find it, so the wait is 4 ms.
+        let first = 8_000_000_000;
+        send_sampled(&mut tx, &socket, (conn, 0), dst, first);
+        tx.drain_due_at(fd, first + DUE_NS);
+        tx.drain_due_at(fd, first + DUE_NS + 1_000_000);
+        tx.injected_reports
+            .push_back(tx_report(0, realtime_of(first)));
+        tx.drain_due_at(fd, first + DUE_NS + 3_000_000);
+        assert!(tx.injected_reports.is_empty());
+
+        let second = first + 10_000_000;
+        send_sampled(&mut tx, &socket, (conn, 1), dst, second);
+        tx.drain_due_at(fd, second + DUE_NS);
+        tx.injected_reports
+            .push_back(tx_report(1, realtime_of(second)));
+        tx.drain_due_at(fd, second + DUE_NS + 1_000_000);
+        assert!(tx.injected_reports.is_empty(), "the wait is 1 ms again");
+        assert_eq!(tx.lateness().seen(), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_report_read_on_a_wake_restarts_the_wait_after_due_drains_that_find_none() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        let clocks = host_clocks();
+        // Message 0's report comes after two due drains that do not find it, so the wait is 4 ms
+        // when the wake that the report causes reads it.
+        let first = 8_000_000_000;
+        send_sampled(&mut tx, &socket, (conn, 0), dst, first);
+        tx.drain_due_at(fd, first + DUE_NS);
+        tx.drain_due_at(fd, first + DUE_NS + 1_000_000);
+        tx.injected_reports.push_back(tx_report(0, clocks(first).0));
+        tx.drain_errors(fd);
+        assert!(tx.injected_reports.is_empty());
+
+        let second = first + 10_000_000;
+        send_sampled(&mut tx, &socket, (conn, 1), dst, second);
+        tx.drain_due_at(fd, second + DUE_NS);
+        tx.injected_reports
+            .push_back(tx_report(1, clocks(second).0));
+        tx.drain_due_at(fd, second + DUE_NS + 1_000_000);
+        assert!(tx.injected_reports.is_empty(), "the wait is 1 ms again");
+        assert_eq!(tx.lateness().seen(), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_message_whose_report_has_not_come_1_s_after_its_release_stops_waiting() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        let lost = 8_000_000_000;
+        send_sampled(&mut tx, &socket, (conn, 0), dst, lost);
+        for ms in 0..=1000 {
+            tx.drain_due_at(fd, lost + DUE_NS + ms * 1_000_000);
+        }
+
+        // The next message's report comes 1 ms after it is due, with the lost one's after all.
+        let next = lost + 1_200_000_000;
+        send_sampled(&mut tx, &socket, (conn, 1), dst, next);
+        tx.drain_due_at(fd, next + DUE_NS);
+        tx.injected_reports.extend([
+            tx_report(0, realtime_of(next)),
+            tx_report(1, realtime_of(next)),
+        ]);
+        tx.drain_due_at(fd, next + DUE_NS + 1_000_000);
+        assert!(tx.injected_reports.is_empty(), "the wait is 1 ms again");
+        assert_eq!(tx.lateness().seen(), 1, "only the next message waited");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn messages_do_not_request_a_tx_timestamp_while_16_wait_for_theirs() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        for seq in 0..17 {
+            tx.settle.until_sample = 1;
+            queue_stamped(&mut tx, fd, (conn, seq), dst, Tick(8_000_000_000));
+            assert_eq!(tx.send(fd), 1);
+        }
+        let mut control = CmsgSpace::default();
+        let mut reports = 0;
+        while sys::recv_error(socket.as_raw_fd(), &mut control.0).is_ok() {
+            reports += 1;
+        }
+        assert_eq!(reports, 16, "the 17th message did not request one");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn the_lateness_reservoir_keeps_at_most_256_samples() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        for seq in 0..300 {
+            let release = 8_000_000_000 + seq * 1_000_000;
+            tx.settle.until_sample = 1;
+            queue_stamped(&mut tx, fd, (conn, seq), dst, Tick(release));
+            assert_eq!(tx.send(fd), 1);
+            tx.injected_reports
+                .push_back(tx_report(seq as u32, realtime_of(release + 1000)));
+            tx.drain(fd, Some(CLOCKS));
+        }
+        let lateness = tx.lateness();
+        assert_eq!((lateness.samples().len(), lateness.seen()), (256, 300));
+        assert!(lateness.samples().iter().all(|&late| late == 1));
+    }
+
+    /// Waits until the error queue of `socket` holds an entry.
+    fn wait_for_report(socket: &impl AsRawFd) {
+        let mut errors = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one live `pollfd`; the timeout only guards against a hang.
+        assert_eq!(unsafe { libc::poll(&raw mut errors, 1, 20_000) }, 1);
+        assert_ne!(errors.revents & libc::POLLERR, 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn the_kernel_reports_the_tx_timestamps_of_an_early_and_a_held_message_by_key() {
+        // Loopback does not have fq: a message released 10 ms ahead leaves at once, 10 ms early,
+        // and so does one released 5 ms ago, 5 ms late.
+        let socket = socket2::Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        crate::socket::tx_timestamps(&socket, true).unwrap();
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        let now = sys::monotonic_ns();
+        for (seq, release) in [(0, now + 10_000_000), (1, now - 5_000_000)] {
+            tx.settle.until_sample = 1;
+            queue_stamped(&mut tx, fd, (conn, seq), dst, Tick(release));
+            assert_eq!(tx.send(fd), 1);
+        }
+        wait_for_report(&socket);
+
+        tx.drain(fd, None);
+        let lateness = tx.lateness().samples().to_vec();
+        let [early, held] = lateness[..] else {
+            panic!("two samples: {lateness:?}");
+        };
+        assert!((-10_000..-5_000).contains(&early), "{lateness:?}");
+        assert!((5_000..10_000).contains(&held), "{lateness:?}");
+        let counters = tx.take_counters();
+        assert_eq!((counters.txtime_early, counters.txtime_held), (1, 1));
+        assert_eq!(
+            sys::recv_error(socket.as_raw_fd(), &mut CmsgSpace::default().0)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock,
+            "the error queue is empty"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn later_tx_reports_land_after_a_sampled_send_fails_whether_or_not_the_kernel_took_its_key() {
+        // Without UDP checksums the kernel refuses every GSO send with EINVAL, after the send took
+        // its key. An injected EAGAIN never reaches the kernel, so its send does not take a key.
+        for (case, accepted_first, injected) in [
+            ("refused alone", false, None),
+            ("refused after an accepted message", true, None),
+            ("failed before the kernel", false, Some(libc::EAGAIN)),
+        ] {
+            let socket = socket2::Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+            let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let fd = socket.as_fd();
+            let dst = peer.local_addr().unwrap();
+            let mut tx = sampling_tx(&socket);
+            crate::socket::tx_timestamps(&socket, true).unwrap();
+            sys::set_int(&socket, libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
+            tx.max_segments = 2;
+            let conn = ConnKey {
+                index: 3,
+                generation: 1,
+            };
+            let mut seq = 0;
+            tx.settle.until_sample = if accepted_first { 2 } else { 1 };
+            if accepted_first {
+                queue_stamped(&mut tx, fd, (conn, seq), dst, Tick(sys::monotonic_ns()));
+                seq += 1;
+            }
+            queue_stamped_run(&mut tx, fd, (conn, seq), dst, Tick(sys::monotonic_ns()), 2);
+            seq += 2;
+            tx.injected.extend(injected);
+            // The sampled GSO send fails and then goes again as single datagrams, unsampled.
+            assert_eq!(tx.send(fd) + tx.send(fd), seq as u32, "{case}");
+
+            // A message released 10 ms ahead leaves 10 ms early, and one released 5 ms ago 5 ms
+            // late.
+            for ahead in [10_000_000, -5_000_000] {
+                tx.settle.until_sample = 1;
+                let release = Tick(sys::monotonic_ns().wrapping_add_signed(ahead));
+                queue_stamped(&mut tx, fd, (conn, seq), dst, release);
+                seq += 1;
+                assert_eq!(tx.send(fd), 1, "{case}");
+                wait_for_report(&socket);
+                tx.drain(fd, None);
+            }
+            let lateness = tx.lateness().samples().to_vec();
+            let [early, held] = lateness[..] else {
+                panic!("{case}: two samples: {lateness:?}");
+            };
+            assert!((-10_000..-5_000).contains(&early), "{case}: {lateness:?}");
+            assert!((5_000..10_000).contains(&held), "{case}: {lateness:?}");
+        }
+    }
+
+    /// Reads every entry of the error queue of `socket`, and returns how many there were.
+    fn kernel_reports(socket: &impl AsRawFd) -> usize {
+        let mut control = CmsgSpace::default();
+        let mut reports = 0;
+        while sys::recv_error(socket.as_raw_fd(), &mut control.0).is_ok() {
+            reports += 1;
+        }
+        reports
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn after_a_refused_sampled_send_one_message_is_sampled_alone_once_earlier_ones_resolve() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        let releases: Vec<u64> = (0..7).map(|i| 8_000_000_000 + i * 1_000_000).collect();
+        let sample = |tx: &mut Tx, seq: u64| {
+            tx.settle.until_sample = 1;
+            queue_stamped(tx, fd, (conn, seq), dst, Tick(releases[seq as usize]));
+            assert_eq!(tx.send(fd), 1, "message {seq}");
+        };
+        // Message 0 is taken with key 0, and message 1 fails. Messages 2 and 3 do not request a
+        // timestamp while message 0 waits.
+        sample(&mut tx, 0);
+        assert_eq!(kernel_reports(&socket), 1);
+        tx.settle.until_sample = 1;
+        tx.injected.push_back(libc::EPERM);
+        queue_stamped(&mut tx, fd, (conn, 1), dst, Tick(releases[1]));
+        assert_eq!(tx.send(fd), 0);
+        sample(&mut tx, 2);
+        sample(&mut tx, 3);
+        assert_eq!(
+            kernel_reports(&socket),
+            0,
+            "messages 2 and 3 did not request one while message 0 waits"
+        );
+        tx.injected_reports
+            .push_back(tx_report(0, realtime_of(releases[0])));
+        tx.drain(fd, Some(CLOCKS));
+        assert_eq!(tx.lateness().samples(), [0]);
+
+        // Message 4 then requests one alone, with key 1 or 2, and message 5 does not while it
+        // waits. Its report has key 2, so message 1 took key 1.
+        sample(&mut tx, 4);
+        sample(&mut tx, 5);
+        assert_eq!(kernel_reports(&socket), 1, "only message 4 requested one");
+        tx.injected_reports
+            .push_back(tx_report(2, realtime_of(releases[4] + 4_000)));
+        tx.drain(fd, Some(CLOCKS));
+        assert_eq!(tx.lateness().samples(), [0, 4]);
+
+        // Sampling resumes, and message 6 has key 3.
+        sample(&mut tx, 6);
+        assert_eq!(kernel_reports(&socket), 1, "message 6 requested one");
+        tx.injected_reports
+            .push_back(tx_report(3, realtime_of(releases[6] + 6_000)));
+        tx.drain(fd, Some(CLOCKS));
+        assert_eq!(tx.lateness().samples(), [0, 4, 6]);
+    }
+
+    /// Makes a sampled send of message 0 of `conn` fail with EPERM, then sends message 1 sampled
+    /// with `release`, so that its key is 0 or 1.
+    fn fail_then_send_sampled(
+        tx: &mut Tx,
+        socket: &UdpSocket,
+        conn: ConnKey,
+        dst: SocketAddr,
+        release: u64,
+    ) {
+        tx.settle.until_sample = 1;
+        tx.injected.push_back(libc::EPERM);
+        queue_stamped(tx, socket.as_fd(), (conn, 0), dst, Tick(release));
+        assert_eq!(tx.send(socket.as_fd()), 0);
+        send_sampled(tx, socket, (conn, 1), dst, release);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_report_that_came_before_its_message_stops_waiting_lands_on_it() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        let clocks = host_clocks();
+        // Message 1 has key 0 or 1, and the kernel gave it 1. Due drains that do not find a report
+        // put the next read 1,023 ms after it is due, past its expiry; its report comes earlier.
+        let first = sys::monotonic_ns() + 1_000_000_000;
+        fail_then_send_sampled(&mut tx, &socket, conn, dst, first);
+        for ms in 0..=900 {
+            tx.drain_due_at(fd, first + DUE_NS + ms * 1_000_000);
+        }
+        tx.injected_reports
+            .push_back(tx_report(1, clocks(first + 300_500).0));
+        tx.drain_due_at(fd, first + EXPIRY_NS + 1);
+        assert!(
+            tx.injected_reports.is_empty(),
+            "the queue is read before message 1 stops waiting"
+        );
+        // The drain reads the host's clocks, so allow for the time between their readings.
+        let lateness = tx.lateness().samples().to_vec();
+        assert!(
+            matches!(lateness[..], [late] if (290..=310).contains(&late)),
+            "{lateness:?}"
+        );
+
+        // The report showed that message 0 took key 0, so messages 2 and 3 have keys 2 and 3.
+        let second = first + 2_000_000_000;
+        for (seq, late) in [(2, 2_000_500), (3, 4_000_500)] {
+            send_sampled(&mut tx, &socket, (conn, seq), dst, second);
+            tx.injected_reports
+                .push_back(tx_report(seq as u32, clocks(second + late).0));
+            tx.drain(fd, Some(clocks(second + 1_000_000_000)));
+        }
+        assert_eq!(tx.lateness().samples()[1..], [2000, 4000]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn the_late_report_of_a_message_sampled_alone_that_stopped_waiting_gives_no_sample() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        let clocks = host_clocks();
+        // Message 1, released 2 s ago, has key 0 or 1, and the kernel gave it 1. It is held past
+        // its expiry and leaves after message 2, the next stamped message to be picked, was sent.
+        let first = sys::monotonic_ns() - 2_000_000_000;
+        fail_then_send_sampled(&mut tx, &socket, conn, dst, first);
+        tx.drain_due_at(fd, first + EXPIRY_NS + 1);
+        let second = sys::monotonic_ns() + 1_000_000_000;
+        send_sampled(&mut tx, &socket, (conn, 2), dst, second);
+        let left = sys::monotonic_ns();
+        tx.take_counters();
+
+        tx.injected_reports.extend([
+            tx_report(1, clocks(left).0),
+            tx_report(2, clocks(second + 2_000_500).0),
+        ]);
+        let due = clocks(second + 1_000_000_000);
+        tx.drain(fd, Some(due));
+        tx.drain(fd, Some(due));
+        assert!(tx.injected_reports.is_empty());
+        let lateness = tx.lateness().samples().to_vec();
+        assert!(lateness.is_empty(), "{lateness:?}");
+        let counters = tx.take_counters();
+        assert_eq!((counters.txtime_early, counters.txtime_held), (0, 0));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_message_sampled_alone_that_stops_waiting_without_a_report_stops_sampling_for_good() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        let first = 8_000_000_000;
+        fail_then_send_sampled(&mut tx, &socket, conn, dst, first);
+        tx.take_counters();
+        tx.drain_due_at(fd, first + EXPIRY_NS + 1);
+        assert_eq!(
+            tx.take_counters(),
+            TxCounters {
+                txtime_sampling_stopped: 1,
+                ..TxCounters::default()
+            }
+        );
+
+        for seq in 2..5 {
+            tx.settle.until_sample = 1;
+            queue_stamped(&mut tx, fd, (conn, seq), dst, Tick(first + seq * EXPIRY_NS));
+            assert_eq!(tx.send(fd), 1);
+        }
+        assert_eq!(
+            kernel_reports(&socket),
+            0,
+            "messages 2 to 4 did not request one"
+        );
+        assert_eq!(
+            tx.take_counters().txtime_sampling_stopped,
+            0,
+            "counted once"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn the_report_of_a_message_sampled_alone_lands_with_either_key_and_sets_the_count() {
+        for key in [0, 1] {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let fd = socket.as_fd();
+            let dst = peer.local_addr().unwrap();
+            let mut tx = sampling_tx(&socket);
+            let conn = ConnKey {
+                index: 3,
+                generation: 1,
+            };
+            let clocks = host_clocks();
+            // Message 1 has key 0 or 1: 0 if the kernel gave back the key of the failed message 0.
+            let release = sys::monotonic_ns() + 1_000_000_000;
+            fail_then_send_sampled(&mut tx, &socket, conn, dst, release);
+            tx.injected_reports
+                .push_back(tx_report(key, clocks(release + 1_000).0));
+            let due = clocks(release + 1_000_000_000);
+            tx.drain(fd, Some(due));
+            assert_eq!(tx.lateness().samples(), [1], "key {key}");
+
+            // Message 2 has the next key, and a second report with message 1's key is dropped.
+            send_sampled(&mut tx, &socket, (conn, 2), dst, release);
+            tx.injected_reports.extend([
+                tx_report(key, clocks(release + 3_000).0),
+                tx_report(key + 1, clocks(release + 2_000).0),
+            ]);
+            tx.drain(fd, Some(due));
+            tx.drain(fd, Some(due));
+            assert!(tx.injected_reports.is_empty(), "key {key}");
+            assert_eq!(tx.lateness().samples(), [1, 2], "key {key}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn after_two_refused_sampled_sends_the_message_sampled_alone_lands_with_any_of_three_keys() {
+        for key in [0, 1, 2] {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let fd = socket.as_fd();
+            let dst = peer.local_addr().unwrap();
+            let mut tx = sampling_tx(&socket);
+            let conn = ConnKey {
+                index: 3,
+                generation: 1,
+            };
+            let clocks = host_clocks();
+            // Messages 0 and 1 fail, each maybe after the kernel took a key, so message 2 has key
+            // 0, 1 or 2, and a report with key 3 is not its own.
+            let release = sys::monotonic_ns() + 1_000_000_000;
+            for seq in 0..2 {
+                tx.settle.until_sample = 1;
+                tx.injected.push_back(libc::EPERM);
+                queue_stamped(&mut tx, fd, (conn, seq), dst, Tick(release));
+                assert_eq!(tx.send(fd), 0, "key {key}");
+            }
+            send_sampled(&mut tx, &socket, (conn, 2), dst, release);
+            tx.injected_reports.extend([
+                tx_report(3, clocks(release + 3_000).0),
+                tx_report(key, clocks(release + 1_000).0),
+            ]);
+            tx.drain(fd, Some(clocks(release + 1_000_000_000)));
+            assert!(tx.injected_reports.is_empty(), "key {key}");
+            assert_eq!(tx.lateness().samples(), [1], "key {key}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn the_late_report_of_a_message_with_an_exact_key_that_stopped_waiting_is_dropped() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let dst = peer.local_addr().unwrap();
+        let mut tx = sampling_tx(&socket);
+        let conn = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        let clocks = host_clocks();
+        // Messages 0 and 1 have keys 0 and 1. Message 0 stops waiting while message 1 waits, and
+        // its report comes after message 2, with key 2, was sent.
+        let first = sys::monotonic_ns() - 2_000_000_000;
+        let releases = [first, first + 500_000_000, first + 600_000_000];
+        send_sampled(&mut tx, &socket, (conn, 0), dst, releases[0]);
+        send_sampled(&mut tx, &socket, (conn, 1), dst, releases[1]);
+        tx.drain_due_at(fd, releases[0] + EXPIRY_NS + 1);
+        send_sampled(&mut tx, &socket, (conn, 2), dst, releases[2]);
+        let left = sys::monotonic_ns();
+        tx.injected_reports.extend([
+            tx_report(0, clocks(left).0),
+            tx_report(1, clocks(releases[1] + 1_000).0),
+            tx_report(2, clocks(releases[2] + 2_000).0),
+        ]);
+        let due = clocks(releases[2] + 1_000_000_000);
+        tx.drain(fd, Some(due));
+        assert_eq!(tx.lateness().samples(), [1, 2]);
+        assert!(tx.injected_reports.is_empty());
+
+        // Message 3 fails, so message 4 is sampled alone with key 3 or 4. The late report of
+        // message 0 is still dropped, and message 4's own report lands.
+        tx.settle.until_sample = 1;
+        tx.injected.push_back(libc::EPERM);
+        queue_stamped(&mut tx, fd, (conn, 3), dst, Tick(releases[2]));
+        assert_eq!(tx.send(fd), 0);
+        let fourth = sys::monotonic_ns() + 1_000_000_000;
+        send_sampled(&mut tx, &socket, (conn, 4), dst, fourth);
+        tx.injected_reports.extend([
+            tx_report(0, clocks(fourth + 3_000).0),
+            tx_report(4, clocks(fourth + 4_000).0),
+        ]);
+        tx.drain(fd, Some(clocks(fourth + 1_000_000_000)));
+        tx.drain(fd, Some(clocks(fourth + 1_000_000_000)));
+        assert_eq!(tx.lateness().samples(), [1, 2, 4]);
+        assert!(tx.injected_reports.is_empty());
     }
 
     #[test]
@@ -1471,10 +3212,11 @@ mod tests {
                 release_lateness: [0, 0, 0, 0, 0, 0, 0, 3],
                 messages_per_call: [1, 1, 0, 0, 0, 0, 0, 0],
                 tx_partial: 1,
+                send_errors: send_errors(&[(SendError::Again, 1), (SendError::Other, 1)]),
                 ..TxCounters::default()
             },
             "the calls that took two messages and one, the first of them partial; the EAGAIN and \
-             the refused message count only as calls"
+             the refused message count as calls and by their errno"
         );
     }
 }

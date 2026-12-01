@@ -635,14 +635,15 @@ fn max_segments(flags: &Flags) -> u16 {
 
 /// Returns the socket settings of either side: transmit slots of the backend's default 1,500 bytes,
 /// or of `--max_receive_packet_size` when larger, which hold the largest datagram either side
-/// sends, and on the server under `--txtime`, kernel release with room for the runs its
-/// connections build ahead.
+/// sends, receive timestamps under `--rx_timestamps`, and on the server under `--txtime`, kernel
+/// release with room for the runs its connections build ahead.
 fn backend_options(flags: &Flags) -> MmsgOptions {
     let defaults = MmsgOptions::default();
     let mut options = MmsgOptions {
         max_datagram: defaults.max_datagram.max(flags.max_receive_packet_size),
         ..defaults
     };
+    options.socket.rx_timestamps = flags.rx_timestamps;
     if flags.mode == Mode::Server && flags.txtime {
         options.txtime = true;
         // Room for a wake to build every run due within the horizon, and one more, before the
@@ -1155,6 +1156,23 @@ mod tests {
             ..Flags::default()
         };
         assert_eq!(backend_options(&jumbo).max_datagram, 9000);
+    }
+
+    #[test]
+    fn rx_timestamps_turns_on_receive_stamps_on_either_sides_socket() {
+        for mode in [Mode::Server, Mode::Client] {
+            let stamped = Flags {
+                mode,
+                rx_timestamps: true,
+                ..Flags::default()
+            };
+            assert!(backend_options(&stamped).socket.rx_timestamps, "{mode:?}");
+            let plain = Flags {
+                mode,
+                ..Flags::default()
+            };
+            assert!(!backend_options(&plain).socket.rx_timestamps, "{mode:?}");
+        }
     }
 
     #[test]

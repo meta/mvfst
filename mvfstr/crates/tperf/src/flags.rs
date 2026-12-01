@@ -102,6 +102,8 @@ pub struct Flags {
     pub(crate) txtime: bool,
     /// With `--txtime`, how far ahead of its release, in µs, a server connection may build.
     pub(crate) build_horizon_us: Option<u32>,
+    /// Software receive timestamps (SO_TIMESTAMPING) on this side's socket.
+    pub(crate) rx_timestamps: bool,
     /// The event loop of this side's worker.
     pub(crate) host_loop: HostLoop,
     /// The server driver's work budget per poll, in µs; 0 runs it without one.
@@ -173,6 +175,7 @@ impl Default for Flags {
             pacing_min_burst: None,
             txtime: false,
             build_horizon_us: None,
+            rx_timestamps: false,
             host_loop: HostLoop::Tokio,
             work_budget_us: 0,
             cid_format: CidFormat::Random,
@@ -346,6 +349,7 @@ impl Flags {
             }
             "pacing_min_burst" => self.pacing_min_burst = Some(positive(value).ok_or_else(bad)?),
             "txtime" => self.txtime = bool_value()?,
+            "rx_timestamps" => self.rx_timestamps = bool_value()?,
             "build_horizon_us" => self.build_horizon_us = Some(value.parse().map_err(|_| bad())?),
             "host_loop" => {
                 self.host_loop = match value {
@@ -413,11 +417,12 @@ impl Flags {
 }
 
 /// The boolean flags, which gflags also takes as `--flag` and `--noflag`.
-const BOOL_FLAGS: [&str; 9] = [
+const BOOL_FLAGS: [&str; 10] = [
     "pin",
     "autotune_window",
     "pacing",
     "txtime",
+    "rx_timestamps",
     "gso",
     "override_packet_size",
     "compat_mvfst",
@@ -616,6 +621,7 @@ mod tests {
             pacing_min_burst: None,
             txtime: false,
             build_horizon_us: None,
+            rx_timestamps: false,
             host_loop: HostLoop::Tokio,
             work_budget_us: 0,
             cid_format: CidFormat::Random,
@@ -687,6 +693,7 @@ mod tests {
                 pacing_min_burst: None,
                 txtime: false,
                 build_horizon_us: None,
+                rx_timestamps: false,
                 host_loop: HostLoop::Tokio,
                 work_budget_us: 0,
                 cid_format: CidFormat::Random,
@@ -970,6 +977,18 @@ mod tests {
         assert_eq!(
             (flags.pacing_granularity_us, flags.pacing_min_burst),
             (Some(100), Some(8))
+        );
+    }
+
+    #[test]
+    fn rx_timestamps_turns_on_software_receive_timestamps() {
+        assert!(!Flags::default().rx_timestamps);
+        assert!(parse(&["--rx_timestamps"]).unwrap().rx_timestamps);
+        assert!(parse(&["--rx_timestamps=true"]).unwrap().rx_timestamps);
+        assert!(
+            !parse(&["--rx_timestamps", "--norx_timestamps"])
+                .unwrap()
+                .rx_timestamps
         );
     }
 

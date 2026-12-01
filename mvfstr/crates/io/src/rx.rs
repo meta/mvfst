@@ -16,16 +16,30 @@ use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
 use std::os::fd::RawFd;
+use std::time::Duration;
 use std::time::Instant;
 
 use libc::c_int;
+use libc::c_long;
 use mvfstr_proto::Ecn;
 use mvfstr_proto::RxMeta;
 
+use crate::Reservoir;
 use crate::cmsg;
 use crate::cmsg::CmsgSpace;
 use crate::cmsg::Decoder;
 use crate::sys;
+use crate::tx::Tx;
+
+/// The receive delays a receive half keeps between reads of its reservoir.
+const RX_DELAY_SAMPLES: usize = 1024;
+
+/// One valid buffer in this many gives a receive-delay sample. A GRO run counts once, as it carries
+/// one stamp.
+const RX_DELAY_EVERY: usize = 16;
+
+/// Nanoseconds in a second.
+const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 /// One receive buffer's state after a batch.
 #[derive(Clone, Copy)]
@@ -54,26 +68,25 @@ pub(crate) struct Rx {
     iovs: Vec<libc::iovec>,
     hdrs: Vec<libc::mmsghdr>,
     read_ttl: bool,
-    /// Whether the socket queues errors (IP_RECVERR or IPV6_RECVERR), whose queue `recv` then
-    /// drains.
-    error_queue: bool,
-    /// Errors read from the socket's error queue, one per queued error: the ICMP errors the kernel
-    /// queues, and the local error it also queues for a send it refuses with EMSGSIZE, which that
-    /// send's report already covers.
-    pub(crate) icmp_errors: u64,
+    /// Whether the socket reports software receive timestamps.
+    stamps: bool,
+    /// The latest receive time given to a buffer of a socket with receive stamps, or when the
+    /// receive half was made: no later buffer's is back-dated before it. A missing stamp, 0, then
+    /// goes back further than any back-dating allows.
+    latest: Instant,
+    /// With receive stamps, how long sampled buffers waited in the socket, in µs.
+    delays: Reservoir,
+    /// Valid buffers until the next receive-delay sample, the last of them included.
+    until_sample: usize,
     /// The `recvmmsg` calls made, for tests that count them.
     #[cfg(test)]
     pub(crate) calls: usize,
-    /// The `MSG_ERRQUEUE` reads made, those that found the error queue empty included, for tests
-    /// that count them.
-    #[cfg(test)]
-    pub(crate) errqueue_reads: usize,
 }
 
 impl Rx {
     /// Creates `batch` receive buffers of `size` bytes each, for a socket that reports each
-    /// datagram's TTL when `read_ttl` is set.
-    pub(crate) fn new(batch: usize, size: usize, read_ttl: bool) -> Self {
+    /// datagram's TTL when `read_ttl` is set, and its software receive timestamp when `stamps` is.
+    pub(crate) fn new(batch: usize, size: usize, read_ttl: bool, stamps: bool) -> Self {
         let placeholder = Entry {
             meta: RxMeta {
                 src: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
@@ -125,21 +138,13 @@ impl Rx {
             iovs,
             hdrs,
             read_ttl,
-            error_queue: false,
-            icmp_errors: 0,
+            stamps,
+            latest: placeholder.meta.rx_time,
+            delays: Reservoir::new(if stamps { RX_DELAY_SAMPLES } else { 0 }),
+            until_sample: RX_DELAY_EVERY,
             #[cfg(test)]
             calls: 0,
-            #[cfg(test)]
-            errqueue_reads: 0,
         }
-    }
-
-    /// Makes `recv` drain the socket's error queue, for a socket that queues errors. Only for one:
-    /// on a socket without an error queue, such as a Unix datagram socket, a read of the error
-    /// queue takes an ordinary datagram.
-    pub(crate) fn with_error_queue(mut self, queues_errors: bool) -> Self {
-        self.error_queue = queues_errors;
-        self
     }
 
     /// Receives one batch. Returns how many buffers hold datagrams, possibly 0.
@@ -148,8 +153,10 @@ impl Rx {
     /// error queue, since a queued error keeps the socket reported readable until it is read. An
     /// ICMP error both sets the socket's pending error, which the next send or receive returns
     /// once, and queues it; EAGAIN is how a queued error shows once a send or an earlier receive
-    /// took the pending error. A batch of datagrams costs no read of the error queue.
-    pub(crate) fn recv(&mut self, fd: RawFd) -> io::Result<usize> {
+    /// took the pending error. A batch of datagrams costs no read of the error queue. The drain is
+    /// that of `tx`, the socket's transmit half, which holds whether the socket queues errors,
+    /// counts each error and takes the TX timestamp reports that share the queue.
+    pub(crate) fn recv(&mut self, fd: RawFd, tx: &mut Tx) -> io::Result<usize> {
         self.rearm();
         let mut queue_drained = false;
         let n = loop {
@@ -164,45 +171,29 @@ impl Rx {
             match unsafe { sys::recvmmsg(fd, &mut self.hdrs) } {
                 Ok(n) => break n,
                 Err(e) if icmp_error(&e) => {
-                    self.drain_errors(fd);
+                    tx.drain_queue(fd);
                     queue_drained = true;
                 }
                 Err(e) if absorbed(&e) => {}
                 Err(e) => {
                     // A new ICMP error after the drain would have set the pending error, which
-                    // `recvmmsg` returns before EAGAIN, so the queue is still empty.
+                    // `recvmmsg` returns before EAGAIN, so the queue holds no new ICMP error.
                     if e.kind() == io::ErrorKind::WouldBlock && !queue_drained {
-                        self.drain_errors(fd);
+                        tx.drain_queue(fd);
                     }
                     return Err(e);
                 }
             }
         };
-        // Chosen once per batch, so that a socket that does not read TTLs does no TTL work per
-        // datagram.
-        Ok(if self.read_ttl {
-            self.parse::<true>(n)
-        } else {
-            self.parse::<false>(n)
+        let now = Instant::now();
+        // Chosen once per batch, so that a socket that does not read TTLs or receive stamps does
+        // no work for them per datagram.
+        Ok(match (self.read_ttl, self.stamps) {
+            (false, false) => self.parse::<false, false>(n, now, 0),
+            (true, false) => self.parse::<true, false>(n, now, 0),
+            (false, true) => self.parse::<false, true>(n, now, sys::realtime_ns()),
+            (true, true) => self.parse::<true, true>(n, now, sys::realtime_ns()),
         })
-    }
-
-    /// Reads every entry of the socket's error queue, counting each, until the read that finds it
-    /// empty. Does nothing on a socket that does not queue errors.
-    fn drain_errors(&mut self, fd: RawFd) {
-        if !self.error_queue {
-            return;
-        }
-        loop {
-            #[cfg(test)]
-            {
-                self.errqueue_reads += 1;
-            }
-            if sys::recv_error(fd).is_err() {
-                return;
-            }
-            self.icmp_errors += 1;
-        }
     }
 
     /// Gives the headers the last call filled their whole name and control space again. The
@@ -214,10 +205,18 @@ impl Rx {
         self.received = 0;
     }
 
-    /// Reads the metadata of the `n` headers a call filled. Returns how many buffers hold
-    /// datagrams.
-    fn parse<const TTL: bool>(&mut self, n: usize) -> usize {
-        let rx_time = Instant::now();
+    /// Reads the metadata of the `n` headers a call filled, which returned at `now`, when
+    /// CLOCK_REALTIME read `realtime` nanoseconds. Returns how many buffers hold datagrams.
+    fn parse<const TTL: bool, const STAMP: bool>(
+        &mut self,
+        n: usize,
+        now: Instant,
+        realtime: u64,
+    ) -> usize {
+        // How far back the next buffer's receive time may go, in nanoseconds: no earlier than the
+        // buffer before it in the call. The first one's is checked against the latest given before
+        // the call after the loop.
+        let mut max_delay = u64::MAX;
         let mut valid = 0;
         for i in 0..n {
             let hdr = &self.hdrs[i];
@@ -238,15 +237,100 @@ impl Rx {
             let control_len = hdr.msg_hdr.msg_controllen as usize;
             let meta = &mut entry.meta;
             meta.src = src;
-            let gro = Cmsgs::read::<TTL>(&self.control[i], control_len, meta);
+            let (gro, stamp) = Cmsgs::read::<TTL, STAMP>(&self.control[i], control_len, meta);
             // The GRO segment size, clamped so that one short datagram is its own stride.
             meta.stride = gro.map_or(len, |gro| gro.min(len)) as u16;
-            meta.rx_time = rx_time;
+            meta.rx_time = if STAMP {
+                // A stamp in the future, or none, wraps past any limit, and then so does a time
+                // earlier than the latest: the buffer takes the call's time.
+                let delay = realtime.wrapping_sub(stamp);
+                let delay = if delay <= max_delay { delay } else { 0 };
+                max_delay = delay;
+                back_dated(now, delay)
+            } else {
+                now
+            };
             entry.valid = true;
             valid += 1;
         }
         self.received = n;
+        if STAMP && valid > 0 {
+            // No buffer's time is earlier than the first valid one's. If that one is earlier than
+            // the latest given, as mvfst's `largestPacketReceiveTime_`, so that its delay went
+            // too far back, it takes the call's time, and so does every later buffer.
+            if self.entries[..n]
+                .iter()
+                .find(|entry| entry.valid)
+                .is_some_and(|first| first.meta.rx_time < self.latest)
+            {
+                self.retime(n, now);
+                max_delay = 0;
+            }
+            self.latest = back_dated(now, max_delay);
+            if valid < self.until_sample {
+                self.until_sample -= valid;
+            } else {
+                self.sample(realtime, valid);
+            }
+        }
         valid
+    }
+
+    /// Gives each of the first `n` buffers the call's time, `now`.
+    #[cold]
+    #[inline(never)]
+    fn retime(&mut self, n: usize, now: Instant) {
+        for entry in &mut self.entries[..n] {
+            entry.meta.rx_time = now;
+        }
+    }
+
+    /// Counts the `valid` buffers of the last call down to the receive-delay samples among them,
+    /// at least one, and takes each.
+    #[cold]
+    #[inline(never)]
+    fn sample(&mut self, realtime: u64, valid: usize) {
+        if valid == self.received {
+            // Every buffer is valid, so the samples are the `until_sample`th and every
+            // `RX_DELAY_EVERY`th after it.
+            for i in (self.until_sample - 1..valid).step_by(RX_DELAY_EVERY) {
+                self.offer_delay(i, realtime);
+            }
+            self.until_sample = RX_DELAY_EVERY - (valid - self.until_sample) % RX_DELAY_EVERY;
+            return;
+        }
+        for i in 0..self.received {
+            if !self.entries[i].valid {
+                continue;
+            }
+            self.until_sample -= 1;
+            if self.until_sample == 0 {
+                self.until_sample = RX_DELAY_EVERY;
+                self.offer_delay(i, realtime);
+            }
+        }
+    }
+
+    /// Takes buffer `i`'s receive delay: how long before `realtime` the kernel stamped it, in µs.
+    /// A buffer without a stamp, or with one in the future, gives no sample, as in mvfst.
+    fn offer_delay(&mut self, i: usize, realtime: u64) {
+        #[allow(clippy::unnecessary_cast, reason = "msg_controllen is u32 on musl")]
+        let len = (self.hdrs[i].msg_hdr.msg_controllen as usize).min(cmsg::SPACE);
+        let control = &self.control[i];
+        // The kernel puts the stamp first. A header there with room for the stamp after it was
+        // written by this receive, not left by an earlier one.
+        let stamp = if cmsg::FIXED_HEADER
+            && len >= STAMPED
+            && cmsg::headers_at(control, [(0, TIMESTAMPING)])
+        {
+            cmsg::timestamping_ns(&cmsg::bytes::<TIMESPEC>(control, DATA))
+        } else {
+            Cmsgs::walk::<false, true>(&control.0[..len]).stamp
+        };
+        let delay = realtime.wrapping_sub(stamp) as i64;
+        if stamp != 0 && delay >= 0 {
+            self.delays.offer(delay / 1000);
+        }
     }
 
     /// Returns whether the last call filled fewer headers than there are: the socket ran out of
@@ -255,6 +339,11 @@ impl Rx {
     /// every host they still report the datagrams left behind.
     pub(crate) fn drained(&self) -> bool {
         self.received < self.hdrs.len()
+    }
+
+    /// Returns the receive delays sampled since the reservoir was last cleared.
+    pub(crate) fn delays(&mut self) -> &mut Reservoir {
+        &mut self.delays
     }
 
     /// Returns the buffers of the last batch that hold datagrams.
@@ -266,6 +355,19 @@ impl Rx {
             .filter(|(_, entry)| entry.valid)
             .map(|(buf, entry)| (&entry.meta, &mut buf[..entry.len]))
     }
+}
+
+/// Returns `delay` nanoseconds before `now`. On Linux an `Instant` counts seconds in an `i64`,
+/// so no `u64` of nanoseconds takes it out of range; `now` stands in if one did.
+#[inline(always)]
+fn back_dated(now: Instant, delay: u64) -> Instant {
+    // Under a second, the common case, the delay is its nanoseconds alone.
+    let back = if delay < NANOS_PER_SEC {
+        Duration::new(0, delay as u32)
+    } else {
+        Duration::from_nanos(delay)
+    };
+    now.checked_sub(back).unwrap_or(now)
 }
 
 /// Gives a header the whole name and control space of its buffers. The kernel shortens both
@@ -314,22 +416,37 @@ struct Cmsgs {
     ecn: Ecn,
     ttl: Option<u8>,
     gro: Option<usize>,
+    /// The kernel's software receive stamp in nanoseconds of CLOCK_REALTIME; 0 without one.
+    stamp: u64,
 }
 
 impl Cmsgs {
-    /// Parses the first `len` bytes of `control`, reading the TTL only when `TTL` is set.
+    /// Parses the first `len` bytes of `control`, reading the TTL only when `TTL` is set and the
+    /// receive stamp only when `STAMP` is.
     #[cfg(test)]
-    fn parse<const TTL: bool>(control: &CmsgSpace, len: usize) -> Self {
+    fn parse<const TTL: bool, const STAMP: bool>(control: &CmsgSpace, len: usize) -> Self {
         let len = len.min(cmsg::SPACE);
-        Self::known::<TTL>(control, len).unwrap_or_else(|| Self::walk::<TTL>(&control.0[..len]))
+        Self::known::<TTL, STAMP>(control, len)
+            .unwrap_or_else(|| Self::walk::<TTL, STAMP>(&control.0[..len]))
     }
 
-    /// Reads the first `len` bytes of `control` into `meta`, and returns the GRO segment size.
-    fn read<const TTL: bool>(control: &CmsgSpace, len: usize, meta: &mut RxMeta) -> Option<usize> {
+    /// [`known_parts`](Self::known_parts) with the stamp in the result.
+    #[cfg(test)]
+    fn known<const TTL: bool, const STAMP: bool>(control: &CmsgSpace, len: usize) -> Option<Self> {
+        Self::known_parts::<TTL, STAMP>(control, len).map(|(cmsgs, stamp)| Self { stamp, ..cmsgs })
+    }
+
+    /// Reads the first `len` bytes of `control` into `meta`, and returns the GRO segment size and
+    /// the receive stamp.
+    fn read<const TTL: bool, const STAMP: bool>(
+        control: &CmsgSpace,
+        len: usize,
+        meta: &mut RxMeta,
+    ) -> (Option<usize>, u64) {
         let len = len.min(cmsg::SPACE);
-        match Self::known::<TTL>(control, len) {
-            Some(cmsgs) => cmsgs.write::<TTL>(meta),
-            None => Self::walk_into::<TTL>(&control.0[..len], meta),
+        match Self::known_parts::<TTL, STAMP>(control, len) {
+            Some((cmsgs, stamp)) => (cmsgs.write::<TTL>(meta), stamp),
+            None => Self::walk_into::<TTL, STAMP>(&control.0[..len], meta),
         }
     }
 
@@ -348,22 +465,50 @@ impl Cmsgs {
     /// [`walk`](Self::walk) into `meta`, out of the receive loop.
     #[cold]
     #[inline(never)]
-    fn walk_into<const TTL: bool>(control: &[u8], meta: &mut RxMeta) -> Option<usize> {
-        Self::walk::<TTL>(control).write::<TTL>(meta)
+    fn walk_into<const TTL: bool, const STAMP: bool>(
+        control: &[u8],
+        meta: &mut RxMeta,
+    ) -> (Option<usize>, u64) {
+        let cmsgs = Self::walk::<TTL, STAMP>(control);
+        let stamp = cmsgs.stamp;
+        (cmsgs.write::<TTL>(meta), stamp)
     }
 
-    /// Reads the control data that the backend's own sockets receive at known offsets. Returns
-    /// `None` for any other control data.
-    fn known<const TTL: bool>(control: &CmsgSpace, len: usize) -> Option<Self> {
+    /// Reads the control data that the backend's own sockets receive at known offsets, and its
+    /// receive stamp, 0 without one. Returns `None` for any other control data.
+    #[inline(always)]
+    fn known_parts<const TTL: bool, const STAMP: bool>(
+        control: &CmsgSpace,
+        len: usize,
+    ) -> Option<(Self, u64)> {
         if !cmsg::FIXED_HEADER {
             return None;
         }
-        // The kernel puts UDP_GRO ahead of the address family's messages.
-        if !cmsg::headers_at(control, [(0, GRO)]) {
-            return Self::family::<TTL, 0>(control, len);
+        // The kernel puts the receive stamp first, when it took one.
+        if STAMP && cmsg::headers_at(control, [(0, TIMESTAMPING)]) {
+            let stamp = cmsg::timestamping_ns(&cmsg::bytes::<TIMESPEC>(control, DATA));
+            return Some((
+                Self::unstamped::<TTL, STAMPED, STAMPED_INT>(control, len)?,
+                stamp,
+            ));
         }
-        let family = Self::family::<TTL, INT>(control, len)?;
-        let gro = i32::from_ne_bytes(cmsg::bytes(control, DATA));
+        Some((Self::unstamped::<TTL, 0, INT>(control, len)?, 0))
+    }
+
+    /// Reads the messages that follow a receive stamp, from `AT` on: UDP_GRO for a GRO run, which
+    /// the kernel puts ahead of the address family's messages, then those. `AT_INT` is
+    /// `AT + INT`.
+    #[inline(always)]
+    fn unstamped<const TTL: bool, const AT: usize, const AT_INT: usize>(
+        control: &CmsgSpace,
+        len: usize,
+    ) -> Option<Self> {
+        const { assert!(AT_INT == AT + INT) };
+        if !cmsg::headers_at(control, [(AT, GRO)]) {
+            return Self::family::<TTL, AT>(control, len);
+        }
+        let family = Self::family::<TTL, AT_INT>(control, len)?;
+        let gro = i32::from_ne_bytes(cmsg::bytes(control, AT + DATA));
         Some(Self {
             gro: usize::try_from(gro).ok().filter(|&gro| gro > 0),
             ..family
@@ -374,6 +519,7 @@ impl Cmsgs {
     /// kernel's order: IPV6_PKTINFO, IPV6_HOPLIMIT and IPV6_TCLASS for IPv6; IPV6_PKTINFO and
     /// IP_TOS for IPv4 on a dual-stack socket; IP_PKTINFO, IP_TTL and IP_TOS for IPv4. The TTL's
     /// message is there only when `TTL` is set.
+    #[inline(always)]
     fn family<const TTL: bool, const AT: usize>(control: &CmsgSpace, len: usize) -> Option<Self> {
         // Each header is compared whole, length included, so that the next one starts where the
         // known set says.
@@ -393,6 +539,7 @@ impl Cmsgs {
                     ecn: ecn(int(tclass) as u8),
                     ttl: if TTL { ttl(int(INFO6)) } else { None },
                     gro: None,
+                    stamp: 0,
                 });
             }
             if cmsg::headers_at(control, [(AT + INFO6, TOS)]) && len == AT + INFO6 + BYTE {
@@ -401,6 +548,7 @@ impl Cmsgs {
                     ecn: ecn(cmsg::bytes::<1>(control, AT + INFO6 + DATA)[0]),
                     ttl: None,
                     gro: None,
+                    stamp: 0,
                 });
             }
             return None;
@@ -420,13 +568,15 @@ impl Cmsgs {
                 ecn: ecn(cmsg::bytes::<1>(control, AT + tos + DATA)[0]),
                 ttl: if TTL { ttl(int(INFO4)) } else { None },
                 gro: None,
+                stamp: 0,
             });
         }
         None
     }
 
-    /// Walks every control message in `control`, reading the TTL only when `TTL` is set.
-    fn walk<const TTL: bool>(control: &[u8]) -> Self {
+    /// Walks every control message in `control`, reading the TTL only when `TTL` is set and the
+    /// receive stamp only when `STAMP` is.
+    fn walk<const TTL: bool, const STAMP: bool>(control: &[u8]) -> Self {
         let mut out = Self::default();
         for (level, ty, data) in Decoder::new(control) {
             match (level, ty) {
@@ -439,6 +589,9 @@ impl Cmsgs {
                 // struct in6_pktinfo { in6_addr ipi6_addr; unsigned ipi6_ifindex; }
                 (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) if data.len() >= 16 => {
                     out.dst_ip = Some(v6_destination(data[..16].try_into().unwrap_or_default()));
+                }
+                (libc::SOL_SOCKET, libc::SCM_TIMESTAMPING) if STAMP => {
+                    out.stamp = cmsg::timestamping_ns(data);
                 }
                 (libc::SOL_UDP, libc::UDP_GRO) if data.len() >= 4 => {
                     let size = i32::from_ne_bytes(data[..4].try_into().unwrap_or_default());
@@ -467,6 +620,11 @@ impl Cmsgs {
 
 // The headers of the control messages the backend's own sockets receive, and the space each
 // message takes.
+const TIMESTAMPING: u128 = cmsg::header(
+    size_of::<[libc::timespec; 3]>(),
+    libc::SOL_SOCKET,
+    libc::SCM_TIMESTAMPING,
+);
 const GRO: u128 = cmsg::header(size_of::<c_int>(), libc::SOL_UDP, libc::UDP_GRO);
 const PKTINFO6: u128 = cmsg::header(
     size_of::<libc::in6_pktinfo>(),
@@ -488,6 +646,11 @@ const INFO4: usize = cmsg::space(size_of::<libc::in_pktinfo>());
 const BYTE: usize = cmsg::space(1);
 /// Where a message's data starts.
 const DATA: usize = cmsg::space(0);
+/// Where the messages behind a receive stamp start.
+const STAMPED: usize = cmsg::space(size_of::<[libc::timespec; 3]>());
+const STAMPED_INT: usize = STAMPED + INT;
+/// The bytes of the timespec in front of SCM_TIMESTAMPING, two `long`s as the kernel writes it.
+const TIMESPEC: usize = 2 * size_of::<c_long>();
 
 /// Returns the destination address in an `in6_pktinfo`, an IPv4 one when it is mapped.
 fn v6_destination(addr: [u8; 16]) -> IpAddr {
@@ -516,6 +679,7 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::ptr;
     use std::slice;
+    use std::time::Duration;
 
     use socket2::Domain;
     use socket2::Protocol;
@@ -523,9 +687,36 @@ mod tests {
     use socket2::Type;
 
     use super::*;
+    use crate::ReleaseSupport;
     use crate::SocketOptions;
+    use crate::TxCaps;
     use crate::cmsg::Encoder;
     use crate::socket;
+    use crate::tx::TxConfig;
+
+    /// Returns a transmit half that does not sample TX timestamps, through which a receive drains
+    /// the error queue of a socket that queues errors.
+    fn idle_tx() -> Tx {
+        let caps = TxCaps {
+            max_segments: 1,
+            max_datagram: 1500,
+            gro: false,
+            ecn: false,
+            pktinfo: false,
+            release: ReleaseSupport::None,
+            send_buffer: 0,
+        };
+        let config = TxConfig {
+            slots: 1,
+            urgent_slots: 0,
+            max_unsent: 1500,
+            batch: 1,
+            connected: false,
+            ipv6: false,
+            sample_tx: false,
+        };
+        Tx::new(caps, config)
+    }
 
     /// Binds a plain UDP socket to `local` whose sends carry `tos` (DSCP and ECN).
     fn sender(local: SocketAddr, tos: u32) -> UdpSocket {
@@ -588,7 +779,7 @@ mod tests {
         };
         // SAFETY: one live `pollfd`; the timeout only guards against a hang.
         assert_eq!(unsafe { libc::poll(&raw mut ready, 1, 20_000) }, 1);
-        let valid = rx.recv(fd).unwrap();
+        let valid = rx.recv(fd, &mut idle_tx()).unwrap();
         let got: Vec<Got> = rx
             .buffers()
             .map(|(meta, data)| (meta.src, meta.dst_ip, meta.ecn, meta.stride, data.to_vec()))
@@ -630,7 +821,7 @@ mod tests {
         // One receiver with two slots serves every socket in turn. Each kernel call shortens
         // the name and control lengths of the slots it fills to what it wrote, so a slot reused
         // without restoring them cuts the next address short or loses its control messages.
-        let mut rx = Rx::new(2, 2048, false);
+        let mut rx = Rx::new(2, 2048, false, false);
 
         // Both slots: an IPv4 name and no control data.
         s4.send_to(&bytes(1, 10), to_plain).unwrap();
@@ -702,7 +893,7 @@ mod tests {
 
         // The headers are built by `new`, not by each call: every header points at its own name,
         // control space and iovec with their whole lengths, and every iovec at its own buffer.
-        let fresh = Rx::new(2, 2048, false);
+        let fresh = Rx::new(2, 2048, false, false);
         assert_eq!(fresh.hdrs.len(), 2, "new builds every header");
         for (i, hdr) in fresh.hdrs.iter().enumerate() {
             let msg = &hdr.msg_hdr;
@@ -758,13 +949,14 @@ mod tests {
     }
 
     /// Returns the control data that the kernel writes for a datagram from `src` with traffic
-    /// class `tos`, whose ECN codepoint is `ecn`, on a backend socket that reads TTLs, and what it
-    /// holds. An IPv4 datagram's is the known set of an IPv4 socket. An IPv6 datagram's fills the
-    /// whole control space: the receive timestamps that SO_TIMESTAMPNS and SO_TIMESTAMPING put in
-    /// front, a GRO run's UDP_GRO, the IPv6 known set, and the original destination that
-    /// IPV6_RECVORIGDSTADDR puts behind.
+    /// class `tos`, whose ECN codepoint is `ecn`, on a backend socket that reads TTLs and receive
+    /// stamps, and what it holds. An IPv4 datagram's is the stamped known set of an IPv4 socket.
+    /// An IPv6 datagram's fills the whole control space: the receive timestamps that
+    /// SO_TIMESTAMPNS and SO_TIMESTAMPING put in front, a GRO run's UDP_GRO, the IPv6 known set,
+    /// and the original destination that IPV6_RECVORIGDSTADDR puts behind.
     fn received(src: SocketAddr, tos: u8, ecn: Ecn) -> (Vec<u8>, Cmsgs) {
         let ttl = 64;
+        let (sec, nsec) = STAMP;
         let message = |level, ty, data: &[u8]| {
             let mut space = CmsgSpace::default();
             let mut encoder = Encoder::new(&mut space.0);
@@ -774,17 +966,20 @@ mod tests {
         };
         if src.is_ipv4() {
             let dst = IpAddr::from(Ipv4Addr::new(192, 0, 2, 2));
-            let (set, len) = kernel_control(Family::V4, dst, tos, Some(ttl), None);
+            let (set, len) = stamped(kernel_control(Family::V4, dst, tos, Some(ttl), None), STAMP);
             let cmsgs = Cmsgs {
                 dst_ip: Some(dst),
                 ecn,
                 ttl: Some(ttl),
                 gro: None,
+                stamp: STAMP_NS,
             };
             return (set.0[..len].to_vec(), cmsgs);
         }
         let dst = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2));
-        let stamps = [0x5a; size_of::<[libc::timespec; 3]>()];
+        let mut stamps = [0x5a; size_of::<[libc::timespec; 3]>()];
+        stamps[..8].copy_from_slice(&sec.to_ne_bytes());
+        stamps[8..16].copy_from_slice(&nsec.to_ne_bytes());
         let mut control = message(
             libc::SOL_SOCKET,
             libc::SO_TIMESTAMPNS,
@@ -801,6 +996,7 @@ mod tests {
             ecn,
             ttl: Some(ttl),
             gro: Some(1200),
+            stamp: STAMP_NS,
         };
         (control, cmsgs)
     }
@@ -815,12 +1011,12 @@ mod tests {
         let v6 = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 443));
         let (control4, cmsgs4) = received(v4, 0b10, Ecn::Ect0);
         let (control6, cmsgs6) = received(v6, 0b01, Ecn::Ect1);
-        let mut rx = moved(Rx::new(2, 64, true));
+        let mut rx = moved(Rx::new(2, 64, true, true));
         for round in 0..3 {
             rx.rearm();
             kernel_fill(&mut rx, 0, v4, &control4, &bytes(round, 10));
             kernel_fill(&mut rx, 1, v6, &control6, &bytes(round, 20));
-            assert_eq!(rx.parse::<true>(2), 2);
+            assert_eq!(rx.parse::<true, true>(2, Instant::now(), 0), 2);
             let got: Vec<_> = rx
                 .buffers()
                 .map(|(meta, data)| {
@@ -902,7 +1098,7 @@ mod tests {
             assert_eq!(
                 (
                     sys::to_socket_addr(&name, msg.msg_namelen),
-                    Cmsgs::parse::<true>(&control, len)
+                    Cmsgs::parse::<true, true>(&control, len)
                 ),
                 (src, cmsgs),
                 "{at}, header {i}"
@@ -931,7 +1127,7 @@ mod tests {
         // The source, traffic class and ECN codepoint of each datagram one call fills.
         let batches: [&[(SocketAddr, u8, Ecn)]; 4] =
             [&[v4, v6], &[v6, v4, v6, v4], &[v6], &[v4, v4, v6, v6]];
-        let mut rx = moved(Rx::new(BATCH, 64, true));
+        let mut rx = moved(Rx::new(BATCH, 64, true, true));
         let mut last = [None; BATCH];
         read_every_header(&rx, &last, "before the first call");
         for (round, batch) in batches.iter().enumerate() {
@@ -943,7 +1139,11 @@ mod tests {
                 kernel_fill(&mut rx, i, src, &control, &bytes(seed, 10 + i));
                 last[i] = Some((src, control.len(), cmsgs));
             }
-            assert_eq!(rx.parse::<true>(batch.len()), batch.len(), "round {round}");
+            assert_eq!(
+                rx.parse::<true, true>(batch.len(), Instant::now(), 0),
+                batch.len(),
+                "round {round}"
+            );
             assert_eq!(rx.drained(), batch.len() < BATCH, "round {round}");
             let whole = (size_of::<libc::sockaddr_storage>() as _, cmsg::SPACE as _);
             for (i, hdr) in rx.hdrs.iter().enumerate() {
@@ -976,6 +1176,151 @@ mod tests {
         }
         rx.rearm();
         read_every_header(&rx, &last, "after the last rearm");
+    }
+
+    /// Fills the first headers of `rx` with one datagram each, carrying the IPv4 known set behind a
+    /// receive stamp taken `delay` µs before `realtime`, or no stamp for `None`, parses them as a
+    /// call that returned at `now`, and returns each buffer's receive time.
+    fn receive_times(
+        rx: &mut Rx,
+        now: Instant,
+        realtime: u64,
+        delays: &[Option<i64>],
+    ) -> Vec<Instant> {
+        let src = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4433));
+        let set = kernel_control(Family::V4, src.ip(), 0, None, None);
+        rx.rearm();
+        for (i, delay) in delays.iter().enumerate() {
+            let (control, len) = match delay {
+                Some(delay) => {
+                    let stamp = realtime as i64 - delay * 1000;
+                    stamped(set, (stamp / 1_000_000_000, stamp % 1_000_000_000))
+                }
+                None => set,
+            };
+            kernel_fill(rx, i, src, &control.0[..len], &bytes(i as u8, 10));
+        }
+        assert_eq!(
+            rx.parse::<false, true>(delays.len(), now, realtime),
+            delays.len()
+        );
+        rx.buffers().map(|(meta, _)| meta.rx_time).collect()
+    }
+
+    #[test]
+    fn a_buffer_without_a_datagram_does_not_count_toward_the_next_receive_delay_sample() {
+        // Buffer k, counted from 1, waited k µs. Buffer 5 is empty, so the 16th valid buffer is
+        // buffer 17.
+        let src = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4433));
+        let set = kernel_control(Family::V4, src.ip(), 0, None, None);
+        let realtime: i64 = 1_795_302_827_000_000_000;
+        let mut rx = Rx::new(32, 64, false, true);
+        rx.rearm();
+        for i in 0..20 {
+            let stamp = realtime - (i as i64 + 1) * 1000;
+            let (control, len) = stamped(set, (stamp / 1_000_000_000, stamp % 1_000_000_000));
+            kernel_fill(&mut rx, i, src, &control.0[..len], &bytes(i as u8, 10));
+        }
+        rx.hdrs[4].msg_len = 0;
+        let now = Instant::now() + Duration::from_secs(1);
+        assert_eq!(rx.parse::<false, true>(20, now, realtime as u64), 19);
+        assert_eq!(rx.delays.samples(), [17]);
+    }
+
+    #[test]
+    fn a_buffers_receive_time_is_back_dated_by_its_stamps_delay_and_never_moves_backwards() {
+        // As mvfst's server worker does: the call's clock reading less how long before the
+        // call's CLOCK_REALTIME reading the kernel stamped the datagram. A stamp in the future,
+        // or none, gives the call's reading, and so does a time earlier than the latest given.
+        let us = Duration::from_micros;
+        let mut rx = Rx::new(8, 64, false, true);
+        let now = Instant::now() + Duration::from_secs(1);
+        let realtime = 1_795_302_827_000_000_000;
+        let got = receive_times(
+            &mut rx,
+            now,
+            realtime,
+            &[Some(300), Some(200), Some(200), Some(250), Some(-50), None],
+        );
+        assert_eq!(
+            got,
+            [now - us(300), now - us(200), now - us(200), now, now, now],
+            "250 µs back is earlier than the 200 µs before it"
+        );
+
+        // The next call may go back as far as the latest time given, not further.
+        let now2 = now + us(1000);
+        let got = receive_times(
+            &mut rx,
+            now2,
+            realtime + 1_000_000,
+            &[Some(1000), Some(500)],
+        );
+        assert_eq!(got, [now, now2 - us(500)]);
+        let now3 = now2 + us(1000);
+        let got = receive_times(
+            &mut rx,
+            now3,
+            realtime + 2_000_000,
+            &[Some(1600), Some(100)],
+        );
+        assert_eq!(
+            got,
+            [now3, now3],
+            "1,600 µs back is earlier than the 500 µs before the last call"
+        );
+
+        // A first call's buffers without a stamp, or with one in the future, are not back-dated.
+        for delays in [[None, Some(100)], [Some(-50), Some(100)]] {
+            let mut rx = Rx::new(8, 64, false, true);
+            let now = Instant::now() + Duration::from_secs(1);
+            let got = receive_times(&mut rx, now, realtime, &delays);
+            assert_eq!(got, [now, now], "{delays:?}");
+        }
+    }
+
+    #[test]
+    fn one_buffer_in_16_gives_a_receive_delay_sample_of_its_stamps_delay() {
+        // Buffer k, counted from 1, waited k µs, except that buffer 16's stamp is in the future
+        // and buffer 48 has none: neither gives a sample, as in mvfst.
+        let delays: Vec<Option<i64>> = (1..=64)
+            .map(|k| match k {
+                16 => Some(-5),
+                48 => None,
+                k => Some(k),
+            })
+            .collect();
+        let mut rx = Rx::new(8, 64, false, true);
+        let mut now = Instant::now() + Duration::from_secs(1);
+        let mut realtime = 1_795_302_827_000_000_000;
+        for batch in delays.chunks(8) {
+            receive_times(&mut rx, now, realtime, batch);
+            now += Duration::from_millis(1);
+            realtime += 1_000_000;
+        }
+        assert_eq!(rx.delays.samples(), [32, 64]);
+        assert!(
+            Rx::new(8, 64, false, false).delays.samples().is_empty(),
+            "without stamps"
+        );
+    }
+
+    #[test]
+    // 17,600 buffers take minutes under Miri; the test above covers the same code.
+    #[cfg_attr(miri, ignore)]
+    fn a_receive_half_keeps_at_most_1024_receive_delay_samples() {
+        let mut rx = Rx::new(8, 64, false, true);
+        let mut now = Instant::now() + Duration::from_secs(1);
+        let mut realtime = 1_795_302_827_000_000_000;
+        for _ in 0..2200 {
+            receive_times(&mut rx, now, realtime, &[Some(10); 8]);
+            now += Duration::from_millis(1);
+            realtime += 1_000_000;
+        }
+        assert_eq!(
+            (rx.delays.samples().len(), rx.delays.seen()),
+            (RX_DELAY_SAMPLES, 1100)
+        );
     }
 
     #[test]
@@ -1021,8 +1366,8 @@ mod tests {
         // SAFETY: one live `pollfd`; the timeout only guards against a hang.
         assert_eq!(unsafe { libc::poll(&raw mut ready, 1, 20_000) }, 1);
 
-        let mut rx = Rx::new(1, 2048, false);
-        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 0);
+        let mut rx = Rx::new(1, 2048, false, false);
+        assert_eq!(rx.recv(socket.as_raw_fd(), &mut idle_tx()).unwrap(), 0);
         assert_eq!(rx.buffers().count(), 0);
     }
 
@@ -1051,8 +1396,8 @@ mod tests {
         gso_send(&s6, to, &bytes(1, 600), 200);
         await_readable(&socket);
 
-        let mut rx = Rx::new(1, 2048, true);
-        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        let mut rx = Rx::new(1, 2048, true, false);
+        assert_eq!(rx.recv(socket.as_raw_fd(), &mut idle_tx()).unwrap(), 1);
         let got: Vec<_> = rx
             .buffers()
             .map(|(meta, data)| (meta.dst_ip, meta.ecn, meta.ttl, meta.stride, data.to_vec()))
@@ -1062,6 +1407,48 @@ mod tests {
             got,
             [(Some(loop6), Ecn::Ect1, Some(77), 200, bytes(1, 600))]
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_datagram_that_waited_in_the_socket_is_back_dated_to_its_arrival() {
+        // The largest receive set: an IPv6 GRO run with its hop limit behind the receive stamp.
+        let options = SocketOptions {
+            read_ttl: true,
+            rx_timestamps: true,
+            ..SocketOptions::default()
+        };
+        let local = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+        let socket = crate::socket::open(local, None, &options).unwrap();
+        let to = socket.local_addr().unwrap().as_socket().unwrap();
+        let s6 = sender(local, 0b01);
+        sys::set_int(&s6, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, 77).unwrap();
+        // Receive times are not back-dated past the receive half's creation.
+        let mut rx = Rx::new(1, 2048, true, true);
+        let sent = Instant::now();
+        gso_send(&s6, to, &bytes(1, 600), 200);
+        await_readable(&socket);
+        std::thread::sleep(Duration::from_millis(50));
+
+        assert_eq!(rx.recv(socket.as_raw_fd(), &mut idle_tx()).unwrap(), 1);
+        let received = Instant::now();
+        let got: Vec<_> = rx
+            .buffers()
+            .map(|(meta, data)| (meta.rx_time, meta.ttl, meta.stride, data.to_vec()))
+            .collect();
+        let [(rx_time, ttl, stride, data)] = &got[..] else {
+            panic!("one buffer: {got:?}");
+        };
+        assert_eq!((*ttl, *stride, data), (Some(77), 200, &bytes(1, 600)));
+        // CLOCK_REALTIME and the monotonic clock may drift apart by a little while the datagram
+        // waits.
+        let slack = Duration::from_millis(5);
+        assert!(
+            *rx_time + slack >= sent && *rx_time < sent + Duration::from_millis(25),
+            "received at {:?} after the send, not at the receive call",
+            rx_time.saturating_duration_since(sent)
+        );
+        assert!(received.duration_since(*rx_time) >= Duration::from_millis(45));
     }
 
     /// Waits until `socket` has a datagram to read.
@@ -1087,8 +1474,8 @@ mod tests {
         sender.send_to(&[1; 10], to).unwrap();
         await_readable(&socket);
 
-        let mut rx = Rx::new(1, 2048, true);
-        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        let mut rx = Rx::new(1, 2048, true, false);
+        assert_eq!(rx.recv(socket.as_raw_fd(), &mut idle_tx()).unwrap(), 1);
         let ttls: Vec<_> = rx.buffers().map(|(meta, _)| meta.ttl).collect();
         assert_eq!(ttls, [Some(77)], "the sender's TTL, which loopback keeps");
     }
@@ -1106,8 +1493,8 @@ mod tests {
         sender.send_to(&[1; 10], to).unwrap();
         await_readable(&socket);
 
-        let mut rx = Rx::new(1, 2048, false);
-        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        let mut rx = Rx::new(1, 2048, false, false);
+        assert_eq!(rx.recv(socket.as_raw_fd(), &mut idle_tx()).unwrap(), 1);
         let ttls: Vec<_> = rx.buffers().map(|(meta, _)| meta.ttl).collect();
         assert_eq!(ttls, [None]);
     }
@@ -1127,8 +1514,8 @@ mod tests {
         prepare(&sender);
         sender.send_to(&[1; 10], to).unwrap();
         await_readable(&socket);
-        let mut rx = Rx::new(1, 2048, true);
-        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        let mut rx = Rx::new(1, 2048, true, false);
+        assert_eq!(rx.recv(socket.as_raw_fd(), &mut idle_tx()).unwrap(), 1);
         rx.buffers().map(|(meta, _)| meta.ttl).collect()
     }
 
@@ -1177,8 +1564,8 @@ mod tests {
             .send_to(&[1; 10], (Ipv4Addr::LOCALHOST, port))
             .unwrap();
         await_readable(&socket);
-        let mut rx = Rx::new(1, 2048, true);
-        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        let mut rx = Rx::new(1, 2048, true, false);
+        assert_eq!(rx.recv(socket.as_raw_fd(), &mut idle_tx()).unwrap(), 1);
         let ttls: Vec<_> = rx.buffers().map(|(meta, _)| meta.ttl).collect();
         assert_eq!(ttls, [None]);
     }
@@ -1195,18 +1582,18 @@ mod tests {
         let any = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
         let socket = crate::socket::open(any, None, &read_ttl).unwrap();
         let port = socket.local_addr().unwrap().as_socket().unwrap().port();
-        let mut rx = Rx::new(1, 2048, true);
+        let mut rx = Rx::new(1, 2048, true, false);
 
         let v4 = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         v4.send_to(&[1; 10], (Ipv4Addr::LOCALHOST, port)).unwrap();
         await_readable(&socket);
-        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        assert_eq!(rx.recv(socket.as_raw_fd(), &mut idle_tx()).unwrap(), 1);
 
         let v6 = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         sys::set_int(&v6, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, 77).unwrap();
         v6.send_to(&[2; 10], (Ipv6Addr::LOCALHOST, port)).unwrap();
         await_readable(&socket);
-        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1);
+        assert_eq!(rx.recv(socket.as_raw_fd(), &mut idle_tx()).unwrap(), 1);
         let got: Vec<_> = rx
             .buffers()
             .map(|(meta, data)| (meta.ttl, data.to_vec()))
@@ -1222,7 +1609,7 @@ mod tests {
             assert!(enc.push(libc::SOL_UDP, libc::UDP_GRO, &1200i32.to_ne_bytes()));
             assert!(enc.push(level, ty, data));
             let len = enc.len();
-            Cmsgs::parse::<true>(&space, len).ttl
+            Cmsgs::parse::<true, false>(&space, len).ttl
         };
         // Both arrive as ints.
         assert_eq!(
@@ -1326,6 +1713,98 @@ mod tests {
         (space, len)
     }
 
+    /// A software receive stamp in seconds and nanoseconds of CLOCK_REALTIME, and in nanoseconds.
+    const STAMP: (i64, i64) = (1_795_302_827, 123_456_789);
+    const STAMP_NS: u64 = 1_795_302_827_123_456_789;
+
+    /// Puts the SCM_TIMESTAMPING message of a software receive stamp in front of `control`, as
+    /// the kernel does, with `stamp` (seconds and nanoseconds) as its first timespec and the other
+    /// two zero.
+    fn stamped((control, len): (CmsgSpace, usize), (sec, nsec): (i64, i64)) -> (CmsgSpace, usize) {
+        let mut stamps = [0; size_of::<[libc::timespec; 3]>()];
+        stamps[..8].copy_from_slice(&sec.to_ne_bytes());
+        stamps[8..16].copy_from_slice(&nsec.to_ne_bytes());
+        let mut space = CmsgSpace::default();
+        let mut encoder = Encoder::new(&mut space.0);
+        assert!(encoder.push(libc::SOL_SOCKET, libc::SO_TIMESTAMPING, &stamps));
+        let ahead = encoder.len();
+        space.0[ahead..ahead + len].copy_from_slice(&control.0[..len]);
+        (space, ahead + len)
+    }
+
+    #[test]
+    fn the_stamped_receive_sets_of_the_backends_own_sockets_are_read_at_known_offsets() {
+        let v6 = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let v4 = IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
+        let known = |read_ttl: bool, (control, len): (CmsgSpace, usize)| {
+            if read_ttl {
+                Cmsgs::known::<true, true>(&control, len)
+            } else {
+                Cmsgs::known::<false, true>(&control, len)
+            }
+        };
+        for gro in [None, Some(1200)] {
+            for (family, dst) in [(Family::V6, v6), (Family::Mapped, v4), (Family::V4, v4)] {
+                for read_ttl in [false, true] {
+                    let at = format!("{family:?}, GRO {gro:?}, read_ttl {read_ttl}");
+                    let ttl = (read_ttl && family != Family::Mapped).then_some(57);
+                    let set = kernel_control(family, dst, 0b11, ttl, gro);
+                    let want = Cmsgs {
+                        dst_ip: Some(dst),
+                        ecn: Ecn::Ce,
+                        ttl,
+                        gro: gro.map(usize::from),
+                        stamp: STAMP_NS,
+                    };
+                    assert_eq!(known(read_ttl, stamped(set, STAMP)), Some(want), "{at}");
+                    // The kernel sends no SCM_TIMESTAMPING for a datagram it did not stamp.
+                    assert_eq!(
+                        known(read_ttl, set),
+                        Some(Cmsgs { stamp: 0, ..want }),
+                        "{at}: without a stamp"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_receive_stamp_is_the_first_timespec_of_scm_timestamping_in_nanoseconds() {
+        let v4 = IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
+        let walk = |read_stamp: bool, (control, len): (CmsgSpace, usize)| {
+            let control = &control.0[..len];
+            if read_stamp {
+                Cmsgs::walk::<false, true>(control).stamp
+            } else {
+                Cmsgs::walk::<false, false>(control).stamp
+            }
+        };
+        let set = kernel_control(Family::V4, v4, 0, None, None);
+        assert_eq!(walk(true, stamped(set, (5, 7))), 5_000_000_007);
+        assert_eq!(walk(true, stamped(set, STAMP)), STAMP_NS);
+        assert_eq!(
+            walk(false, stamped(set, STAMP)),
+            0,
+            "a socket without receive stamps reads none"
+        );
+        assert_eq!(walk(true, set), 0, "no stamp without SCM_TIMESTAMPING");
+
+        // SO_TIMESTAMPNS's one timespec is not the software receive stamp.
+        let mut space = CmsgSpace::default();
+        let mut encoder = Encoder::new(&mut space.0);
+        let mut ts = [0; size_of::<libc::timespec>()];
+        ts[..8].copy_from_slice(&5i64.to_ne_bytes());
+        assert!(encoder.push(libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, &ts));
+        let len = encoder.len();
+        assert_eq!(walk(true, (space, len)), 0, "SO_TIMESTAMPNS");
+        // Nor is an SCM_TIMESTAMPING message too short to hold a timespec.
+        let mut space = CmsgSpace::default();
+        let mut encoder = Encoder::new(&mut space.0);
+        assert!(encoder.push(libc::SOL_SOCKET, libc::SO_TIMESTAMPING, &ts[..8]));
+        let len = encoder.len();
+        assert_eq!(walk(true, (space, len)), 0, "a short message");
+    }
+
     #[test]
     fn the_receive_sets_of_the_backends_own_sockets_are_read_at_known_offsets() {
         let v6 = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
@@ -1336,15 +1815,16 @@ mod tests {
                     let ttl = (read_ttl && family != Family::Mapped).then_some(57);
                     let (control, len) = kernel_control(family, dst, 0b11, ttl, gro);
                     let got = if read_ttl {
-                        Cmsgs::known::<true>(&control, len)
+                        Cmsgs::known::<true, false>(&control, len)
                     } else {
-                        Cmsgs::known::<false>(&control, len)
+                        Cmsgs::known::<false, false>(&control, len)
                     };
                     let want = Cmsgs {
                         dst_ip: Some(dst),
                         ecn: Ecn::Ce,
                         ttl,
                         gro: gro.map(usize::from),
+                        stamp: 0,
                     };
                     assert_eq!(
                         got,
@@ -1360,7 +1840,7 @@ mod tests {
         let at = INFO6 + DATA;
         control.0[at..at + 4].copy_from_slice(&((1i32 << 8) | 200).to_ne_bytes());
         assert_eq!(
-            Cmsgs::known::<true>(&control, len).and_then(|cmsgs| cmsgs.ttl),
+            Cmsgs::known::<true, false>(&control, len).and_then(|cmsgs| cmsgs.ttl),
             Some(200)
         );
     }
@@ -1369,19 +1849,32 @@ mod tests {
     fn control_data_that_differs_from_a_known_set_in_any_header_byte_is_walked() {
         let v6 = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
         let v4 = IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
-        let known = |read_ttl: bool, control: &CmsgSpace, len| {
-            if read_ttl {
-                Cmsgs::known::<true>(control, len)
-            } else {
-                Cmsgs::known::<false>(control, len)
-            }
-        };
+        for stamp in [false, true] {
+            let known = |read_ttl: bool, control: &CmsgSpace, len| match (read_ttl, stamp) {
+                (false, false) => Cmsgs::known::<false, false>(control, len),
+                (true, false) => Cmsgs::known::<true, false>(control, len),
+                (false, true) => Cmsgs::known::<false, true>(control, len),
+                (true, true) => Cmsgs::known::<true, true>(control, len),
+            };
+            headers_that_differ_are_walked(stamp, known, v6, v4);
+        }
+    }
+
+    /// The body of `control_data_that_differs_from_a_known_set_in_any_header_byte_is_walked` for
+    /// the unstamped known sets, or the stamped ones with `stamp`, read by `known`.
+    fn headers_that_differ_are_walked(
+        stamp: bool,
+        known: impl Fn(bool, &CmsgSpace, usize) -> Option<Cmsgs>,
+        v6: IpAddr,
+        v4: IpAddr,
+    ) {
         for gro in [None, Some(1200)] {
             for (family, dst) in [(Family::V6, v6), (Family::Mapped, v4), (Family::V4, v4)] {
                 for read_ttl in [false, true] {
                     let ttl = (read_ttl && family != Family::Mapped).then_some(57);
-                    let (control, len) = kernel_control(family, dst, 0b11, ttl, gro);
-                    let at = format!("{family:?}, GRO {gro:?}, read_ttl {read_ttl}");
+                    let set = kernel_control(family, dst, 0b11, ttl, gro);
+                    let (control, len) = if stamp { stamped(set, STAMP) } else { set };
+                    let at = format!("{family:?}, GRO {gro:?}, read_ttl {read_ttl}, stamp {stamp}");
                     assert!(known(read_ttl, &control, len).is_some(), "{at}");
 
                     // Every bit of every header: its length, level and type.
@@ -1420,17 +1913,31 @@ mod tests {
     }
 
     /// Lets `send` send `socket` one datagram or GRO run, receives it, and checks that its control
-    /// data takes the known offsets and reads as the walk reads it.
-    fn assert_known<const TTL: bool>(socket: &socket2::Socket, send: impl FnOnce(), at: &str) {
+    /// data takes the known offsets and reads as the walk reads it, with a receive stamp when
+    /// `STAMP` is set.
+    fn assert_known<const TTL: bool, const STAMP: bool>(
+        socket: &socket2::Socket,
+        send: impl FnOnce(),
+        at: &str,
+    ) {
         send();
         await_readable(socket);
-        let mut rx = Rx::new(1, 2048, TTL);
-        assert_eq!(rx.recv(socket.as_raw_fd()).unwrap(), 1, "{at}");
+        let mut rx = Rx::new(1, 2048, TTL, STAMP);
+        assert_eq!(
+            rx.recv(socket.as_raw_fd(), &mut idle_tx()).unwrap(),
+            1,
+            "{at}"
+        );
         #[allow(clippy::unnecessary_cast, reason = "msg_controllen is u32 on musl")]
         let len = rx.hdrs[0].msg_hdr.msg_controllen as usize;
-        let walked = Cmsgs::walk::<TTL>(&rx.control[0].0[..len]);
+        let walked = Cmsgs::walk::<TTL, STAMP>(&rx.control[0].0[..len]);
         assert_eq!(
-            Cmsgs::known::<TTL>(&rx.control[0], len),
+            walked.stamp != 0,
+            STAMP,
+            "{at}: a stamp exactly when asked for"
+        );
+        assert_eq!(
+            Cmsgs::known::<TTL, STAMP>(&rx.control[0], len),
             Some(walked),
             "{at}"
         );
@@ -1443,9 +1950,12 @@ mod tests {
         let loop6 = IpAddr::from(Ipv6Addr::LOCALHOST);
         let port =
             |socket: &socket2::Socket| socket.local_addr().unwrap().as_socket().unwrap().port();
-        for read_ttl in [false, true] {
+        for (read_ttl, rx_timestamps) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let options = SocketOptions {
                 read_ttl,
+                rx_timestamps,
                 ..SocketOptions::default()
             };
             let dual = socket::open((Ipv6Addr::UNSPECIFIED, 0).into(), None, &options).unwrap();
@@ -1454,7 +1964,10 @@ mod tests {
                 let to = SocketAddr::new(from, port(socket));
                 let sender = sender(SocketAddr::new(from, 0), 0b10);
                 for gso in [false, true] {
-                    let at = format!("{to} from {from}, read_ttl {read_ttl}, GSO {gso}");
+                    let at = format!(
+                        "{to} from {from}, read_ttl {read_ttl}, rx_timestamps {rx_timestamps}, \
+                         GSO {gso}"
+                    );
                     let send = || {
                         if gso {
                             gso_send(&sender, to, &bytes(1, 600), 200);
@@ -1462,10 +1975,11 @@ mod tests {
                             sender.send_to(&bytes(1, 64), to).unwrap();
                         }
                     };
-                    if read_ttl {
-                        assert_known::<true>(socket, send, &at);
-                    } else {
-                        assert_known::<false>(socket, send, &at);
+                    match (read_ttl, rx_timestamps) {
+                        (false, false) => assert_known::<false, false>(socket, send, &at),
+                        (true, false) => assert_known::<true, false>(socket, send, &at),
+                        (false, true) => assert_known::<false, true>(socket, send, &at),
+                        (true, true) => assert_known::<true, true>(socket, send, &at),
                     }
                 }
             }
