@@ -385,8 +385,6 @@ pub struct LostSample {
 pub struct SentPacket<'a> {
     /// The packet number.
     pub pn: u64,
-    /// When it was sent: its release time, the earliest time its datagram may leave.
-    pub time_sent: Instant,
     /// Its size in bytes, QUIC header and AEAD tag included.
     pub size: u16,
     /// What it carried.
@@ -400,9 +398,29 @@ pub struct SentPacket<'a> {
     /// while the controller takes rate samples.
     pub snapshot: Option<&'a SendSnapshot>,
     frames: vec_deque::Iter<'a, SentFrame>,
+    /// The epoch of the ring that holds it, from which `sent_offset` counts.
+    epoch: Instant,
+    sent_offset: u64,
+    #[cfg(test)]
+    instants: &'a Cell<u64>,
 }
 
 impl<'a> SentPacket<'a> {
+    /// Returns when it was sent: its release time, the earliest time its datagram may leave.
+    pub fn time_sent(&self) -> Instant {
+        #[cfg(test)]
+        {
+            self.instants.set(self.instants.get() + 1);
+        }
+        self.epoch + Duration::from_nanos(self.sent_offset)
+    }
+
+    /// Returns its send time as nanoseconds since the epoch of the ring that holds it, the form
+    /// [`SentPackets::offset_of`] gives for an `Instant`.
+    pub(crate) fn sent_offset(&self) -> u64 {
+        self.sent_offset
+    }
+
     /// Returns the frames the packet carried, in the order they were written.
     pub fn frames(&self) -> vec_deque::Iter<'a, SentFrame> {
         self.frames.clone()
@@ -919,6 +937,19 @@ impl SentPackets {
         removed
     }
 
+    /// Returns `t` as nanoseconds since the ring's epoch, the form a [`SentPacket`]'s send time
+    /// takes in [`SentPacket::sent_offset`]; `None` before the epoch.
+    pub(crate) fn offset_of(&self, t: Instant) -> Option<u64> {
+        t.checked_duration_since(self.epoch).map(duration_nanos)
+    }
+
+    /// Returns how many record times the ring has converted to an `Instant`, for tests of their
+    /// cost.
+    #[cfg(test)]
+    pub(crate) fn instants(&self) -> u64 {
+        self.instants.get()
+    }
+
     /// Returns the capacity of the send snapshot ring, for tests that check snapshots are not kept.
     #[cfg(test)]
     pub(crate) fn snapshot_capacity(&self) -> usize {
@@ -984,7 +1015,6 @@ impl SentPackets {
         let pkt = &self.pkts[i];
         SentPacket {
             pn: pkt.pn,
-            time_sent: self.instant(pkt.time_sent),
             size: pkt.size,
             flags: pkt.flags,
             tx_seq: pkt.tx_seq,
@@ -1001,6 +1031,10 @@ impl SentPackets {
                 self.frames_end,
                 i,
             ),
+            epoch: self.epoch,
+            sent_offset: pkt.time_sent,
+            #[cfg(test)]
+            instants: &self.instants,
         }
     }
 
@@ -1044,7 +1078,9 @@ impl SentPackets {
         self.last_ack_eliciting.map(|t| self.instant(t))
     }
 
-    fn instant(&self, offset: u64) -> Instant {
+    /// Returns the `Instant` `offset` nanoseconds after the ring's epoch: the send time of a
+    /// packet whose [`SentPacket::sent_offset`] is `offset`.
+    pub(crate) fn instant(&self, offset: u64) -> Instant {
         #[cfg(test)]
         {
             self.instants.set(self.instants.get() + 1);
@@ -1122,7 +1158,7 @@ mod tests {
 
         let p = s.get(100).unwrap();
         assert_eq!(
-            (p.pn, p.time_sent, p.size, p.flags, p.tx_seq),
+            (p.pn, p.time_sent(), p.size, p.flags, p.tx_seq),
             (100, t0 + MS, 1200, ELICITING, 7)
         );
         assert_eq!(
@@ -1325,29 +1361,30 @@ mod tests {
         assert_eq!(summary.rtt_sample, Some(8 * MS));
     }
 
-    /// Applies one ACK frame to `s` and returns its summary and how many send times the ring
-    /// converted to an `Instant` for it, besides the one in each reported packet.
+    /// Applies one ACK frame to `s`, whose events go to a consumer that reads only each packet's
+    /// flags and frames, and returns its summary and how many send times the ring converted to an
+    /// `Instant` for it.
     fn ack_converting(
         s: &mut SentPackets,
         ranges: &[RangeInclusive<u64>],
         now: Instant,
     ) -> (AckSummary, u64) {
         let before = s.instants.get();
-        let mut events = 0;
         let summary = s
-            .on_ack(ranges.iter().cloned(), now, |_| events += 1)
+            .on_ack(ranges.iter().cloned(), now, |e| {
+                let (PacketEvent::Acked(p) | PacketEvent::AckedAfterLoss(p) | PacketEvent::Lost(p)) =
+                    &e;
+                std::hint::black_box((p.flags, p.frames()));
+            })
             .unwrap();
-        let conversions = (s.instants.get() - before)
-            .checked_sub(events)
-            .expect("each reported packet carries its converted send time");
-        (summary, conversions)
+        (summary, s.instants.get() - before)
     }
 
     #[test]
     fn an_ack_converts_one_send_time_for_its_summary() {
-        // Records keep send times as offsets from the ring's epoch. Each reported packet carries
-        // its own converted send time; for the summary, ACK processing converts only the largest
-        // newly acknowledged packet's, once per frame, not each larger one it walks past.
+        // Records keep send times as offsets from the ring's epoch, and a reported packet converts
+        // its own only when read. For the summary, ACK processing converts only the largest newly
+        // acknowledged packet's, once per frame, not each larger one it walks past.
         let t0 = crate::recovery::test_epoch();
         let mut s = ring(t0, 32);
         let (summary, conversions) = ack_converting(&mut s, &[0..=31], t0 + 40 * MS);
@@ -1356,7 +1393,35 @@ mod tests {
         assert_eq!(summary.rtt_sample, Some(9 * MS));
         assert_eq!(
             conversions, 1,
-            "send times converted for the summary of an ACK of 32 packets"
+            "send times converted for an ACK of 32 packets whose events are read for their flags \
+             and frames"
+        );
+    }
+
+    #[test]
+    fn a_reported_packet_converts_its_send_time_only_when_read() {
+        let t0 = crate::recovery::test_epoch();
+        let s = ring(t0, 3);
+        assert_eq!(
+            s.offset_of(t0 - Duration::from_nanos(1)),
+            None,
+            "before the epoch"
+        );
+        assert_eq!(s.offset_of(t0), Some(0));
+        assert_eq!(s.offset_of(t0 + 2 * MS), Some(2_000_000));
+        let before = s.instants.get();
+        let p = s.get(2).unwrap();
+        assert_eq!(p.sent_offset(), 2_000_000);
+        assert_eq!(
+            s.instants.get(),
+            before,
+            "a view and its offset do not convert"
+        );
+        assert_eq!(p.time_sent(), t0 + 2 * MS);
+        assert_eq!(
+            s.instants.get(),
+            before + 1,
+            "reading the send time converts it"
         );
     }
 

@@ -441,9 +441,16 @@ impl Cc {
     /// Returns whether a packet sent at `sent` belongs to the current recovery period, for BBR3 its
     /// own. NewReno and CUBIC do not grow the window when such a packet is acknowledged (RFC 9002).
     pub fn in_recovery(&self, sent: Instant) -> bool {
+        self.recovery_cutoff().is_some_and(|cutoff| sent <= cutoff)
+    }
+
+    /// Returns the latest send time of a packet that belongs to the current recovery period, for
+    /// BBR3 its own, or `None` outside one: [`Cc::in_recovery`] holds exactly for the packets sent
+    /// at or before it.
+    pub fn recovery_cutoff(&self) -> Option<Instant> {
         match self {
-            Self::Bbr3(c) => c.in_recovery(sent),
-            _ => self.window().in_recovery(sent),
+            Self::Bbr3(c) => c.recovery_cutoff(),
+            _ => self.window().recovery_start(),
         }
     }
 
@@ -811,6 +818,38 @@ mod tests {
                 app_limited: false,
             });
             assert_eq!(cc.cwnd(), 2400 + 3600, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_recovery_cutoff_is_the_start_of_the_recovery_period_until_it_ends() {
+        let t0 = crate::recovery::test_epoch();
+        let ms = Duration::from_millis(1);
+        let ns = Duration::from_nanos(1);
+        for kind in [CongestionControl::NewReno, CongestionControl::Cubic] {
+            let mut cc = Cc::new(kind, &CcConfig::default(), 1200).unwrap();
+            assert_eq!(
+                cc.recovery_cutoff(),
+                None,
+                "{kind:?}: before a congestion event"
+            );
+            let start = t0 + 100 * ms;
+            cc.on_congestion_event(start, t0 + 50 * ms, CongestionSignal::Loss);
+            assert_eq!(cc.recovery_cutoff(), Some(start), "{kind:?}");
+            for sent in [start - ns, start, start + ns] {
+                assert_eq!(
+                    cc.recovery_cutoff().is_some_and(|cutoff| sent <= cutoff),
+                    cc.in_recovery(sent),
+                    "{kind:?}: a packet sent {sent:?}"
+                );
+            }
+            // Persistent congestion ends the period.
+            cc.on_persistent_congestion();
+            assert_eq!(
+                cc.recovery_cutoff(),
+                None,
+                "{kind:?}: after persistent congestion"
+            );
         }
     }
 

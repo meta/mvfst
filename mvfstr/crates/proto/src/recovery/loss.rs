@@ -147,11 +147,12 @@ pub struct RateSample {
 }
 
 /// The newest (latest send, then largest number) and the largest-numbered of the on-path packets
-/// with send snapshots that an ACK frame newly acknowledges.
+/// with send snapshots that an ACK frame newly acknowledges. Send times are offsets from the epoch
+/// of the space's ring; [`AckedSnapshots::send_times`] converts them once per frame.
 #[derive(Default)]
 struct AckedSnapshots {
-    newest: Option<(Instant, u64, SendSnapshot)>,
-    largest: Option<(u64, Instant)>,
+    newest: Option<(u64, u64, SendSnapshot)>,
+    largest: Option<(u64, u64)>,
 }
 
 impl AckedSnapshots {
@@ -159,15 +160,36 @@ impl AckedSnapshots {
     /// per-packet event path stays small enough to inline for connections without snapshots.
     #[inline(never)]
     fn note(&mut self, p: &SentPacket<'_>, snapshot: &SendSnapshot) {
+        let sent = p.sent_offset();
         if self
             .newest
-            .is_none_or(|(sent, pn, _)| (p.time_sent, p.pn) > (sent, pn))
+            .is_none_or(|(newest, pn, _)| (sent, p.pn) > (newest, pn))
         {
-            self.newest = Some((p.time_sent, p.pn, *snapshot));
+            self.newest = Some((sent, p.pn, *snapshot));
         }
         if self.largest.is_none_or(|(pn, _)| p.pn > pn) {
-            self.largest = Some((p.pn, p.time_sent));
+            self.largest = Some((p.pn, sent));
         }
+    }
+
+    /// Returns the newest packet's send time with its snapshot, and the largest packet's send
+    /// time, as `Instant`s of `ring`. `summary` is the frame's
+    /// [`AckSummary::largest_newly_acked`], whose send time is taken when it names the largest
+    /// packet, and a send time the two packets share is converted once.
+    fn send_times(
+        self,
+        ring: &SentPackets,
+        summary: Option<(u64, Instant)>,
+    ) -> (Option<(Instant, SendSnapshot)>, Option<Instant>) {
+        let largest = self.largest.map(|(pn, sent)| match summary {
+            Some((largest, at)) if largest == pn => (sent, at),
+            _ => (sent, ring.instant(sent)),
+        });
+        let newest = self.newest.map(|(sent, _, snapshot)| match largest {
+            Some((offset, at)) if offset == sent => (at, snapshot),
+            _ => (ring.instant(sent), snapshot),
+        });
+        (newest, largest.map(|(_, at)| at))
     }
 }
 
@@ -612,7 +634,6 @@ impl LossRecovery {
             }
             on_event(event);
         })?;
-        let AckedSnapshots { newest, largest } = acked;
         let mut outcome = AckOutcome {
             ack,
             ..AckOutcome::default()
@@ -640,15 +661,17 @@ impl LossRecovery {
         }
         if self.config.rate_samples {
             let adjusted = adjusted_ack_time(now, ack_delay);
-            outcome.largest_in_flight_sent = largest.map(|(_, sent)| sent);
+            let (newest, largest) =
+                acked.send_times(&self.spaces[space.index()], ack.largest_newly_acked);
+            outcome.largest_in_flight_sent = largest;
             let d = &mut self.delivery;
             if let Some(sent) = outcome.largest_in_flight_sent
                 && d.app_limited_mark.is_none_or(|mark| mark <= sent)
             {
                 d.app_limited = false;
             }
-            outcome.rate = newest
-                .map(|(sent, _, snapshot)| self.delivery.sample(sent, &snapshot, now, adjusted));
+            outcome.rate =
+                newest.map(|(sent, snapshot)| self.delivery.sample(sent, &snapshot, now, adjusted));
             if let Some(sent) = outcome.largest_in_flight_sent {
                 self.delivery.last_ack = Some((sent, adjusted));
             }
@@ -1834,5 +1857,75 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(r.keep_computed, 100);
+    }
+
+    #[test]
+    fn an_ack_of_packets_with_send_snapshots_converts_at_most_two_send_times() {
+        // The ACK path of a controller that takes rate samples, as BBR3 does. The newest and the
+        // largest packet's send times, which the rate sample and the controller need, are built
+        // once per frame, not converted for each packet the frame acknowledges.
+        let t0 = crate::recovery::test_epoch();
+        let config = RecoveryConfig {
+            rate_samples: true,
+            ..RecoveryConfig::default()
+        };
+        let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+        for pn in 0..32 {
+            r.on_packet_sent(Space::Data, pn, t0 + pn as u32 * MS, 1200, ELICITING, pn)
+                .unwrap();
+        }
+        let before = r.space(Space::Data).instants();
+        let outcome = r
+            .on_ack_received(Space::Data, [0..=31], Duration::ZERO, t0 + 40 * MS, |e| {
+                let (PacketEvent::Acked(p) | PacketEvent::AckedAfterLoss(p) | PacketEvent::Lost(p)) =
+                    &e;
+                std::hint::black_box((p.flags, p.frames()));
+            })
+            .unwrap();
+        let conversions = r.space(Space::Data).instants() - before;
+        assert_eq!(outcome.ack.newly_acked, 32);
+        assert_eq!(outcome.largest_in_flight_sent, Some(t0 + 31 * MS));
+        assert_eq!(outcome.rate.map(|rate| rate.delivered), Some(32 * 1200));
+        assert!(
+            conversions <= 2,
+            "send times converted for an ACK of 32 packets with send snapshots: {conversions}"
+        );
+    }
+
+    #[test]
+    fn an_ack_whose_newest_packet_is_not_its_largest_gives_each_its_own_send_time() {
+        // Send times need not follow packet numbers. The rate sample's send elapsed time runs to
+        // the newest packet's send, and the largest packet gives the controller its send time,
+        // the one the frame's summary already converted.
+        let t0 = crate::recovery::test_epoch();
+        let config = RecoveryConfig {
+            rate_samples: true,
+            ..RecoveryConfig::default()
+        };
+        let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+        for pn in 0..2 {
+            r.on_packet_sent(Space::Data, pn, t0, 1200, ELICITING, pn)
+                .unwrap();
+        }
+        r.on_ack_received(Space::Data, [0..=0], Duration::ZERO, t0 + 100 * MS, |_| {})
+            .unwrap();
+        // Both intervals start at the ACK of packet 0: sent at t0, acknowledged 100 ms later.
+        r.on_packet_sent(Space::Data, 2, t0 + 200 * MS, 1200, ELICITING, 2)
+            .unwrap();
+        r.on_packet_sent(Space::Data, 3, t0 + 150 * MS, 1200, ELICITING, 3)
+            .unwrap();
+        let before = r.space(Space::Data).instants();
+        let outcome = r
+            .on_ack_received(Space::Data, [1..=3], Duration::ZERO, t0 + 210 * MS, |_| {})
+            .unwrap();
+        let conversions = r.space(Space::Data).instants() - before;
+        assert_eq!(outcome.largest_in_flight_sent, Some(t0 + 150 * MS));
+        let rate = outcome.rate.unwrap();
+        // Packet 2 is the newest: 200 ms of send elapsed time, against 110 ms of ACK elapsed time.
+        assert_eq!((rate.delivered, rate.interval), (3600, 200 * MS));
+        assert!(
+            conversions <= 2,
+            "send times converted for an ACK whose newest packet is not its largest: {conversions}"
+        );
     }
 }

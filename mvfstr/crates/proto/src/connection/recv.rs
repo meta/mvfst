@@ -968,6 +968,10 @@ impl<P: Prioritizer> Connection<P> {
             app_limited,
             ..
         } = self;
+        // Packets sent at or before this offset belong to the recovery period.
+        let recovery_cutoff = cc
+            .recovery_cutoff()
+            .and_then(|cutoff| recovery.space(space).offset_of(cutoff));
         let mut acked_in_recovery = 0;
         let mut acked_bytes = 0;
         let mut run = AckedRun::default();
@@ -976,7 +980,9 @@ impl<P: Prioritizer> Connection<P> {
                 && packet.flags.contains(SentFlags::IN_FLIGHT)
             {
                 acked_bytes += u64::from(packet.size);
-                if packet.on_path && cc.in_recovery(packet.time_sent) {
+                if packet.on_path
+                    && recovery_cutoff.is_some_and(|cutoff| packet.sent_offset() <= cutoff)
+                {
                     acked_in_recovery += u64::from(packet.size);
                 }
             }

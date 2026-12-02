@@ -70,6 +70,24 @@ fn the_undo_ends_recovery_forgets_the_rounds_losses_and_restarts_the_full_bw_che
 }
 
 #[test]
+fn the_recovery_cutoff_is_the_recovery_start_only_while_in_recovery() {
+    let mut sim = Sim::new();
+    cruise_with_flight(&mut sim, 500_000);
+    assert_eq!(sim.cc.recovery_cutoff(), None, "before a loss");
+    sim.event(1, 1, 0, false);
+    let start = sim.bbr().recovery_start;
+    assert!(sim.bbr().in_recovery && start.is_some());
+    assert_eq!(sim.cc.recovery_cutoff(), start, "in recovery");
+    // The undo ends recovery and keeps its start.
+    sim.event(0, 0, 1, false);
+    assert_eq!(
+        (sim.bbr().in_recovery, sim.bbr().recovery_start),
+        (false, start)
+    );
+    assert_eq!(sim.cc.recovery_cutoff(), None, "after the undo");
+}
+
+#[test]
 fn persistent_congestion_ends_the_episode() {
     let mut sim = Sim::new();
     cruise_with_flight(&mut sim, 1_000_000);

@@ -6,9 +6,11 @@
  */
 
 //! Build-horizon tests over the pair harness of [`crate::testing`], whose links hold each
-//! datagram until its release.
+//! datagram until its release, and tests of the send times an ACK compares with the start of a
+//! recovery period.
 
 use std::num::NonZeroU64;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -16,9 +18,11 @@ use bytes::Bytes;
 use mvfstr_wire::Dir;
 use mvfstr_wire::Frame;
 use mvfstr_wire::Frames;
+use mvfstr_wire::StreamId;
 use mvfstr_wire::VarInt;
 
 use super::Connection;
+use super::cc_tests::setup;
 use super::stream_tests::App;
 use super::stream_tests::ORDER;
 use super::stream_tests::RTT;
@@ -29,8 +33,11 @@ use super::tests::Forge;
 use super::tests::client_addr;
 use super::tests::deliver;
 use super::tests::handshake;
+use super::tests::limits;
 use super::tests::open_own_one_rtt;
+use super::tests::server_addr;
 use crate::AckPolicy;
+use crate::CongestionControl;
 use crate::DatagramSize;
 use crate::EndpointConfig;
 use crate::InlineSealer;
@@ -39,6 +46,7 @@ use crate::Stop;
 use crate::TxLimits;
 use crate::TxOutcome;
 use crate::cc::Cc;
+use crate::cc::CongestionSignal;
 use crate::cc::SentEvent;
 use crate::config::TransportConfigBuilder;
 use crate::recovery::Space;
@@ -340,7 +348,7 @@ fn packets_are_recorded_and_reported_sent_at_their_runs_release() {
     let times: Vec<Duration> = sent
         .outstanding()
         .filter(|packet| packet.tx_seq >= leaves[0].0)
-        .map(|packet| packet.time_sent - t0)
+        .map(|packet| packet.time_sent() - t0)
         .collect();
     let expected: Vec<Duration> = leaves.iter().map(|&(_, at)| at - t0).collect();
     assert_eq!(times, expected);
@@ -501,7 +509,7 @@ fn an_attempt_without_a_clock_epoch_builds_nothing_ahead_of_now() {
             .all(|datagram| matches!(datagram.meta.release, Release::Asap))
     );
     let data = conn.recovery.space(Space::Data);
-    assert!(data.outstanding().all(|packet| packet.time_sent <= t0));
+    assert!(data.outstanding().all(|packet| packet.time_sent() <= t0));
 }
 
 #[test]
@@ -582,4 +590,164 @@ fn attempts_without_a_horizon_report_each_built_run_due_now_and_none_after_now()
     }
     // The same transfer's server, with a horizon, builds runs ahead.
     assert!(stamped.server.outcomes.iter().any(|o| o.ahead.is_some()));
+}
+
+/// Queues `len` more bytes on the client's stream `id` and makes one attempt at `now`, its
+/// datagrams discarded. Returns how the attempt stopped and the bytes it put in flight.
+fn client_sends(pair: &mut Pair, id: StreamId, len: usize, now: Instant) -> (Stop, u64) {
+    let conn = pair.client.conn_mut();
+    let in_flight = conn.recovery.bytes_in_flight();
+    let mut data = Bytes::from(pattern(len));
+    assert_eq!(conn.stream(id).unwrap().send(&mut data), Ok(len));
+    let outcome = conn.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer);
+    (outcome.stop, conn.recovery.bytes_in_flight() - in_flight)
+}
+
+/// Hands the client, at `now`, a hand-built packet from the server that acknowledges `range`, with
+/// packet number `pn`, which the server never used.
+fn ack_to_client(pair: &mut Pair, pn: u64, range: RangeInclusive<u64>, now: Instant) {
+    let Pair { client, server, .. } = pair;
+    let mut forge = Forge::of(server.conn(), Space::Data, pn, &[]);
+    forge.ack = Some(range);
+    let packet = forge.seal(server.conn());
+    deliver(client.conn_mut(), now, server_addr(), packet);
+}
+
+/// Lifts a CUBIC connection's slow start threshold, so that its next ACK grows the window by
+/// exactly the acknowledged bytes RFC 9002 lets grow it: those of packets sent after the recovery
+/// period began.
+fn lift_ssthresh(conn: &mut Connection) {
+    let Cc::Cubic(cubic) = &mut conn.cc else {
+        panic!("not CUBIC: {:?}", conn.cc);
+    };
+    cubic.window.ssthresh = u64::MAX;
+}
+
+/// A CUBIC client in a recovery period whose ssthresh is lifted, and the ACK it gets next.
+struct Recovering {
+    pair: Pair,
+    /// The bytes in flight of the packets sent before the period's start, at it and after it.
+    before: u64,
+    at: u64,
+    after: u64,
+    /// The range the next ACK acknowledges: every packet in flight, and the last of the four.
+    acked: RangeInclusive<u64>,
+    /// The packet number of the next ACK, which the server never used.
+    ack_pn: u64,
+    /// When the next ACK arrives.
+    ack_at: Instant,
+}
+
+/// Returns a CUBIC client after an ACK of the last of four packets declared the first one lost
+/// and so began a recovery period. Two of the four stay in flight, more packets leave at the
+/// period's start and a window's worth 1 ms later, and then its ssthresh is lifted.
+fn cubic_recovering() -> Recovering {
+    let cubic = config(|c| c.congestion_control(CongestionControl::Cubic));
+    let (_, mut pair) = handshake(setup(cubic).pair());
+    pair.run(pair.now + RTT);
+    let t0 = pair.now;
+    let ack_pn = pair.server.conn().recovery.space(Space::Data).next_pn() + 10;
+    let conn = pair.client.conn_mut();
+    let first = conn.recovery.space(Space::Data).next_pn();
+    let id = conn.open_stream(Dir::Uni, ORDER).unwrap();
+    client_sends(&mut pair, id, 4_000, t0);
+    assert_eq!(
+        pair.client.conn().recovery.space(Space::Data).next_pn(),
+        first + 4
+    );
+    let start = t0 + 20 * MS;
+    ack_to_client(&mut pair, ack_pn, first + 3..=first + 3, start);
+    let conn = pair.client.conn();
+    assert!(
+        conn.cc.in_recovery(start) && !conn.cc.in_recovery(start + NS),
+        "the loss of the first packet began a recovery period"
+    );
+    let before = conn.recovery.bytes_in_flight();
+    let (_, at) = client_sends(&mut pair, id, 1_000, start);
+    let (stop, after) = client_sends(&mut pair, id, 20_000, start + MS);
+    assert_eq!(stop, Stop::Cwnd, "the sender is not application-limited");
+    let conn = pair.client.conn_mut();
+    let last = conn.recovery.space(Space::Data).next_pn() - 1;
+    lift_ssthresh(conn);
+    Recovering {
+        pair,
+        before,
+        at,
+        after,
+        acked: first + 1..=last,
+        ack_pn: ack_pn + 1,
+        ack_at: start + 20 * MS,
+    }
+}
+
+#[test]
+fn an_ack_grows_a_cubic_window_only_by_the_packets_sent_after_the_recovery_period_began() {
+    let Recovering {
+        mut pair,
+        before,
+        at,
+        after,
+        acked,
+        ack_pn,
+        ack_at,
+    } = cubic_recovering();
+    assert!(before > 0 && at > 0 && after > 0, "{before} {at} {after}");
+    let cwnd = pair.client.conn().cc.cwnd();
+    ack_to_client(&mut pair, ack_pn, acked, ack_at);
+    let conn = pair.client.conn();
+    assert_eq!(conn.recovery.bytes_in_flight(), 0);
+    // The packets sent at the period's start belong to it, as do those sent before.
+    assert_eq!(
+        conn.cc.cwnd() - cwnd,
+        after,
+        "growth from {before} bytes sent before the start, {at} at it and {after} after it"
+    );
+}
+
+#[test]
+fn an_ack_in_a_recovery_period_converts_one_send_time() {
+    let Recovering {
+        mut pair,
+        acked,
+        ack_pn,
+        ack_at,
+        ..
+    } = cubic_recovering();
+    let before = pair.client.conn().recovery.space(Space::Data).instants();
+    ack_to_client(&mut pair, ack_pn, acked.clone(), ack_at);
+    let conversions = pair.client.conn().recovery.space(Space::Data).instants() - before;
+    assert_eq!(
+        conversions, 1,
+        "send times converted for an ACK of packets {acked:?}"
+    );
+}
+
+#[test]
+fn a_recovery_period_that_began_before_the_connection_does_not_hold_its_packets() {
+    let cubic = config(|c| c.congestion_control(CongestionControl::Cubic));
+    let (epoch, mut pair) = handshake(setup(cubic).pair());
+    pair.run(pair.now + RTT);
+    let t0 = pair.now;
+    let ack_pn = pair.server.conn().recovery.space(Space::Data).next_pn() + 10;
+    let conn = pair.client.conn_mut();
+    // The client's records count send times from its creation, `epoch`.
+    let start = epoch - MS;
+    conn.cc
+        .on_congestion_event(start, start, CongestionSignal::Loss);
+    assert!(conn.cc.in_recovery(start) && !conn.cc.in_recovery(epoch));
+    lift_ssthresh(conn);
+    let first = conn.recovery.space(Space::Data).next_pn();
+    let id = conn.open_stream(Dir::Uni, ORDER).unwrap();
+    let (stop, sent) = client_sends(&mut pair, id, 20_000, t0);
+    assert_eq!(stop, Stop::Cwnd, "the sender is not application-limited");
+    let last = pair.client.conn().recovery.space(Space::Data).next_pn() - 1;
+    let cwnd = pair.client.conn().cc.cwnd();
+    ack_to_client(&mut pair, ack_pn, first..=last, t0 + 20 * MS);
+    let conn = pair.client.conn();
+    assert_eq!(conn.recovery.bytes_in_flight(), 0);
+    assert_eq!(
+        conn.cc.cwnd() - cwnd,
+        sent,
+        "every acknowledged byte grows the window"
+    );
 }

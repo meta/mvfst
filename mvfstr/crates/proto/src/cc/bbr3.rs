@@ -1300,9 +1300,10 @@ impl Bbr3 {
         std::mem::take(&mut self.pacer_refresh)
     }
 
-    /// Returns whether a packet sent at `sent` belongs to the current recovery.
-    pub(super) fn in_recovery(&self, sent: Instant) -> bool {
-        self.in_recovery && self.recovery_start.is_some_and(|start| sent <= start)
+    /// Returns the latest send time of a packet that belongs to the current recovery, or `None`
+    /// outside one.
+    pub(super) fn recovery_cutoff(&self) -> Option<Instant> {
+        self.recovery_start.filter(|_| self.in_recovery)
     }
 
     #[cfg(test)]
