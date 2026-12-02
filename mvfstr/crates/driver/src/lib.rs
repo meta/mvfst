@@ -92,5 +92,6 @@ pub use stats::StatsDelta;
 pub use steer::Steering;
 pub use timers::FineTimer;
 pub use timers::HostTimers;
+pub use turn::ConnectionSnapshot;
 pub use turn::EndpointStats;
 pub use turn::RxProbe;

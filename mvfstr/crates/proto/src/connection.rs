@@ -461,6 +461,8 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     /// The latest time passed to a receive batch, transmit attempt or timer: the clock of the
     /// stream API's flow-control updates.
     now: Instant,
+    /// When the connection was created, which reports of its age count from.
+    created_at: Instant,
     /// `Cell` makes the connection `!Sync` while keeping it `Send`.
     _not_sync: PhantomData<Cell<()>>,
 }
@@ -643,6 +645,7 @@ impl<P: Prioritizer> Connection<P> {
             early: None,
             keepalive_base: setup.now,
             now: setup.now,
+            created_at: setup.now,
             config,
             _not_sync: PhantomData,
         })
@@ -1171,6 +1174,12 @@ impl<P: Prioritizer> Connection<P> {
     /// Returns the peer's address on the current path.
     pub fn remote_address(&self) -> SocketAddr {
         self.remote
+    }
+
+    /// Returns when the connection was created: the time of the call that started a client, or of
+    /// the Initial a server accepted.
+    pub fn created_at(&self) -> Instant {
+        self.created_at
     }
 
     /// Returns the negotiated ALPN protocol, once the handshake has agreed on one.

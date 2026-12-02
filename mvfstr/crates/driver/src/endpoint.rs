@@ -52,6 +52,7 @@ use crate::WorkBudget;
 use crate::stats::Collector;
 #[cfg(test)]
 use crate::timers::Kind;
+use crate::turn::ConnectionSnapshot;
 use crate::turn::Core;
 use crate::turn::EndpointStats;
 use crate::turn::Limits;
@@ -432,6 +433,14 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
         self.core
             .upgrade()
             .map_or_else(|| self.last.get(), |core| core.stats())
+    }
+
+    /// Appends a snapshot of each live connection to `out`, in the order of the driver's slots;
+    /// nothing once the driver has ended.
+    pub fn connection_stats(&self, out: &mut Vec<ConnectionSnapshot>) {
+        if let Some(core) = self.core.upgrade() {
+            core.connection_stats(out);
+        }
     }
 
     /// Starts a new window of the waiting peaks ([`EndpointStats::waiting_peak_bytes`],

@@ -1688,6 +1688,13 @@ impl<P: Prioritizer> Endpoint<P> {
         self.chain.as_ref().is_some_and(|chain| chain.routes(cid))
     }
 
+    /// Returns the connection IDs routed to the connection stored under `key`: those it issued and
+    /// has not retired, and for a server connection the Destination Connection ID of its client's
+    /// first Initial, which stays routed until the connection drains.
+    pub fn routed_cids(&self, key: ConnKey) -> &[ConnectionId] {
+        self.by_key.get(&key).map_or(&[], Vec::as_slice)
+    }
+
     /// Returns the number of connection IDs routed, for tests.
     #[cfg(test)]
     pub(crate) fn route_count(&self) -> usize {
@@ -1963,6 +1970,47 @@ mod tests {
             endpoint.route(now, &meta(now), &datagram),
             Route::Accept(_)
         ));
+    }
+
+    #[test]
+    fn the_ids_routed_to_a_connection_follow_what_it_issues_and_retires() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (_, datagram) = client(&setup, now);
+        let incoming = incoming(endpoint.route(now, &meta(now), &datagram));
+        let chosen = incoming.dcid;
+        let config = setup.pair().server;
+        let mut rng = TestRng::new(2);
+        let mut cx = Inputs {
+            now,
+            unix_now: unix_now(),
+            rng: &mut rng,
+        };
+        let conn = endpoint
+            .accept(&mut cx, KEY, incoming, &config, ConnOptions::default())
+            .unwrap();
+        let own = conn.conn_ids().server.unwrap();
+        assert_eq!(endpoint.routed_cids(KEY), [chosen, own]);
+        let issued = ConnectionId::new(&[9; 8]).unwrap();
+        endpoint.handle_event(
+            KEY,
+            EndpointEvent::NewLocalCid {
+                seq: 1,
+                cid: issued,
+                reset_token: ResetToken([0; ResetToken::LEN]),
+                draws: 1,
+            },
+        );
+        endpoint.handle_event(KEY, EndpointEvent::RetiredLocalCid { cid: own });
+        assert_eq!(endpoint.routed_cids(KEY), [chosen, issued]);
+        let other = ConnKey {
+            index: 2,
+            generation: 1,
+        };
+        assert!(endpoint.routed_cids(other).is_empty());
+        endpoint.handle_event(KEY, EndpointEvent::Drained);
+        assert!(endpoint.routed_cids(KEY).is_empty());
     }
 
     #[test]

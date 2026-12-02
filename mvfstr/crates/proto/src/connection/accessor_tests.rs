@@ -6,7 +6,7 @@
  */
 
 //! Tests of the read-only accessors over the pair harness: the latest RTT, the openable streams,
-//! the peer's transport parameters and the count of packets sent.
+//! the peer's transport parameters, the count of packets sent and the creation time.
 
 use std::time::Duration;
 use std::time::Instant;
@@ -300,6 +300,17 @@ fn the_peers_max_datagram_frame_size_is_the_value_it_sent() {
     assert_eq!(pair.server.conn().peer_max_datagram_frame_size(), 65_535);
     // The server does not send it, which means 0 (RFC 9221).
     assert_eq!(pair.client.conn().peer_max_datagram_frame_size(), 0);
+}
+
+#[test]
+fn each_end_keeps_the_time_its_connection_was_created() {
+    let (epoch, mut pair) = handshake(Setup::default().pair());
+    let settled = pair.now + Duration::from_secs(1);
+    pair.run(settled);
+    // The client connects at the epoch. The server accepts the client's first Initial, which the
+    // link takes 10 ms to carry.
+    assert_eq!(pair.client.conn().created_at(), epoch);
+    assert_eq!(pair.server.conn().created_at(), epoch + 10 * MS);
 }
 
 #[test]

@@ -31,12 +31,14 @@ use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::TransportErrorCode;
+use mvfstr_proto::Version;
 use rustls::pki_types::ServerName;
 
 use crate::CloseCode;
 use crate::Conn;
 use crate::ConnHandle;
 use crate::ConnInfo;
+use crate::ConnectionSnapshot;
 use crate::EndpointDriver;
 use crate::EndpointHandle;
 use crate::QuicApplication;
@@ -75,6 +77,8 @@ struct Script {
     reset: Cell<Option<u32>>,
     /// The code the next `poll_session` closes the connection with.
     close: Cell<Option<CloseCode>>,
+    /// What the next `poll_session` runs first.
+    hook: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 /// A [`Bulk`] session that also follows its [`Script`].
@@ -120,6 +124,9 @@ impl QuicSession for Watched {
             .handle
             .borrow_mut()
             .get_or_insert_with(|| conn.handle());
+        if let Some(hook) = self.script.hook.take() {
+            hook();
+        }
         if self.script.panics.take() {
             panic!("the test's session panics");
         }
@@ -633,6 +640,78 @@ fn a_second_take_returns_zeroes() {
     let first = rig.take_server().counters;
     assert!(first.datagrams_received > 0);
     assert_eq!(rig.take_server().counters, StatsBlock::default());
+}
+
+#[test]
+fn each_live_connection_reports_its_addresses_age_ids_and_counters() {
+    let rig = Rig::new(Plan::default());
+    let start = rig.lab.net.now();
+    rig.establish();
+    let between = rig.lab.net.now();
+    rig.establish();
+    rig.lab.run_quiet(Duration::from_millis(100));
+    let now = rig.lab.net.now();
+    let mut server = Vec::new();
+    rig.server.connection_stats(&mut server);
+    let mut client = Vec::new();
+    rig.client.connection_stats(&mut client);
+    assert_eq!(server.len(), 2);
+    assert_eq!(client.len(), 2);
+    let stats = |snapshots: &[ConnectionSnapshot]| -> Vec<_> {
+        snapshots.iter().map(|snapshot| snapshot.stats).collect()
+    };
+    assert_eq!(stats(&server), rig.server.conn_stats());
+    assert_eq!(stats(&client), rig.client.conn_stats());
+    for (n, (server, client)) in server.iter().zip(&client).enumerate() {
+        let socket = nth_socket(u16::try_from(n).unwrap());
+        assert_eq!(server.local, Some(SERVER));
+        assert_eq!(server.remote, socket);
+        assert_eq!(client.local, Some(socket));
+        assert_eq!(client.remote, SERVER);
+        assert_eq!(server.version, Version::V1);
+        assert_eq!(client.version, Version::V1);
+        assert_eq!(server.ids, client.ids, "connection {n}");
+        assert!(server.ids.server.is_some() && server.ids.client.is_some());
+        // The client's limit of two active IDs leaves the server its first ID and one more.
+        assert_eq!(server.issued_cids, 2, "connection {n}");
+    }
+    // Each server connection was created when its client's first Initial arrived.
+    assert!(client[0].age <= now - start);
+    assert!(client[0].age > server[0].age);
+    assert!(server[0].age > now - between);
+    assert!(client[1].age <= now - between);
+    assert!(client[1].age > server[1].age);
+    assert!(server[1].age > Duration::ZERO);
+}
+
+#[test]
+fn a_connection_lent_to_its_session_is_left_out_of_the_snapshots() {
+    let rig = Rig::new(Plan::default());
+    rig.establish();
+    rig.establish();
+    let (_, script) = rig.server_session(0);
+    let core = Rc::downgrade(&rig.server.core().expect("the driver runs"));
+    let seen: Rc<RefCell<Option<Vec<ConnectionSnapshot>>>> = Rc::default();
+    let into = Rc::clone(&seen);
+    *script.hook.borrow_mut() = Some(Box::new(move || {
+        let mut snapshots = Vec::new();
+        *into.borrow_mut() = Some(Vec::new());
+        core.upgrade()
+            .expect("the driver runs")
+            .connection_stats(&mut snapshots);
+        *into.borrow_mut() = Some(snapshots);
+    }));
+    let handle = script
+        .handle
+        .borrow()
+        .clone()
+        .expect("the session was polled");
+    handle.wake().expect("the connection is open");
+    rig.lab.run_until(|| seen.borrow().is_some());
+    let seen = seen.borrow().clone().expect("the session ran the hook");
+    assert_eq!(rig.server.stats().contained_panics, 0);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].remote, nth_socket(1));
 }
 
 #[test]

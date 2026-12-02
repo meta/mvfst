@@ -45,8 +45,10 @@ use mvfstr_io::TxCounters;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::ClientTls;
 use mvfstr_proto::ConnEvent;
+use mvfstr_proto::ConnIds;
 use mvfstr_proto::ConnKey;
 use mvfstr_proto::ConnOptions;
+use mvfstr_proto::ConnStats;
 use mvfstr_proto::Connection;
 use mvfstr_proto::Endpoint;
 use mvfstr_proto::EndpointEvent;
@@ -81,6 +83,7 @@ use mvfstr_proto::TxMeta;
 use mvfstr_proto::TxOutcome;
 use mvfstr_proto::TxReport;
 use mvfstr_proto::TxSeqRange;
+use mvfstr_proto::Version;
 use roxygen_runtime::panic::discard_panic;
 use roxygen_runtime::worker::ContainedPanicScope;
 use roxygen_runtime::worker::WorkerContext;
@@ -908,6 +911,29 @@ pub struct EndpointStats {
     pub server_rx_bound_hits: u64,
 }
 
+/// What one live connection of an endpoint driver reports, from
+/// [`EndpointHandle::connection_stats`](crate::EndpointHandle::connection_stats).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConnectionSnapshot {
+    /// The local address: the server socket's for a connection it accepted, else that of the
+    /// connection's own socket, if the socket tells it.
+    pub local: Option<SocketAddr>,
+    /// The peer's address on the current path.
+    pub remote: SocketAddr,
+    /// How long ago the connection was created.
+    pub age: Duration,
+    /// The QUIC version.
+    pub version: Version,
+    /// The connection IDs, as [`Connection::conn_ids`] reports them.
+    pub ids: ConnIds,
+    /// How many of the connection IDs this end issued route to the connection: those it has not
+    /// retired. The Destination Connection ID of a client's first Initial is not counted.
+    pub issued_cids: usize,
+    /// The counters.
+    pub stats: ConnStats,
+}
+
 /// The counters of the release hold, kept as the [`EndpointStats`] fields of the same names after
 /// `hold_`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1667,6 +1693,50 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
         self.sched.borrow_mut().host_push = Some(HostIdPush { host_id, next: 0 });
         self.shared.wake_task();
+    }
+
+    /// Appends a snapshot of each live connection to `out`, in slot order. One lent to its
+    /// session, as when the call comes from a session callback, is left out.
+    pub(crate) fn connection_stats(&self, out: &mut Vec<ConnectionSnapshot>) {
+        let (Ok(slab), Ok(endpoint)) = (self.slab.try_borrow(), self.endpoint.try_borrow()) else {
+            return;
+        };
+        let now = self.worker.host().now();
+        for index in 0..slab.end() {
+            let Some(slot) = slab.slot(index) else {
+                continue;
+            };
+            // key_at borrows the slot, which panics while it is lent.
+            if slot.try_borrow_mut().is_none() {
+                continue;
+            }
+            let Some(key) = slab.key_at(index) else {
+                continue;
+            };
+            let mut slot = slot.borrow_mut();
+            let Some(entry) = slot.get(key) else {
+                continue;
+            };
+            let conn = &entry.conn;
+            let ids = conn.conn_ids();
+            let local = match &entry.socket {
+                Some(own) => own.socket.local_addr().ok(),
+                None => self.local_addr(),
+            };
+            out.push(ConnectionSnapshot {
+                local,
+                remote: conn.remote_address(),
+                age: now.saturating_duration_since(conn.created_at()),
+                version: conn.version(),
+                ids,
+                issued_cids: endpoint
+                    .routed_cids(key)
+                    .iter()
+                    .filter(|&&cid| Some(cid) != ids.client_chosen_dest)
+                    .count(),
+                stats: conn.stats(),
+            });
+        }
     }
 
     /// Returns where the counters are kept once the driver has ended.
