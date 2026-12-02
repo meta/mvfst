@@ -237,6 +237,8 @@ pub(crate) struct Tx {
     /// The slots of the open run, ended but not yet closed by `end_run`.
     open: Vec<u32>,
     queue: VecDeque<Msg>,
+    /// The bytes of the queued messages.
+    queued_bytes: usize,
     /// The slots of the queued messages, in queue order, after `held` slots of messages that
     /// left the queue but whose run's datagrams still queued may lie in them.
     queued: VecDeque<u32>,
@@ -246,9 +248,12 @@ pub(crate) struct Tx {
     blocked: bool,
     /// Urgent slots each connection took since the backend began refusing it data.
     urgent_taken: Vec<(ConnKey, u16)>,
-    /// The connection of the last sink, and its bytes in queued messages and its open run.
+    /// The connection of the last sink, and its bytes in queued messages and its open run. Until a
+    /// lend that the bound would refuse sums them and sets `unsent_exact`, `unsent` holds an upper
+    /// bound instead: the bytes of every queued message and of the open run.
     sink_conn: Option<ConnKey>,
     unsent: usize,
+    unsent_exact: bool,
     // Scratch for building one `sendmmsg` call; the headers point into the other three.
     hdrs: Vec<libc::mmsghdr>,
     iovs: Vec<libc::iovec>,
@@ -316,6 +321,10 @@ pub(crate) struct Tx {
     /// kernel.
     #[cfg(test)]
     cmsgs_sent: Vec<Vec<Vec<(c_int, c_int)>>>,
+    /// The queued messages that sums of one connection's unsent bytes inspected, for tests that
+    /// count them.
+    #[cfg(test)]
+    inspected: usize,
 }
 
 impl Tx {
@@ -340,6 +349,7 @@ impl Tx {
             lent: None,
             open: Vec::with_capacity(slots),
             queue: VecDeque::with_capacity(slots),
+            queued_bytes: 0,
             queued: VecDeque::with_capacity(slots),
             held: 0,
             reports: Vec::new(),
@@ -347,6 +357,7 @@ impl Tx {
             urgent_taken: Vec::new(),
             sink_conn: None,
             unsent: 0,
+            unsent_exact: false,
             hdrs: Vec::with_capacity(config.batch),
             iovs: Vec::with_capacity(slots),
             msg_iovs: Vec::with_capacity(config.batch),
@@ -382,6 +393,8 @@ impl Tx {
             iovecs_sent: Vec::new(),
             #[cfg(test)]
             cmsgs_sent: Vec::new(),
+            #[cfg(test)]
+            inspected: 0,
         }
     }
 
@@ -817,15 +830,49 @@ impl Tx {
         }
     }
 
-    /// Starts a sink for `conn`: counts the bytes it already has queued.
+    /// Starts a sink for `conn`, with every queued message's bytes as the bound on its own.
     fn begin_sink(&mut self, conn: ConnKey) {
         self.sink_conn = Some(conn);
-        self.unsent = self
+        self.unsent = self.queued_bytes;
+        self.unsent_exact = false;
+    }
+
+    /// Returns whether `len` more bytes would take the sink's connection past `max_unsent`,
+    /// summing the connection's own bytes into `unsent` the first time the bound would refuse.
+    fn over_max_unsent(&mut self, conn: ConnKey, len: usize) -> bool {
+        if self.unsent + len <= self.max_unsent {
+            return false;
+        }
+        if !self.unsent_exact {
+            self.count_unsent(conn);
+        }
+        self.unsent + len > self.max_unsent
+    }
+
+    /// Makes `unsent` exact: replaces every queued message's bytes in it with `conn`'s own.
+    #[cold]
+    #[inline(never)]
+    fn count_unsent(&mut self, conn: ConnKey) {
+        #[cfg(test)]
+        {
+            self.inspected += self.queue.len();
+        }
+        debug_assert_eq!(
+            self.queue
+                .iter()
+                .map(|msg| msg.bytes as usize)
+                .sum::<usize>(),
+            self.queued_bytes,
+            "queued_bytes"
+        );
+        let own: usize = self
             .queue
             .iter()
             .filter(|msg| msg.conn == conn)
             .map(|msg| msg.bytes as usize)
             .sum();
+        self.unsent = self.unsent - self.queued_bytes + own;
+        self.unsent_exact = true;
     }
 
     fn lend(
@@ -843,7 +890,7 @@ impl Tx {
         // Data waits after EAGAIN until the backlog leaves, and while the connection has
         // `max_unsent` bytes built but not sent. Urgent segments may still queue, a few per
         // connection.
-        let refusing = self.blocked || self.unsent + usize::from(len) > self.max_unsent;
+        let refusing = self.blocked || self.over_max_unsent(conn, usize::from(len));
         if refusing && (class == TxClass::Data || self.urgent_taken(conn) >= self.urgent_slots) {
             return None;
         }
@@ -1003,6 +1050,7 @@ impl Tx {
                 },
                 release: meta.release,
             });
+            self.queued_bytes += bytes;
             next += u64::from(count);
         }
         self.queued.extend(self.open.drain(..));
@@ -1119,7 +1167,8 @@ impl Tx {
         let Some(msg) = self.queue.pop_front() else {
             return (0, 0);
         };
-        if Some(msg.conn) == self.sink_conn {
+        self.queued_bytes -= msg.bytes as usize;
+        if !self.unsent_exact || Some(msg.conn) == self.sink_conn {
             self.unsent -= msg.bytes as usize;
         }
         let sent = match how {
@@ -2019,6 +2068,360 @@ mod tests {
             received(&peer, 4),
             [vec![0; 1452], vec![1; 1452], vec![2; 1452], vec![3; 700]]
         );
+    }
+
+    /// Lends `conn` a slot of `len` bytes and ends it with a datagram of that length, as a sink
+    /// does; returns whether the slot was lent.
+    fn take(tx: &mut Tx, fd: BorrowedFd<'_>, conn: ConnKey, len: u16, class: TxClass) -> bool {
+        let lent = tx.lend(fd, conn, len, class).is_some();
+        if lent {
+            tx.end_segment(conn, len);
+        }
+        lent
+    }
+
+    /// Returns how many slots of `len` bytes `conn` is lent one after another before the first
+    /// refusal, trying at most 20.
+    fn takes(tx: &mut Tx, fd: BorrowedFd<'_>, conn: ConnKey, len: u16, class: TxClass) -> usize {
+        (0..20)
+            .take_while(|_| take(tx, fd, conn, len, class))
+            .count()
+    }
+
+    /// Returns the metadata of the open run as one sealed run to `dst`, sent as soon as possible.
+    fn open_run(tx: &Tx, dst: SocketAddr) -> TxMeta {
+        let segments = tx.open.len() as u16;
+        TxMeta {
+            path: PathId(0),
+            dst,
+            src_ip: None,
+            tos: 0,
+            segment_size: tx.lens[tx.open[0] as usize],
+            segments,
+            release: Release::Asap,
+            class: TxClass::Data,
+            tx: TxSeqRange {
+                start: 0,
+                end: u64::from(segments),
+            },
+            sealed: true,
+        }
+    }
+
+    /// Ends the open run of `conn`'s sink as [`open_run`] describes it.
+    fn end_open_run(tx: &mut Tx, fd: BorrowedFd<'_>, conn: ConnKey, dst: SocketAddr) {
+        let meta = open_run(tx, dst);
+        tx.end_run(fd, conn, meta);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_sink_sums_its_connections_queued_bytes_only_once_the_queued_total_would_refuse_it() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let to = peer.local_addr().unwrap();
+        let fd = socket.as_fd();
+        // The default options: 512 slots of which 4 are urgent, 64 messages per call, and 128 KiB
+        // built but not sent per connection.
+        let mut tx = configured(
+            44,
+            ReleaseSupport::None,
+            TxConfig {
+                slots: 512,
+                urgent_slots: 4,
+                max_unsent: 128 * 1024,
+                batch: 64,
+                connected: false,
+                ipv6: false,
+                bound_ip: None,
+                sample_tx: false,
+            },
+        );
+        let conn = |index| ConnKey {
+            index,
+            generation: 1,
+        };
+
+        // 64 connections queue a datagram each, as in a fan-out turn. All 64 × 1,452 = 92,928
+        // bytes stay under the limit of 131,072, so no sink needs a sum of its connection's own
+        // bytes; a sum at every sink reads 0 + 1 + ... + 63 = 2,016 queued messages.
+        for index in 0..64 {
+            queue_run(&mut tx, fd, conn(index), to, &[1452]);
+        }
+        assert_eq!(tx.counters.calls, 1, "the 64th message filled the call");
+        assert_eq!(
+            tx.inspected, 0,
+            "sinks that the queued total cannot refuse do not sum the queue"
+        );
+
+        for index in 0..63 {
+            queue_run(&mut tx, fd, conn(index), to, &[1452]);
+        }
+        assert_eq!(
+            tx.inspected, 0,
+            "the sent messages no longer count toward the queued total"
+        );
+
+        // With 63 × 1,452 = 91,476 bytes queued, none of them its own, the 28th segment of a
+        // connection takes the queued total and its open run past 131,072 bytes.
+        let heavy = conn(64);
+        tx.begin_sink(heavy);
+        let lent = (0..100)
+            .take_while(|_| take(&mut tx, fd, heavy, 1452, TxClass::Data))
+            .count();
+        assert_eq!(
+            lent, 90,
+            "90 × 1,452 = 130,680 bytes of its own fit, and a 91st segment would pass 131,072"
+        );
+        assert_eq!(
+            tx.inspected, 63,
+            "a single sum over the 63 queued messages, at the 28th segment, covers every later one"
+        );
+        end_open_run(&mut tx, fd, heavy, to);
+        tx.end_sink(heavy);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_connection_is_refused_by_its_own_unsent_bytes_across_eagain_split_sends_and_slot_reuse() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let to = peer.local_addr().unwrap();
+        let fd = socket.as_fd();
+        let mut tx = configured(
+            4,
+            ReleaseSupport::None,
+            TxConfig {
+                slots: 32,
+                urgent_slots: 2,
+                max_unsent: 4000,
+                batch: 64,
+                connected: false,
+                ipv6: false,
+                bound_ip: None,
+                sample_tx: false,
+            },
+        );
+        let a = ConnKey {
+            index: 3,
+            generation: 1,
+        };
+        // A later connection in the slab slot that `a` holds.
+        let reused = ConnKey {
+            index: 3,
+            generation: 2,
+        };
+        let b = ConnKey {
+            index: 4,
+            generation: 1,
+        };
+
+        // Data stops where a connection's own queued bytes and open run would pass 4,000.
+        tx.begin_sink(a);
+        assert_eq!(
+            takes(&mut tx, fd, a, 1000, TxClass::Data),
+            4,
+            "4,000 bytes in a's open run is the limit"
+        );
+        end_open_run(&mut tx, fd, a, to);
+        tx.end_sink(a);
+        tx.begin_sink(reused);
+        assert_eq!(
+            takes(&mut tx, fd, reused, 1000, TxClass::Data),
+            4,
+            "the 4,000 bytes queued for the slot's earlier connection are not the reused slot's"
+        );
+        end_open_run(&mut tx, fd, reused, to);
+        tx.end_sink(reused);
+        tx.begin_sink(a);
+        assert_eq!(
+            takes(&mut tx, fd, a, 1000, TxClass::Data),
+            0,
+            "a's own 4,000 bytes still wait"
+        );
+        tx.end_sink(a);
+
+        // 8,000 bytes are queued, none of them b's: its urgent segments draw on its quota only once
+        // its own bytes would pass the limit.
+        tx.begin_sink(b);
+        for _ in 0..3 {
+            assert!(
+                take(&mut tx, fd, b, 100, TxClass::Urgent),
+                "under its limit, b is not refused"
+            );
+        }
+        assert_eq!(takes(&mut tx, fd, b, 1000, TxClass::Data), 3, "3,300 bytes");
+        assert!(
+            take(&mut tx, fd, b, 700, TxClass::Data),
+            "4,000 bytes is the limit"
+        );
+        assert_eq!(
+            takes(&mut tx, fd, b, 100, TxClass::Urgent),
+            2,
+            "past the limit, urgent segments take the quota of two"
+        );
+        end_open_run(&mut tx, fd, b, to);
+        tx.end_sink(b);
+
+        assert_eq!(tx.send(fd), 17, "every queued datagram leaves");
+        tx.batch = 1;
+
+        // From here on, each run is sent as it ends, one message per call. In one sink, a refused
+        // GSO send splits into datagrams that leave one by one, each taking its bytes off a's.
+        tx.begin_sink(a);
+        for _ in 0..3 {
+            assert!(take(&mut tx, fd, a, 1000, TxClass::Data));
+        }
+        tx.injected.push_back(libc::EIO);
+        end_open_run(&mut tx, fd, a, to);
+        assert_eq!(tx.counters.gso_retries, 1);
+        assert!(tx.queue.is_empty(), "the split send's three datagrams left");
+        assert_eq!(
+            takes(&mut tx, fd, a, 1000, TxClass::Data),
+            4,
+            "the three sent datagrams no longer count as a's"
+        );
+
+        // Then a refused GSO send splits, the kernel takes its first datagram and EAGAIN keeps the
+        // other three.
+        tx.injected.extend([libc::EIO, 0, libc::EAGAIN]);
+        end_open_run(&mut tx, fd, a, to);
+        assert!(tx.blocked());
+        assert_eq!(tx.queue.len(), 3);
+        assert_eq!(
+            takes(&mut tx, fd, a, 1000, TxClass::Data),
+            0,
+            "data waits for the backlog to leave"
+        );
+        assert_eq!(
+            takes(&mut tx, fd, a, 100, TxClass::Urgent),
+            2,
+            "urgent segments take the quota"
+        );
+        end_open_run(&mut tx, fd, a, to);
+        tx.end_sink(a);
+        tx.begin_sink(b);
+        assert_eq!(
+            takes(&mut tx, fd, b, 1000, TxClass::Data),
+            0,
+            "b, without bytes of its own queued, waits for the backlog too"
+        );
+        tx.end_sink(b);
+
+        assert_eq!(
+            tx.send(fd),
+            5,
+            "the three datagrams, then the urgent run of two"
+        );
+        assert!(!tx.blocked());
+        tx.begin_sink(a);
+        assert_eq!(
+            takes(&mut tx, fd, a, 1000, TxClass::Data),
+            4,
+            "a's bytes left with the backlog"
+        );
+        end_open_run(&mut tx, fd, a, to);
+        tx.end_sink(a);
+        assert!(tx.queue.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn another_connections_bytes_that_leave_during_a_sink_stop_counting_against_it() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let to = peer.local_addr().unwrap();
+        let fd = socket.as_fd();
+        let mut tx = configured(
+            4,
+            ReleaseSupport::None,
+            TxConfig {
+                slots: 32,
+                urgent_slots: 2,
+                max_unsent: 4000,
+                batch: 2,
+                connected: false,
+                ipv6: false,
+                bound_ip: None,
+                sample_tx: false,
+            },
+        );
+        let a = ConnKey {
+            index: 1,
+            generation: 1,
+        };
+        let b = ConnKey {
+            index: 2,
+            generation: 1,
+        };
+
+        // a's sink starts with b's 3,000 bytes queued. a's first run fills the call, which sends
+        // both messages before a's next segment.
+        queue_run(&mut tx, fd, b, to, &[1000, 1000, 1000]);
+        tx.begin_sink(a);
+        assert!(take(&mut tx, fd, a, 1000, TxClass::Data));
+        end_open_run(&mut tx, fd, a, to);
+        assert!(tx.queue.is_empty(), "the full call sent both messages");
+        assert_eq!(
+            takes(&mut tx, fd, a, 1000, TxClass::Data),
+            4,
+            "b's sent bytes no longer count against a"
+        );
+        end_open_run(&mut tx, fd, a, to);
+        tx.end_sink(a);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn the_queued_byte_total_follows_every_message_that_joins_splits_or_leaves_the_queue() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let to = peer.local_addr().unwrap();
+        let fd = socket.as_fd();
+        let mut tx = tx(4, ReleaseSupport::None);
+        let a = ConnKey {
+            index: 1,
+            generation: 1,
+        };
+        let b = ConnKey {
+            index: 2,
+            generation: 1,
+        };
+        let check = |tx: &Tx, bytes: usize, what: &str| {
+            let queued: usize = tx.queue.iter().map(|msg| msg.bytes as usize).sum();
+            assert_eq!((queued, tx.queued_bytes), (bytes, bytes), "{what}");
+        };
+
+        queue_run(&mut tx, fd, a, to, &[1000, 1000, 1000, 500]);
+        check(&tx, 3500, "a run of four joins as one GSO send");
+        queue_run(&mut tx, fd, b, to, &[700]);
+        check(&tx, 4200, "a run of one joins");
+        tx.begin_sink(b);
+        assert!(take(&mut tx, fd, b, 300, TxClass::Data));
+        let unsealed = TxMeta {
+            sealed: false,
+            ..open_run(&tx, to)
+        };
+        tx.end_run(fd, b, unsealed);
+        tx.end_sink(b);
+        check(&tx, 4200, "an unsealed run does not join");
+
+        tx.injected.extend([libc::EIO, libc::EAGAIN]);
+        assert_eq!(tx.send(fd), 0);
+        assert_eq!(tx.queue.len(), 5, "the refused GSO send split into four");
+        check(&tx, 4200, "a split send keeps its bytes");
+
+        tx.batch = 2;
+        tx.injected.extend([0, libc::EAGAIN]);
+        assert_eq!(tx.send(fd), 2);
+        check(&tx, 2200, "the two datagrams the kernel took left");
+
+        tx.injected.extend([libc::EINVAL, libc::EAGAIN]);
+        assert_eq!(tx.send(fd), 0);
+        check(&tx, 1200, "the datagram the kernel refused left");
+
+        assert_eq!(tx.send(fd), 2);
+        check(&tx, 0, "every message left");
     }
 
     /// Returns the next `count` datagrams `peer` receives.
