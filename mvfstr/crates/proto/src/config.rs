@@ -435,6 +435,16 @@ pub enum KeyUpdatePolicy {
     AtLimit,
     /// Also initiate after this many packets sealed with one key generation; at least 1.
     Every(u64),
+    /// Also initiate after `first` packets sealed with the first key generation, then after
+    /// `every` packets sealed with each later one, as mvfst's firstKeyUpdatePacketCount and
+    /// keyUpdatePacketCountInterval; both at least 1. An update from either side ends the first
+    /// generation.
+    FirstThenEvery {
+        /// The packets sealed before the first update.
+        first: u64,
+        /// The packets sealed with each later generation before the next update.
+        every: u64,
+    },
 }
 
 /// Whether the TLS handshake must agree on an application protocol.
@@ -476,6 +486,24 @@ impl Default for DatagramSize {
     fn default() -> Self {
         Self::Fixed(1200)
     }
+}
+
+/// How many bytes a server may send to a client address it has not validated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AmplificationCredit {
+    /// Three times the bytes received from the address (RFC 9000).
+    #[default]
+    Rfc,
+    /// This many datagrams of the initial send size for each packet received from the client's
+    /// address that decrypts and is not a duplicate, counting coalesced packets one by one up to
+    /// five per datagram, with no grant before the first, as mvfst's limitedCwndInMss under
+    /// enableWritableBytesLimit; at least 1. A new path after migration keeps the RFC's credit.
+    /// This violates RFC 9000's limit of three times the bytes received, as one 1,200-byte Initial
+    /// can earn several times that, and exists for parity with mvfst's servers.
+    PerPacket {
+        /// The datagrams granted per packet.
+        datagrams: u16,
+    },
 }
 
 impl DatagramSize {
@@ -553,6 +581,7 @@ pub struct TransportConfig {
     active_connection_id_limit: u64,
     key_update: KeyUpdatePolicy,
     datagram_size: DatagramSize,
+    amplification_credit: AmplificationCredit,
     buffered_packets: usize,
     disable_active_migration: bool,
     params_layout: ParamsLayout,
@@ -605,6 +634,7 @@ impl Default for TransportConfig {
             active_connection_id_limit: 2,
             key_update: KeyUpdatePolicy::default(),
             datagram_size: DatagramSize::default(),
+            amplification_credit: AmplificationCredit::default(),
             buffered_packets: 20,
             disable_active_migration: false,
             params_layout: ParamsLayout::default(),
@@ -769,6 +799,11 @@ impl TransportConfig {
     /// Returns the size of the datagrams sent.
     pub fn datagram_size(&self) -> DatagramSize {
         self.datagram_size
+    }
+
+    /// Returns how many bytes a server may send to a client address it has not validated.
+    pub fn amplification_credit(&self) -> AmplificationCredit {
+        self.amplification_credit
     }
 
     /// Returns how many packets a connection keeps until their keys arrive.
@@ -1014,6 +1049,13 @@ impl TransportConfigBuilder {
         self
     }
 
+    /// Sets how many bytes a server may send to a client address it has not validated. A client
+    /// ignores it. Default [`AmplificationCredit::Rfc`].
+    pub fn amplification_credit(mut self, credit: AmplificationCredit) -> Self {
+        self.config.amplification_credit = credit;
+        self
+    }
+
     /// Sets how many packets a connection keeps until their keys arrive, as RFC 9001 allows, such
     /// as a client's Handshake packets that come before the ServerHello is read, or 1-RTT packets
     /// that come before the handshake completes. At most
@@ -1218,7 +1260,16 @@ impl TransportConfigBuilder {
                 .contains(&c.active_connection_id_limit),
             "active_connection_id_limit",
         )?;
-        check(c.key_update != KeyUpdatePolicy::Every(0), "key_update")?;
+        let key_update_ok = match c.key_update {
+            KeyUpdatePolicy::AtLimit => true,
+            KeyUpdatePolicy::Every(every) => every >= 1,
+            KeyUpdatePolicy::FirstThenEvery { first, every } => first >= 1 && every >= 1,
+        };
+        check(key_update_ok, "key_update")?;
+        check(
+            c.amplification_credit != AmplificationCredit::PerPacket { datagrams: 0 },
+            "amplification_credit",
+        )?;
         check(
             c.buffered_packets <= TransportConfig::MAX_BUFFERED_PACKETS,
             "buffered_packets",
@@ -1763,6 +1814,7 @@ mod tests {
         assert_eq!(config.active_connection_id_limit(), 2);
         assert_eq!(config.key_update(), KeyUpdatePolicy::AtLimit);
         assert_eq!(config.datagram_size(), DatagramSize::Fixed(1200));
+        assert_eq!(config.amplification_credit(), AmplificationCredit::Rfc);
         // RFC 9218's default urgency, 3, and not incremental.
         assert_eq!(config.peer_stream_priority(), (3, false));
         assert!(!config.hold_stop_sending_reset());
@@ -1803,11 +1855,15 @@ mod tests {
             .max_window(860_000)
             .initial_rtt(Duration::from_millis(50))
             .active_connection_id_limit(5)
-            .key_update(KeyUpdatePolicy::Every(1 << 20))
+            .key_update(KeyUpdatePolicy::FirstThenEvery {
+                first: 10_000,
+                every: 1 << 20,
+            })
             .datagram_size(DatagramSize::PeerMaximum {
                 initial: 1232,
                 cap: 1452,
             })
+            .amplification_credit(AmplificationCredit::PerPacket { datagrams: 5 })
             .peer_stream_priority(5, true)
             .hold_stop_sending_reset(true)
             .streams_available_on_every_rise(true)
@@ -1836,13 +1892,23 @@ mod tests {
         assert_eq!(config.max_window(), 860_000);
         assert_eq!(config.initial_rtt(), Duration::from_millis(50));
         assert_eq!(config.active_connection_id_limit(), 5);
-        assert_eq!(config.key_update(), KeyUpdatePolicy::Every(1 << 20));
+        assert_eq!(
+            config.key_update(),
+            KeyUpdatePolicy::FirstThenEvery {
+                first: 10_000,
+                every: 1 << 20
+            }
+        );
         assert_eq!(
             config.datagram_size(),
             DatagramSize::PeerMaximum {
                 initial: 1232,
                 cap: 1452
             }
+        );
+        assert_eq!(
+            config.amplification_credit(),
+            AmplificationCredit::PerPacket { datagrams: 5 }
         );
         assert_eq!(config.peer_stream_priority(), (5, true));
         assert!(config.hold_stop_sending_reset());
@@ -1897,6 +1963,13 @@ mod tests {
             TransportConfig::builder().max_data_autotune(Some(1 << 20)),
             TransportConfig::builder().max_stream_data_autotune(Some(66_560)),
             TransportConfig::builder().key_update(KeyUpdatePolicy::Every(1)),
+            TransportConfig::builder()
+                .key_update(KeyUpdatePolicy::FirstThenEvery { first: 1, every: 1 }),
+            TransportConfig::builder()
+                .amplification_credit(AmplificationCredit::PerPacket { datagrams: 1 }),
+            TransportConfig::builder().amplification_credit(AmplificationCredit::PerPacket {
+                datagrams: u16::MAX,
+            }),
             TransportConfig::builder().ack_policy(ack),
             TransportConfig::builder().min_window(2).max_window(2),
             TransportConfig::builder().max_window(u32::MAX),
@@ -1987,6 +2060,21 @@ mod tests {
             (
                 TransportConfig::builder().key_update(KeyUpdatePolicy::Every(0)),
                 "key_update",
+            ),
+            (
+                TransportConfig::builder()
+                    .key_update(KeyUpdatePolicy::FirstThenEvery { first: 0, every: 1 }),
+                "key_update",
+            ),
+            (
+                TransportConfig::builder()
+                    .key_update(KeyUpdatePolicy::FirstThenEvery { first: 1, every: 0 }),
+                "key_update",
+            ),
+            (
+                TransportConfig::builder()
+                    .amplification_credit(AmplificationCredit::PerPacket { datagrams: 0 }),
+                "amplification_credit",
             ),
             (
                 TransportConfig::builder()

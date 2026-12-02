@@ -79,6 +79,9 @@ use crate::streams::recv_buf::RecvError;
 const NO_APPLICATION_PROTOCOL: u8 = 120;
 /// The Key Phase bit of a short header's first byte (RFC 9000).
 const KEY_PHASE_BIT: u8 = 0x04;
+/// The most per-packet amplification grants one datagram earns: mvfst's server processes at most
+/// five packets of a datagram (kMaxNumCoalescedPackets).
+const DATAGRAM_GRANTS: u64 = 5;
 
 /// Why a packet did not open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +237,7 @@ impl<P: Prioritizer> Connection<P> {
             .filter(|_| datagram_len >= MIN_RESET)
             .map(|tail| ResetToken(*tail));
         let processed = summary.packets;
+        let granted = self.path.granted;
         let mut offset = 0;
         let mut first_dcid = None;
         while offset < data.len() {
@@ -250,6 +254,10 @@ impl<P: Prioritizer> Connection<P> {
                 continue;
             }
             self.recv_packet(now, meta, datagram_len, packet, info, summary);
+        }
+        if !self.path.validated {
+            let most = granted.saturating_add(DATAGRAM_GRANTS * u64::from(self.path.grant));
+            self.path.granted = self.path.granted.min(most);
         }
         // A datagram whose packets could not be processed may be a stateless reset (RFC 9000) if
         // it ends in the token of a peer ID this connection sends with and comes from the address
@@ -451,6 +459,9 @@ impl<P: Prioritizer> Connection<P> {
         }
         summary.packets += 1;
         self.stats.recv_packets += 1;
+        if !self.path.validated && meta.src == self.remote {
+            self.path.granted = self.path.granted.saturating_add(u64::from(self.path.grant));
+        }
         // The reserved bits, readable once protection is removed, must be zero (RFC 9000).
         let reserved = if info.long { 0x0c } else { 0x18 };
         if first & reserved != 0 {

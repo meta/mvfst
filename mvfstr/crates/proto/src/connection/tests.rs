@@ -40,8 +40,10 @@ use super::ConnError;
 use super::Connection;
 use super::Handshake;
 use super::PacketSpace;
+use super::PathCredit;
 use super::PeerParams;
 use super::State;
+use super::path::AltPath;
 use super::stream_tests::App;
 use super::stream_tests::ORDER;
 use super::stream_tests::config;
@@ -49,6 +51,7 @@ use super::stream_tests::pattern;
 use super::stream_tests::run_apps;
 use crate::AckPolicy;
 use crate::AlpnPolicy;
+use crate::AmplificationCredit;
 use crate::AppCode;
 use crate::CloseReason;
 use crate::CongestionControl;
@@ -81,6 +84,7 @@ use crate::Stop;
 use crate::StreamReady;
 use crate::TransportConfig;
 use crate::TxLimits;
+use crate::TxOutcome;
 use crate::TxReport;
 use crate::TxSeqRange;
 use crate::recovery::RecoveryConfig;
@@ -98,6 +102,7 @@ use crate::testing::Loss;
 use crate::testing::Pair;
 use crate::testing::PairConfig;
 use crate::testing::Peer;
+use crate::testing::SentDatagram;
 use crate::testing::TestRng;
 use crate::testing::VecSink;
 use crate::testing::fixtures::Setup;
@@ -230,6 +235,14 @@ struct Accepted {
 }
 
 fn accepted(setup: &Setup) -> Accepted {
+    accepted_from(setup, |mut sent| {
+        assert_eq!(sent.len(), 1, "a ClientHello in one datagram");
+        sent.remove(0).data
+    })
+}
+
+/// As [`accepted`], with `datagram` making the datagram the server gets of those the client sent.
+fn accepted_from(setup: &Setup, datagram: impl FnOnce(Vec<SentDatagram>) -> Vec<u8>) -> Accepted {
     let now = test_epoch();
     let config = setup.pair();
     let mut rng = TestRng::new(1);
@@ -254,9 +267,7 @@ fn accepted(setup: &Setup) -> Accepted {
         .unwrap();
     let mut sink = VecSink::new(1500);
     client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
-    let mut sent = sink.take();
-    assert_eq!(sent.len(), 1, "a ClientHello in one datagram");
-    let datagram = sent.remove(0).data;
+    let datagram = datagram(sink.take());
     let meta = RxMeta {
         src: client_addr(),
         dst_ip: None,
@@ -1606,6 +1617,252 @@ fn datagrams_from_another_address_earn_no_amplification_credit() {
     assert!(outcome.datagrams > 0);
     let sent: usize = sink.take().iter().map(|d| d.data.len()).sum();
     assert!(sent <= 3 * 2400, "sent {sent}");
+}
+
+/// The credit of every elb.prod-a VIP: 5 datagrams of mvfst's 1,232 bytes for each packet
+/// received.
+const GRANT: u64 = 5 * 1232;
+
+/// The number of names in a certificate of about 14 KB, which makes the server's flight larger
+/// than two grants.
+const LARGE_CERT: usize = 400;
+
+/// A server transport with `credit` and mvfst's 1,232-byte datagrams, whose initial window leaves
+/// the credit alone to hold back its first flight.
+fn credit_of(credit: AmplificationCredit) -> Arc<TransportConfig> {
+    TransportConfig::builder()
+        .datagram_size(DatagramSize::Fixed(1232))
+        .amplification_credit(credit)
+        .initial_window(100)
+        .build()
+        .unwrap()
+}
+
+fn per_packet() -> Setup {
+    Setup {
+        server_transport: credit_of(AmplificationCredit::PerPacket { datagrams: 5 }),
+        ..Setup::default()
+    }
+}
+
+/// Has `conn` send what it may at `now`; returns its datagrams and why it stopped.
+fn flight(conn: &mut Connection, now: Instant) -> (Vec<Vec<u8>>, Stop) {
+    let mut sink = VecSink::new(1500);
+    let outcome = conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let datagrams = sink.take().into_iter().map(|d| d.data).collect();
+    (datagrams, outcome.stop)
+}
+
+fn total_len(datagrams: &[Vec<u8>]) -> u64 {
+    datagrams.iter().map(|d| d.len() as u64).sum()
+}
+
+#[test]
+fn a_per_packet_server_sends_one_grant_for_a_client_hello_in_one_packet() {
+    let rfc = 3 * 1200;
+    for (credit, limit) in [
+        (AmplificationCredit::PerPacket { datagrams: 5 }, GRANT),
+        (AmplificationCredit::Rfc, rfc),
+    ] {
+        let setup = Setup {
+            cert_names: LARGE_CERT,
+            server_transport: credit_of(credit),
+            ..Setup::default()
+        };
+        let Accepted {
+            now, mut server, ..
+        } = accepted(&setup);
+        let (datagrams, stop) = flight(&mut server, now);
+        let sent = total_len(&datagrams);
+        assert_eq!(stop, Stop::Amplification, "{credit:?}");
+        assert!(
+            sent <= limit && sent > limit - 1232,
+            "{credit:?}: sent {sent}"
+        );
+    }
+}
+
+#[cfg(feature = "aws-lc-rs")]
+#[test]
+fn each_packet_coalesced_in_a_client_datagram_earns_a_grant() {
+    for (credit, want) in [
+        (AmplificationCredit::PerPacket { datagrams: 5 }, 2 * GRANT),
+        (AmplificationCredit::Rfc, 3 * 2400),
+    ] {
+        let setup = Setup {
+            pq: true,
+            server_transport: credit_of(credit),
+            ..Setup::default()
+        };
+        // The ClientHello's two Initial packets, coalesced in one datagram.
+        let Accepted { server, .. } = accepted_from(&setup, |sent| {
+            assert_eq!(sent.len(), 2);
+            sent.into_iter().flat_map(|d| d.data).collect()
+        });
+        assert_eq!(server.path.credit(), want, "{credit:?}");
+    }
+}
+
+#[test]
+fn only_the_first_five_packets_of_a_client_datagram_earn_a_grant() {
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = accepted(&per_packet());
+    let datagram: Vec<u8> = (1..=6)
+        .flat_map(|pn| {
+            Forge {
+                len: 200,
+                ..Forge::of(&client, Space::Initial, pn, &[Frame::Ping])
+            }
+            .seal(&client)
+        })
+        .collect();
+    assert_eq!(datagram.len(), 1200);
+    let summary = deliver(&mut server, now, client_addr(), datagram);
+    assert_eq!(summary.packets, 6, "every packet opens");
+    assert_eq!(server.path.granted, GRANT + 5 * GRANT);
+}
+
+#[test]
+fn a_client_initial_and_handshake_packet_add_two_grants_and_validate_the_address() {
+    let Accepted {
+        now,
+        mut client,
+        mut server,
+    } = accepted(&per_packet());
+    for datagram in flight(&mut server, now).0 {
+        deliver(&mut client, now, server_addr(), datagram);
+    }
+    let datagram = flight(&mut client, now).0.remove(0);
+    assert_eq!(
+        packet_types(&datagram)[..2],
+        [PacketType::Initial, PacketType::Handshake]
+    );
+    assert_eq!(server.path.granted, GRANT);
+    deliver(&mut server, now, client_addr(), datagram);
+    assert_eq!(server.path.granted, 3 * GRANT);
+    assert!(server.path.validated);
+    assert_eq!(server.path.credit(), u64::MAX);
+}
+
+#[test]
+fn only_a_new_packet_that_opens_from_the_clients_address_earns_a_grant() {
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = accepted(&per_packet());
+    let ping = |pn| {
+        Forge {
+            len: 1200,
+            ..Forge::of(&client, Space::Initial, pn, &[Frame::Ping])
+        }
+        .seal(&client)
+    };
+    let mut garbled = ping(1);
+    *garbled.last_mut().unwrap() ^= 1;
+    deliver(&mut server, now, client_addr(), garbled);
+    assert_eq!(server.path.granted, GRANT, "a packet that does not open");
+    let stranger = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 9);
+    server.alt = Some(AltPath {
+        remote: stranger,
+        credit: PathCredit::default(),
+        rx_dcid: server.local_cid,
+    });
+    let summary = deliver(&mut server, now, stranger, ping(1));
+    assert_eq!(summary.dropped_for(PacketDrop::PeerAddressChange), 1);
+    assert_eq!(
+        server.path.granted, GRANT,
+        "a packet from another address, dropped before the handshake is confirmed"
+    );
+    assert_eq!(server.alt.unwrap().credit.credit(), 3 * 1200);
+    deliver(&mut server, now, client_addr(), ping(0));
+    assert_eq!(server.path.granted, GRANT, "a duplicate");
+    deliver(&mut server, now, client_addr(), ping(1));
+    assert_eq!(server.path.granted, 2 * GRANT, "a new packet");
+}
+
+#[test]
+fn a_packet_from_another_address_earns_no_grant_on_the_current_path() {
+    let (_, mut pair) = handshake(per_packet().pair());
+    let quiet = pair.now + Duration::from_millis(500);
+    pair.run(quiet);
+    let now = pair.now;
+    let client = pair.client.conn();
+    let next = client.recovery.space(Space::Data).next_pn();
+    let frames = [Frame::PathChallenge([3; 8]), Frame::Padding { len: 1200 }];
+    let [elsewhere, here] =
+        [next + 10, next + 11].map(|pn| Forge::of(client, Space::Data, pn, &frames).seal(client));
+    let server = pair.server.conn_mut();
+    assert!(server.handshake.confirmed);
+    // A packet from another address gets past the receive check only once the handshake is
+    // confirmed, when no handshake leaves the path unvalidated, so that state is set by hand.
+    server.path.validated = false;
+    server.path.granted = 0;
+    let stranger = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 9);
+    let summary = deliver(server, now, stranger, elsewhere);
+    assert_eq!(summary.packets, 1);
+    assert_eq!(server.path.granted, 0, "a packet from another address");
+    deliver(server, now, client_addr(), here);
+    assert_eq!(
+        server.path.granted, GRANT,
+        "a packet from the client's address"
+    );
+}
+
+#[test]
+fn a_grant_total_set_back_to_one_grant_is_less_every_byte_sent_since_the_start() {
+    let setup = Setup {
+        cert_names: LARGE_CERT,
+        ..per_packet()
+    };
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = accepted(&setup);
+    let ping = Forge {
+        len: 1200,
+        ..Forge::of(&client, Space::Initial, 1, &[Frame::Ping])
+    };
+    deliver(&mut server, now, client_addr(), ping.seal(&client));
+    let (datagrams, stop) = flight(&mut server, now);
+    let sent = total_len(&datagrams);
+    assert_eq!(stop, Stop::Amplification);
+    assert!(sent <= 2 * GRANT && sent > 2 * GRANT - 1232, "sent {sent}");
+    assert_eq!(server.path.sent, sent);
+    server.path.granted = GRANT;
+    assert_eq!(server.path.credit(), 0);
+    server.path.granted = 3 * GRANT;
+    assert_eq!(server.path.credit(), 3 * GRANT - sent);
+}
+
+#[test]
+fn a_per_packet_server_sends_without_limit_once_the_client_validates_its_address() {
+    let setup = Setup {
+        cert_names: LARGE_CERT,
+        ..per_packet()
+    };
+    let (_, mut pair) = handshake(setup.pair());
+    let blocked = |outcomes: &[TxOutcome]| {
+        outcomes
+            .iter()
+            .any(|outcome| outcome.stop == Stop::Amplification)
+    };
+    assert!(
+        blocked(&pair.server.outcomes),
+        "the flight waited for the client"
+    );
+    let from = pair.server.outcomes.len();
+    let id = pair.server.conn_mut().open_stream(Dir::Uni, ORDER).unwrap();
+    let (mut client, mut server) = (App::default(), App::default());
+    server.write(id, pattern(1 << 16), true);
+    let until = pair.now + Duration::from_secs(2);
+    run_apps(&mut pair, until, &mut client, &mut server);
+    assert_eq!(client.data.get(&id).map_or(0, Vec::len), 1 << 16);
+    assert!(!blocked(&pair.server.outcomes[from..]));
 }
 
 #[test]

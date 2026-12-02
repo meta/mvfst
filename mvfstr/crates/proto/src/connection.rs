@@ -98,6 +98,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::ServerName;
 
 use crate::AlpnPolicy;
+use crate::AmplificationCredit;
 use crate::AppCode;
 use crate::ClientTls;
 use crate::CloseReason;
@@ -258,16 +259,24 @@ struct PathCredit {
     validated: bool,
     received: u64,
     sent: u64,
+    /// The bytes each packet received grants under [`AmplificationCredit::PerPacket`]; 0 under
+    /// [`AmplificationCredit::Rfc`].
+    grant: u32,
+    /// The bytes granted so far under [`AmplificationCredit::PerPacket`].
+    granted: u64,
 }
 
 impl PathCredit {
-    /// Returns the bytes that may still be sent before validation: three times those received,
-    /// less those sent, counting every byte of every datagram.
+    /// Returns the bytes that may still be sent before validation: three times those received, or
+    /// the bytes granted under [`AmplificationCredit::PerPacket`], less those sent, counting every
+    /// byte of every datagram.
     fn credit(&self) -> u64 {
         if self.validated {
             u64::MAX
-        } else {
+        } else if self.grant == 0 {
             self.received.saturating_mul(3).saturating_sub(self.sent)
+        } else {
+            self.granted.saturating_sub(self.sent)
         }
     }
 }
@@ -553,6 +562,10 @@ impl<P: Prioritizer> Connection<P> {
         let peer_scid = setup.remote_cid;
         let mut conn = Self::new(token, setup, session)?;
         conn.peer_initial_scid = Some(peer_scid);
+        if let AmplificationCredit::PerPacket { datagrams } = conn.config.amplification_credit() {
+            let size = conn.config.datagram_size().initial();
+            conn.path.grant = u32::from(datagrams) * u32::from(size);
+        }
         Ok(conn)
     }
 
@@ -1834,7 +1847,11 @@ impl<P: Prioritizer> Connection<P> {
             "an MVFST connection does not initiate key updates"
         } else {
             let interval = match self.config.key_update() {
-                KeyUpdatePolicy::Every(packets) => packets.min(at_limit),
+                KeyUpdatePolicy::FirstThenEvery { first, .. } if phases.generation == 0 => {
+                    first.min(at_limit)
+                }
+                KeyUpdatePolicy::Every(packets)
+                | KeyUpdatePolicy::FirstThenEvery { every: packets, .. } => packets.min(at_limit),
                 KeyUpdatePolicy::AtLimit => at_limit,
             };
             if phases.sealed < interval {

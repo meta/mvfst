@@ -863,6 +863,35 @@ fn the_pto_limit_closes_silently_at_the_fifth_pto() {
 }
 
 #[test]
+fn a_server_with_a_vips_pto_limit_closes_silently_at_its_eleventh_pto() {
+    let setup = Setup {
+        client_transport: transport(|c| c.idle_timeout(None)),
+        server_transport: transport(|c| c.idle_timeout(None).max_ptos(Some(11))),
+        ..Setup::default()
+    };
+    let (_, mut pair) = handshake(setup.pair());
+    let quiet = pair.now + Duration::from_millis(200);
+    pair.run(quiet);
+    let all = Loss::Seeded {
+        seed: 3,
+        per_mille: 1000,
+    };
+    pair.to_server.set_loss(all.clone());
+    pair.to_client.set_loss(all);
+    pair.server.conn_mut().ping();
+    // Each PTO doubles the last, so the eleventh expires 1 + 2 + ... + 1,024 = 2,047 base PTOs
+    // after the PING, and a twelfth would take 2,048 more.
+    let pto = pair.server.conn().pto_interval();
+    let limit = pair.now + 2048 * pto;
+    assert!(pair.run_until(limit, |pair| pair.server.has_event(&ConnEvent::Drained)));
+    assert_eq!(
+        closed(&pair.server.events),
+        Some((CloseReason::Silent, Initiator::PtoLimit))
+    );
+    assert_eq!(pair.server.conn().recovery.pto_count(), 11);
+}
+
+#[test]
 fn without_a_pto_limit_a_black_hole_ends_on_the_idle_timeout() {
     let (pair, _) = black_holed(None);
     assert_eq!(

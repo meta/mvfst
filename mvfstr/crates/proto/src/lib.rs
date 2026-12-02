@@ -69,6 +69,7 @@ pub use cid::parse_v2;
 pub use cid::reset_token;
 pub use config::AckPolicy;
 pub use config::AlpnPolicy;
+pub use config::AmplificationCredit;
 pub use config::ClientConfig;
 pub use config::ClientTls;
 pub use config::ConfigError;

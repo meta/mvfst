@@ -3992,6 +3992,135 @@ fn an_mvfst_connection_follows_the_peers_update() {
     assert_eq!(generation(server), 1);
 }
 
+/// A server's first update after 40 packets, then one every 100: small stand-ins for a VIP's
+/// first_key_update_packet_count of 10,000 and interval of 1,000,000.
+const FIRST_THEN_EVERY: KeyUpdatePolicy = KeyUpdatePolicy::FirstThenEvery {
+    first: 40,
+    every: 100,
+};
+
+fn set_sealed(conn: &mut Connection, sealed: u64) {
+    conn.key_phases.as_mut().unwrap().sealed = sealed;
+}
+
+/// Delivers `datagrams` to `to` from `from` at `now`.
+fn deliver_all(to: &mut Connection, now: Instant, from: SocketAddr, datagrams: Vec<Vec<u8>>) {
+    for datagram in datagrams {
+        deliver(to, now, from, datagram);
+    }
+}
+
+#[test]
+fn a_server_updates_first_after_the_first_count_then_after_each_interval() {
+    let setup = Setup {
+        server_transport: key_update(FIRST_THEN_EVERY),
+        ..Setup::default()
+    };
+    let mut pair = settled(&setup);
+    let now = pair.now;
+    let (client, server) = (
+        pair.client.conn.as_mut().unwrap(),
+        pair.server.conn.as_mut().unwrap(),
+    );
+    set_sealed(server, 38);
+    let mut to_client = ping(server, now);
+    assert_eq!(generation(server), 0, "39 sealed");
+    to_client.extend(ping(server, now));
+    assert_eq!(generation(server), 1, "40 sealed with the first generation");
+    to_client.extend(ping(server, now));
+    deliver_all(client, now, server_addr(), to_client);
+    assert_eq!(generation(client), 1, "the client follows");
+    deliver_all(server, now, client_addr(), ping(client, now));
+    let later = now + 3 * server.pto_interval();
+    set_sealed(server, 38);
+    for _ in 0..2 {
+        ping(server, later);
+    }
+    assert_eq!(
+        generation(server),
+        1,
+        "40 sealed with the second generation"
+    );
+    set_sealed(server, 98);
+    ping(server, later);
+    assert_eq!(generation(server), 1, "99 sealed");
+    ping(server, later);
+    assert_eq!(
+        generation(server),
+        2,
+        "100 sealed with the second generation"
+    );
+}
+
+#[test]
+fn a_client_update_before_the_first_count_moves_the_server_to_the_interval() {
+    let setup = Setup {
+        server_transport: key_update(FIRST_THEN_EVERY),
+        ..Setup::default()
+    };
+    let mut pair = settled(&setup);
+    let now = pair.now;
+    let (client, server) = (
+        pair.client.conn.as_mut().unwrap(),
+        pair.server.conn.as_mut().unwrap(),
+    );
+    client.initiate_key_update();
+    deliver_all(server, now, client_addr(), ping(client, now));
+    assert_eq!(generation(server), 1, "the server follows");
+    deliver_all(client, now, server_addr(), ping(server, now));
+    deliver_all(server, now, client_addr(), ping(client, now));
+    let later = now + 3 * server.pto_interval();
+    set_sealed(server, 38);
+    for _ in 0..2 {
+        ping(server, later);
+    }
+    assert_eq!(generation(server), 1, "40 sealed after the client's update");
+    set_sealed(server, 98);
+    ping(server, later);
+    assert_eq!(generation(server), 1, "99 sealed");
+    ping(server, later);
+    assert_eq!(generation(server), 2, "100 sealed");
+}
+
+#[test]
+fn an_mvfst_server_with_a_first_count_initiates_none_and_follows_the_client() {
+    let setup = Setup {
+        client_versions: vec![mvfstr_wire::Version::MVFST],
+        server_versions: vec![mvfstr_wire::Version::V1, mvfstr_wire::Version::MVFST],
+        server_transport: key_update(FIRST_THEN_EVERY),
+        ..Setup::default()
+    };
+    let mut pair = settled(&setup);
+    let now = pair.now;
+    let (client, server) = (
+        pair.client.conn.as_mut().unwrap(),
+        pair.server.conn.as_mut().unwrap(),
+    );
+    assert_eq!(server.version, mvfstr_wire::Version::MVFST);
+    for sealed in [38, 98] {
+        set_sealed(server, sealed);
+        for _ in 0..3 {
+            deliver_all(client, now, server_addr(), ping(server, now));
+        }
+    }
+    assert_eq!(generation(server), 0, "101 sealed");
+    client.initiate_key_update();
+    deliver_all(server, now, client_addr(), ping(client, now));
+    assert_eq!(generation(server), 1, "the server follows");
+    deliver_all(client, now, server_addr(), ping(server, now));
+    deliver_all(server, now, client_addr(), ping(client, now));
+    let later = now + 3 * server.pto_interval();
+    set_sealed(server, 98);
+    for _ in 0..3 {
+        ping(server, later);
+    }
+    assert_eq!(
+        generation(server),
+        1,
+        "101 sealed with the second generation"
+    );
+}
+
 #[test]
 fn the_previous_read_keys_stay_for_three_ptos_after_the_first_packet_under_the_new_ones() {
     let mut pair = settled(&Setup::default());
