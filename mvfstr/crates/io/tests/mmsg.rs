@@ -9,6 +9,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
@@ -16,8 +17,16 @@ use std::net::Ipv6Addr;
 use std::net::SocketAddr;
 use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixDatagram;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::task::Context;
 use std::task::Poll;
+use std::task::Wake;
+use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -1299,11 +1308,23 @@ fn gso_sends_refused_for_a_cause_their_datagrams_share_never_turn_gso_off() {
 /// datagram from its socket as it sends it; a Unix datagram stays charged to the sender's SO_SNDBUF
 /// until the peer reads it, so a few unread datagrams block the sender.
 fn blocked_pair(options: &MmsgOptions) -> (MmsgBackend, UnixDatagram) {
+    let (backend, peer, _) = blocked_pair_with_socket(options);
+    (backend, peer)
+}
+
+/// Opens a backend as [`blocked_pair`] does, and also returns a second descriptor of the
+/// backend's socket, for a test that inspects or resizes the socket under the backend.
+fn blocked_pair_with_socket(options: &MmsgOptions) -> (MmsgBackend, UnixDatagram, Socket) {
     let (a, b) = UnixDatagram::pair().unwrap();
     let a = Socket::from(std::os::fd::OwnedFd::from(a));
     a.set_send_buffer_size(1).unwrap();
     b.set_read_timeout(Some(HANG_GUARD)).unwrap();
-    (MmsgBackend::from_socket(a, options).expect("backend"), b)
+    let second = a.try_clone().unwrap();
+    (
+        MmsgBackend::from_socket(a, options).expect("backend"),
+        b,
+        second,
+    )
 }
 
 /// Reads every datagram the peer has, without waiting.
@@ -1476,6 +1497,381 @@ fn poll_writable_waits_for_the_socket_and_sends_the_backlog() {
     let mut sink = backend.sink(conn(18));
     assert!(sink.next_segment(1000, TxClass::Data).is_some());
     sink.end_segment(0);
+}
+
+/// Where a send met EAGAIN.
+#[derive(Clone, Copy, Debug)]
+enum Blocker {
+    /// The backend's flush.
+    Flush,
+    /// The sink's own flush, when the runs fill the vector.
+    Sink,
+}
+
+/// Blocks a send of a backend whose reactor has run since the open, then checks that the backlog
+/// waits for the socket's writable wake without a `sendmmsg` call, and that once the peer has read
+/// what was sent and the send buffer has grown to hold the rest, the wake sends the rest in one
+/// call.
+fn the_writable_wake_sends_a_blocked_backlog_in_one_call(blocker: Blocker) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (count, tx_batch) = match blocker {
+        Blocker::Flush => (8, 64),
+        Blocker::Sink => (4, 4),
+    };
+    let options = MmsgOptions {
+        tx_batch,
+        ..MmsgOptions::default()
+    };
+    let (mut backend, peer, socket) = blocked_pair_with_socket(&options);
+    // The reactor runs, as it has for any socket in use.
+    rt.block_on(tokio::time::sleep(Duration::from_millis(1)));
+    let to = v4(9);
+    let runs: Vec<_> = (0..count).map(|i| vec![vec![i; 1000]]).collect();
+    for (seq, run) in runs.iter().enumerate() {
+        send_run(&mut backend, conn(18), run, meta(to, run, seq as u64));
+    }
+    if let Blocker::Flush = blocker {
+        assert!(backend.flush(Instant::now()).blocked);
+    }
+    let sent = runs.len() - backend.queued_datagrams() as usize;
+    assert!(sent > 0 && sent < runs.len(), "{blocker:?}: {sent} sent");
+    assert!(
+        backend
+            .sink(conn(18))
+            .next_segment(1000, TxClass::Data)
+            .is_none(),
+        "{blocker:?}: the send met EAGAIN"
+    );
+    backend.take_counters();
+
+    let pending = rt.block_on(poll_fn(|cx| {
+        Poll::Ready(backend.poll_writable(cx).is_pending())
+    }));
+    assert!(pending, "{blocker:?}: the peer has not read yet");
+    assert_eq!(
+        backend.take_counters().calls,
+        0,
+        "{blocker:?}: the socket has not had room since the EAGAIN, so the poll does not call \
+         sendmmsg"
+    );
+
+    // Room for the whole backlog: the peer reads what was sent, and the send buffer grows.
+    socket.set_send_buffer_size(65_536).unwrap();
+    assert_eq!(drain_peer(&peer), runs[..sent].concat());
+    let mut polls = 0;
+    rt.block_on(tokio::time::timeout(
+        HANG_GUARD,
+        poll_fn(|cx| {
+            polls += 1;
+            backend.poll_writable(cx)
+        }),
+    ))
+    .expect("hang guard");
+    let counted = backend.take_counters();
+    assert_eq!(
+        (polls, counted.calls, counted.messages),
+        (2, 1, (runs.len() - sent) as u64),
+        "{blocker:?}: the first poll waits for the writable wake, and the poll after it sends the \
+         backlog in one sendmmsg call"
+    );
+    assert_eq!(
+        backend.flush(Instant::now()),
+        FlushOutcome {
+            datagrams: 0,
+            blocked: false
+        }
+    );
+    assert_eq!(drain_peer(&peer), runs[sent..].concat());
+}
+
+#[test]
+fn after_a_blocked_flush_the_writable_wake_sends_the_backlog_in_one_sendmmsg() {
+    the_writable_wake_sends_a_blocked_backlog_in_one_call(Blocker::Flush);
+}
+
+#[test]
+fn after_a_blocked_sink_flush_the_writable_wake_sends_the_backlog_in_one_sendmmsg() {
+    the_writable_wake_sends_a_blocked_backlog_in_one_call(Blocker::Sink);
+}
+
+/// The EPOLLIN and EPOLLOUT bits of an epoll registration's event mask.
+const EPOLLIN: u32 = libc::EPOLLIN as u32;
+const EPOLLOUT: u32 = libc::EPOLLOUT as u32;
+
+/// Returns the inode of the file that `fd` refers to.
+fn inode(fd: &impl AsRawFd) -> u64 {
+    std::fs::metadata(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .expect("stat")
+        .ino()
+}
+
+/// Returns the event mask of every epoll registration in the process for the file with inode
+/// `ino`. An epoll descriptor's /proc/self/fdinfo entry has one `tfd:` line per registration, with
+/// the mask after `events:` and the file's inode after `ino:`, both in hex. Tests run in parallel,
+/// each with a runtime and so an epoll instance of its own, and descriptor numbers are reused, so
+/// registrations are matched by inode; a descriptor that closes during the scan is skipped. tokio
+/// holds two descriptors of its epoll instance, so a registration is counted once however many
+/// descriptors list it.
+fn epoll_masks(ino: u64) -> Vec<u32> {
+    let lines: BTreeSet<String> = std::fs::read_dir("/proc/self/fd")
+        .expect("/proc/self/fd")
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let link = std::fs::read_link(entry.path()).ok()?;
+            (link.as_os_str() == "anon_inode:[eventpoll]").then(|| entry.file_name())
+        })
+        .filter_map(|fd| std::fs::read_to_string(Path::new("/proc/self/fdinfo").join(fd)).ok())
+        .flat_map(|info| info.lines().map(str::to_owned).collect::<Vec<_>>())
+        .collect();
+    lines
+        .iter()
+        .map(String::as_str)
+        .filter_map(registration)
+        .filter(|&(file, _)| file == ino)
+        .map(|(_, mask)| mask)
+        .collect()
+}
+
+/// Parses a `tfd:` line of an epoll descriptor's fdinfo into the registered file's inode and the
+/// registration's event mask.
+fn registration(line: &str) -> Option<(u64, u32)> {
+    let mut fields = line.strip_prefix("tfd:")?.split_whitespace();
+    fields.find(|&field| field == "events:")?;
+    let mask = u32::from_str_radix(fields.next()?, 16).ok()?;
+    let ino = fields.find_map(|field| field.strip_prefix("ino:"))?;
+    Some((u64::from_str_radix(ino, 16).ok()?, mask))
+}
+
+/// Asserts that the socket with inode `ino` has one epoll registration, for reads only.
+fn assert_registered_for_reads_only(ino: u64, when: &str) {
+    let masks = epoll_masks(ino);
+    assert_eq!(masks.len(), 1, "{when}: one registration: {masks:x?}");
+    assert_ne!(masks[0] & EPOLLIN, 0, "{when}: for reads: {:#x}", masks[0]);
+    assert_eq!(
+        masks[0] & EPOLLOUT,
+        0,
+        "{when}: not for writes: {:#x}",
+        masks[0]
+    );
+}
+
+#[test]
+fn an_idle_backend_registers_its_socket_with_epoll_for_reads_only() {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let socket = socket::open(v4(0), None, &SocketOptions::default()).expect("open");
+    let ino = inode(&socket);
+    let mut backend = MmsgBackend::from_socket(socket, &MmsgOptions::default()).expect("wrap");
+    assert_registered_for_reads_only(ino, "after the open");
+
+    let peer = receiver(v4(0));
+    let run = vec![vec![1; 100]];
+    send_run(
+        &mut backend,
+        conn(18),
+        &run,
+        meta(peer.local_addr().unwrap(), &run, 0),
+    );
+    assert_eq!(
+        backend.flush(Instant::now()),
+        FlushOutcome {
+            datagrams: 1,
+            blocked: false
+        }
+    );
+    assert_eq!(recv_plain(&peer, 1)[0].1, run[0]);
+    assert_registered_for_reads_only(ino, "after a flush that did not block");
+
+    // A datagram still wakes the receive.
+    peer.send_to(&[2; 10], backend.local_addr().unwrap())
+        .unwrap();
+    let got = recv_batch(&rt, &mut backend);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1, vec![2; 10]);
+    assert_registered_for_reads_only(ino, "after a receive");
+}
+
+#[test]
+fn write_interest_lasts_while_a_blocked_backlog_waits_and_ends_once_the_wake_sends_it() {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (mut backend, peer, socket) = blocked_pair_with_socket(&MmsgOptions::default());
+    let ino = inode(&socket);
+    let to = v4(9);
+    // The second round checks that the next EAGAIN registers write interest again.
+    for round in 0..2u8 {
+        let runs: Vec<_> = (0..20u8)
+            .map(|i| vec![vec![round * 20 + i; 1000]])
+            .collect();
+        for (i, run) in runs.iter().enumerate() {
+            let seq = u64::from(round) * 20 + i as u64;
+            send_run(&mut backend, conn(18), run, meta(to, run, seq));
+        }
+        assert!(backend.flush(Instant::now()).blocked, "round {round}");
+        let pending = rt.block_on(poll_fn(|cx| {
+            Poll::Ready(backend.poll_writable(cx).is_pending())
+        }));
+        assert!(pending, "round {round}: the peer has not read yet");
+        let masks = epoll_masks(ino);
+        assert!(
+            masks.iter().any(|mask| mask & EPOLLOUT != 0),
+            "round {round}: while the backlog waits, the socket is registered for writes: \
+             {masks:x?}"
+        );
+
+        let got = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut buf = vec![0; 65_536];
+                (0..runs.len())
+                    .map(|_| {
+                        let len = peer.recv(&mut buf).expect("datagram");
+                        buf[..len].to_vec()
+                    })
+                    .collect::<Vec<_>>()
+            });
+            rt.block_on(tokio::time::timeout(
+                HANG_GUARD,
+                poll_fn(|cx| backend.poll_writable(cx)),
+            ))
+            .expect("hang guard");
+            reader.join().unwrap()
+        });
+        assert_eq!(got, runs.concat(), "round {round}");
+        assert!(!backend.flush(Instant::now()).blocked, "round {round}");
+        assert_registered_for_reads_only(ino, &format!("round {round}, once the backlog left"));
+        reports(&mut backend);
+    }
+}
+
+#[test]
+fn write_interest_ends_once_flushes_send_a_blocked_backlog() {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (mut backend, peer, socket) = blocked_pair_with_socket(&MmsgOptions::default());
+    let ino = inode(&socket);
+    let to = v4(9);
+    // In the first round a poll waits for room before the flushes send the backlog; in the second
+    // only the flushes run.
+    for (round, poll_first) in [true, false].into_iter().enumerate() {
+        let runs: Vec<_> = (0..20u8).map(|i| vec![vec![i; 1000]]).collect();
+        for (i, run) in runs.iter().enumerate() {
+            let seq = round as u64 * 20 + i as u64;
+            send_run(&mut backend, conn(18), run, meta(to, run, seq));
+        }
+        assert!(backend.flush(Instant::now()).blocked, "round {round}");
+        if poll_first {
+            let pending = rt.block_on(poll_fn(|cx| {
+                Poll::Ready(backend.poll_writable(cx).is_pending())
+            }));
+            assert!(pending, "round {round}: the peer has not read yet");
+        }
+        let mut got = drain_peer(&peer);
+        while got.len() < runs.len() {
+            backend.flush(Instant::now());
+            got.extend(drain_peer(&peer));
+        }
+        assert_eq!(got, runs.concat(), "round {round}");
+        assert!(!backend.flush(Instant::now()).blocked, "round {round}");
+        assert_registered_for_reads_only(
+            ino,
+            &format!("round {round}, once flushes sent the backlog"),
+        );
+        reports(&mut backend);
+    }
+}
+
+#[test]
+fn a_backend_dropped_while_registered_for_writes_removes_both_registrations() {
+    let rt = runtime();
+    let _guard = rt.enter();
+    // The second descriptor keeps the socket open after the backend closes its own, so a
+    // registration that the drop left in place would still be listed.
+    let (mut backend, _peer, socket) = blocked_pair_with_socket(&MmsgOptions::default());
+    let ino = inode(&socket);
+    let to = v4(9);
+    for i in 0..20u8 {
+        let run = vec![vec![i; 1000]];
+        send_run(&mut backend, conn(18), &run, meta(to, &run, u64::from(i)));
+    }
+    assert!(backend.flush(Instant::now()).blocked);
+    let pending = rt.block_on(poll_fn(|cx| {
+        Poll::Ready(backend.poll_writable(cx).is_pending())
+    }));
+    assert!(pending, "the peer has not read yet");
+    let masks = epoll_masks(ino);
+    assert_eq!(
+        masks.len(),
+        2,
+        "registered for reads and, while the backlog waits, for writes: {masks:x?}"
+    );
+    drop(backend);
+    let masks = epoll_masks(ino);
+    assert!(
+        masks.is_empty(),
+        "the dropped backend does not leave a registration: {masks:x?}"
+    );
+}
+
+/// A waker that counts its wakes.
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn without_a_registration_for_writes_each_poll_tries_the_socket_and_wakes_the_task() {
+    let rt = runtime();
+    let guard = rt.enter();
+    let (mut backend, peer, socket) = blocked_pair_with_socket(&MmsgOptions::default());
+    let ino = inode(&socket);
+    let to = v4(9);
+    let runs: Vec<_> = (0..20u8).map(|i| vec![vec![i; 1000]]).collect();
+    for (seq, run) in runs.iter().enumerate() {
+        send_run(&mut backend, conn(18), run, meta(to, run, seq as u64));
+    }
+    assert!(backend.flush(Instant::now()).blocked);
+    backend.take_counters();
+    drop(guard);
+
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    // The reactor of a runtime that has shut down refuses the registration, and a thread outside
+    // any runtime has no reactor to register with.
+    let gone = runtime().handle().clone();
+    for (round, enter) in [true, false].into_iter().enumerate() {
+        let _gone = enter.then(|| gone.enter());
+        assert!(
+            backend.poll_writable(&mut cx).is_pending(),
+            "round {round}: the backlog still waits"
+        );
+        assert_eq!(
+            (
+                backend.take_counters().calls,
+                wakes.0.swap(0, Ordering::Relaxed)
+            ),
+            (1, 1),
+            "round {round}: the poll tried the socket once and woke the task"
+        );
+    }
+    assert_registered_for_reads_only(ino, "after the refused registrations");
+
+    let mut got = drain_peer(&peer);
+    while backend.poll_writable(&mut cx).is_pending() {
+        got.extend(drain_peer(&peer));
+    }
+    got.extend(drain_peer(&peer));
+    assert_eq!(got, runs.concat());
+    assert!(!backend.flush(Instant::now()).blocked);
 }
 
 #[test]

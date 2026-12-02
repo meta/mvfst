@@ -16,6 +16,7 @@ use std::net::SocketAddr;
 use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
+use std::os::fd::OwnedFd;
 use std::pin::pin;
 use std::task::Context;
 use std::task::Poll;
@@ -101,8 +102,9 @@ pub struct MmsgOptions {
     /// [`HostBackend`](crate::HostBackend) reads the software TX timestamps that one stamped
     /// message in 1,024 requests from the socket's error queue, so it samples how late messages
     /// leave ([`Backend::stats`]), with [`recv_errors`](Self::recv_errors) too, whose ICMP errors
-    /// share the queue. This backend does not request them: tokio takes an error-queue
-    /// report on a writable socket for its write side closing and never clears it. Default off.
+    /// share the queue. This backend does not request them: tokio takes an error-queue report for
+    /// the write side closing and never clears it, so the backend's wait for room after an EAGAIN
+    /// would end at once. Default off.
     pub txtime: bool,
     /// With `txtime`, the furthest ahead of now a release may be, which bounds every
     /// connection's build horizon; at most 1 s, far inside fq's 10 s drop horizon. Default
@@ -163,10 +165,15 @@ impl MmsgOptions {
 ///
 /// Without [`MmsgOptions::txtime`] it does not support timed release: every datagram leaves when
 /// flushed, so connections do not build ahead. With it, the kernel holds each run until its
-/// release. Readiness comes from tokio's `AsyncFd`, so a backend must be opened on a thread running
-/// a tokio runtime with I/O enabled, such as a Roxygen worker.
+/// release. Readiness comes from tokio's `AsyncFd`, so a backend must be opened and polled on a
+/// thread running a tokio runtime with I/O enabled, such as a Roxygen worker.
 pub struct MmsgBackend {
+    /// The socket, registered for reads only: a datagram that leaves the send buffer can raise a
+    /// write edge, which would wake an idle reactor while no task is ready.
     io: AsyncFd<Socket>,
+    /// A duplicate of the socket's descriptor, registered for writes while a backlog waits behind
+    /// an EAGAIN.
+    writable: Option<AsyncFd<OwnedFd>>,
     tx: Tx,
     rx: Rx,
 }
@@ -191,13 +198,20 @@ impl MmsgBackend {
                 "MmsgBackend needs a tokio runtime with I/O enabled on this thread",
             ));
         }
-        // tokio takes an error-queue report on a writable socket for its write side closing, which
-        // it never clears, so this backend does not request TX timestamps.
+        // tokio takes an error-queue report for the write side closing, which it never clears, so
+        // the wait for room after an EAGAIN would end at once; this backend does not request TX
+        // timestamps.
         let (tx, rx) = ready(&socket, options, false)?;
         // SAFETY: the socket owns its descriptor, which stays open until the `AsyncFd` drops it,
         // and `as_raw_fd` always returns that descriptor.
-        let io = unsafe { AsyncFd::register(socket) }.map_err(io::Error::from)?;
-        Ok(Self { io, tx, rx })
+        let io = unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) }
+            .map_err(io::Error::from)?;
+        Ok(Self {
+            io,
+            writable: None,
+            tx,
+            rx,
+        })
     }
 
     /// Returns the local address the socket is bound to.
@@ -223,10 +237,11 @@ impl TxBackend for MmsgBackend {
 
     fn flush(&mut self, _now: Instant) -> FlushOutcome {
         let datagrams = self.tx.send(self.io.get_ref().as_fd());
-        FlushOutcome {
-            datagrams,
-            blocked: self.tx.blocked(),
+        let blocked = self.tx.blocked();
+        if !blocked {
+            self.writable = None;
         }
+        FlushOutcome { datagrams, blocked }
     }
 
     fn queued_datagrams(&self) -> u32 {
@@ -237,9 +252,25 @@ impl TxBackend for MmsgBackend {
         if !self.tx.blocked() {
             return Poll::Ready(());
         }
+        let io = match &mut self.writable {
+            Some(io) => io,
+            None => match register_for_writes(self.io.get_ref()) {
+                Ok(io) => self.writable.insert(io),
+                Err(_) => {
+                    // Without a registration, room in the socket does not raise a wake, so each
+                    // poll tries the socket and wakes the task again.
+                    self.tx.send(self.io.get_ref().as_fd());
+                    if self.tx.blocked() {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    return Poll::Ready(());
+                }
+            },
+        };
         let tx = &mut self.tx;
         // An error here means the reactor is gone; it surfaces at the driver's next flush.
-        let _ = ready!(poll_io(&self.io, cx, Interest::WRITABLE, |fd| {
+        let _ = ready!(poll_io(io, cx, Interest::WRITABLE, |fd| {
             tx.send(fd);
             if tx.blocked() {
                 Err(io::ErrorKind::WouldBlock.into())
@@ -247,6 +278,7 @@ impl TxBackend for MmsgBackend {
                 Ok(((), false))
             }
         }));
+        self.writable = None;
         Poll::Ready(())
     }
 
@@ -312,8 +344,8 @@ impl RxBackend for MmsgBackend {
 /// not ready, as a receive that emptied it does, or `WouldBlock` when the socket was not ready
 /// after all. Both clear the readiness, so the next call waits for the next edge without trying
 /// the socket; tokio clears only the readiness this call observed, so an edge during `op` is kept.
-fn poll_io<R>(
-    io: &AsyncFd<Socket>,
+fn poll_io<T: AsFd + AsRawFd, R>(
+    io: &AsyncFd<T>,
     cx: &mut Context<'_>,
     interest: Interest,
     mut op: impl FnMut(BorrowedFd<'_>) -> io::Result<(R, bool)>,
@@ -347,6 +379,18 @@ fn poll_io<R>(
             return Poll::Ready(result);
         }
     }
+}
+
+/// Registers a duplicate of `socket`'s descriptor for writes with the reactor of the thread's
+/// runtime. An epoll instance takes each descriptor once, and the socket's own is registered for
+/// reads.
+fn register_for_writes(socket: &Socket) -> io::Result<AsyncFd<OwnedFd>> {
+    // Registering panics without a runtime.
+    tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+    let fd = socket.as_fd().try_clone_to_owned()?;
+    // SAFETY: the `OwnedFd` owns its descriptor, which stays open until the `AsyncFd` drops it,
+    // and `as_raw_fd` always returns that descriptor.
+    unsafe { AsyncFd::register_with_interest(fd, Interest::WRITABLE) }.map_err(io::Error::from)
 }
 
 /// Readies a socket for a backend opened with valid `options`, as
