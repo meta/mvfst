@@ -8,9 +8,10 @@
 //! Buffering packets until their keys arrive does not allocate once the endpoint's pool holds
 //! buffers, on a server or a client, and neither does queuing and sealing a datagram from shared
 //! parts or an attempt that seals a PING. Census tests count what one side of a connected pair
-//! allocates on a steady path after a warm-up: bulk send with ACK processing, bulk receive with
-//! consume, DATAGRAM receive, and a loss and retransmit cycle, plus a forged Initial through route
-//! and accept. Stream censuses count what a receive buffer allocates for in-order read cycles,
+//! allocates on a steady path after a warm-up: bulk send with ACK processing, also with BBRv3 and
+//! pacing and on 64 incremental streams, bulk receive with consume, also under one percent loss,
+//! DATAGRAM receive, and a loss and retransmit cycle, plus a forged Initial through route and
+//! accept. Stream censuses count what a receive buffer allocates for in-order read cycles,
 //! published at each insert or once per batch, and for a short request, whose bytes the application
 //! either drops or holds, and what a send buffer allocates for in-order ACKs and for a first push
 //! after a reaped stream. Key censuses count what one level's key set and one key update built from
@@ -35,6 +36,7 @@ use mvfstr_crypto::TrafficSecret;
 use mvfstr_proto::AcceptError;
 use mvfstr_proto::Bytes;
 use mvfstr_proto::ClientConfig;
+use mvfstr_proto::CongestionControl;
 use mvfstr_proto::ConnKey;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::Connection;
@@ -392,6 +394,11 @@ const ORDER: SendOrder = SendOrder {
     incremental: false,
     order: 0,
 };
+/// The order of streams that take turns of one packet.
+const INCREMENTAL: SendOrder = SendOrder {
+    incremental: true,
+    ..ORDER
+};
 
 /// Returns a lossless pair config for the census runs: the congestion window stops at [`BATCH`]
 /// datagrams, so after the warm-up the data in flight and the batch size do not grow on either
@@ -464,13 +471,19 @@ impl SegmentSink for SlotSink {
 /// Drives a connected pair by hand, one instant at a time, as a driver would: each side routes
 /// and receives what arrived in batches of up to [`BATCH`] datagrams, fires a due deadline,
 /// drains its events, and then runs its application and transmits until an attempt sends
-/// nothing. Its census counts those calls on one side; the links and the copies between them
-/// and the sinks are not counted.
+/// nothing. A paced side transmits again when its pacer releases the next run. Its census counts
+/// those calls on one side; the links and the copies between them and the sinks are not counted.
 struct Driver {
     census: Census,
+    /// The client's sink, then the server's.
     sinks: [SlotSink; 2],
+    /// When the client's pacer, then the server's, releases its next run, as the last attempt
+    /// reported.
+    pacing: [Option<Instant>; 2],
     /// The largest receive batch of the counted side while the census was on.
     largest_batch: usize,
+    /// The attempts of the counted side that the pacer stopped while the census was on.
+    paced: usize,
 }
 
 impl Driver {
@@ -482,7 +495,9 @@ impl Driver {
                 allocations: 0,
             },
             sinks: [SlotSink::new(), SlotSink::new()],
+            pacing: [None; 2],
             largest_batch: 0,
+            paced: 0,
         }
     }
 
@@ -507,6 +522,7 @@ impl Driver {
                 pair.server.conn().next_deadline(),
             ]
             .into_iter()
+            .chain(self.pacing)
             .flatten()
             .min()
             .expect("the pair has a next event");
@@ -612,16 +628,22 @@ impl Driver {
             max_bytes: u32::MAX,
             epoch: None,
         };
-        let (peer, link, sink) = match side {
-            Side::Client => (&mut pair.client, &mut pair.to_server, &mut self.sinks[0]),
-            Side::Server => (&mut pair.server, &mut pair.to_client, &mut self.sinks[1]),
+        let (peer, link, index) = match side {
+            Side::Client => (&mut pair.client, &mut pair.to_server, 0),
+            Side::Server => (&mut pair.server, &mut pair.to_client, 1),
         };
+        let sink = &mut self.sinks[index];
         let conn = peer.conn.as_mut().expect("the peer has a connection");
         let mut sent = false;
         loop {
             let outcome = self.census.count(side, || {
                 conn.poll_transmit(&limits, sink, &mut InlineSealer)
             });
+            self.pacing[index] = outcome.pacing_at;
+            if self.census.on && side == self.census.side && matches!(outcome.stop, Stop::Pacing(_))
+            {
+                self.paced += 1;
+            }
             for (slot, &len) in sink.slots.iter().zip(&sink.lens) {
                 link.send(now, slot[..usize::from(len)].to_vec());
             }
@@ -634,54 +656,142 @@ impl Driver {
     }
 }
 
-/// The application of a bulk transfer from the server to the client on one stream: the server
-/// keeps the stream topped up, and the client consumes every readable byte.
+/// The application of a bulk transfer from the server to the client: the server keeps its streams
+/// topped up, and the client consumes every readable byte.
 struct Bulk {
+    streams: Vec<BulkStream>,
+    /// The server's last listing of pull-ready streams and their allowances when it polls its
+    /// streams' producers, `None` when it pushes to its streams.
+    pulled: Option<Vec<(StreamId, usize)>>,
+}
+
+/// A stream of a [`Bulk`] transfer.
+struct BulkStream {
     id: StreamId,
+    /// What the server has yet to push of its current chunk.
     chunk: Bytes,
+    /// The bytes the client consumed.
     consumed: usize,
 }
 
 impl Bulk {
-    /// Opens the server's stream.
+    /// Opens a stream on the server, which pushes to it while it has room.
     fn start(pair: &mut Pair) -> Self {
-        let id = pair
-            .server
-            .conn_mut()
-            .open_stream(Dir::Uni, ORDER)
-            .expect("the server opens a stream");
         Self {
-            id,
-            chunk: Bytes::new(),
-            consumed: 0,
+            streams: open_bulk_streams(pair, 1, ORDER),
+            pulled: None,
         }
+    }
+
+    /// Opens `count` streams on the server, each with `order` and a producer that always has
+    /// bytes: the server hands each pull-ready stream its allowance, as a driver polls them.
+    fn start_pulled(pair: &mut Pair, count: usize, order: SendOrder) -> Self {
+        let streams = open_bulk_streams(pair, count, order);
+        let conn = pair.server.conn_mut();
+        for bulk in &streams {
+            conn.stream(bulk.id)
+                .expect("the server's stream is open")
+                .wake_producer();
+        }
+        Self {
+            streams,
+            pulled: Some(Vec::with_capacity(count)),
+        }
+    }
+
+    /// Returns the bytes the client consumed from each stream.
+    fn consumed(&self) -> Vec<usize> {
+        self.streams.iter().map(|bulk| bulk.consumed).collect()
     }
 
     fn run(&mut self, side: Side, conn: &mut Connection) {
         for _edge in conn.readiness() {}
-        match side {
-            Side::Server => {
-                let mut stream = conn.stream(self.id).expect("the server's stream is open");
-                while stream.send_capacity() > 0 {
-                    if self.chunk.is_empty() {
-                        self.chunk = Bytes::from_static(&PAYLOAD);
-                    }
-                    if stream.send(&mut self.chunk).expect("the stream takes data") == 0 {
-                        break;
+        match (side, &mut self.pulled) {
+            (Side::Server, None) => {
+                for bulk in &mut self.streams {
+                    let mut stream = conn.stream(bulk.id).expect("the server's stream is open");
+                    while stream.send_capacity() > 0 {
+                        if bulk.chunk.is_empty() {
+                            bulk.chunk = Bytes::from_static(&PAYLOAD);
+                        }
+                        if stream.send(&mut bulk.chunk).expect("the stream takes data") == 0 {
+                            break;
+                        }
                     }
                 }
             }
-            Side::Client => {
-                if let Ok(mut stream) = conn.stream(self.id) {
-                    let n = stream.readable().chain_length();
-                    if n > 0 {
-                        stream.consume(n).expect("the readable bytes are consumed");
-                        self.consumed += n;
+            (Side::Server, Some(pulled)) => {
+                pulled.clear();
+                pulled.extend(conn.pull_ready());
+                for &(id, allowance) in pulled.iter() {
+                    let mut chunk = Bytes::from_static(&PAYLOAD[..allowance.min(PAYLOAD.len())]);
+                    conn.stream(id)
+                        .expect("the server's stream is open")
+                        .send(&mut chunk)
+                        .expect("the stream takes data");
+                }
+            }
+            (Side::Client, _) => {
+                for bulk in &mut self.streams {
+                    if let Ok(mut stream) = conn.stream(bulk.id) {
+                        let n = stream.readable().chain_length();
+                        if n > 0 {
+                            stream.consume(n).expect("the readable bytes are consumed");
+                            bulk.consumed += n;
+                        }
                     }
                 }
             }
         }
     }
+
+    /// Runs the transfer until the server has sent `warm_up` packets, then counts what `side`
+    /// allocates until the server has sent `counted` more.
+    fn census(mut self, mut pair: Pair, side: Side, warm_up: u64, counted: u64) -> Window {
+        let mut driver = Driver::new(side);
+        let sent = |pair: &Pair| pair.server.conn().stats().sent_packets;
+        let start = sent(&pair);
+        driver.run_until(&mut pair, &mut |side, conn| self.run(side, conn), |pair| {
+            sent(pair) >= start + warm_up
+        });
+        driver.census.on = true;
+        let (start, consumed, before) = (sent(&pair), self.consumed(), pair.server.conn().stats());
+        let begun = pair.now;
+        driver.run_until(&mut pair, &mut |side, conn| self.run(side, conn), |pair| {
+            sent(pair) >= start + counted
+        });
+        let streams_read = self
+            .consumed()
+            .iter()
+            .zip(&consumed)
+            .filter(|(after, before)| after > before)
+            .count();
+        assert!(streams_read > 0, "the client consumed data");
+        let after = pair.server.conn().stats();
+        Window {
+            allocations: driver.census.allocations,
+            largest_batch: driver.largest_batch,
+            paced: driver.paced,
+            streams_read,
+            acks: after.acks_received - before.acks_received,
+            lost: after.lost_packets - before.lost_packets,
+            elapsed: pair.now - begun,
+        }
+    }
+}
+
+/// Opens `count` unidirectional streams on the server, each with `order`.
+fn open_bulk_streams(pair: &mut Pair, count: usize, order: SendOrder) -> Vec<BulkStream> {
+    let conn = pair.server.conn_mut();
+    (0..count)
+        .map(|_| BulkStream {
+            id: conn
+                .open_stream(Dir::Uni, order)
+                .expect("the server opens a stream"),
+            chunk: Bytes::new(),
+            consumed: 0,
+        })
+        .collect()
 }
 
 /// Returns a pair whose handshake is complete and whose connections have gone quiet.
@@ -698,35 +808,28 @@ struct Window {
     allocations: usize,
     /// The largest receive batch of the counted side.
     largest_batch: usize,
+    /// The attempts of the counted side that the pacer stopped.
+    paced: usize,
+    /// The streams the client consumed bytes from.
+    streams_read: usize,
     /// The ACK frames the server received.
     acks: u64,
     /// The packets the server declared lost.
     lost: u64,
+    /// How long the counted window lasted.
+    elapsed: Duration,
 }
 
-/// Runs a bulk transfer from the server to the client until the server has sent `warm_up`
-/// packets, then counts what `side` allocates until the server has sent `counted` more.
+/// Runs the census of a bulk transfer on one stream, as [`Bulk::census`] does.
 fn bulk_census(mut pair: Pair, side: Side, warm_up: u64, counted: u64) -> Window {
-    let mut bulk = Bulk::start(&mut pair);
-    let mut driver = Driver::new(side);
-    let sent = |pair: &Pair| pair.server.conn().stats().sent_packets;
-    let start = sent(&pair);
-    driver.run_until(&mut pair, &mut |side, conn| bulk.run(side, conn), |pair| {
-        sent(pair) >= start + warm_up
-    });
-    driver.census.on = true;
-    let (start, consumed, before) = (sent(&pair), bulk.consumed, pair.server.conn().stats());
-    driver.run_until(&mut pair, &mut |side, conn| bulk.run(side, conn), |pair| {
-        sent(pair) >= start + counted
-    });
-    assert!(bulk.consumed > consumed, "the client consumed data");
-    let after = pair.server.conn().stats();
-    Window {
-        allocations: driver.census.allocations,
-        largest_batch: driver.largest_batch,
-        acks: after.acks_received - before.acks_received,
-        lost: after.lost_packets - before.lost_packets,
-    }
+    Bulk::start(&mut pair).census(pair, side, warm_up, counted)
+}
+
+/// Makes the server lose one datagram in every 100 from its 50th from now, for the next 10,000.
+fn lose_one_in_100(pair: &mut Pair) {
+    let first = pair.to_client.sent() + 50;
+    pair.to_client
+        .set_loss(Loss::Drop((first..first + 10_000).step_by(100).collect()));
 }
 
 #[test]
@@ -750,10 +853,8 @@ fn census_bulk_receive_with_consume_in_batches_of_64() {
 #[test]
 fn census_a_loss_and_retransmit_cycle_allocates_nothing() {
     let mut pair = connected(census_config());
-    // The server loses one datagram in every 100, through the warm-up and the counted packets.
-    let first = pair.to_client.sent() + 50;
-    pair.to_client
-        .set_loss(Loss::Drop((first..first + 10_000).step_by(100).collect()));
+    // The losses run through the warm-up and the counted packets.
+    lose_one_in_100(&mut pair);
     let window = bulk_census(pair, Side::Server, 2000, 2000);
     assert!(
         window.lost >= 10,
@@ -761,6 +862,69 @@ fn census_a_loss_and_retransmit_cycle_allocates_nothing() {
         window.lost
     );
     assert_eq!(window.allocations, 0, "a loss and retransmit cycle");
+}
+
+#[test]
+fn census_bulk_send_bbr3_paced_allocates_nothing() {
+    let config = census_config_with(
+        TransportConfig::builder()
+            .congestion_control(CongestionControl::Bbr3)
+            .pacing(true),
+    );
+    let window = bulk_census(connected(config), Side::Server, 2000, 11_000);
+    assert!(window.acks > 0, "the server processes ACKs");
+    assert!(window.paced > 0, "the pacer holds the server's runs");
+    // BBRv3 probes for bandwidth 2 to 3 s after its probe cycle starts, which is early in the
+    // warm-up, so a window of more than 3 s holds a whole probe: REFILL, UP and the DOWN after it.
+    assert!(
+        window.elapsed > Duration::from_secs(3),
+        "the window holds a bandwidth probe: {:?}",
+        window.elapsed
+    );
+    assert_eq!(window.allocations, 0, "bulk send with BBRv3 and pacing");
+}
+
+#[test]
+fn census_bulk_send_on_64_incremental_streams() {
+    let mut pair = connected(census_config());
+    // A ready producer gives its stream demand, so each stream holds an equal part of the staging
+    // budget. A server that pushed to a stream only while it had room would leave the whole budget
+    // to the first streams.
+    let bulk = Bulk::start_pulled(&mut pair, 64, INCREMENTAL);
+    let window = bulk.census(pair, Side::Server, 2000, 2000);
+    assert!(window.acks > 0, "the server processes ACKs");
+    assert_eq!(window.streams_read, 64, "the streams take turns");
+    assert_eq!(window.allocations, 0, "bulk send on 64 incremental streams");
+}
+
+#[test]
+fn census_bulk_receive_under_one_percent_loss() {
+    // A loss does not cut the server's window below `BATCH` datagrams, so the client keeps
+    // receiving full batches.
+    let mut pair = connected(census_config_with(
+        TransportConfig::builder().min_window(BATCH as u32),
+    ));
+    // The bytes after each lost datagram arrive before its retransmission, so the client
+    // reassembles them out of order.
+    lose_one_in_100(&mut pair);
+    let window = bulk_census(pair, Side::Client, 2000, 2048);
+    assert!(
+        window.lost >= 10,
+        "the server declares packets lost: {}",
+        window.lost
+    );
+    assert_eq!(
+        window.largest_batch, BATCH,
+        "the client receives full batches"
+    );
+    // Each lost datagram leaves a gap in the client's received packet numbers, so the ranges
+    // between the gaps accumulate. In the counted window their deque grows once more, to its cap
+    // of one more than the ranges kept per space, and it does not grow after that.
+    assert!(
+        window.allocations <= 1,
+        "bulk receive with consume under one percent loss: {}",
+        window.allocations
+    );
 }
 
 /// The STREAM frames of a census read cycle.
