@@ -469,6 +469,11 @@ pub struct StatsBlock {
     pub cid_exhausted: u64,
     /// The connections' own counters.
     pub conn: ConnTotals,
+    /// Panics contained without ending the driver, as [`EndpointStats::contained_panics`] counts
+    /// them (`quic_mvfstr_contained_panics`, with the panics the host contains).
+    ///
+    /// [`EndpointStats::contained_panics`]: crate::EndpointStats::contained_panics
+    pub contained_panics: u64,
 }
 
 /// The stats one take hands over: the counters, and the samples as reused vectors, which a take
@@ -599,6 +604,7 @@ pub(crate) struct Collector {
     /// The driver's counts of datagrams handed to linked drivers and dropped instead, as of the
     /// last fold.
     seen_chained: [u64; 2],
+    seen_contained_panics: u64,
 }
 
 impl Collector {
@@ -1026,6 +1032,12 @@ impl Collector {
         self.block.routed_to_linked_worker += handed.saturating_sub(seen_handed);
         self.block.connection_not_found += dropped.saturating_sub(seen_dropped);
         self.seen_chained = [handed, dropped];
+    }
+
+    /// Adds what the driver's cumulative count of contained panics gained since the last call.
+    pub(crate) fn fold_contained_panics(&mut self, contained_panics: u64) {
+        self.block.contained_panics += contained_panics.saturating_sub(self.seen_contained_panics);
+        self.seen_contained_panics = contained_panics;
     }
 
     /// Hands the counts since the last take and the side array's samples to `delta`, and starts

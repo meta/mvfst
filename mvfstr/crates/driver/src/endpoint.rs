@@ -90,6 +90,7 @@ impl<A: QuicApplication, B: Backend> EndpointDriver<A, B> {
             budget: None,
             tls_host: None,
             pools: None,
+            abort_on_panic: false,
         }
     }
 }
@@ -121,6 +122,7 @@ pub struct EndpointDriverBuilder<A: QuicApplication, B: Backend> {
     budget: Option<WorkBudget>,
     tls_host: Option<Box<dyn TlsHost>>,
     pools: Option<EndpointPools>,
+    abort_on_panic: bool,
 }
 
 impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
@@ -272,6 +274,14 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
         self
     }
 
+    /// With `on`, a panic outside every connection's guard aborts the process, after one line on
+    /// stderr names the driver, the site and the panic's message, instead of ending the driver
+    /// with every connection in it. Read only after such a panic. Default: off.
+    pub fn abort_on_driver_panic(mut self, on: bool) -> Self {
+        self.abort_on_panic = on;
+        self
+    }
+
     /// Sets the socket settings of every backend the driver opens. Default `B::Options::default()`.
     pub fn backend_options(mut self, options: B::Options) -> Self {
         self.backend_options = options;
@@ -332,7 +342,8 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
                 self.host_timers.unwrap_or_else(HostTimers::tokio),
             )
             .with_budget(self.budget)
-            .with_tls_host(self.tls_host),
+            .with_tls_host(self.tls_host)
+            .with_abort_on_panic(self.abort_on_panic),
         );
         let task = Rc::clone(&core);
         worker

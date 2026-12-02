@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
+use std::io::Write;
 use std::mem;
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
@@ -390,6 +391,8 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     tls: Option<TlsHosting>,
     /// The driver's link state, once it has linked.
     linked: OnceCell<Linked>,
+    /// Whether a panic outside every connection's guard aborts the process; read only after one.
+    abort_on_panic: bool,
     /// The phase the next turn starts at: the intake, or the phase after the one a check stopped.
     resume: Cell<Phase>,
     /// Whether a transmit phase has stopped since the last receive phase began.
@@ -418,6 +421,32 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     /// Computations of a connection's deadline timer from its session's deadline and its own.
     #[cfg(test)]
     deadline_computations: Cell<u64>,
+}
+
+/// Writes one line to stderr that names the driver, `site` and the message of the panic that
+/// carried `payload`, then aborts the process. The line goes straight to the stream, not through
+/// `eprintln!`, which a test harness captures, and a failed write is ignored: the process ends
+/// either way.
+#[cold]
+#[inline(never)]
+fn abort_after_panic(site: &'static str, payload: &(dyn Any + Send)) -> ! {
+    let _ = writeln!(
+        io::stderr(),
+        "mvfstr_driver: aborting after a panic outside every connection's guard, at {site}: {}",
+        panic_message(payload)
+    );
+    std::process::abort()
+}
+
+/// Returns the message of a panic's payload: the text of a `&'static str` or `String`, which is
+/// what `panic!` makes, or a fixed text for any other payload.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    if let Some(message) = payload.downcast_ref::<&'static str>() {
+        return message;
+    }
+    payload
+        .downcast_ref::<String>()
+        .map_or("non-string payload", String::as_str)
 }
 
 /// The server socket and what accepting needs.
@@ -1249,6 +1278,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             budget: None,
             tls: None,
             linked: OnceCell::new(),
+            abort_on_panic: false,
             resume: Cell::new(Phase::Intake),
             rx_owed: Cell::new(false),
             stopped: Cell::new(false),
@@ -1296,6 +1326,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 flagged: AtomicBool::new(false),
             }),
         });
+        self
+    }
+
+    /// Makes a panic outside every connection's guard abort the process, with `on`.
+    pub(crate) fn with_abort_on_panic(mut self, on: bool) -> Self {
+        self.abort_on_panic = on;
         self
     }
 
@@ -1743,6 +1779,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             self.forward_dropped.get(),
         );
         stats.fold_chain(self.chained_out.get(), self.chain_dropped.get());
+        stats.fold_contained_panics(self.contained_panics.get());
     }
 
     /// Returns the QUIC stats, for the driver's handles.
@@ -1969,7 +2006,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
         for _ in 0..TURN_BUDGET {
             // A panic outside every connection's own guard leaves state that cannot be trusted,
-            // so the driver ends with every connection in it.
+            // so the driver ends with every connection in it, or aborts the process if it was
+            // built to.
             match catch_unwind(AssertUnwindSafe(|| self.turn(cx, entry.take()))) {
                 Ok(Next::Park) => {
                     self.finish_poll(PollOutcome::Ran);
@@ -1986,6 +2024,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     return Poll::Ready(());
                 }
                 Err(payload) => {
+                    if self.abort_on_panic {
+                        abort_after_panic("turn", &*payload);
+                    }
                     self.contain(ContainedPanicScope::Driver, "turn", payload);
                     self.abort_all();
                     self.finish_poll(PollOutcome::Ran);

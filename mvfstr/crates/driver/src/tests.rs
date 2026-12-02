@@ -21,9 +21,13 @@ use std::mem;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::net::UdpSocket;
+use std::os::unix::process::ExitStatusExt;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::pin::pin;
+use std::process::Command;
+use std::process::Output;
+use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -158,6 +162,38 @@ const WAIT: Duration = Duration::from_secs(20);
 /// Well within the 16 s for which [`sluggish`] peers send only when prompted and their timers stay
 /// quiet: a driver that waits for a wake with work left resumes only when one of those fires.
 const STALL: Duration = Duration::from_secs(8);
+
+/// Set in the environment of a child copy of the test binary that one of these tests started to
+/// run its scenario, which may end the process.
+const CHILD: &str = "MVFSTR_DRIVER_TEST_CHILD";
+
+/// The signal `std::process::abort` raises.
+const SIGABRT: i32 = 6;
+
+/// Returns whether this process is a child copy that a test started with [`run_in_child`].
+fn in_child() -> bool {
+    std::env::var_os(CHILD).is_some()
+}
+
+/// Runs the test `test` of this module alone in a child copy of the test binary, with [`CHILD`]
+/// set, and returns how it ended. Its output is not captured, so that what it writes before an
+/// abort reaches the returned stderr.
+fn run_in_child(test: &str) -> Output {
+    let (_, module) = module_path!()
+        .split_once("::")
+        .expect("a crate-qualified module path");
+    Command::new(std::env::current_exe().expect("the test binary's path"))
+        .args([
+            &format!("{module}::{test}"),
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("the child test process runs")
+}
 
 /// An application whose sessions come from a closure.
 struct App<S> {
@@ -296,6 +332,8 @@ struct Harness<B: Backend = MmsgBackend> {
     server_timers: Option<Arc<dyn Fn() -> HostTimers + Send + Sync>>,
     /// The slice of a per-poll work budget for the server driver, if it runs under one.
     server_budget: Option<Duration>,
+    /// Whether a panic outside every connection's guard aborts the server's process.
+    server_aborts_on_panic: bool,
 }
 
 impl Harness {
@@ -336,6 +374,7 @@ where
             worker: None,
             server_timers: None,
             server_budget: None,
+            server_aborts_on_panic: false,
         }
     }
 
@@ -347,13 +386,15 @@ where
         let (limits, options, index) = (self.limits, self.options.clone(), self.worker);
         let timers = self.server_timers.clone();
         let budget = self.server_budget;
+        let aborts = self.server_aborts_on_panic;
         self.server
             .handle()
             .submit(move |worker| {
                 let mut builder = EndpointDriver::<_, B>::builder(endpoint, make())
                     .bind_server(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), config)
                     .backend_options(options)
-                    .limits(limits);
+                    .limits(limits)
+                    .abort_on_driver_panic(aborts);
                 if let Some((index, count)) = index {
                     builder = builder.worker(index, count);
                 }
@@ -3541,6 +3582,48 @@ fn a_panic_outside_every_connection_ends_the_driver_and_spares_the_worker() {
 }
 
 #[test]
+fn with_abort_on_driver_panic_a_panic_outside_every_connection_aborts_the_process() {
+    const TEST: &str =
+        "with_abort_on_driver_panic_a_panic_outside_every_connection_aborts_the_process";
+    if in_child() {
+        let mut harness = Harness::new();
+        harness.server_aborts_on_panic = true;
+        let (tx, rx) = mpsc::channel();
+        let addr = harness.serve({
+            let tx = tx.clone();
+            move || recording_server(tx)
+        });
+        let _conn = harness.connect(addr, move || Recorder {
+            name: "client",
+            reports: tx,
+        });
+        await_reports(&rx, vec![Report::Event("server", ConnEvent::Connected)]);
+        harness
+            .server
+            .handle()
+            .submit(|_| with_handle::<Recorder, _>(|handle| handle.fail_next_turn()))
+            .expect("the server worker takes commands");
+        harness.await_server_finished::<Recorder>();
+        harness.shutdown();
+        return;
+    }
+    let child = run_in_child(TEST);
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert_eq!(
+        child.status.signal(),
+        Some(SIGABRT),
+        "the child ends with SIGABRT, not {:?}; stderr:\n{stderr}",
+        child.status
+    );
+    assert!(
+        stderr.lines().any(|line| line.contains("mvfstr_driver")
+            && line.contains("turn")
+            && line.contains("an injected driver bug")),
+        "one line names the driver, the site and the message; stderr:\n{stderr}"
+    );
+}
+
+#[test]
 fn the_accept_info_carries_the_ttl_of_the_clients_first_datagram() {
     let harness = Harness::<MmsgBackend>::with_options(MmsgOptions {
         socket: SocketOptions {
@@ -3638,6 +3721,90 @@ fn a_panic_in_accept_drops_only_that_attempt() {
         reports: tx,
     });
     // The client's next Initial, sent when its first goes unanswered, is accepted.
+    await_reports(
+        &rx,
+        vec![
+            Report::Panicking,
+            Report::Event("client", ConnEvent::Connected),
+        ],
+    );
+    let stats = harness.server.handle().poll_stats();
+    assert_eq!(stats.contained_connection_panics, 1);
+    assert_eq!(stats.contained_driver_panics, 0);
+    harness.shutdown();
+}
+
+#[test]
+fn with_abort_on_driver_panic_connection_panics_stay_contained() {
+    if in_child() {
+        let mut harness = Harness::new();
+        harness.server_aborts_on_panic = true;
+        a_session_panic_tears_down_only_its_connection_on(harness);
+        let mut harness = Harness::new();
+        harness.server_aborts_on_panic = true;
+        a_panic_in_accept_drops_only_its_attempt_on(harness);
+        return;
+    }
+    let child = run_in_child("with_abort_on_driver_panic_connection_panics_stay_contained");
+    assert!(
+        child.status.success(),
+        "the child passes, {:?}; stderr:\n{}",
+        child.status,
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+/// On `harness`, of two connections the first panics in its server session: only that one is
+/// torn down, and the panic is contained at connection scope.
+fn a_session_panic_tears_down_only_its_connection_on(harness: Harness) {
+    let (tx, rx) = mpsc::channel();
+    let server_reports = tx.clone();
+    let addr = harness.serve(move || {
+        let mut accepted = 0;
+        App::new(move |_| {
+            accepted += 1;
+            Ok(if accepted == 1 {
+                MaybePanic::Panic(server_reports.clone())
+            } else {
+                MaybePanic::Echo(Echo::new(server_reports.clone()))
+            })
+        })
+    });
+    let first = tx.clone();
+    let _doomed = harness.connect(addr, move || PushClient::new(1, payload(1000), first));
+    await_reports(&rx, vec![Report::Panicking]);
+    let _healthy = harness.connect(addr, move || PushClient::new(1, payload(100_000), tx));
+    await_reports(&rx, vec![Report::Echoed(client_bidi(0), true)]);
+    let stats = harness.server.handle().poll_stats();
+    assert_eq!(stats.contained_connection_panics, 1);
+    assert_eq!(stats.contained_driver_panics, 0);
+    assert_eq!(harness.server_stats::<MaybePanic>().contained_panics, 1);
+    harness.shutdown();
+}
+
+/// On `harness`, the application panics in its first `accept`: only that attempt is dropped, the
+/// client's next Initial is accepted, and the panic is contained at connection scope.
+fn a_panic_in_accept_drops_only_its_attempt_on(harness: Harness) {
+    let (tx, rx) = mpsc::channel();
+    let server_reports = tx.clone();
+    let addr = harness.serve(move || {
+        let mut attempts = 0;
+        App::new(move |_| {
+            attempts += 1;
+            if attempts == 1 {
+                let _ = server_reports.send(Report::Panicking);
+                panic!("an application bug in accept");
+            }
+            Ok(Recorder {
+                name: "server",
+                reports: server_reports.clone(),
+            })
+        })
+    });
+    let _conn = harness.connect(addr, move || Recorder {
+        name: "client",
+        reports: tx,
+    });
     await_reports(
         &rx,
         vec![

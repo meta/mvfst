@@ -1404,6 +1404,20 @@ fn a_connection_torn_down_by_its_session_s_panic_is_harvested_and_counts_interna
 }
 
 #[test]
+fn a_take_counts_a_contained_session_panic_once() {
+    let (rig, server, script) = holding_a_stream();
+    script.panics.set(true);
+    server.poke(1);
+    rig.lab.settle();
+    assert_eq!(rig.take_server().counters.contained_panics, 1);
+    assert_eq!(
+        rig.take_server().counters.contained_panics,
+        0,
+        "the next take counts only what came after"
+    );
+}
+
+#[test]
 fn connections_dropped_as_the_driver_ends_are_harvested_and_count_shutting_down() {
     let (rig, _, _) = holding_a_stream();
     rig.server.abort();
