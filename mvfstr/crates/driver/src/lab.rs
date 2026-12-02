@@ -484,8 +484,10 @@ pub(crate) enum LabReadiness {
 #[derive(Clone, Default)]
 pub(crate) struct MemOptions {
     pub(crate) net: Option<Net>,
-    /// Whether the caps have kernel release, with a 2 ms horizon; runs still leave at the flush.
+    /// Whether the caps have kernel release, with a 2 ms horizon unless `release_horizon` sets
+    /// another; runs still leave at the flush.
     pub(crate) release: bool,
+    pub(crate) release_horizon: Option<Duration>,
     /// The most datagrams of one send, 64 if `None`.
     pub(crate) max_segments: Option<u16>,
     /// How the socket learns that it is readable.
@@ -521,7 +523,7 @@ impl MemBackend {
         let addr = addr.unwrap_or_else(|| net.next_addr());
         let release = if options.release {
             ReleaseSupport::Kernel {
-                horizon: Duration::from_millis(2),
+                horizon: options.release_horizon.unwrap_or(Duration::from_millis(2)),
                 epoch: ClockEpoch {
                     instant: net.start(),
                     tick: Tick(0),

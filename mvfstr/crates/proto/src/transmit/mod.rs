@@ -266,6 +266,12 @@ pub struct TxOutcome {
     pub ahead: Option<Instant>,
     /// Whether the attempt built a run released at `now`.
     pub due: bool,
+    /// Whether the attempt ended on a write check that found the connection open and the
+    /// congestion window full, whether or not data waits, when the attempt could not start a
+    /// probe, ACK or path validation and the anti-amplification credit did not hold back a due ACK
+    /// or probe. mvfst runs that check at the end of each write and after each receive, timeout
+    /// and stream write, and counts each one that finds the window full as cwnd-blocked.
+    pub cwnd_blocked: bool,
 }
 
 /// A description of what the next attempt would do and why, for logs and dumps. Its contents are

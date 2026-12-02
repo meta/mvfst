@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
+use std::time::Instant;
 
 use bytes::Bytes;
 use mvfstr_io::Backend;
@@ -26,6 +27,7 @@ use mvfstr_proto::CongestionControl;
 use mvfstr_proto::ConnEvent;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::Dir;
+use mvfstr_proto::KeepAlive;
 use mvfstr_proto::PacketDrop;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
@@ -51,6 +53,7 @@ use crate::Steering;
 use crate::lab::Arrival;
 use crate::lab::Bulk;
 use crate::lab::Costs;
+use crate::lab::DELAY;
 use crate::lab::Lab;
 use crate::lab::LabApp;
 use crate::lab::MemBackend;
@@ -1211,7 +1214,7 @@ fn a_stream_reset_the_session_sends_counts_under_its_code() {
     );
 }
 
-/// Returns the transmit attempts the congestion window stopped as each server session sends
+/// Returns the write checks that found the congestion window full as each server session sends
 /// `len` bytes on one stream with an initial window of `window` datagrams.
 fn cwnd_blocked(window: u32, len: usize) -> u64 {
     let rig = Rig::new(Plan {
@@ -1229,9 +1232,507 @@ fn cwnd_blocked(window: u32, len: usize) -> u64 {
 }
 
 #[test]
-fn a_transmit_attempt_the_congestion_window_stops_counts_as_cwnd_blocked() {
+fn a_write_check_that_finds_the_congestion_window_full_counts_as_cwnd_blocked() {
     assert_eq!(cwnd_blocked(1_000, 3_000), 0);
     assert!(cwnd_blocked(10, 200_000) > 0);
+}
+
+/// The congestion window, in datagrams, that a [`Window`] scene holds fixed on its server's
+/// connection.
+const WINDOW: u32 = 30;
+
+/// Zeros to stage: twice a stream's staging cap, so that each push leaves some behind and arms
+/// the stream's `Writable` edge.
+static STAGED: [u8; 128 * 1024] = [0; 128 * 1024];
+
+/// What a [`Shim`] session shares with its test.
+#[derive(Default)]
+struct ShimState {
+    /// The connection's handle, once connected.
+    handle: RefCell<Option<ConnHandle>>,
+    /// Whether the next `poll_session` stages more on a server, or sends a PING on a client.
+    poke: Cell<bool>,
+    /// The PINGs a server session received once connected.
+    pings: Cell<u64>,
+    /// The session's own deadline, at which its `poll_session` stages more on a server.
+    deadline: Cell<Option<Instant>>,
+}
+
+/// A session that writes as an HTTP/3 server does through a push shim. On a server, the first
+/// PING the client sends opens a stream, and each PING, each `Writable` edge of the stream and
+/// each `poll_session` after a poke or at the session's deadline stages all the stream takes, so
+/// that more waits than the window holds and the session reaches the connection while the window
+/// is full. On a client, a `poll_session` after a poke sends a PING.
+struct Shim {
+    server: bool,
+    stream: Option<StreamId>,
+    state: Rc<ShimState>,
+}
+
+impl ShimState {
+    fn connected(&self) -> bool {
+        self.handle.borrow().is_some()
+    }
+
+    fn wake(&self) {
+        let handle = self.handle.borrow();
+        handle
+            .as_ref()
+            .expect("connected")
+            .wake()
+            .expect("the connection is open");
+    }
+}
+
+impl Shim {
+    fn stage(&mut self, conn: &mut Conn<'_>) {
+        let id = *self
+            .stream
+            .get_or_insert_with(|| conn.open_stream(Dir::Uni, ORDER).expect("a stream opens"));
+        let mut data = Bytes::from_static(&STAGED);
+        conn.stream(id)
+            .expect("the stream is open")
+            .send(&mut data)
+            .expect("the stream takes what its allowance lets");
+    }
+}
+
+impl QuicSession for Shim {
+    fn on_event(&mut self, conn: &mut Conn<'_>, event: ConnEvent) {
+        match event {
+            ConnEvent::Connected => *self.state.handle.borrow_mut() = Some(conn.handle()),
+            ConnEvent::PingReceived if self.server && self.state.connected() => {
+                self.state.pings.set(self.state.pings.get() + 1);
+                self.stage(conn);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_stream(&mut self, conn: &mut Conn<'_>, id: StreamId, ready: StreamReady) {
+        if ready == StreamReady::Writable && self.stream == Some(id) {
+            self.stage(conn);
+        }
+    }
+
+    fn poll_send(&mut self, _: &mut Context<'_>, _: StreamId, _: &mut SendSink<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+
+    fn poll_session(&mut self, _: &mut Context<'_>, conn: &mut Conn<'_>) -> Poll<()> {
+        let due = self.state.deadline.get().is_some_and(|at| at <= conn.now());
+        if due {
+            self.state.deadline.set(None);
+        }
+        if self.state.poke.take() || due {
+            if self.server {
+                self.stage(conn);
+            } else {
+                conn.ping();
+            }
+        }
+        Poll::Pending
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.state.deadline.get()
+    }
+}
+
+/// The application of a [`Window`] scene's drivers: a server accepts every attempt with a
+/// [`Shim`] session on `transport`.
+struct ShimApp {
+    state: Rc<ShimState>,
+    transport: Arc<TransportConfig>,
+}
+
+impl QuicApplication for ShimApp {
+    type Session = Shim;
+
+    fn accept(&mut self, _: &ConnInfo, options: &mut ConnOptions) -> Result<Shim, Refusal> {
+        options.transport = Some(Arc::clone(&self.transport));
+        Ok(Shim {
+            server: true,
+            stream: None,
+            state: Rc::clone(&self.state),
+        })
+    }
+}
+
+type ShimHandle = EndpointHandle<ShimApp, MemBackend>;
+
+/// A server driver with one established connection whose window is fixed at [`WINDOW`]
+/// datagrams and whose session is a [`Shim`], and its client. Once set up, the test runs the
+/// server's turns itself, never through its task, so that each step's count can be read after it.
+struct Window {
+    lab: Lab,
+    server: ShimHandle,
+    server_task: usize,
+    /// Kept so that the client driver runs.
+    _client: ShimHandle,
+    server_state: Rc<ShimState>,
+    client_state: Rc<ShimState>,
+    /// The cwnd-blocked checks the server counted so far.
+    blocked: Cell<u64>,
+}
+
+impl Window {
+    /// Returns the scene, quiet. With `release`, the server socket has kernel release with a 5 ms
+    /// horizon and the connection builds that far ahead.
+    fn new(release: bool) -> Self {
+        Self::with(release, None)
+    }
+
+    /// Returns the scene without kernel release, quiet, whose server sends a keepalive PING
+    /// `interval` after its last ack-eliciting packet.
+    fn with_keepalive(interval: Duration) -> Self {
+        Self::with(false, Some(KeepAlive::Interval(interval)))
+    }
+
+    /// Returns the scene, quiet, with `release` as [`new`](Self::new) takes it and the server's
+    /// `keep_alive`.
+    fn with(release: bool, keep_alive: Option<KeepAlive>) -> Self {
+        let lab = Lab::new();
+        let (client_config, server_config, endpoint) = lab_configs();
+        let horizon = Duration::from_millis(5);
+        let endpoint = endpoint
+            .to_builder()
+            .build_horizon(if release { horizon } else { Duration::ZERO })
+            .build()
+            .expect("an endpoint config");
+        let transport = TransportConfig::builder()
+            .initial_window(WINDOW)
+            .max_window(WINDOW)
+            .initial_rtt(Duration::from_millis(1))
+            .max_data(1 << 30)
+            .max_stream_data_uni(1 << 26)
+            .max_streams_uni(1 << 20)
+            .pacing(false)
+            .keep_alive(keep_alive)
+            .build()
+            .expect("a transport config");
+        let server_state = Rc::new(ShimState::default());
+        let app = ShimApp {
+            state: Rc::clone(&server_state),
+            transport,
+        };
+        let options = MemOptions {
+            net: Some(lab.net.clone()),
+            release,
+            release_horizon: Some(horizon),
+            ..MemOptions::default()
+        };
+        let server = EndpointDriver::builder(Arc::clone(&endpoint), app)
+            .serve(
+                MemBackend::bind(SERVER, &options).expect("the lab binds"),
+                server_config,
+            )
+            .backend_options(options)
+            .host_timers(Lab::timers())
+            .spawn(lab.ctx())
+            .expect("the server starts");
+        let server_task = lab.last_spawned();
+        let client_state = Rc::new(ShimState::default());
+        let app = ShimApp {
+            state: Rc::clone(&client_state),
+            transport: config(Settings::default()),
+        };
+        let client = EndpointDriver::builder(endpoint, app)
+            .backend_options(MemOptions {
+                net: Some(lab.net.clone()),
+                ..MemOptions::default()
+            })
+            .host_timers(Lab::timers())
+            .spawn(lab.ctx())
+            .expect("the client starts");
+        let session = Shim {
+            server: false,
+            stream: None,
+            state: Rc::clone(&client_state),
+        };
+        client
+            .connect(
+                SERVER,
+                ServerName::try_from("localhost").expect("a name"),
+                client_config,
+                ConnOptions {
+                    transport: Some(config(Settings::default())),
+                },
+                session,
+            )
+            .expect("the client connects");
+        lab.run_until(|| server_state.connected() && client_state.connected());
+        lab.run_quiet(Duration::from_millis(500));
+        Self {
+            lab,
+            server,
+            server_task,
+            _client: client,
+            server_state,
+            client_state,
+            blocked: Cell::new(0),
+        }
+    }
+
+    /// Returns the cwnd-blocked checks the server has counted so far.
+    fn blocked(&self) -> u64 {
+        let mut delta = StatsDelta::default();
+        self.server.take_stats(&mut delta);
+        self.blocked
+            .set(self.blocked.get() + delta.counters.cwnd_blocked);
+        self.blocked.get()
+    }
+
+    /// Returns the server connection's counters.
+    fn conn(&self) -> mvfstr_proto::ConnStats {
+        self.server.conn_stats()[0]
+    }
+
+    /// Runs one server turn, and returns whether another turn is due.
+    fn turn(&self) -> bool {
+        self.server.core().expect("the driver runs").run_turn()
+    }
+
+    /// Runs server turns until one leaves the driver waiting.
+    fn serve(&self) {
+        while self.turn() {}
+    }
+
+    /// Runs the tasks but the server's at the lab's current time.
+    fn settle(&self) {
+        self.lab.settle_except(Some(self.server_task));
+    }
+
+    /// Has the client send a PING, which reaches the server's socket a lab delay later.
+    fn ping(&self) {
+        self.client_state.poke.set(true);
+        self.client_state.wake();
+        self.settle();
+        self.lab.advance(DELAY);
+    }
+
+    /// Has the server session stage more in its next `poll_session`, and runs the server.
+    fn push(&self) {
+        self.server_state.poke.set(true);
+        self.server_state.wake();
+        self.serve();
+    }
+
+    /// Starts the server session with a PING and runs the server's first turn, whose transmit
+    /// phase after the receive fills the window. The server's datagrams to the client are held
+    /// from then on.
+    fn fill(&self) {
+        self.lab.net.hold(nth_socket(0));
+        self.ping();
+        self.turn();
+        let conn = self.conn();
+        assert!(conn.bytes_in_flight >= conn.cwnd, "{conn:?}");
+    }
+
+    /// Delivers to the client, a lab delay after they left, the datagrams the server sent since
+    /// the client's address was held but those at `skipped`, and returns the client's
+    /// acknowledgments, held. Holds the server's datagrams to the client again.
+    fn deliver(&self, skipped: &[usize]) -> Vec<Arrival> {
+        let client = nth_socket(0);
+        let sent = self.lab.net.take_held();
+        self.lab.net.hold(SERVER);
+        self.lab.advance(DELAY);
+        for (n, datagram) in sent.into_iter().enumerate() {
+            if !skipped.contains(&n) {
+                self.lab.net.inject(client, datagram);
+            }
+        }
+        self.settle();
+        let acks = self.lab.net.take_held();
+        self.lab.net.hold(client);
+        acks
+    }
+
+    /// Hands `datagrams` to the server's socket a lab delay after they left, and runs the server.
+    fn receive(&self, datagrams: &[Arrival]) {
+        self.lab.advance(DELAY);
+        for datagram in datagrams {
+            self.lab.net.inject(SERVER, datagram.clone());
+        }
+        self.serve();
+    }
+
+    /// Returns how many transmit attempts the server has made.
+    fn attempts(&self) -> usize {
+        let core = self.server.core().expect("the driver runs");
+        core.tx_record().attempts.len()
+    }
+}
+
+/// Runs the steps of a [`Window`] scene, with `release` as it sets up, and returns the
+/// cwnd-blocked checks counted after each.
+fn window_checks(release: bool) -> [u64; 4] {
+    let scene = Window::new(release);
+    // (a) The transmit phase after the PING that starts the session fills the window.
+    scene.fill();
+    let filled = scene.blocked();
+    // (b) The application phase after that send stages again on the stream's `Writable` edge, and
+    // the session then pushes once more; each queues an attempt that finds the window full.
+    let before = scene.attempts();
+    scene.serve();
+    scene.push();
+    assert!(scene.attempts() >= before + 2, "{before}");
+    let pushed = scene.blocked();
+    // (c) An acknowledgment of two thirds of the window arrives, and the attempt after the
+    // receive fills it again; the application phase after that send stages again.
+    let acks = scene.deliver(&(20..WINDOW as usize).collect::<Vec<_>>());
+    assert_eq!(acks.len(), 1);
+    scene.receive(&acks);
+    let refilled = scene.blocked();
+    // (d) The same acknowledgment again does not free any of the window or make an ACK due.
+    let (before, sent) = (scene.attempts(), scene.conn().sent_packets);
+    scene.receive(&acks);
+    assert_eq!(scene.attempts(), before + 1);
+    let conn = scene.conn();
+    assert_eq!(conn.sent_packets, sent, "{conn:?}");
+    assert!(conn.bytes_in_flight >= conn.cwnd, "{conn:?}");
+    [filled, pushed, refilled, scene.blocked()]
+}
+
+#[test]
+fn cwnd_blocked_counts_writes_and_receives_but_not_application_wakes() {
+    assert_eq!(window_checks(false), [1, 1, 2, 3]);
+}
+
+#[test]
+fn cwnd_blocked_counts_writes_and_receives_but_not_application_wakes_with_kernel_release() {
+    assert_eq!(window_checks(true), [1, 1, 2, 3]);
+}
+
+#[test]
+fn an_attempt_marked_by_a_receive_and_the_application_phase_counts_as_cwnd_blocked() {
+    let scene = Window::new(false);
+    scene.fill();
+    assert_eq!(scene.blocked(), 1);
+    scene.serve();
+    // Another PING: the receive marks the connection, the session stages on the PING in the
+    // application phase that follows, and the attempt after both finds the window full and does
+    // not send, since the PING's ACK waits for its timer.
+    let sent = scene.conn().sent_packets;
+    scene.ping();
+    scene.serve();
+    assert_eq!(scene.server_state.pings.get(), 2);
+    let conn = scene.conn();
+    assert_eq!(conn.sent_packets, sent, "{conn:?}");
+    assert!(conn.bytes_in_flight >= conn.cwnd, "{conn:?}");
+    assert_eq!(scene.blocked(), 2);
+}
+
+#[test]
+fn a_loss_timer_that_leaves_the_window_full_counts_one_cwnd_blocked_check() {
+    let scene = Window::new(false);
+    scene.fill();
+    scene.serve();
+    assert_eq!(scene.blocked(), 1);
+    // The client receives the window but its second last datagram and acknowledges the rest at
+    // once for the gap, which leaves the missing datagram to the loss timer. The attempt after
+    // the receive fills the window again.
+    let acks = scene.deliver(&[WINDOW as usize - 2]);
+    scene.receive(&acks);
+    assert_eq!(scene.blocked(), 2);
+    assert_eq!(scene.conn().lost_packets, 0);
+    // The reduced window is smaller than what stays in flight after the loss. The loss timer comes
+    // due alone, so the attempt that the deadline queues while its loss step waits for the receive
+    // phase does not count, and the one after the loss step counts once.
+    for _ in 0..10 {
+        if scene.conn().lost_packets > 0 {
+            break;
+        }
+        scene.lab.advance(Duration::from_millis(1));
+        scene.serve();
+    }
+    let conn = scene.conn();
+    assert_eq!(conn.lost_packets, 1, "{conn:?}");
+    assert!(conn.bytes_in_flight >= conn.cwnd, "{conn:?}");
+    assert_eq!(scene.blocked(), 3);
+}
+
+/// The server's keepalive interval in the [`Window`] scenes that set one, well short of its probe
+/// timeout period.
+const KEEPALIVE: Duration = Duration::from_millis(10);
+
+#[test]
+fn a_keepalive_that_finds_the_window_full_counts_one_cwnd_blocked_check() {
+    let scene = Window::with_keepalive(KEEPALIVE);
+    scene.fill();
+    scene.serve();
+    assert_eq!(scene.blocked(), 1);
+    // The keepalive comes due before the probe timeout, and its PING waits for the window.
+    let before = scene.conn();
+    scene.lab.advance(KEEPALIVE + DELAY);
+    scene.serve();
+    let conn = scene.conn();
+    assert!(KEEPALIVE + DELAY < conn.pto_period, "{conn:?}");
+    assert_eq!(
+        (conn.sent_packets, conn.total_ptos),
+        (before.sent_packets, before.total_ptos),
+        "{conn:?}"
+    );
+    assert_eq!(scene.blocked(), 2);
+}
+
+#[test]
+fn a_keepalive_due_with_a_probe_timeout_counts_apart_from_the_probes() {
+    let scene = Window::with_keepalive(KEEPALIVE);
+    scene.fill();
+    scene.serve();
+    assert_eq!(scene.blocked(), 1);
+    // The probe timeout passes before the server next runs, so its deadline also runs the
+    // keepalive. The attempt after the keepalive, while the loss step waits for the receive
+    // phase, finds the window full and counts, and the attempt that sends the probes counts once
+    // more.
+    let before = scene.conn();
+    scene.lab.advance(before.pto_period + DELAY);
+    scene.serve();
+    let conn = scene.conn();
+    assert_eq!(conn.total_ptos, before.total_ptos + 1, "{conn:?}");
+    assert!(
+        conn.sent_packets > before.sent_packets,
+        "the probes leave: {conn:?}"
+    );
+    assert!(conn.bytes_in_flight >= conn.cwnd, "{conn:?}");
+    assert_eq!(scene.blocked(), 3);
+}
+
+#[test]
+fn a_session_deadline_that_stages_into_a_full_window_does_not_count_as_cwnd_blocked() {
+    let scene = Window::new(false);
+    scene.fill();
+    scene.serve();
+    assert_eq!(scene.blocked(), 1);
+    // The session's own deadline comes due before the connection's next one, and the session
+    // stages more in the `poll_session` that the driver runs for it. That is application work, so
+    // the attempt after it finds the window full and does not count. The wake has the driver read
+    // the deadline.
+    scene
+        .server_state
+        .deadline
+        .set(Some(scene.lab.net.now() + DELAY));
+    scene.server_state.wake();
+    scene.serve();
+    let (attempts, before) = (scene.attempts(), scene.conn());
+    scene.lab.advance(DELAY);
+    scene.serve();
+    let conn = scene.conn();
+    assert_eq!(
+        scene.server_state.deadline.get(),
+        None,
+        "the session's deadline came due"
+    );
+    assert!(DELAY < conn.pto_period, "{conn:?}");
+    assert!(scene.attempts() > attempts, "{attempts}");
+    assert_eq!(
+        (conn.sent_packets, conn.total_ptos),
+        (before.sent_packets, before.total_ptos),
+        "{conn:?}"
+    );
+    assert!(conn.bytes_in_flight >= conn.cwnd, "{conn:?}");
+    assert_eq!(scene.blocked(), 1);
 }
 
 /// Returns the Initials the server counted when two clients connect at once and it takes `handshakes`

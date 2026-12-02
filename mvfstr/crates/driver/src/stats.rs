@@ -399,7 +399,9 @@ pub struct StatsBlock {
     pub packets_sent: u64,
     /// The bytes of the datagrams of those packets (`bytes_written`).
     pub bytes_sent: u64,
-    /// Transmit attempts the congestion window stopped (`cwnd_blocked`).
+    /// Write checks that found the congestion window full (`cwnd_blocked`): at the end of a
+    /// transmit attempt that sent, and before sending in one that a receive or one of the
+    /// connection's own timers queued.
     pub cwnd_blocked: u64,
     /// Transmit attempts the anti-amplification limit stopped (`conns_amplification_limited`).
     pub amplification_limited: u64,
@@ -861,14 +863,19 @@ impl Collector {
         }
     }
 
-    /// Counts what a transmit attempt sent, `packets` packets, and why it stopped.
-    pub(crate) fn attempt(&mut self, packets: u64, outcome: &TxOutcome) {
+    /// Counts what a transmit attempt sent, `packets` packets, whether its write check found the
+    /// congestion window full, and whether the anti-amplification limit stopped it. `rx_or_timer`
+    /// is whether a receive, or one of the connection's own timers that ran, queued the attempt. A
+    /// full window counts when the attempt sent, and otherwise only for a receive or such a timer,
+    /// not for application work, which includes what the session does at its own deadline.
+    pub(crate) fn attempt(&mut self, packets: u64, outcome: &TxOutcome, rx_or_timer: bool) {
         self.block.packets_sent += packets;
         self.block.bytes_sent += u64::from(outcome.bytes);
-        match outcome.stop {
-            Stop::Cwnd => self.block.cwnd_blocked += 1,
-            Stop::Amplification => self.block.amplification_limited += 1,
-            _ => {}
+        if outcome.cwnd_blocked && (outcome.datagrams > 0 || rx_or_timer) {
+            self.block.cwnd_blocked += 1;
+        }
+        if outcome.stop == Stop::Amplification {
+            self.block.amplification_limited += 1;
         }
     }
 
@@ -1230,25 +1237,59 @@ mod tests {
     }
 
     #[test]
-    fn an_attempt_counts_what_it_sent_and_the_limit_that_stopped_it() {
+    fn an_attempt_counts_what_it_sent_its_write_check_and_the_amplification_stop() {
         let mut collector = Collector::default();
-        let outcome = |stop| TxOutcome {
+        let outcome = |stop, cwnd_blocked| TxOutcome {
             datagrams: 2,
             bytes: 2_400,
             stop,
             pacing_at: None,
             ahead: None,
             due: true,
+            cwnd_blocked,
         };
-        collector.attempt(3, &outcome(Stop::Cwnd));
-        collector.attempt(3, &outcome(Stop::Amplification));
-        collector.attempt(3, &outcome(Stop::Idle));
+        collector.attempt(3, &outcome(Stop::Cwnd, false), false);
+        assert_eq!(
+            take(&mut collector).cwnd_blocked,
+            0,
+            "a stop on the window whose write check does not count, as on a closing connection"
+        );
+        collector.attempt(3, &outcome(Stop::Idle, true), false);
+        collector.attempt(3, &outcome(Stop::Amplification, false), false);
         let counters = take(&mut collector);
         assert_eq!(
             (counters.cwnd_blocked, counters.amplification_limited),
             (1, 1)
         );
-        assert_eq!((counters.packets_sent, counters.bytes_sent), (9, 7_200));
+        assert_eq!((counters.packets_sent, counters.bytes_sent), (6, 4_800));
+    }
+
+    #[test]
+    fn a_full_window_counts_at_the_end_of_a_write_and_before_one_only_for_a_receive_or_a_timer() {
+        let mut collector = Collector::default();
+        let outcome = |datagrams, cwnd_blocked| TxOutcome {
+            datagrams,
+            bytes: 1_200 * u32::from(datagrams),
+            stop: Stop::Cwnd,
+            pacing_at: None,
+            ahead: None,
+            due: datagrams > 0,
+            cwnd_blocked,
+        };
+        collector.attempt(1, &outcome(1, true), false);
+        collector.attempt(1, &outcome(1, true), true);
+        assert_eq!(take(&mut collector).cwnd_blocked, 2, "after a write");
+        collector.attempt(0, &outcome(0, true), false);
+        assert_eq!(take(&mut collector).cwnd_blocked, 0, "for the application");
+        collector.attempt(0, &outcome(0, true), true);
+        assert_eq!(
+            take(&mut collector).cwnd_blocked,
+            1,
+            "for a receive or a timer"
+        );
+        collector.attempt(1, &outcome(1, false), true);
+        collector.attempt(0, &outcome(0, false), true);
+        assert_eq!(take(&mut collector).cwnd_blocked, 0, "with the window open");
     }
 
     /// Returns a handshaken pair whose server has opened one stream since its counters were last

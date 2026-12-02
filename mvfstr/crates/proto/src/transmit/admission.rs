@@ -162,6 +162,8 @@ pub(crate) fn may_join(class: Class, gate: &Gate, probe_packet: bool) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Blocked {
     amplification: bool,
+    /// Whether the anti-amplification credit refused a due ACK or a probe.
+    ack_or_probe: bool,
     keys_pending: bool,
     cwnd: bool,
     pacing: Option<Instant>,
@@ -170,10 +172,13 @@ pub(crate) struct Blocked {
 }
 
 impl Blocked {
-    /// Records that `block` refused a candidate.
-    pub(crate) fn note(&mut self, block: Block) {
+    /// Records that `block` refused a candidate of `class`.
+    pub(crate) fn note(&mut self, class: Class, block: Block) {
         match block {
-            Block::Amplification => self.amplification = true,
+            Block::Amplification => {
+                self.amplification = true;
+                self.ack_or_probe |= matches!(class, Class::AckOnly | Class::Probe);
+            }
             Block::KeysPending => self.keys_pending = true,
             Block::Cwnd => self.cwnd = true,
             Block::Pacing(at) => self.pacing = Some(self.pacing.map_or(at, |t| t.min(at))),
@@ -206,6 +211,12 @@ impl Blocked {
     /// Returns when an attempt can next build a pacing-blocked candidate, whatever the stop.
     pub(crate) fn pacing_at(&self) -> Option<Instant> {
         self.pacing
+    }
+
+    /// Returns whether the anti-amplification credit refused a due ACK or a probe. Either had its
+    /// write key, which [`may_start`] checks first.
+    pub(crate) fn holds_ack_or_probe(&self) -> bool {
+        self.ack_or_probe
     }
 }
 
@@ -380,9 +391,9 @@ mod tests {
     #[test]
     fn a_start_refused_by_the_grant_outranks_every_other_limit() {
         let mut blocked = Blocked::default();
-        blocked.note(Block::Amplification);
-        blocked.note(Block::Cwnd);
-        blocked.note(Block::Endpoint);
+        blocked.note(Class::NewStream, Block::Amplification);
+        blocked.note(Class::NewStream, Block::Cwnd);
+        blocked.note(Class::NewStream, Block::Endpoint);
         assert_eq!(
             blocked.stop(),
             Some(Stop::Endpoint),
@@ -412,16 +423,16 @@ mod tests {
         assert_eq!(blocked.stop(), None);
         let later = test_epoch() + Duration::from_millis(9);
         let sooner = test_epoch() + Duration::from_millis(3);
-        blocked.note(Block::ConnFlowControl);
+        blocked.note(Class::NewStream, Block::ConnFlowControl);
         assert_eq!(blocked.stop(), Some(Stop::ConnFlowControl));
-        blocked.note(Block::Pacing(later));
-        blocked.note(Block::Pacing(sooner));
+        blocked.note(Class::NewStream, Block::Pacing(later));
+        blocked.note(Class::NewStream, Block::Pacing(sooner));
         assert_eq!(blocked.stop(), Some(Stop::Pacing(sooner)));
-        blocked.note(Block::Cwnd);
+        blocked.note(Class::NewStream, Block::Cwnd);
         assert_eq!(blocked.stop(), Some(Stop::Cwnd));
-        blocked.note(Block::KeysPending);
+        blocked.note(Class::NewStream, Block::KeysPending);
         assert_eq!(blocked.stop(), Some(Stop::KeysPending));
-        blocked.note(Block::Amplification);
+        blocked.note(Class::NewStream, Block::Amplification);
         assert_eq!(blocked.stop(), Some(Stop::Amplification));
         assert_eq!(
             blocked.pacing_at(),

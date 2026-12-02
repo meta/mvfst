@@ -681,6 +681,9 @@ struct Entry<S, B> {
     parked: bool,
     /// Queued for a transmit attempt, with a live slot.
     dirty: bool,
+    /// A receive, or one of the connection's own timers that ran, queued the pending transmit
+    /// attempt.
+    rx_or_timer: bool,
     /// The generation of the connection's transmit slot. A pacing serve bumps it, and a slot pushed
     /// with an older one is stale.
     slot_generation: u32,
@@ -2627,10 +2630,15 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             }
             if entry.conn.next_deadline().is_some_and(|at| at <= now) {
                 if !late && entry.conn.loss_deadline().is_some_and(|at| at <= now) {
+                    entry.rx_or_timer |= entry
+                        .conn
+                        .next_deadline_except_loss()
+                        .is_some_and(|at| at <= now);
                     entry.conn.on_deadline_except_loss(now);
                     self.hold_loss(key, entry);
                 } else {
                     entry.conn.on_deadline(now);
+                    entry.rx_or_timer = true;
                 }
                 self.mark_dirty(key, entry);
                 self.queue_app(key, entry);
@@ -2676,6 +2684,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 self.with_entry(key, "deadline", |entry| {
                     entry.loss = LossStep::Free;
                     entry.conn.on_loss_deadline(now);
+                    entry.rx_or_timer = true;
                     self.mark_dirty(key, entry);
                     self.queue_app(key, entry);
                     self.after_transport(key, entry);
@@ -3214,6 +3223,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 }
                 ran = true;
                 entry.dirty = false;
+                let rx_or_timer = mem::take(&mut entry.rx_or_timer);
                 let mut at = at;
                 if let Some(bound) = hold_until
                     && let Some(server) = &self.server
@@ -3285,7 +3295,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 // Read once per attempt, off the per-packet path.
                 let sent = entry.conn.sent_packets() - sent_before;
                 self.sent_packets.set(self.sent_packets.get() + sent);
-                self.stats.borrow_mut().attempt(sent, &outcome);
+                self.stats.borrow_mut().attempt(sent, &outcome, rx_or_timer);
                 self.sent_datagrams
                     .set(self.sent_datagrams.get() + u64::from(outcome.datagrams));
                 if release {
@@ -4511,6 +4521,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// work for its TLS host.
     fn after_receive(&self, key: ConnKey, entry: &mut Entry<A::Session, B>, tls_due: bool) {
         self.receive_passes.set(self.receive_passes.get() + 1);
+        entry.rx_or_timer = true;
         self.mark_dirty(key, entry);
         self.queue_app(key, entry);
         if tls_due {
@@ -4813,6 +4824,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             parked: false,
             wake: Arc::clone(&wake),
             dirty: true,
+            rx_or_timer: false,
             slot_generation: 0,
             app_queued: true,
             app_due: true,

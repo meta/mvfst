@@ -81,10 +81,12 @@ use crate::Sealer;
 use crate::SendOrder;
 use crate::SlotId;
 use crate::SrcPortBlocklist;
+use crate::Stop;
 use crate::StreamReady;
 use crate::Tick;
 use crate::TransportConfig;
 use crate::TxLimits;
+use crate::TxOutcome;
 use crate::cc::Cc;
 use crate::cc::CcConfig;
 use crate::cc::CongestionSignal;
@@ -1566,6 +1568,11 @@ fn rebound_port() -> SocketAddr {
 /// Returns the datagrams `conn` sends now, to a backend with release support, which a connection
 /// with a build horizon needs.
 fn transmit(conn: &mut Connection, now: Instant) -> Vec<SentDatagram> {
+    transmit_outcome(conn, now).1
+}
+
+/// Returns the outcome of the attempt [`transmit`] makes, and its datagrams.
+fn transmit_outcome(conn: &mut Connection, now: Instant) -> (TxOutcome, Vec<SentDatagram>) {
     let mut sink = VecSink::new(1500);
     let limits = TxLimits {
         now,
@@ -1577,8 +1584,8 @@ fn transmit(conn: &mut Connection, now: Instant) -> Vec<SentDatagram> {
             tick: Tick(0),
         }),
     };
-    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
-    sink.take()
+    let outcome = conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    (outcome, sink.take())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1726,6 +1733,31 @@ fn a_probe_from_a_new_address_is_answered_there_without_migrating() {
     );
     assert!(there[0].data.len() >= 1200, "{}", there[0].data.len());
     assert_eq!(server.remote_address(), client_addr());
+}
+
+#[test]
+fn an_attempt_that_sends_an_alternate_path_response_into_a_full_window_counts_as_cwnd_blocked() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    let server = pair.server.conn_mut();
+    let id = server.open_stream(Dir::Uni, ORDER).unwrap();
+    let (mut data, mut finished) = (Bytes::from(pattern(1 << 16)), false);
+    push(server, id, &mut data, &mut finished);
+    let (filled, _) = transmit_outcome(server, now);
+    assert_eq!(filled.stop, Stop::Cwnd, "{filled:?}");
+    // The probe is the client's next packet, so it does not make an ACK due at once.
+    let probe = from_client(
+        &pair,
+        0,
+        &[Frame::PathChallenge([3; 8]), Frame::Padding { len: 1200 }],
+    );
+    let server = pair.server.conn_mut();
+    deliver(server, now, stranger(), probe);
+    let (check, sent) = transmit_outcome(server, now);
+    let to: Vec<_> = sent.iter().map(|d| (d.meta.dst, d.meta.path)).collect();
+    assert_eq!(to, [(stranger(), PathId(1))]);
+    assert_eq!(check.stop, Stop::Cwnd);
+    assert!(check.cwnd_blocked, "{check:?}");
 }
 
 /// Returns the sizes of the datagrams among `sent` that went to `to` and carry a path frame that

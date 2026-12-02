@@ -1952,6 +1952,82 @@ fn a_short_credit_goes_to_the_start_packet_before_any_joiner() {
     assert_eq!(packet_types(&datagram), [PacketType::Initial]);
 }
 
+/// Returns a server, its client and the instant, once the server's first flight has filled its
+/// window of 2 datagrams with credit left.
+fn window_full_before_validation() -> Accepted {
+    let setup = Setup {
+        cert_names: 120,
+        server_transport: TransportConfig::builder()
+            .initial_window(2)
+            .build()
+            .unwrap(),
+        ..Setup::default()
+    };
+    let mut accepted = accepted(&setup);
+    let server = &mut accepted.server;
+    let filled = server.poll_transmit(
+        &limits(accepted.now),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+    );
+    assert_eq!(filled.stop, Stop::Cwnd, "{filled:?}");
+    accepted
+}
+
+/// Leaves `server` one byte of anti-amplification credit, less than any packet takes.
+fn short_credit(server: &mut Connection) {
+    server.path.sent = 3 * server.path.received - 1;
+}
+
+#[test]
+fn a_write_check_with_an_ack_due_and_short_credit_does_not_count_as_cwnd_blocked() {
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = window_full_before_validation();
+    short_credit(&mut server);
+    let idle = server.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer);
+    assert!(idle.cwnd_blocked, "with nothing due: {idle:?}");
+    let ping = Forge {
+        len: 1200,
+        ..Forge::of(&client, Space::Initial, 1, &[Frame::Ping])
+    };
+    deliver(&mut server, now, client_addr(), ping.seal(&client));
+    short_credit(&mut server);
+    let check = server.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer);
+    assert!(server.bytes_in_flight() >= server.stats().cwnd);
+    assert_eq!((check.datagrams, check.stop), (0, Stop::Amplification));
+    // mvfst's write check returns on the due ACK before it looks at the window.
+    assert!(!check.cwnd_blocked, "{check:?}");
+}
+
+#[test]
+fn a_write_check_with_probes_due_and_short_credit_does_not_count_as_cwnd_blocked() {
+    let Accepted {
+        now, mut server, ..
+    } = window_full_before_validation();
+    let sent = server.path.sent;
+    short_credit(&mut server);
+    let idle = server.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer);
+    assert!(idle.cwnd_blocked, "with nothing due: {idle:?}");
+    // The credit left after the flight arms the PTO.
+    server.path.sent = sent;
+    let pto = server.next_deadline().unwrap();
+    server.on_deadline(pto);
+    assert!(
+        Space::ALL
+            .into_iter()
+            .any(|space| server.recovery.probes_due(space) > 0)
+    );
+    short_credit(&mut server);
+    let check = server.poll_transmit(&limits(pto), &mut VecSink::new(1500), &mut InlineSealer);
+    assert!(server.bytes_in_flight() >= server.stats().cwnd);
+    assert_eq!((check.datagrams, check.stop), (0, Stop::Amplification));
+    // mvfst's write check returns on the due probes before it looks at the window.
+    assert!(!check.cwnd_blocked, "{check:?}");
+}
+
 /// Returns whether a packet's plaintext holds a CONNECTION_CLOSE of either type.
 fn holds_close(plaintext: &[u8]) -> bool {
     Frames::new(plaintext).map(Result::unwrap).any(|frame| {

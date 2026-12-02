@@ -242,6 +242,7 @@ impl<P: Prioritizer> Connection<P> {
                 pacing_at: None,
                 ahead: None,
                 due: false,
+                cwnd_blocked: false,
             };
         }
         // A connection configured without pacing never paces, so its attempts run an instance whose
@@ -271,6 +272,7 @@ impl<P: Prioritizer> Connection<P> {
             pacing_at: None,
             ahead: None,
             due: false,
+            cwnd_blocked: false,
         };
         let mut skipped = SourceSet::default();
         let mut empty = SourceSet::default();
@@ -314,6 +316,11 @@ impl<P: Prioritizer> Connection<P> {
             let joins = JoinLimits { empty, ..joins };
             let Some(start) = scan.start else {
                 (out.stop, out.pacing_at) = self.classify(&scan.blocked);
+                // The attempt's write check. Like mvfst's, it finds a due ACK or probe before it
+                // looks at the window, whatever the credit.
+                out.cwnd_blocked = self.recovery.bytes_in_flight() >= self.cc.cwnd()
+                    && !scan.blocked.holds_ack_or_probe()
+                    && self.state == State::Open;
                 break;
             };
             if out.datagrams == lim.max_segments {
@@ -544,7 +551,7 @@ impl<P: Prioritizer> Connection<P> {
                         }
                     }
                     Start::Never => {}
-                    Start::Blocked(block) => blocked.note(block),
+                    Start::Blocked(block) => blocked.note(cand.class, block),
                 }
             }
         }
@@ -2298,6 +2305,7 @@ mod tests {
             pacing_at: None,
             ahead: None,
             due: false,
+            cwnd_blocked: false,
         };
         conn.end_run(
             &mut sink,

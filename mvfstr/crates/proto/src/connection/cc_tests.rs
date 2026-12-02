@@ -996,6 +996,155 @@ fn an_unpaced_sender_fills_each_attempt_with_one_run_up_to_the_window() {
     assert_eq!(seen, [full(), full(), (vec![12], Stop::Cwnd)]);
 }
 
+/// Returns a pair whose unpaced client has filled its window of 100 datagrams from a backlog of
+/// more than the window, at the pair's instant.
+fn window_full() -> Pair {
+    let mut pair = backlogged(|c| c.pacing(false), 150_000);
+    let now = pair.now;
+    let (_, filled) = wake(&mut pair, now);
+    assert_eq!(filled.stop, Stop::Cwnd, "{filled:?}");
+    pair
+}
+
+#[test]
+fn a_write_check_that_finds_the_window_full_with_data_waiting_counts_as_cwnd_blocked() {
+    let mut pair = window_full();
+    let now = pair.now;
+    let check = attempt(&mut pair, now);
+    assert_eq!((check.datagrams, check.stop), (0, Stop::Cwnd));
+    assert!(check.cwnd_blocked, "{check:?}");
+}
+
+/// Returns a pair whose unpaced client has a window of 100 datagrams, one RTT after the handshake,
+/// with a stream of each of `lens` bytes queued, and those streams.
+fn queued(lens: &[u64]) -> (Pair, Vec<StreamId>) {
+    let client = config(|c| c.pacing(false).initial_window(100));
+    let (_, mut pair) = handshake(setup(client).pair());
+    pair.run(pair.now + RTT);
+    let conn = pair.client.conn_mut();
+    let ids = lens
+        .iter()
+        .map(|&len| {
+            let id = conn.open_stream(Dir::Uni, ORDER).unwrap();
+            let len = usize::try_from(len).unwrap();
+            let mut data = Bytes::from(pattern(len));
+            assert_eq!(conn.stream(id).unwrap().send(&mut data), Ok(len));
+            id
+        })
+        .collect();
+    (pair, ids)
+}
+
+#[test]
+fn a_write_check_that_finds_the_window_full_with_nothing_waiting_counts_as_cwnd_blocked() {
+    // The streams of a backlog larger than the window, queued again with only the bytes that
+    // filled it, leave nothing waiting once they fill it.
+    let (mut backlog, ids) = queued(&[65_536, 65_536, 20_000]);
+    let now = backlog.now;
+    assert_eq!(wake(&mut backlog, now).1.stop, Stop::Cwnd);
+    let conn = backlog.client.conn_mut();
+    let sent: Vec<u64> = ids
+        .iter()
+        .map(|&id| conn.stream(id).unwrap().sent_end())
+        .filter(|&end| end > 0)
+        .collect();
+    let (mut pair, _) = queued(&sent);
+    // The new pair's virtual clock starts at its own epoch, later than the backlog's.
+    let now = pair.now;
+    let (_, filled) = wake(&mut pair, now);
+    let conn = pair.client.conn();
+    assert_eq!(filled.stop, Stop::Idle, "{filled:?}");
+    assert!(
+        conn.bytes_in_flight() >= conn.stats().cwnd,
+        "{:?}",
+        conn.stats()
+    );
+    let check = attempt(&mut pair, now);
+    assert_eq!((check.datagrams, check.stop), (0, Stop::Idle));
+    assert!(check.cwnd_blocked, "{check:?}");
+}
+
+#[test]
+fn an_attempt_that_sends_a_due_ack_into_a_full_window_counts_as_cwnd_blocked() {
+    let mut pair = window_full();
+    let now = pair.now;
+    // The packets follow a gap in the packet numbers, which makes an ACK due at once.
+    from_server(&mut pair, now, &[&[Frame::Ping], &[Frame::Ping]]);
+    let check = attempt(&mut pair, now);
+    assert_eq!((check.datagrams, check.stop), (1, Stop::Cwnd));
+    assert!(check.cwnd_blocked, "{check:?}");
+}
+
+#[test]
+fn only_the_attempt_that_sends_the_last_due_probe_counts_as_cwnd_blocked() {
+    let mut pair = window_full();
+    let conn = pair.client.conn_mut();
+    let pto = conn.next_deadline().unwrap();
+    conn.on_deadline(pto);
+    assert_eq!(conn.recovery.probes_due(Space::Data), 2);
+    let one = TxLimits {
+        max_segments: 1,
+        ..limits(pto)
+    };
+    let mut probe = || conn.poll_transmit(&one, &mut VecSink::new(1500), &mut InlineSealer);
+    let first = probe();
+    assert_eq!((first.datagrams, first.stop), (1, Stop::BatchFull));
+    assert!(!first.cwnd_blocked, "with a probe still due: {first:?}");
+    let last = probe();
+    assert_eq!((last.datagrams, last.stop), (1, Stop::Cwnd));
+    assert!(last.cwnd_blocked, "{last:?}");
+}
+
+#[test]
+fn an_attempt_that_sends_and_then_stops_on_the_window_counts_as_cwnd_blocked() {
+    let mut pair = backlogged(|c| c.pacing(false), 150_000);
+    let now = pair.now;
+    let (sent, last) = wake(&mut pair, now);
+    assert_eq!((sent, last.datagrams, last.stop), (100, 12, Stop::Cwnd));
+    assert!(last.cwnd_blocked, "{last:?}");
+}
+
+#[test]
+fn an_attempt_that_sends_and_leaves_the_window_open_does_not_count_as_cwnd_blocked() {
+    let (mut pair, _) = queued(&[10_000]);
+    let now = pair.now;
+    let open = attempt(&mut pair, now);
+    let conn = pair.client.conn();
+    assert_eq!(open.stop, Stop::Idle, "{open:?}");
+    assert!(open.datagrams > 0 && conn.bytes_in_flight() < conn.stats().cwnd);
+    assert!(!open.cwnd_blocked, "{open:?}");
+    // With more than the rest of the window queued, the attempt that fills it counts.
+    let conn = pair.client.conn_mut();
+    let mut data = Bytes::from(pattern(150_000));
+    while !data.is_empty() {
+        let id = conn.open_stream(Dir::Uni, ORDER).unwrap();
+        conn.stream(id).unwrap().send(&mut data).unwrap();
+    }
+    let (_, filled) = wake(&mut pair, now);
+    assert_eq!(filled.stop, Stop::Cwnd, "{filled:?}");
+    assert!(filled.cwnd_blocked, "{filled:?}");
+}
+
+#[test]
+fn the_attempts_of_a_closing_connection_do_not_count_as_cwnd_blocked() {
+    let mut pair = window_full();
+    let now = pair.now;
+    pair.client
+        .conn_mut()
+        .close(now, AppCode::from_u32(1), Bytes::new());
+    let close = attempt(&mut pair, now);
+    let after = attempt(&mut pair, now);
+    let conn = pair.client.conn();
+    assert!(
+        conn.bytes_in_flight() >= conn.stats().cwnd,
+        "{:?}",
+        conn.stats()
+    );
+    assert_eq!((close.datagrams, after.datagrams), (1, 0));
+    assert!(!close.cwnd_blocked, "{close:?}");
+    assert!(!after.cwnd_blocked, "{after:?}");
+}
+
 #[test]
 fn a_paced_sender_stops_until_its_next_release_and_sends_nothing_before_it() {
     let mut pair = backlogged(|c| c, 100_000);
