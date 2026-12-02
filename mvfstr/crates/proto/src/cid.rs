@@ -53,12 +53,16 @@ pub enum CidLayout {
     /// workers. With so few random bits, an ID that a connection issues after the handshake can
     /// collide with an ID of another connection, and packets sent to it then reach the other one.
     MvfstV2 {
-        /// The host ID. IDs carry its low 24 bits: an endpoint truncates a wider one and counts
-        /// it in [`Endpoint::host_id_truncations`](crate::Endpoint::host_id_truncations).
+        /// The host ID the endpoint starts with, which
+        /// [`Endpoint::set_host_id`](crate::Endpoint::set_host_id) changes. IDs carry its low 24
+        /// bits: an endpoint truncates a wider one and counts it in
+        /// [`Endpoint::host_id_truncations`](crate::Endpoint::host_id_truncations).
         host_id: u32,
         /// The host ID before the last change, or 0 if it has not changed, as in mvfst. The IDs
         /// the endpoint issues carry `host_id`, but a route miss takes a version 2 ID of either
-        /// host, by its low 24 bits, as one of this host.
+        /// host, by its low 24 bits, as one of this host. The endpoint starts with this value,
+        /// and each change by [`Endpoint::set_host_id`](crate::Endpoint::set_host_id) replaces it
+        /// with the host ID changed from.
         prev_host_id: u32,
         /// The process bit, which differs between a server process and the one that takes over
         /// its sockets.
@@ -83,7 +87,7 @@ impl CidLayout {
 }
 
 /// The largest host ID a version 2 connection ID carries.
-const MAX_HOST_ID: u32 = 0xff_ffff;
+pub(crate) const MAX_HOST_ID: u32 = 0xff_ffff;
 
 /// The fields of an mvfst version 2 server connection ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +270,15 @@ impl CidGenerator {
     /// [`CidLayout::Random`].
     pub(crate) fn v2(&self) -> Option<MvfstV2Fields> {
         self.v2
+    }
+
+    /// Makes the IDs generated from now on carry the low 24 bits of `host_id`, under
+    /// [`CidLayout::MvfstV2`]. Returns the host ID they carried until now if that changes, or
+    /// `None` if it does not or the layout is [`CidLayout::Random`].
+    pub(crate) fn set_host_id(&mut self, host_id: u32) -> Option<u32> {
+        let fields = self.v2.as_mut()?;
+        let old = std::mem::replace(&mut fields.host_id, host_id & MAX_HOST_ID);
+        (fields.host_id != old).then_some(old)
     }
 
     /// Returns the worker `cid` names, or `None` when one worker issues every ID or, under

@@ -1734,6 +1734,20 @@ impl<P: Prioritizer> Connection<P> {
         }
     }
 
+    /// Makes the connection IDs this connection issues from now on carry the low 24 bits of
+    /// `host_id`, under [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2). The IDs it issued
+    /// before keep routing to it. The endpoint's own change is
+    /// [`Endpoint::set_host_id`](crate::Endpoint::set_host_id).
+    pub fn set_host_id(&mut self, host_id: u32) {
+        self.cid_gen.set_host_id(host_id);
+    }
+
+    /// Returns the host ID that the connection IDs this connection draws carry, for
+    /// [`testing::host_id`](crate::testing::host_id).
+    pub(crate) fn host_id(&self) -> Option<u32> {
+        self.cid_gen.v2().map(|fields| fields.host_id)
+    }
+
     /// Returns the peer's connection IDs this connection may send with, by sequence number, for
     /// [`testing::peer_cids`](crate::testing::peer_cids).
     pub(crate) fn peer_cids(&self) -> Vec<(u64, ConnectionId)> {

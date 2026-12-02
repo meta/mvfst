@@ -1040,6 +1040,17 @@ fn route_misses_that_drop_allocate_nothing_under_the_version_2_layout() {
     }
 }
 
+#[test]
+fn a_host_id_change_allocates_nothing_at_the_endpoint_or_a_connection() {
+    let mut pair = connected(v2_census_config());
+    let before = ALLOCATIONS.with(Cell::get);
+    let changed = pair.server.endpoint.set_host_id(0x0d_0e0f);
+    pair.server.conn_mut().set_host_id(0x0d_0e0f);
+    let allocations = ALLOCATIONS.with(Cell::get) - before;
+    assert!(changed);
+    assert_eq!(allocations, 0);
+}
+
 /// The STREAM frames of a census read cycle.
 const CYCLE_FRAMES: u64 = 48;
 /// The length of each census STREAM frame.

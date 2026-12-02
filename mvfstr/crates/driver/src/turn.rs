@@ -725,6 +725,8 @@ struct Sched {
     quiesce: Option<Quiesce>,
     /// Under a work budget, the quiesce sweeps not finished.
     sweeps: Sweeps,
+    /// A host-ID change not yet pushed to every connection.
+    host_push: Option<HostIdPush>,
     /// Connections taken from the ready queue and not yet served, oldest first, each with the
     /// time the intake took it.
     ready: VecDeque<(Instant, ConnKey)>,
@@ -1023,6 +1025,15 @@ impl Sweeps {
     }
 }
 
+/// A host-ID change that the intake pushes to the connections live when it came.
+#[derive(Clone, Copy, Debug)]
+struct HostIdPush {
+    /// The host ID the connections' generators take.
+    host_id: u32,
+    /// The next slab index the push walks.
+    next: u32,
+}
+
 /// Which source of intake work waited longest.
 enum Due {
     Deadline,
@@ -1129,6 +1140,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 quiesce_request: None,
                 quiesce: None,
                 sweeps: Sweeps::default(),
+                host_push: None,
                 ready: VecDeque::new(),
                 fresh: Vec::new(),
                 rx_resume: None,
@@ -1357,6 +1369,15 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     #[cfg(test)]
     pub(crate) fn fine_plans(&self) -> u32 {
         self.sched.borrow().host_wake.fine_plans()
+    }
+
+    /// Runs one turn, as a poll without a work budget does, and returns whether the turn asked for
+    /// another before the task may wait. A turn that ends waiting leaves the host wake armed with
+    /// a waker that does nothing, so the test polls the task for its wakes after.
+    #[cfg(test)]
+    pub(crate) fn run_turn(&self) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        matches!(self.turn(&mut cx, None), Next::Again)
     }
 
     /// Returns what the transmit phases have done so far.
@@ -1608,6 +1629,17 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         self.endpoint.borrow_mut().set_new_connection_gate(gate);
     }
 
+    /// Changes the host ID that the endpoint's connection IDs carry, as [`Endpoint::set_host_id`]
+    /// describes. If that changed them, the intake pushes the new one to every connection from the
+    /// first slab entry on, starting again if a push was running, and the task is woken for it.
+    pub(crate) fn set_host_id(&self, host_id: u32) {
+        if !self.endpoint.borrow_mut().set_host_id(host_id) {
+            return;
+        }
+        self.sched.borrow_mut().host_push = Some(HostIdPush { host_id, next: 0 });
+        self.shared.wake_task();
+    }
+
     /// Returns where the counters are kept once the driver has ended.
     pub(crate) fn last_stats(&self) -> Rc<Cell<EndpointStats>> {
         Rc::clone(&self.last)
@@ -1822,6 +1854,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             self.turn_polls.set(0);
             self.turn_handshakes.set(0);
         }
+        // Whether the intake left connections that a host-ID change has not reached.
+        let mut pushing = false;
         for phase in Phase::ALL.into_iter().skip_while(|&phase| phase != start) {
             if phase == Phase::FirstTransmit && self.rx_owed.get() {
                 continue;
@@ -1837,6 +1871,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             match phase {
                 Phase::Intake => {
                     self.quiesce_steps(now);
+                    if !self.stopped.get() {
+                        pushing = self.push_host_id();
+                    }
                     if !self.stopped.get() {
                         self.intake(now, cx);
                     }
@@ -1875,7 +1912,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         if start != Phase::Intake {
             return Next::Again;
         }
-        self.park(cx)
+        self.park(cx, pushing)
     }
 
     /// Returns whether a unit of `kind` may run. Without a work budget, and for a poll's first
@@ -2087,6 +2124,45 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             walked += stop - next;
             self.sched.borrow_mut().sweeps.next = stop;
         }
+    }
+
+    /// Pushes a host-ID change to the connections' generators from its cursor on, as
+    /// [`walk_sweeps`](Self::walk_sweeps) walks: at most [`SWEEP_PER_TURN`] slab entries a turn, in
+    /// steps of [`BUDGET_STEP`] that are units of work, and a stop keeps the cursor for the next
+    /// turn. Returns whether connections are left to push to.
+    fn push_host_id(&self) -> bool {
+        let Some(push) = self.sched.borrow().host_push else {
+            return false;
+        };
+        self.walk_host_push(push)
+    }
+
+    /// Walks `push` on from its cursor, as [`push_host_id`](Self::push_host_id) describes.
+    #[cold]
+    fn walk_host_push(&self, mut push: HostIdPush) -> bool {
+        let end = self.slab.borrow().end();
+        let mut walked = 0;
+        while push.next < end {
+            if walked == SWEEP_PER_TURN || !self.gate(UnitKind::Sweep, None) {
+                self.sched.borrow_mut().host_push = Some(push);
+                return true;
+            }
+            let stop = end.min(push.next + (BUDGET_STEP as u32).min(SWEEP_PER_TURN - walked));
+            for index in push.next..stop {
+                let Some(key) = self.slab.borrow().key_at(index) else {
+                    continue;
+                };
+                self.with_entry(key, "host id", |entry| {
+                    #[cfg(test)]
+                    self.record.borrow_mut().marks.push(Mark::HostId(key));
+                    entry.conn.set_host_id(push.host_id);
+                });
+            }
+            walked += stop - push.next;
+            push.next = stop;
+        }
+        self.sched.borrow_mut().host_push = None;
+        false
     }
 
     fn sweep_entry(
@@ -4201,8 +4277,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     }
 
     /// Decides between another turn, waiting for a wake and finishing, and arms the host wake
-    /// before waiting.
-    fn park(&self, cx: &mut Context<'_>) -> Next {
+    /// before waiting. `pushing` is whether the turn's intake left connections that a host-ID
+    /// change has not reached.
+    fn park(&self, cx: &mut Context<'_>, pushing: bool) -> Next {
         self.flush_resyncs();
         let now = self.clock();
         if let Some(budget) = &self.budget {
@@ -4227,6 +4304,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             || mem::take(&mut sched.rx_more)
             || sched.quiesce_request.is_some()
             || !sched.sweeps.is_empty()
+            || pushing
             || (!sched.parked.is_empty() && !sched.server_blocked)
             || self.tls.as_ref().is_some_and(TlsHosting::has_work)
         {
@@ -4606,6 +4684,8 @@ pub(crate) enum Mark {
     Turn,
     /// A quiesce sweep walked this connection.
     Swept(ConnKey),
+    /// A host-ID push reached this connection.
+    HostId(ConnKey),
     /// The connection, parked on the server socket, was marked for another attempt.
     Remarked(ConnKey),
     /// The batch of this connection's own socket was delivered from datagram `start` to datagram

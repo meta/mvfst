@@ -434,6 +434,12 @@ pub fn peer_cids(conn: &Connection) -> Vec<(u64, ConnectionId)> {
     conn.peer_cids()
 }
 
+/// Returns the host ID that the connection IDs `conn` draws from now on carry, or `None` unless
+/// its endpoint issues IDs in [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2).
+pub fn host_id(conn: &Connection) -> Option<u32> {
+    conn.host_id()
+}
+
 /// One side of a [`Pair`].
 #[derive(Debug)]
 pub struct Peer {

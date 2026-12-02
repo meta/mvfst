@@ -24,6 +24,7 @@ use std::time::Instant;
 use mvfstr_io::Backend;
 use mvfstr_io::TxBackend;
 use mvfstr_proto::AckPolicy;
+use mvfstr_proto::CidLayout;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::ConnKey;
 use mvfstr_proto::ConnOptions;
@@ -110,6 +111,8 @@ struct ServerPlan {
     /// The transport settings of the connections the server accepts, if not the lab's; they
     /// take the place of `paced` and `window`.
     transport: Option<fn() -> Arc<TransportConfig>>,
+    /// The layout of the connection IDs that both drivers issue.
+    cid_layout: CidLayout,
 }
 
 impl Default for ServerPlan {
@@ -131,6 +134,7 @@ impl Default for ServerPlan {
             window: None,
             waiting_initial_bytes: None,
             transport: None,
+            cid_layout: CidLayout::Random,
         }
     }
 }
@@ -175,13 +179,15 @@ impl Scene {
             window,
             waiting_initial_bytes,
             transport: accepted_transport,
+            cid_layout,
         } = plan;
-        let endpoint = if build_horizon.is_zero() {
+        let endpoint = if build_horizon.is_zero() && cid_layout == CidLayout::Random {
             endpoint
         } else {
             endpoint
                 .to_builder()
                 .build_horizon(build_horizon)
+                .cid_layout(cid_layout)
                 .build()
                 .expect("an endpoint config")
         };
@@ -3185,6 +3191,144 @@ fn a_quiesce_sweep_that_a_check_stops_goes_on_from_its_cursor_in_the_next_turn()
         (cursor..CONNECTIONS).collect::<Vec<_>>(),
         "the sweep goes on from its cursor"
     );
+}
+
+/// The host ID the connections of the host-ID push tests start with.
+const HOST_A: u32 = 0x0a_0a0a;
+/// The host ID they change to.
+const HOST_B: u32 = 0x0b_0b0b;
+/// The host ID they change to after [`HOST_B`].
+const HOST_C: u32 = 0x0c_0c0c;
+
+/// Returns a scene whose drivers issue version 2 connection IDs of [`HOST_A`], with `n` client
+/// connections that stay at their first flight, under the client budget `budget`.
+fn host_id_scene(n: usize, budget: Option<WorkBudget>) -> Scene {
+    let mut scene = Scene::new(ServerPlan {
+        client_budget: budget,
+        cid_layout: CidLayout::MvfstV2 {
+            host_id: HOST_A,
+            prev_host_id: 0,
+            process: false,
+        },
+        ..ServerPlan::default()
+    });
+    scene.connect_nowhere(n);
+    assert_eq!(holding(&scene, HOST_A), n);
+    scene
+}
+
+/// Returns how many of the client's connections draw IDs of `host_id`.
+fn holding(scene: &Scene, host_id: u32) -> usize {
+    let ids = scene.client.host_ids();
+    ids.iter().filter(|&&id| id == Some(host_id)).count()
+}
+
+/// Returns the slots of the connections a host-ID push reached in `marks`, in order.
+fn pushed(marks: &[Mark]) -> Vec<u32> {
+    marks
+        .iter()
+        .filter_map(|mark| match mark {
+            Mark::HostId(key) => Some(key.index),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_host_id_change_reaches_2_500_idle_connections_over_three_turns_at_most_1_024_a_turn() {
+    let scene = host_id_scene(2_500, None);
+    let core = scene.client_core();
+    scene.client.set_host_id(HOST_B);
+    let mut again = Vec::new();
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        again.push(core.run_turn());
+        held.push(holding(&scene, HOST_B));
+    }
+    assert_eq!(held, [1_024, 2_048, 2_500]);
+    assert_eq!(
+        pushed(&scene.client.tx_record().marks),
+        (0..2_500).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        again,
+        [true, true, false],
+        "the push asks for each turn it needs"
+    );
+}
+
+#[test]
+fn under_a_budget_a_host_id_push_stops_after_its_step_and_goes_on_from_its_cursor() {
+    let budget = WorkBudget::new(SLICE);
+    let scene = host_id_scene(200, Some(budget.clone()));
+    scene.client.set_host_id(HOST_B);
+    // Each poll runs on a grant: its first unit runs, and its next check stops it.
+    budget.set_hold(true);
+    budget.grant();
+    let first = scene.poll_client();
+    assert_eq!(pushed(&first), (0..64).collect::<Vec<_>>(), "{first:?}");
+    assert_eq!(stop(&first), Some(Phase::Intake), "{first:?}");
+    assert_eq!(holding(&scene, HOST_B), 64);
+    let mut later = Vec::new();
+    for polls in 0.. {
+        if later.len() == 200 - 64 {
+            break;
+        }
+        assert!(polls < 100, "the push finishes: {later:?}");
+        budget.grant();
+        let marks = scene.poll_client();
+        let walked = pushed(&marks);
+        assert!(walked.len() <= 64, "one step a poll: {marks:?}");
+        later.extend(walked);
+    }
+    assert_eq!(later, (64..200).collect::<Vec<_>>(), "it goes on from 64");
+    assert_eq!(holding(&scene, HOST_B), 200);
+}
+
+#[test]
+fn an_idle_driver_wakes_for_a_host_id_change_and_finishes_the_push_without_traffic() {
+    let scene = host_id_scene(2_500, None);
+    assert!(
+        !scene.lab.queued(scene.client_task),
+        "the client waits with nothing due"
+    );
+    let before = scene.client.tx_record().marks.len();
+    scene.lab.net.clear_events();
+    scene.client.set_host_id(HOST_B);
+    scene.lab.settle();
+    assert_eq!(holding(&scene, HOST_B), 2_500);
+    let marks = scene.client.tx_record().marks[before..].to_vec();
+    let turns = marks.iter().filter(|mark| **mark == Mark::Turn).count();
+    assert!(turns >= 3, "{turns} turns");
+    assert!(
+        !scene.lab.queued(scene.client_task),
+        "the client waits again"
+    );
+    let built: u32 = scene
+        .lab
+        .net
+        .events()
+        .iter()
+        .map(|event| match event {
+            NetEvent::Built(_, _, datagrams) => u32::from(*datagrams),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(built, 0, "no datagram is sent");
+}
+
+#[test]
+fn a_second_host_id_change_mid_push_leaves_every_connection_with_the_newer_id() {
+    let scene = host_id_scene(2_500, None);
+    let core = scene.client_core();
+    scene.client.set_host_id(HOST_B);
+    core.run_turn();
+    assert_eq!(holding(&scene, HOST_B), 1_024);
+    scene.client.set_host_id(HOST_C);
+    for _ in 0..3 {
+        core.run_turn();
+    }
+    assert_eq!(holding(&scene, HOST_C), 2_500);
 }
 
 #[test]

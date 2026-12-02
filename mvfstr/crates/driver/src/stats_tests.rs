@@ -931,6 +931,89 @@ fn time_takes_through_the_driver_over_50k_idle_connections() {
     assert_eq!(visits as usize, TAKES * crate::stats::IDLE_HARVESTS);
 }
 
+/// Times each turn of a server driver over 50,000 idle connections through a host-ID change, in
+/// ns, with the connections each turn updated, until the push has reached every connection, and
+/// then 20 turns with no change. Run it on demand, with `--ignored`, in an optimized build.
+#[test]
+#[ignore = "a timing harness, run on demand in an optimized build"]
+fn time_turns_through_a_host_id_change_over_50k_idle_connections() {
+    const CONNECTIONS: usize = 50_000;
+    const BATCH: usize = 500;
+    const QUIET_TURNS: usize = 20;
+    const NEW_HOST: u32 = 0x0b_0b0b;
+    let rig = Rig::new(Plan {
+        cid_layout: CidLayout::MvfstV2 {
+            host_id: 0x0a_0a0a,
+            prev_host_id: 0,
+            process: false,
+        },
+        ..Plan::default()
+    });
+    let setup = std::time::Instant::now();
+    while rig.accepted.borrow().len() < CONNECTIONS {
+        let from = rig.accepted.borrow().len();
+        let clients: Vec<Rc<Probe>> = (0..BATCH)
+            .map(|_| rig.connect(config(Settings::default()), 0, Some(0)).0)
+            .collect();
+        let accepted = Rc::clone(&rig.accepted);
+        rig.lab.run_until(|| {
+            clients.iter().all(|client| client.connected.get())
+                && accepted
+                    .borrow()
+                    .get(from..from + BATCH)
+                    .is_some_and(|servers| servers.iter().all(|(server, _)| server.connected.get()))
+        });
+    }
+    let setup = setup.elapsed();
+    rig.lab.run_quiet(Duration::from_millis(500));
+    let core = rig.server.core().expect("the driver runs");
+    let holding = || {
+        let ids = rig.server.host_ids();
+        ids.iter().filter(|&&id| id == Some(NEW_HOST)).count()
+    };
+    rig.server.set_host_id(NEW_HOST);
+    // Each turn of the push: its time in ns and the connections it updated.
+    let mut push: Vec<(u128, usize)> = Vec::new();
+    let mut held = 0;
+    while held < CONNECTIONS {
+        assert!(
+            push.len() <= CONNECTIONS / 1_024 + 1,
+            "the push ends: {push:?}"
+        );
+        let start = std::time::Instant::now();
+        core.run_turn();
+        let time = start.elapsed().as_nanos();
+        let now_held = holding();
+        push.push((time, now_held - held));
+        held = now_held;
+    }
+    let quiet: Vec<u128> = (0..QUIET_TURNS)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            core.run_turn();
+            start.elapsed().as_nanos()
+        })
+        .collect();
+    let (longest, updated) = push
+        .iter()
+        .copied()
+        .max_by_key(|&(time, _)| time)
+        .expect("a turn of the push");
+    let most = push.iter().map(|&(_, n)| n).max().unwrap_or(0);
+    let mut sorted = quiet.clone();
+    sorted.sort_unstable();
+    eprintln!(
+        "{CONNECTIONS} connections set up in {setup:?}; turns of the push (ns, connections \
+         updated): {push:?}; turns with no change (ns): {quiet:?}; the longest turn of the push: \
+         {} us, updating {updated}; the most updated in a turn: {most}; the median turn with no \
+         change: {} ns",
+        longest / 1_000,
+        sorted[QUIET_TURNS / 2],
+    );
+    assert!(most <= 1_024, "{push:?}");
+    assert_eq!(held, CONNECTIONS);
+}
+
 #[test]
 fn each_confirmed_connection_gives_one_rtt_sample_idle_or_not() {
     let rig = Rig::new(Plan::default());

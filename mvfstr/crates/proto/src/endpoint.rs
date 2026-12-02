@@ -81,6 +81,7 @@ use crate::RxDatagram;
 use crate::RxMeta;
 use crate::ServerConfig;
 use crate::cid::CidGenerator;
+use crate::cid::MAX_HOST_ID;
 use crate::cid::parse_v2;
 use crate::connection::ConnSetup;
 use crate::connection::DatagramPool;
@@ -146,7 +147,8 @@ pub enum RxDropReason {
     UnknownConnection,
     /// An Initial in a datagram smaller than 1200 bytes, which RFC 9000 requires a server to drop.
     ShortInitial,
-    /// A long-header packet of a version we do not accept, too small for Version Negotiation.
+    /// A long-header packet of a version we do not accept, too small for Version Negotiation, or,
+    /// on a server, a Version Negotiation packet for an unknown connection, as mvfst drops one.
     UnsupportedVersion,
     /// A new connection, but the endpoint does not have a server config.
     NotListening,
@@ -1012,6 +1014,10 @@ impl<P: Prioritizer> Endpoint<P> {
                     None => Route::Drop(RxDropReason::UnknownConnection),
                 }
             }
+            // As mvfst does, a server drops it before it reads the connection ID.
+            Header::VersionNegotiation(_) if self.server.is_some() => {
+                Route::Drop(RxDropReason::UnsupportedVersion)
+            }
             // The arms above take Initial, 0-RTT and 1-RTT, so this is a Handshake packet, a Retry
             // or Version Negotiation.
             Header::Protected(_) | Header::Retry(_) | Header::VersionNegotiation(_) => {
@@ -1036,10 +1042,10 @@ impl<P: Prioritizer> Endpoint<P> {
         }
     }
 
-    /// Routes a Handshake, Retry or Version Negotiation packet whose connection ID `dcid` routes to
-    /// no connection. Under [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2), by what
-    /// [`classify`](Self::classify) reads in the ID; but it never gets a reset, as its sender may
-    /// not hold a reset token yet.
+    /// Routes a Handshake or Retry packet, or a Version Negotiation packet that reaches an endpoint
+    /// that does not serve, whose connection ID `dcid` routes to no connection. Under
+    /// [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2), by what [`classify`](Self::classify)
+    /// reads in the ID; but it never gets a reset, as its sender may not hold a reset token yet.
     fn long_miss(&mut self, dcid: &[u8]) -> Route {
         if self.cids.v2().is_none() {
             return Route::Drop(RxDropReason::UnknownConnection);
@@ -1337,10 +1343,29 @@ impl<P: Prioritizer> Endpoint<P> {
     }
 
     /// Returns how many host IDs the endpoint truncated to the 24 bits that a version 2 connection
-    /// ID carries: 1 when the `host_id` of its [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2)
-    /// is wider, and 0 otherwise.
+    /// ID carries: the `host_id` of its [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2) and
+    /// each one [`set_host_id`](Self::set_host_id) changed to, when wider.
     pub fn host_id_truncations(&self) -> u64 {
         self.host_id_truncations
+    }
+
+    /// Changes the host ID that the connection IDs the endpoint issues carry, under
+    /// [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2), as mvfst does. The host ID it replaces
+    /// becomes the previous one, whose IDs a route miss reads as this host's, and the one before
+    /// that is no longer this host's. IDs carry the low 24 bits of `host_id`; a wider one is
+    /// counted in [`host_id_truncations`](Self::host_id_truncations).
+    ///
+    /// New connections draw IDs of the new host. A live connection draws them only after its own
+    /// [`Connection::set_host_id`](crate::Connection::set_host_id), and the IDs it issued keep
+    /// routing to it. Returns whether the IDs the endpoint issues changed: under the byte-0
+    /// layout, or when the low 24 bits equal the current host ID, nothing changes.
+    pub fn set_host_id(&mut self, host_id: u32) -> bool {
+        let Some(prev) = self.cids.set_host_id(host_id) else {
+            return false;
+        };
+        self.prev_host_id = prev;
+        self.host_id_truncations += u64::from(host_id > MAX_HOST_ID);
+        true
     }
 
     /// Checks a connection attempt that [`route`](Self::route) returned before the latest
@@ -1749,6 +1774,7 @@ mod tests {
     use crate::config::DEFAULT_REPLY_BURST;
     use crate::recovery::test_epoch;
     use crate::streams::prioritizer::MirroredUrgency;
+    use crate::testing::Pair;
     use crate::testing::TestRng;
     use crate::testing::VecSink;
     use crate::testing::fixtures::Setup;
@@ -2483,6 +2509,158 @@ mod tests {
         assert_eq!(endpoint.take_counters(), EndpointCounters::default());
     }
 
+    /// A host ID of the host ID change tests.
+    const HOST_A: u32 = 0x0a_0a0a;
+    /// The host ID that [`HOST_A`] changes to.
+    const HOST_B: u32 = 0x0b_0b0b;
+
+    /// Returns the host ID of `cid`, if it is a version 2 ID.
+    fn host_of(cid: &[u8]) -> Option<u32> {
+        match parse_v2(cid) {
+            Some(MvfstCid::V2(fields)) => Some(fields.host_id),
+            _ => None,
+        }
+    }
+
+    /// Returns a pair whose server endpoint, worker 0 of 1 in process 0, issues version 2 IDs of
+    /// `host_id`, and whose client endpoint issues random IDs. The client's connection is started.
+    fn v2_pair(host_id: u32) -> Pair {
+        let mut config = Setup::default().pair();
+        config.client_endpoint = Some(config.endpoint.clone());
+        config.endpoint = EndpointConfig::builder([7; 32])
+            .cid_layout(v2_layout(host_id, false))
+            .build()
+            .unwrap();
+        Pair::new(test_epoch(), unix_now(), config)
+    }
+
+    /// Runs `pair` past its handshake until it has exchanged its connection IDs.
+    fn settle(pair: &mut Pair) {
+        assert!(pair.handshake(pair.now + Duration::from_secs(5)));
+        pair.run(pair.now + Duration::from_millis(500));
+    }
+
+    /// Returns the server's connection IDs that `pair`'s client holds: the handshake's and those
+    /// it sent in NEW_CONNECTION_ID frames.
+    fn server_ids(pair: &Pair) -> Vec<ConnectionId> {
+        let ids: Vec<ConnectionId> = crate::testing::peer_cids(pair.client.conn())
+            .into_iter()
+            .map(|(_, cid)| cid)
+            .collect();
+        assert!(ids.len() > 1, "some sent in NEW_CONNECTION_ID: {ids:?}");
+        ids
+    }
+
+    #[test]
+    fn after_a_host_id_change_a_new_connections_ids_carry_the_new_host() {
+        let mut pair = v2_pair(HOST_A);
+        let changed = pair.server.endpoint.set_host_id(HOST_B);
+        settle(&mut pair);
+        let handshake = *pair.server.conn().local_cid();
+        assert_eq!(
+            host_of(&handshake),
+            Some(HOST_B),
+            "the handshake's {handshake}"
+        );
+        for cid in server_ids(&pair) {
+            assert_eq!(host_of(&cid), Some(HOST_B), "{cid}");
+        }
+        assert!(changed);
+    }
+
+    /// The host ID that [`HOST_B`] changes to.
+    const HOST_C: u32 = 0x0c_0c0c;
+
+    /// Routes a short header for `cid`, of this worker and process, that misses `endpoint`, and
+    /// returns what it counted.
+    fn miss_counters(endpoint: &mut Endpoint, now: Instant, cid: [u8; 8]) -> EndpointCounters {
+        endpoint.take_counters();
+        let reset = reply(endpoint.route(now, &meta(now), &short_header(cid, 100)));
+        assert_eq!(reset.kind(), StatelessKind::Reset);
+        endpoint.take_counters()
+    }
+
+    /// Returns what a short header that misses counts when its ID names this host and worker.
+    fn this_host() -> EndpointCounters {
+        EndpointCounters {
+            not_found: 1,
+            stateless_resets: 1,
+            ..EndpointCounters::default()
+        }
+    }
+
+    #[test]
+    fn after_a_host_id_change_the_previous_hosts_ids_still_route() {
+        let mut pair = v2_pair(HOST_A);
+        settle(&mut pair);
+        let issued = server_ids(&pair);
+        pair.server.endpoint.set_host_id(HOST_B);
+        let now = pair.now;
+        for cid in issued {
+            let packet = short_header(cid[..].try_into().unwrap(), 100);
+            let route = pair.server.endpoint.route(now, &meta(now), &packet);
+            assert!(
+                matches!(route, Route::Existing(key) if key == pair.server.key),
+                "{cid}: {route:?}"
+            );
+        }
+        // A miss that names the previous host is this host's.
+        let counters = miss_counters(&mut pair.server.endpoint, now, v2_cid(HOST_A, 0, false));
+        assert_eq!(counters, this_host());
+    }
+
+    #[test]
+    fn after_two_host_id_changes_a_miss_naming_the_first_host_gets_a_reset_counted_as_wrong_host() {
+        let now = test_epoch();
+        let mut endpoint = worker_with(0, 1, v2_layout(HOST_A, false));
+        endpoint.set_host_id(HOST_B);
+        endpoint.set_host_id(HOST_C);
+        assert_eq!(
+            miss_counters(&mut endpoint, now, v2_cid(HOST_A, 0, false)),
+            EndpointCounters {
+                wrong_host: 1,
+                stateless_resets: 1,
+                ..EndpointCounters::default()
+            }
+        );
+    }
+
+    #[test]
+    fn setting_the_host_id_the_endpoint_has_changes_nothing() {
+        let now = test_epoch();
+        let layout = CidLayout::MvfstV2 {
+            host_id: HOST_A,
+            prev_host_id: HOST_B,
+            process: false,
+        };
+        let mut endpoint = worker_with(0, 1, layout);
+        let changed = endpoint.set_host_id(HOST_A);
+        // The previous host is still this host's.
+        assert_eq!(
+            miss_counters(&mut endpoint, now, v2_cid(HOST_B, 0, false)),
+            this_host()
+        );
+        assert!(!changed);
+    }
+
+    #[test]
+    fn a_host_id_change_wider_than_24_bits_is_truncated_and_counted() {
+        let now = test_epoch();
+        let mut endpoint = worker_with(0, 1, v2_layout(HOST_A, false));
+        endpoint.set_host_id(0x0100_0002);
+        connect_to_server(&mut endpoint, &Setup::default(), now, 1);
+        let cid = *endpoint.routes.keys().next().unwrap();
+        assert_eq!(host_of(&cid), Some(2), "{cid}");
+        assert_eq!(endpoint.host_id_truncations(), 1);
+    }
+
+    #[test]
+    fn under_the_byte_0_layout_a_host_id_change_changes_nothing() {
+        let mut endpoint = worker_with(0, 2, CidLayout::Random);
+        assert!(!endpoint.set_host_id(0x0100_0002));
+        assert_eq!(endpoint.host_id_truncations(), 0);
+    }
+
     /// Returns a version 1 long-header packet whose first byte is `first`, for the Destination
     /// Connection ID `dcid`; its payload is not encrypted, and routing does not read it.
     fn long_header(first: u8, dcid: &[u8]) -> Vec<u8> {
@@ -2650,80 +2828,41 @@ mod tests {
     }
 
     #[test]
-    fn a_version_negotiation_packet_that_misses_is_classified_as_a_long_header() {
+    fn a_version_negotiation_packet_that_misses_a_server_is_dropped_as_an_unsupported_version() {
         let now = test_epoch();
-        let none = EndpointCounters::default();
         let [_, h1, h2, h3] = HOST.to_be_bytes();
-        let cases: [(&str, Vec<u8>, &str, EndpointCounters); 6] = [
-            (
-                "a 3-byte ID",
-                vec![0x85, h1, h2],
-                "Drop(InvalidPacketCid)",
-                EndpointCounters {
-                    invalid_packet_cid: 1,
-                    ..none
-                },
-            ),
-            (
-                "version bits 0",
-                vec![0x05, h1, h2, h3, 0, 0, 1, 2],
-                "Drop(UnknownCidVersion)",
-                EndpointCounters {
-                    unknown_cid_version: 1,
-                    ..none
-                },
-            ),
-            (
-                "another host",
-                v2_cid(0x77_7777, 0, false).to_vec(),
-                "Drop(WrongHost)",
-                EndpointCounters {
-                    wrong_host: 1,
-                    ..none
-                },
-            ),
-            (
-                "another worker",
-                v2_cid(HOST, 3, false).to_vec(),
-                "OtherWorker(1)",
-                EndpointCounters {
-                    other_worker: 1,
-                    ..none
-                },
-            ),
-            (
-                "the other process",
-                v2_cid(HOST, 0, true).to_vec(),
-                "Drop(CannotForward)",
-                EndpointCounters {
-                    cannot_forward: 1,
-                    ..none
-                },
-            ),
-            (
-                "this worker and process",
-                v2_cid(HOST, 0, false).to_vec(),
-                "Drop(UnknownConnection)",
-                EndpointCounters {
-                    unknown_connection: 1,
-                    ..none
-                },
-            ),
+        let dcids: [(&str, Vec<u8>); 6] = [
+            ("a 3-byte ID", vec![0x85, h1, h2]),
+            ("version bits 0", vec![0x05, h1, h2, h3, 0, 0, 1, 2]),
+            ("another host", v2_cid(0x77_7777, 0, false).to_vec()),
+            ("another worker", v2_cid(HOST, 3, false).to_vec()),
+            ("the other process", v2_cid(HOST, 0, true).to_vec()),
+            ("this worker and process", v2_cid(HOST, 0, false).to_vec()),
         ];
-        for (case, dcid, route, counters) in cases {
-            let mut endpoint = v2_worker();
+        let unsupported = EndpointCounters {
+            unsupported_version: 1,
+            ..EndpointCounters::default()
+        };
+        // As mvfst drops one, before it reads the connection ID, under either layout.
+        for (case, dcid) in dcids {
             let packet = version_negotiation_for(&dcid);
             assert!(
                 matches!(Header::parse(&packet, 8), Ok(Header::VersionNegotiation(_))),
                 "{case}"
             );
-            let got = endpoint.route(now, &meta(now), &packet);
-            assert_eq!(format!("{got:?}"), route, "{case}");
-            assert_eq!(endpoint.take_counters(), counters, "{case}");
+            for mut endpoint in [v2_worker(), worker(0, 2)] {
+                let got = endpoint.route(now, &meta(now), &packet);
+                assert!(
+                    matches!(got, Route::Drop(RxDropReason::UnsupportedVersion)),
+                    "{case}: {got:?}"
+                );
+                assert_eq!(endpoint.take_counters(), unsupported, "{case}");
+            }
         }
-        // The byte-0 layout does not classify long headers.
-        let mut endpoint = worker(0, 2);
-        let got = endpoint.route(now, &meta(now), &version_negotiation_for(&[1, 2, 3]));
+        // An endpoint that does not serve drops one as a packet for an unknown connection.
+        let config = EndpointConfig::builder([7; 32]).build().unwrap();
+        let mut client = Endpoint::new(config, None);
+        let got = client.route(now, &meta(now), &version_negotiation_for(&[1, 2, 3]));
         assert!(
             matches!(got, Route::Drop(RxDropReason::UnknownConnection)),
             "{got:?}"

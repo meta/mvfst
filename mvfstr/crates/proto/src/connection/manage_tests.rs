@@ -49,6 +49,7 @@ use super::tests::start;
 use crate::AppCode;
 use crate::CID_ATTEMPTS;
 use crate::CidChain;
+use crate::CidLayout;
 use crate::ClockEpoch;
 use crate::CloseReason;
 use crate::CongestionControl;
@@ -87,7 +88,9 @@ use crate::cc::Cc;
 use crate::cc::CcConfig;
 use crate::cc::CongestionSignal;
 use crate::cid::CidGenerator;
+use crate::cid::MvfstCid;
 use crate::cid::PeerCids;
+use crate::cid::parse_v2;
 use crate::recovery::Space;
 use crate::recovery::test_epoch;
 use crate::sources::path::CHALLENGES;
@@ -518,6 +521,50 @@ fn two_connection_ids_retired_in_one_packet_are_both_replaced_and_no_longer_rout
     }
     for cid in replacements {
         assert!(matches!(route(cid), Route::Existing(_)), "{cid:?}");
+    }
+}
+
+#[test]
+fn after_a_host_id_change_a_connection_issues_ids_of_the_new_host_and_its_old_ids_still_route() {
+    let host_of = |cid: &ConnectionId| match parse_v2(cid) {
+        Some(MvfstCid::V2(fields)) => fields.host_id,
+        other => panic!("{cid}: {other:?}"),
+    };
+    let mut config = Setup::default().pair();
+    config.client_endpoint = Some(Arc::clone(&config.endpoint));
+    config.endpoint = EndpointConfig::builder([7; 32])
+        .cid_layout(CidLayout::MvfstV2 {
+            host_id: 0x0a_0a0a,
+            prev_host_id: 0,
+            process: false,
+        })
+        .build()
+        .unwrap();
+    let mut pair = settled_pair(config);
+    let now = pair.now;
+    let ids = pair.client.conn().sources.cids.peer.ids();
+    assert_eq!(ids.len(), 2);
+    pair.server.conn_mut().set_host_id(0x0b_0b0b);
+    retire_server_ids(&mut pair, 1000, [1]);
+    let events = endpoint_events(pair.server.conn_mut());
+    let replacement = events.iter().find_map(|event| match event {
+        EndpointEvent::NewLocalCid { cid, .. } => Some(*cid),
+        _ => None,
+    });
+    let replacement = replacement.unwrap_or_else(|| panic!("{events:?}"));
+    assert_eq!(host_of(&replacement), 0x0b_0b0b, "{replacement}");
+    for event in events {
+        pair.server.endpoint.handle_event(pair.server.key, event);
+    }
+    let mut route = |cid| {
+        pair.server
+            .endpoint
+            .route(now, &meta(client_addr(), now), &short_header(&cid))
+    };
+    let (_, kept, _) = ids[0];
+    assert_eq!(host_of(&kept), 0x0a_0a0a, "{kept}");
+    for cid in [kept, replacement] {
+        assert!(matches!(route(cid), Route::Existing(_)), "{cid}");
     }
 }
 

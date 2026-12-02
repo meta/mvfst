@@ -39,7 +39,7 @@ pub enum UnitKind {
     /// Up to 64 stale transmit-queue slots skipped in a row: slots that a pacing serve of their
     /// connection retired, or slots of connections freed since they were queued.
     Skips,
-    /// Up to 64 slab entries a quiesce sweep walks.
+    /// Up to 64 slab entries a quiesce sweep or a host-ID push walks.
     Sweep,
     /// Up to 64 connections parked on the server socket, marked for another attempt once it is
     /// writable.

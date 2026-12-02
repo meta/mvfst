@@ -401,6 +401,17 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
         }
     }
 
+    /// Changes the host ID that the connection IDs of the driver's endpoint carry, as
+    /// [`Endpoint::set_host_id`] describes. A change wakes the driver, which pushes the new host ID
+    /// to its live connections over its next turns, at most 1,024 a turn and in steps of 64 that
+    /// are units of work under a work budget, so that the IDs they issue from then on carry it too.
+    /// Once the driver has stopped, the call is ignored.
+    pub fn set_host_id(&self, host_id: u32) {
+        if let Some(core) = self.core.upgrade() {
+            core.set_host_id(host_id);
+        }
+    }
+
     /// Returns the driver's counters, or their last values once the driver has finished.
     pub fn stats(&self) -> EndpointStats {
         self.core
@@ -464,6 +475,14 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
         self.core
             .upgrade()
             .map_or_else(Vec::new, |core| core.issued_cids())
+    }
+
+    /// Returns the host ID that the connection IDs each connection draws carry, in slot order.
+    #[cfg(test)]
+    pub(crate) fn host_ids(&self) -> Vec<Option<u32>> {
+        self.core.upgrade().map_or_else(Vec::new, |core| {
+            core.read_conns(mvfstr_proto::testing::host_id)
+        })
     }
 
     /// Returns every connection's counters, in slot order.
