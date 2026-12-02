@@ -936,6 +936,83 @@ fn a_connection_is_refused_data_beyond_max_unsent_bytes_until_a_flush() {
 }
 
 #[test]
+fn a_connected_backend_queues_max_unsent_of_full_datagrams_without_a_pool_flush() {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let server = receiver(v4(0));
+    let to = server.local_addr().unwrap();
+    let mut client = MmsgBackend::connect(to, &MmsgOptions::default()).expect("client");
+    // The connection lends 1,200-byte data segments in closed runs of 10, so a flush for room
+    // would find runs to send. 109 × 1,200 = 130,800 bytes fit in max_unsent's 131,072, and a
+    // 110th segment would pass it.
+    let mut lent = 0;
+    while lent < 300 {
+        let mut sink = client.sink(conn(32));
+        let mut run = 0;
+        while run < 10 && take(&mut sink, 1200, TxClass::Data) {
+            run += 1;
+        }
+        if run > 0 {
+            let closed = segments(run, 1200, 1200);
+            sink.end_run(meta(to, &closed, lent as u64));
+        }
+        lent += run;
+        if run < 10 {
+            break;
+        }
+    }
+    assert_eq!(
+        (lent, client.take_counters().calls),
+        (109, 0),
+        "max_unsent refused the 110th segment before the data slots ran out"
+    );
+    assert_eq!(client.flush(Instant::now()).datagrams, 109);
+}
+
+#[test]
+fn a_connected_backend_flushes_small_gso_runs_on_its_own_when_its_data_slots_run_out() {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let server = receiver(v4(0));
+    let to = server.local_addr().unwrap();
+    let mut client = MmsgBackend::connect(to, &MmsgOptions::default()).expect("client");
+    assert!(client.caps().max_segments >= 31, "the kernel offers GSO");
+    // The connection lends 100-byte data segments in closed runs of 31, each one GSO send, as
+    // equal-size objects packed into runs leave. Only a flush gives slots back here, so the first
+    // lend of a slot lent before comes right after the first flush, and the segments before it
+    // are the data slots the pool had. At 100 bytes they stay far below max_unsent, and at 31 per
+    // send far below a call of 64 messages.
+    let mut lent = Vec::new();
+    let mut before_flush = None;
+    while before_flush.is_none() && lent.len() < 1_000 {
+        let mut sink = client.sink(conn(33));
+        let first = lent.len() as u64;
+        for _ in 0..31 {
+            let (slot, buf) = sink.next_segment(100, TxClass::Data).expect("a slot");
+            buf.fill(7);
+            sink.end_segment(100);
+            if before_flush.is_none() && lent.contains(&slot) {
+                before_flush = Some(lent.len());
+            }
+            lent.push(slot);
+        }
+        let run = segments(31, 100, 100);
+        sink.end_run(meta(to, &run, first));
+    }
+    let counted = client.take_counters();
+    assert_eq!(
+        (before_flush, counted.calls, counted.messages),
+        (Some(124), 1, 4),
+        "the 124 data slots ran out at 12,400 bytes, and one flush sent the four runs in them"
+    );
+    assert_eq!(
+        client.queued_datagrams(),
+        31,
+        "the run that set off the flush stays queued whole"
+    );
+}
+
+#[test]
 fn an_unsealed_run_is_dropped_and_reported() {
     let rt = runtime();
     let _guard = rt.enter();

@@ -57,7 +57,11 @@ pub struct MmsgOptions {
     /// The largest datagram the backend sends, and the size of each transmit slot. Default
     /// 1,500 bytes, which holds mvfstr's default 1,452-byte packets.
     pub max_datagram: u16,
-    /// Transmit slots in the pool. Default 512.
+    /// Transmit slots in the pool. Default 512. A socket opened by [`Backend::connect`] carries one
+    /// connection, so it takes at most the larger of two counts: `max_unsent` in 1,200-byte
+    /// datagrams, rounded up, plus `urgent_slots`; or two calls of `tx_batch` messages. That is
+    /// 128 at the defaults. Smaller datagrams packed into GSO runs can use up those slots before
+    /// `max_unsent`, and the backend then flushes on its own.
     pub tx_slots: u32,
     /// Messages per `sendmmsg` call; the backend flushes on its own when this many runs are
     /// queued. 1 to 1,024. Default 64.
@@ -400,9 +404,12 @@ pub(crate) fn open_connected(
         reuse_port: false,
         ..options.socket.clone()
     };
+    let one_connection = (options.max_unsent.div_ceil(1_200) + u32::from(options.urgent_slots))
+        .max(2 * u32::from(options.tx_batch));
     // Kernel release and IP_RECVERR belong to the server socket: a client connection's endpoint
     // cannot give the socket a horizon, so its runs are never stamped.
     let options = MmsgOptions {
+        tx_slots: options.tx_slots.min(one_connection),
         txtime: false,
         recv_errors: false,
         ..options.clone()
@@ -1024,5 +1031,195 @@ mod tests {
             "the first recvmmsg took the pending error, the error queue was read for the queued \
              error and found empty, and the second recvmmsg delivered the datagram"
         );
+    }
+
+    /// Lends one connection 100-byte segments into a single open run, data until refused and then
+    /// urgent until refused, and returns both counts with the bytes of the slots lent. The open run
+    /// holds every slot it takes, so the backend does not have a queued run to flush for room. The
+    /// run is then dropped unsealed, which gives its slots back.
+    fn slots_lent(backend: &mut MmsgBackend) -> (usize, usize, usize) {
+        let slot_bytes = usize::from(backend.caps().max_datagram);
+        let mut sink = backend.sink(ConnKey {
+            index: 1,
+            generation: 1,
+        });
+        let mut lend = |class| {
+            let mut lent = 0;
+            while lent < 4096 && sink.next_segment(100, class).is_some() {
+                sink.end_segment(100);
+                lent += 1;
+            }
+            lent
+        };
+        let data = lend(TxClass::Data);
+        let urgent = lend(TxClass::Urgent);
+        let segments = u16::try_from(data + urgent).unwrap();
+        sink.end_run(TxMeta {
+            path: PathId(0),
+            dst: SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),
+            src_ip: None,
+            tos: 0,
+            segment_size: 100,
+            segments,
+            release: Release::Asap,
+            class: TxClass::Data,
+            tx: TxSeqRange {
+                start: 0,
+                end: u64::from(segments),
+            },
+            sealed: false,
+        });
+        (data, urgent, (data + urgent) * slot_bytes)
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_connected_backend_holds_transmit_slots_for_one_connection() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let remote = server.local_addr().unwrap();
+        let defaults = MmsgOptions::default();
+        let mut client = MmsgBackend::connect(remote, &defaults).unwrap();
+        assert_eq!(
+            slots_lent(&mut client),
+            (124, 4, 192_000),
+            "124 data and 4 urgent slots of 1,500 bytes"
+        );
+
+        // max_unsent's 131,072 bytes round up to 110 datagrams of 1,200 bytes. With the 4 urgent
+        // slots that is 114, below two calls of 64 messages, so the socket takes 128 slots. Every
+        // other option stays the caller's.
+        let (_, options) = open_connected(remote, &defaults).unwrap();
+        assert_eq!(
+            options,
+            MmsgOptions {
+                tx_slots: 128,
+                ..defaults.clone()
+            }
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_bound_backend_keeps_its_configured_slots() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        // A bound socket carries every connection of its endpoint.
+        let mut server = MmsgBackend::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &MmsgOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            slots_lent(&mut server),
+            (508, 4, 768_000),
+            "508 data and 4 urgent slots of 1,500 bytes"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_connected_socket_takes_the_slots_one_connection_needs_up_to_the_configured_slots() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let remote = server.local_addr().unwrap();
+        let base = MmsgOptions::default();
+        // One connection needs its max_unsent in 1,200-byte datagrams, rounded up, plus the urgent
+        // slots, and at least two calls of messages.
+        let cases = [
+            // max(110 + 4, 2 × 64)
+            (base.clone(), 128),
+            // max(110 + 4, 2 × 1,024), above the configured 512
+            (
+                MmsgOptions {
+                    tx_batch: 1024,
+                    ..base.clone()
+                },
+                512,
+            ),
+            // max(110 + 4, 2 × 100)
+            (
+                MmsgOptions {
+                    tx_batch: 100,
+                    ..base.clone()
+                },
+                200,
+            ),
+            // max(219 + 4, 2 × 64)
+            (
+                MmsgOptions {
+                    max_unsent: 256 * 1024,
+                    ..base.clone()
+                },
+                223,
+            ),
+            // max(3,579,140 + 4, 2 × 64), above the configured 512
+            (
+                MmsgOptions {
+                    max_unsent: u32::MAX,
+                    ..base.clone()
+                },
+                512,
+            ),
+            // max(110 + 100, 2 × 64)
+            (
+                MmsgOptions {
+                    urgent_slots: 100,
+                    ..base.clone()
+                },
+                210,
+            ),
+            // The configured 100 are fewer than max(110 + 4, 2 × 64).
+            (
+                MmsgOptions {
+                    tx_slots: 100,
+                    ..base.clone()
+                },
+                100,
+            ),
+            // max(2 + 4, 2 × 1), which leaves data 2 slots
+            (
+                MmsgOptions {
+                    max_unsent: 1500,
+                    tx_batch: 1,
+                    ..base.clone()
+                },
+                6,
+            ),
+        ];
+        for (asked, slots) in cases {
+            let (_, options) = open_connected(remote, &asked).unwrap();
+            assert_eq!(
+                options,
+                MmsgOptions {
+                    tx_slots: slots,
+                    ..asked.clone()
+                },
+                "{asked:?}"
+            );
+            assert!(options.validate().is_ok(), "{options:?}");
+        }
+
+        // Options that the backend refuses are still refused, also at the largest field values.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let refused = [
+            MmsgOptions {
+                tx_batch: u16::MAX,
+                ..base.clone()
+            },
+            MmsgOptions {
+                urgent_slots: u16::MAX,
+                max_unsent: u32::MAX,
+                ..base.clone()
+            },
+        ];
+        for asked in refused {
+            assert_eq!(
+                MmsgBackend::connect(remote, &asked).err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidInput),
+                "{asked:?}"
+            );
+        }
     }
 }
