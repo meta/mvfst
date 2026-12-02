@@ -300,7 +300,9 @@ pub trait RxBackend {
     fn buffers(&mut self) -> impl Iterator<Item = (&RxMeta, &mut [u8])>;
 
     /// Asks the backend's readiness source to stop waking it for reads, for a caller that stops
-    /// reading the socket for good. The default returns `Unsupported`.
+    /// reading the socket for good. The backend may give back the storage of its last batch, whose
+    /// buffers then yield nothing, so a caller pauses once it has handled that batch. The default
+    /// returns `Unsupported`.
     fn pause_reads(&mut self) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }

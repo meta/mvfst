@@ -2835,6 +2835,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_budget_short_of_a_doubling_grows_the_pool_by_as_many_slots_as_it_covers() {
+        // Without a socket, so that it also runs under Miri.
+        for (budget, slots) in [
+            (fixed_bytes(12) - fixed_bytes(8), 12),
+            (fixed_bytes(12) - fixed_bytes(8) - 1, 11),
+        ] {
+            let pools = IoPools::new(PoolOptions {
+                tx_start: 8,
+                tx_budget: budget,
+                ..PoolOptions::default()
+            });
+            let mut tx = Tx::pooled(gso_caps(), upto(64, 64), &pools);
+            assert!(tx.grow(), "a budget of {budget} B grows the pool");
+            assert_eq!(
+                (tx.lens.len(), tx.footprint().total()),
+                (slots, fixed_bytes(slots as u32)),
+                "a budget of {budget} B covers {slots} slots"
+            );
+            assert_eq!(
+                pools.tx_budget_left(),
+                budget - (fixed_bytes(slots as u32) - fixed_bytes(8)),
+                "the pool drew what it grew by"
+            );
+            assert!(!tx.grow(), "the rest covers no slot");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_pool_that_grows_inside_a_gso_run_sends_the_run_whole_with_each_datagram_in_its_own_slot() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let (fd, dst) = (socket.as_fd(), peer.local_addr().unwrap());
+        let pools = IoPools::new(PoolOptions {
+            tx_start: 8,
+            tx_budget: usize::MAX,
+            ..PoolOptions::default()
+        });
+        let mut tx = Tx::pooled(gso_caps(), upto(64, 64), &pools);
+        let conn = ConnKey {
+            index: 1,
+            generation: 1,
+        };
+        // A fresh endpoint's first large response: a run of 10 datagrams on 8 slots, four of
+        // them urgent, so the pool grows after the run's fourth.
+        let mut lens = [1200; 10];
+        lens[9] = 700;
+        queue_run(&mut tx, fd, conn, dst, &lens);
+        assert_eq!(tx.lens.len(), 16, "the pool grew inside the run");
+        // Every byte of the run lies in a slot the run holds, which no other datagram shares.
+        let held: Vec<usize> = tx.queued.iter().map(|&slot| slot as usize).collect();
+        for &slot in &held {
+            let (start, len) = (tx.starts[slot], usize::from(tx.lens[slot]));
+            let touched = start / 1500..=(start + len - 1) / 1500;
+            assert!(
+                touched.clone().all(|other| held.contains(&other)),
+                "slot {slot}'s datagram, at {start} B, lies in slots {touched:?} of {held:?}"
+            );
+        }
+        assert_eq!(tx.send(fd), 10);
+        assert_eq!(
+            tx.iovecs_sent,
+            [[2]],
+            "one message in two stretches of back-to-back datagrams: the slots it had before \
+             the growth, and the new ones"
+        );
+        let want: Vec<Vec<u8>> = lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| vec![i as u8; usize::from(len)])
+            .collect();
+        assert!(
+            received(&peer, 10) == want,
+            "the run's datagrams arrive whole, in order"
+        );
+    }
+
     /// Returns the next `count` datagrams `peer` receives.
     fn received(peer: &UdpSocket, count: usize) -> Vec<Vec<u8>> {
         let mut buf = [0; 2048];

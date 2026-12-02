@@ -822,8 +822,10 @@ impl RxBackend for MemBackend {
         self.batch.len() == RX_BATCH
     }
 
+    /// Counts the pause and gives the last batch back, as a backend on a host's pools does.
     fn pause_reads(&mut self) -> io::Result<()> {
         self.net.0.read_pauses.set(self.net.0.read_pauses.get() + 1);
+        self.batch.clear();
         Ok(())
     }
 

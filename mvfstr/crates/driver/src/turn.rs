@@ -412,6 +412,9 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     /// Makes the next turn panic outside every connection's guard.
     #[cfg(test)]
     fail_turn: Cell<bool>,
+    /// Makes the next harvest of a torn connection panic.
+    #[cfg(test)]
+    fail_tear: Cell<bool>,
     /// The connection IDs issued after each connection's first, in the order the endpoint routes
     /// them.
     #[cfg(test)]
@@ -840,7 +843,7 @@ pub struct EndpointStats {
     pub socket_stops: u64,
     /// Panics contained without ending the driver: in a connection's session or transport, which
     /// tore that connection down, and in the application's `accept` or `quiesce`, a session's
-    /// `Drop`, or the creation of a connection.
+    /// `Drop`, the creation of a connection, or the harvest of a torn connection.
     pub contained_panics: u64,
     /// Initials for new connections dropped because they did not fit the bytes left in the queue
     /// of those waiting for a later turn, or in the inbox of the worker they were steered to.
@@ -1288,6 +1291,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             #[cfg(test)]
             fail_turn: Cell::new(false),
             #[cfg(test)]
+            fail_tear: Cell::new(false),
+            #[cfg(test)]
             issued: RefCell::default(),
             #[cfg(test)]
             record: RefCell::default(),
@@ -1361,13 +1366,21 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         self.shared.wake_task();
     }
 
-    /// Stops reading the server socket for good.
+    /// Stops reading the server socket for good. The backend may give back its last batch as it
+    /// pauses, so the rest of a batch a work-budget stop left is routed first.
     pub(crate) fn pause_reads(&self) {
-        self.link().paused.set(true);
-        if let Some(server) = &self.server {
-            // A backend that cannot stop the host's read reports leaves the driver to skip reads.
-            let _ = server.socket.borrow_mut().pause_reads();
+        let link = self.link();
+        link.paused.set(true);
+        if self.sched.borrow().rx_resume.is_some() {
+            link.pause_due.set(true);
+        } else if let Some(server) = &self.server {
+            Self::pause_socket(server);
         }
+    }
+
+    fn pause_socket(server: &Server<B>) {
+        // A backend that cannot stop the host's read reports leaves the driver to skip reads.
+        let _ = server.socket.borrow_mut().pause_reads();
     }
 
     /// Makes the next turn panic outside every connection's guard.
@@ -1375,6 +1388,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     pub(crate) fn fail_next_turn(&self) {
         self.fail_turn.set(true);
         self.shared.wake_task();
+    }
+
+    /// Makes the next harvest of a torn connection panic.
+    #[cfg(test)]
+    pub(crate) fn fail_next_tear(&self) {
+        self.fail_tear.set(true);
     }
 
     /// Returns the number of connections that wait for the server socket to take runs again.
@@ -2271,14 +2290,19 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     }
 
     /// Harvests a connection torn down without draining into the stats, counting a close with
-    /// `code` if it was open. A panic in the connection is contained and not counted again.
+    /// `code` if it was open. A panic in the harvest is contained and counted.
     fn tear(&self, key: ConnKey, entry: &mut Entry<A::Session, B>, code: CloseCode) {
-        let mut stats = self.stats.borrow_mut();
         let torn = catch_unwind(AssertUnwindSafe(|| {
-            stats.tear(key.index, &mut entry.marks, &mut entry.conn, code);
+            #[cfg(test)]
+            if self.fail_tear.take() {
+                panic!("an injected bug harvesting a torn connection");
+            }
+            self.stats
+                .borrow_mut()
+                .tear(key.index, &mut entry.marks, &mut entry.conn, code);
         }));
         if let Err(payload) = torn {
-            discard_panic(payload);
+            self.contain(ContainedPanicScope::Connection, "tear", payload);
         }
     }
 
@@ -3732,7 +3756,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         if self.stopped.get() {
             return;
         }
-        let paused = match self.linked.get() {
+        let linked = self.linked.get();
+        let paused = match linked {
             None => false,
             Some(linked) => {
                 self.serve_chained(linked);
@@ -3757,6 +3782,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 Some(start) => (start, None),
                 None => {
                     if paused {
+                        if linked.is_some_and(|linked| linked.pause_due.replace(false)) {
+                            Self::pause_socket(server);
+                        }
                         return;
                     }
                     if calls == self.limits.server_rx_calls.get() {

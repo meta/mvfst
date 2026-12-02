@@ -1180,6 +1180,54 @@ fn under_a_work_budget_a_probes_batch_is_a_receive_chunk_checked_after_the_read(
 }
 
 #[test]
+fn a_pause_with_a_batch_half_routed_routes_the_rest_before_the_socket_stops_reading() {
+    let budget = WorkBudget::per_poll(ms(1));
+    let mut rig = Rig::new(Plan {
+        limits: limits(32, Some(probe(Some(1), None))),
+        len: Some(1),
+        budget: Some(budget.clone()),
+        ..Plan::default()
+    });
+    rig.connect(Some(0));
+    assert!(!rig.lab.queued(rig.server_task), "the server is parked");
+    for _ in 0..FULL {
+        rig.lab.net.inject(SERVER, junk_run(3));
+    }
+    // Each chunk outlasts the slice, so the check before the second stops the poll.
+    rig.lab.net.set_costs(Costs {
+        chunk: ms(2),
+        ..Costs::default()
+    });
+    budget.refill();
+    rig.session().open_streams(1);
+    let first = rig.poll_server();
+    assert_eq!(routes(&[first]), [(0, 64)]);
+    assert_eq!(
+        rig.server_core().rx_resume(),
+        Some(64),
+        "the rest of the batch waits"
+    );
+
+    // The process hands its sockets over with the batch half routed. The lab's backend, like a
+    // host's, gives its batch back when it pauses.
+    rig.server.pause_reads();
+    let paused_at_once = rig.lab.net.read_pauses();
+    rig.lab.net.set_costs(Costs::default());
+    budget.refill();
+    let rest = rig.polls_while_woken();
+    assert_eq!(
+        routes(&rest),
+        [(64, 128), (128, 192)],
+        "the rest of the batch is routed: {rest:?}"
+    );
+    assert_eq!(
+        (paused_at_once, rig.lab.net.read_pauses()),
+        (0, 1),
+        "the socket stops reading once the batch is routed"
+    );
+}
+
+#[test]
 fn a_connections_own_sockets_are_never_probed_and_keep_four_batches_a_turn() {
     // A busy client whose own socket's cached readiness is clear never reads it past the cache,
     // whatever its probe settings.

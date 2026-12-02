@@ -87,6 +87,9 @@ pub(crate) struct Linked {
     pub(crate) inbox: RefCell<ChainInbox>,
     /// Whether the driver has stopped reading its server socket.
     pub(crate) paused: Cell<bool>,
+    /// Whether the server socket's backend is still to be paused, once the driver has routed the
+    /// rest of a batch a work-budget stop left.
+    pub(crate) pause_due: Cell<bool>,
     /// The wakes that hand-offs into the inbox made.
     #[cfg(test)]
     pub(crate) wakes: Cell<u64>,

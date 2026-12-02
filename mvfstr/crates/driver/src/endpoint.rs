@@ -613,6 +613,14 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
         }
     }
 
+    /// Makes the driver's next harvest of a torn connection panic.
+    #[cfg(test)]
+    pub(crate) fn fail_next_tear(&self) {
+        if let Some(core) = self.core.upgrade() {
+            core.fail_next_tear();
+        }
+    }
+
     /// Starts a graceful shutdown: stop accepting and answering the health check token, call
     /// [`QuicApplication::quiesce`] and each session's `on_quiesce`, wait up to `grace`, close the
     /// remaining connections with NO_ERROR, and abort what is left at the forced deadline. A

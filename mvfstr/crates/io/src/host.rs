@@ -396,8 +396,10 @@ impl<H: IoHost> RxBackend for HostBackend<H> {
         self.rx.buffers()
     }
 
-    /// Turns the host's read interest in the socket off.
+    /// Gives back the host's batch, if the last call received into it, for the host's other
+    /// endpoints, and turns the host's read interest in the socket off.
     fn pause_reads(&mut self) -> io::Result<()> {
+        self.rx.release();
         self.host.set_read_interest(&self.registration, false)
     }
 }
@@ -1353,6 +1355,39 @@ mod tests {
             "recvmmsg calls per datagram of an endpoint while another holds the host's batch: \
              {:.4}",
             (b.rx.calls - b_calls) as f64 / b_datagrams as f64
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_paused_endpoint_gives_the_hosts_batch_back_and_its_successor_reads_full_batches() {
+        let host = ManualHost::new().unwrap();
+        let pools = IoPools::new(PoolOptions::default());
+        let [(mut a, from_a), (mut b, from_b)] = two_on(&host, &pools);
+
+        // A receives a full batch into the host's batch, routes it, and stops reading for good,
+        // as a process that hands its sockets over does. More datagrams wait on its socket. The
+        // manual host cannot turn its read reports off, which leaves the driver to skip reads.
+        let sent = burst(&from_a, a.local_addr().unwrap(), 40, 300);
+        let x = receive_once(&host, &mut a).expect("A's batch");
+        assert_batch(&x, &from(&from_a, &sent[..32]), "A's batch");
+        let _ = a.pause_reads();
+
+        // B, its successor on the host, reads full batches into the host's batch.
+        for round in 0..2 {
+            let y = burst(&from_b, b.local_addr().unwrap(), 32, 200 + round);
+            let batch = receive_once(&host, &mut b).expect("B's batch");
+            assert_batch(
+                &batch,
+                &from(&from_b, &y),
+                &format!("round {round}: B's full batch"),
+            );
+        }
+        assert_eq!(b.footprint().rx_buffers, 0, "B made no storage of its own");
+        assert_eq!(
+            pools.footprint().rx_buffers,
+            32 * 65_536,
+            "one host batch, made once"
         );
     }
 

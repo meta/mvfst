@@ -1792,6 +1792,33 @@ fn a_session_panic_tears_down_only_its_own_connection() {
 }
 
 #[test]
+fn a_panic_harvesting_a_torn_connection_counts_as_contained() {
+    let harness = Harness::new();
+    let (tx, rx) = mpsc::channel();
+    let server_reports = tx.clone();
+    let addr = harness.serve(move || {
+        let reports = server_reports.clone();
+        App::new(move |_| Ok(MaybePanic::Panic(reports.clone())))
+    });
+    harness
+        .server
+        .handle()
+        .submit(|_| with_handle::<MaybePanic, _>(|handle| handle.fail_next_tear()))
+        .expect("the server worker takes commands");
+    let _doomed = harness.connect(addr, move || PushClient::new(1, payload(1000), tx));
+    await_reports(&rx, vec![Report::Panicking]);
+    // A command to the worker runs after the turn that panicked.
+    let contained = harness.server_stats::<MaybePanic>().contained_panics;
+    let stats = harness.server.handle().poll_stats();
+    assert_eq!(
+        (stats.contained_connection_panics, contained),
+        (2, 2),
+        "the session's panic, and the one harvesting its torn connection"
+    );
+    harness.shutdown();
+}
+
+#[test]
 fn a_refused_connection_attempt_hears_connection_refused() {
     let harness = Harness::new();
     let (tx, rx) = mpsc::channel();
