@@ -10,6 +10,7 @@
 //! and the metadata of each buffer.
 
 use std::io;
+use std::mem;
 use std::mem::size_of;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
@@ -24,10 +25,13 @@ use mvfstr_proto::Ecn;
 use mvfstr_proto::RxMeta;
 use mvfstr_proto::RxTime;
 
+use crate::Footprint;
+use crate::IoPools;
 use crate::Reservoir;
 use crate::cmsg;
 use crate::cmsg::CmsgSpace;
 use crate::cmsg::Decoder;
+use crate::pool::bytes_of;
 use crate::sys;
 use crate::tx::Tx;
 
@@ -51,11 +55,13 @@ struct Entry {
     stamp: u64,
 }
 
-/// The receive buffers, with one `recvmmsg` header per buffer, built once by `new`. Every pointer
-/// in the headers and iovecs comes from the base pointer (`as_mut_ptr`) of a Vec that is never
-/// resized, not from a reference, so moving `Rx` or borrowing the Vecs later leaves it valid. A
-/// `Box` would not do for `buf`: each move retags it as unique and invalidates older pointers.
-pub(crate) struct Rx {
+/// Receive buffers, with one `recvmmsg` header per buffer, built once by `new`. Every pointer in
+/// the headers and iovecs comes from the base pointer (`as_mut_ptr`) of a Vec that is never
+/// resized, not from a reference, so moving the storage or borrowing the Vecs later leaves it
+/// valid. A `Box` would not do for `buf`: each move retags it as unique and invalidates older
+/// pointers. A storage is replaced whole, never resized, so it may pass from one receive half to
+/// another.
+pub(crate) struct RxStorage {
     buf: Vec<u8>,
     size: usize,
     entries: Vec<Entry>,
@@ -63,44 +69,15 @@ pub(crate) struct Rx {
     received: usize,
     names: Vec<libc::sockaddr_storage>,
     control: Vec<CmsgSpace>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the kernel reads it through the headers")
-    )]
     iovs: Vec<libc::iovec>,
     hdrs: Vec<libc::mmsghdr>,
-    read_ttl: bool,
-    /// Whether the socket reports software receive timestamps.
-    stamps: bool,
-    /// The latest receive time given to a buffer of a socket with receive stamps, or when the
-    /// receive half was made: no later buffer's is back-dated before it. A missing stamp, 0, then
-    /// goes back further than any back-dating allows.
-    latest: Instant,
-    /// With receive stamps, how long sampled buffers waited in the socket, in µs.
-    delays: Reservoir,
-    /// Valid buffers until the next receive-delay sample, the last of them included.
-    until_sample: usize,
-    /// Datagrams the kernel cut short to fit their buffers, since the count was last cleared.
-    truncated: u64,
-    /// The `recvmmsg` calls made, for tests that count them.
-    #[cfg(test)]
-    pub(crate) calls: usize,
-    /// The receive times built in the receive half, for tests that count them.
-    #[cfg(test)]
-    times_built: usize,
-    /// The reads of a receive stamp from a buffer's control data, for tests that count them.
-    #[cfg(test)]
-    stamp_reads: usize,
-    /// The passes over a call's buffers after its receive loop, for tests that count them.
-    #[cfg(test)]
-    passes: usize,
+    /// Whether the receive half it last served reads TTLs and receive stamps; `None` before any.
+    reads: Option<(bool, bool)>,
 }
 
-impl Rx {
-    /// Creates `batch` receive buffers of `size` bytes each, for a socket that reports each
-    /// datagram's TTL when `read_ttl` is set, and its software receive timestamp when `stamps` is.
-    pub(crate) fn new(batch: usize, size: usize, read_ttl: bool, stamps: bool) -> Self {
-        let created = Instant::now();
+impl RxStorage {
+    /// Creates `batch` receive buffers of `size` bytes each, with their headers, at `created`.
+    pub(crate) fn new(batch: usize, size: usize, created: Instant) -> Self {
         let placeholder = Entry {
             meta: RxMeta {
                 src: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
@@ -152,10 +129,186 @@ impl Rx {
             control,
             iovs,
             hdrs,
+            reads: None,
+        }
+    }
+
+    /// Creates a storage of no buffers of `size` bytes, which holds no heap memory.
+    fn empty(size: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            size,
+            entries: Vec::new(),
+            received: 0,
+            names: Vec::new(),
+            control: Vec::new(),
+            iovs: Vec::new(),
+            hdrs: Vec::new(),
+            reads: None,
+        }
+    }
+
+    /// Readies the storage for a receive half that reads TTLs when `read_ttl` and receive stamps
+    /// when `stamps`. A buffer may still carry the TTL or receive delay of a receive half that read
+    /// them, which one that does not never writes over, so they are cleared, the delay to a time
+    /// at `at`.
+    fn serve(&mut self, read_ttl: bool, stamps: bool, at: Instant) {
+        let reads = Some((read_ttl, stamps));
+        if self.reads.is_some() && self.reads != reads {
+            for entry in &mut self.entries {
+                entry.meta.ttl = None;
+                entry.meta.rx_time = RxTime::at(at);
+            }
+        }
+        self.reads = reads;
+    }
+
+    /// Returns whether the storage holds no buffer.
+    fn is_empty(&self) -> bool {
+        self.hdrs.is_empty()
+    }
+
+    /// Returns the bytes the storage holds: its buffers, and the rest.
+    pub(crate) fn footprint(&self) -> Footprint {
+        let side = bytes_of::<Entry>(self.entries.capacity())
+            + bytes_of::<libc::sockaddr_storage>(self.names.capacity())
+            + bytes_of::<CmsgSpace>(self.control.capacity())
+            + bytes_of::<libc::iovec>(self.iovs.capacity())
+            + bytes_of::<libc::mmsghdr>(self.hdrs.capacity());
+        Footprint {
+            rx_buffers: self.buf.capacity(),
+            rx_side: side,
+            largest: [
+                self.buf.capacity(),
+                bytes_of::<Entry>(self.entries.capacity()),
+                bytes_of::<libc::sockaddr_storage>(self.names.capacity()),
+                bytes_of::<CmsgSpace>(self.control.capacity()),
+                bytes_of::<libc::iovec>(self.iovs.capacity()),
+                bytes_of::<libc::mmsghdr>(self.hdrs.capacity()),
+            ]
+            .into_iter()
+            .max()
+            .unwrap_or(0),
+            ..Footprint::default()
+        }
+    }
+
+    /// Gives the headers the last call filled their whole name and control space again. The
+    /// headers after them were not shortened.
+    fn rearm(&mut self) {
+        for hdr in &mut self.hdrs[..self.received] {
+            whole_lengths(&mut hdr.msg_hdr);
+        }
+        self.received = 0;
+    }
+}
+
+/// What the storage of a receive half with pools is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    /// An empty storage: the receive half released what it received into.
+    Nothing,
+    /// The pools' receive batch.
+    Batch,
+    /// Its own storage.
+    Own,
+}
+
+/// Where the storage of a receive half with pools comes from.
+struct Pooled {
+    pools: IoPools,
+    /// Storage of its own, made the first time it found the pools' batch held. Empty until then,
+    /// and while it is the receive half's storage.
+    own: RxStorage,
+    holds: Holds,
+}
+
+/// The receive half of one socket: its receive storage, and the state that belongs to the socket
+/// alone, such as its receive times, samples and counts.
+pub(crate) struct Rx {
+    /// The storage the last call received into.
+    storage: RxStorage,
+    /// With pools, where `storage` comes from. A receive half with pools receives into their batch
+    /// when no other receive half holds it, and into storage of its own when another does, and
+    /// holds either from its receive until its release.
+    pooled: Option<Pooled>,
+    /// Whether the last call filled every header of its storage.
+    full: bool,
+    read_ttl: bool,
+    /// Whether the socket reports software receive timestamps.
+    stamps: bool,
+    /// The latest receive time given to a buffer of a socket with receive stamps, or when the
+    /// receive half was made: no later buffer's is back-dated before it. A missing stamp, 0, then
+    /// goes back further than any back-dating allows.
+    latest: Instant,
+    /// With receive stamps, how long sampled buffers waited in the socket, in µs.
+    delays: Reservoir,
+    /// Valid buffers until the next receive-delay sample, the last of them included.
+    until_sample: usize,
+    /// Datagrams the kernel cut short to fit their buffers, since the count was last cleared.
+    truncated: u64,
+    /// The `recvmmsg` calls made, for tests that count them.
+    #[cfg(test)]
+    pub(crate) calls: usize,
+    /// The receive times built in the receive half, for tests that count them.
+    #[cfg(test)]
+    times_built: usize,
+    /// The reads of a receive stamp from a buffer's control data, for tests that count them.
+    #[cfg(test)]
+    stamp_reads: usize,
+    /// The passes over a call's buffers after its receive loop, for tests that count them.
+    #[cfg(test)]
+    passes: usize,
+}
+
+impl Rx {
+    /// Creates `batch` receive buffers of `size` bytes each, for a socket that reports each
+    /// datagram's TTL when `read_ttl` is set, and its software receive timestamp when `stamps` is.
+    pub(crate) fn new(batch: usize, size: usize, read_ttl: bool, stamps: bool) -> Self {
+        let created = Instant::now();
+        Self::with(
+            RxStorage::new(batch, size, created),
+            None,
+            read_ttl,
+            stamps,
+            created,
+        )
+    }
+
+    /// Creates the receive half of a socket whose buffers come from `pools`, for a socket that
+    /// reads TTLs and receive stamps as [`new`](Self::new) says. It holds no buffer until its first
+    /// receive.
+    pub(crate) fn pooled(pools: &IoPools, read_ttl: bool, stamps: bool) -> Self {
+        let size = pools.options().rx_buffer as usize;
+        let pooled = Pooled {
+            pools: pools.clone(),
+            own: RxStorage::empty(size),
+            holds: Holds::Nothing,
+        };
+        Self::with(
+            RxStorage::empty(size),
+            Some(pooled),
+            read_ttl,
+            stamps,
+            Instant::now(),
+        )
+    }
+
+    fn with(
+        storage: RxStorage,
+        pooled: Option<Pooled>,
+        read_ttl: bool,
+        stamps: bool,
+        created: Instant,
+    ) -> Self {
+        Self {
+            storage,
+            pooled,
+            full: false,
             read_ttl,
             stamps,
             latest: created,
-            delays: Reservoir::new(if stamps { RX_DELAY_SAMPLES } else { 0 }),
+            delays: Reservoir::new(Self::delay_samples(stamps)),
             until_sample: RX_DELAY_EVERY,
             truncated: 0,
             #[cfg(test)]
@@ -169,6 +322,73 @@ impl Rx {
         }
     }
 
+    /// Gives a receive half with pools storage to receive into: their batch if no receive half
+    /// holds it, and otherwise the one it holds, or its own, made the first time.
+    pub(crate) fn acquire(&mut self) {
+        let Some(pooled) = &mut self.pooled else {
+            return;
+        };
+        if pooled.holds == Holds::Batch {
+            return;
+        }
+        if let Some(mut batch) = pooled.pools.take_batch() {
+            batch.serve(self.read_ttl, self.stamps, self.latest);
+            let last = mem::replace(&mut self.storage, batch);
+            if pooled.holds == Holds::Own {
+                pooled.own = last;
+            }
+            pooled.holds = Holds::Batch;
+        } else if pooled.holds == Holds::Nothing {
+            if pooled.own.is_empty() {
+                let options = pooled.pools.options();
+                pooled.own = RxStorage::new(
+                    usize::from(options.rx_own),
+                    options.rx_buffer as usize,
+                    Instant::now(),
+                );
+            }
+            let size = pooled.own.size;
+            self.storage = mem::replace(&mut pooled.own, RxStorage::empty(size));
+            pooled.holds = Holds::Own;
+        }
+    }
+
+    /// Releases the storage the last call received into, if the receive half has pools: their
+    /// batch goes back to them. Its buffers yield nothing until the next receive.
+    pub(crate) fn release(&mut self) {
+        let Some(pooled) = &mut self.pooled else {
+            return;
+        };
+        let size = self.storage.size;
+        match mem::replace(&mut pooled.holds, Holds::Nothing) {
+            Holds::Nothing => {}
+            Holds::Batch => pooled
+                .pools
+                .give_back(mem::replace(&mut self.storage, RxStorage::empty(size))),
+            Holds::Own => pooled.own = mem::replace(&mut self.storage, RxStorage::empty(size)),
+        }
+    }
+
+    /// The receive delays the reservoir of a socket keeps, with receive stamps when `stamps`.
+    fn delay_samples(stamps: bool) -> usize {
+        if stamps { RX_DELAY_SAMPLES } else { 0 }
+    }
+
+    /// Returns the bytes the receive half holds of its own, not counting its pools' batch.
+    pub(crate) fn footprint(&self) -> Footprint {
+        let delays = bytes_of::<i64>(Self::delay_samples(self.stamps));
+        let storage = match &self.pooled {
+            None => self.storage.footprint(),
+            Some(pooled) if pooled.holds == Holds::Batch => pooled.own.footprint(),
+            Some(pooled) => self.storage.footprint() + pooled.own.footprint(),
+        };
+        Footprint {
+            rx_side: storage.rx_side + delays,
+            largest: storage.largest.max(delays),
+            ..storage
+        }
+    }
+
     /// Receives one batch. Returns how many buffers hold datagrams, possibly 0.
     ///
     /// On a socket that queues errors, an ICMP error from `recvmmsg` or EAGAIN first drains the
@@ -179,7 +399,9 @@ impl Rx {
     /// that of `tx`, the socket's transmit half, which holds whether the socket queues errors,
     /// counts each error and takes the TX timestamp reports that share the queue.
     pub(crate) fn recv(&mut self, fd: RawFd, tx: &mut Tx) -> io::Result<usize> {
-        self.rearm();
+        self.acquire();
+        self.storage.rearm();
+        self.full = false;
         let mut queue_drained = false;
         let n = loop {
             #[cfg(test)]
@@ -188,9 +410,9 @@ impl Rx {
             }
             // SAFETY: every header points at its own name buffer, control buffer and one iovec
             // over its own receive buffer, with their whole lengths. All of them are owned by
-            // `self`, and the pointers are valid as the type's doc says. Nothing else touches
-            // them until the call returns.
-            match unsafe { sys::recvmmsg(fd, &mut self.hdrs) } {
+            // the storage, and the pointers are valid as its type's doc says. Nothing else
+            // touches them until the call returns.
+            match unsafe { sys::recvmmsg(fd, &mut self.storage.hdrs) } {
                 Ok(n) => break n,
                 Err(e) if icmp_error(&e) => {
                     tx.drain_queue(fd);
@@ -203,6 +425,8 @@ impl Rx {
                     if e.kind() == io::ErrorKind::WouldBlock && !queue_drained {
                         tx.drain_queue(fd);
                     }
+                    // Nothing was received, so storage from the pools goes back at once.
+                    self.release();
                     return Err(e);
                 }
             }
@@ -216,15 +440,6 @@ impl Rx {
             (false, true) => self.parse::<false, true>(n, now, sys::realtime_ns()),
             (true, true) => self.parse::<true, true>(n, now, sys::realtime_ns()),
         })
-    }
-
-    /// Gives the headers the last call filled their whole name and control space again. The
-    /// headers after them were not shortened.
-    fn rearm(&mut self) {
-        for hdr in &mut self.hdrs[..self.received] {
-            whole_lengths(&mut hdr.msg_hdr);
-        }
-        self.received = 0;
     }
 
     /// Reads the metadata of the `n` headers a call filled, which returned at `now`, when
@@ -245,9 +460,9 @@ impl Rx {
         };
         let mut valid = 0;
         for i in 0..n {
-            let hdr = &self.hdrs[i];
+            let hdr = &self.storage.hdrs[i];
             let len = hdr.msg_len as usize;
-            let entry = &mut self.entries[i];
+            let entry = &mut self.storage.entries[i];
             entry.len = len;
             entry.valid = false;
             // An empty datagram does not hold a packet and would have a zero stride. A cut-short
@@ -263,7 +478,8 @@ impl Rx {
                 self.truncated += u64::from(flags & libc::MSG_TRUNC != 0);
                 continue;
             }
-            let Some(src) = sys::to_socket_addr(&self.names[i], hdr.msg_hdr.msg_namelen) else {
+            let Some(src) = sys::to_socket_addr(&self.storage.names[i], hdr.msg_hdr.msg_namelen)
+            else {
                 continue;
             };
             #[allow(clippy::unnecessary_cast, reason = "msg_controllen is u32 on musl")]
@@ -274,7 +490,8 @@ impl Rx {
             {
                 self.stamp_reads += usize::from(STAMP);
             }
-            let (gro, stamp) = Cmsgs::read::<TTL, STAMP>(&self.control[i], control_len, meta);
+            let (gro, stamp) =
+                Cmsgs::read::<TTL, STAMP>(&self.storage.control[i], control_len, meta);
             // The GRO segment size, clamped so that one short datagram is its own stride.
             meta.stride = gro.map_or(len, |gro| gro.min(len)) as u16;
             if STAMP {
@@ -295,7 +512,8 @@ impl Rx {
             entry.valid = true;
             valid += 1;
         }
-        self.received = n;
+        self.storage.received = n;
+        self.full = n == self.storage.hdrs.len();
         if STAMP && valid > 0 {
             self.latest = self.build(RxTime::before(now, max_delay));
             if valid < self.until_sample {
@@ -322,7 +540,7 @@ impl Rx {
     #[cold]
     #[inline(never)]
     fn sample(&mut self, realtime: u64, valid: usize) {
-        if valid == self.received {
+        if valid == self.storage.received {
             // Every buffer is valid, so the samples are the `until_sample`th and every
             // `RX_DELAY_EVERY`th after it.
             for i in (self.until_sample - 1..valid).step_by(RX_DELAY_EVERY) {
@@ -331,8 +549,8 @@ impl Rx {
             self.until_sample = RX_DELAY_EVERY - (valid - self.until_sample) % RX_DELAY_EVERY;
             return;
         }
-        for i in 0..self.received {
-            if !self.entries[i].valid {
+        for i in 0..self.storage.received {
+            if !self.storage.entries[i].valid {
                 continue;
             }
             self.until_sample -= 1;
@@ -347,7 +565,7 @@ impl Rx {
     /// from the stamp the receive loop read. A buffer without a stamp, or with one in the future,
     /// gives no sample, as in mvfst.
     fn offer_delay(&mut self, i: usize, realtime: u64) {
-        let stamp = self.entries[i].stamp;
+        let stamp = self.storage.entries[i].stamp;
         let delay = realtime.wrapping_sub(stamp) as i64;
         if stamp != 0 && delay >= 0 {
             self.delays.offer(delay / 1000);
@@ -359,7 +577,7 @@ impl Rx {
     /// call. That error woke the socket's pollers after the readiness that led to the call, so on
     /// every host they still report the datagrams left behind.
     pub(crate) fn drained(&self) -> bool {
-        self.received < self.hdrs.len()
+        !self.full
     }
 
     /// Returns the receive delays sampled since the reservoir was last cleared, and the count of
@@ -370,12 +588,21 @@ impl Rx {
 
     /// Returns the buffers of the last batch that hold datagrams.
     pub(crate) fn buffers(&mut self) -> impl Iterator<Item = (&RxMeta, &mut [u8])> {
-        self.buf
-            .chunks_exact_mut(self.size)
-            .zip(self.entries.iter())
-            .take(self.received)
+        let storage = &mut self.storage;
+        storage
+            .buf
+            .chunks_exact_mut(storage.size)
+            .zip(storage.entries.iter())
+            .take(storage.received)
             .filter(|(_, entry)| entry.valid)
             .map(|(buf, entry)| (&entry.meta, &mut buf[..entry.len]))
+    }
+}
+
+impl Drop for Rx {
+    /// Gives back the pools' batch, if the receive half holds it.
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -706,6 +933,7 @@ mod tests {
     use socket2::Type;
 
     use super::*;
+    use crate::PoolOptions;
     use crate::ReleaseSupport;
     use crate::SocketOptions;
     use crate::TxCaps;
@@ -914,21 +1142,24 @@ mod tests {
         // The headers are built by `new`, not by each call: every header points at its own name,
         // control space and iovec with their whole lengths, and every iovec at its own buffer.
         let fresh = Rx::new(2, 2048, false, false);
-        assert_eq!(fresh.hdrs.len(), 2, "new builds every header");
-        for (i, hdr) in fresh.hdrs.iter().enumerate() {
+        assert_eq!(fresh.storage.hdrs.len(), 2, "new builds every header");
+        for (i, hdr) in fresh.storage.hdrs.iter().enumerate() {
             let msg = &hdr.msg_hdr;
-            assert_eq!(msg.msg_name, (&raw const fresh.names[i]).cast_mut().cast());
+            assert_eq!(
+                msg.msg_name,
+                (&raw const fresh.storage.names[i]).cast_mut().cast()
+            );
             assert_eq!(msg.msg_namelen, size_of::<libc::sockaddr_storage>() as _);
-            assert_eq!(msg.msg_iov, (&raw const fresh.iovs[i]).cast_mut());
+            assert_eq!(msg.msg_iov, (&raw const fresh.storage.iovs[i]).cast_mut());
             assert_eq!(msg.msg_iovlen, 1);
             assert_eq!(
                 msg.msg_control,
-                fresh.control[i].0.as_ptr().cast_mut().cast()
+                fresh.storage.control[i].0.as_ptr().cast_mut().cast()
             );
             assert_eq!(msg.msg_controllen, cmsg::SPACE as _);
-            let buf = fresh.buf[i * 2048..].as_ptr();
-            assert_eq!(fresh.iovs[i].iov_base, buf.cast_mut().cast());
-            assert_eq!(fresh.iovs[i].iov_len, 2048);
+            let buf = fresh.storage.buf[i * 2048..].as_ptr();
+            assert_eq!(fresh.storage.iovs[i].iov_base, buf.cast_mut().cast());
+            assert_eq!(fresh.storage.iovs[i].iov_len, 2048);
         }
     }
 
@@ -942,7 +1173,7 @@ mod tests {
     /// its buffer, then the lengths and flags the kernel writes back.
     fn kernel_fill(rx: &mut Rx, i: usize, src: SocketAddr, control: &[u8], data: &[u8]) {
         let name = SockAddr::from(src);
-        let hdr = &mut rx.hdrs[i];
+        let hdr = &mut rx.storage.hdrs[i];
         let msg = &mut hdr.msg_hdr;
         assert_eq!(msg.msg_namelen, size_of::<libc::sockaddr_storage>() as _);
         assert_eq!(msg.msg_controllen, cmsg::SPACE as _);
@@ -1033,7 +1264,7 @@ mod tests {
         let (control6, cmsgs6) = received(v6, 0b01, Ecn::Ect1);
         let mut rx = moved(Rx::new(2, 64, true, true));
         for round in 0..3 {
-            rx.rearm();
+            rx.storage.rearm();
             kernel_fill(&mut rx, 0, v4, &control4, &bytes(round, 10));
             kernel_fill(&mut rx, 1, v6, &control6, &bytes(round, 20));
             assert_eq!(rx.parse::<true, true>(2, Instant::now(), 0), 2);
@@ -1078,12 +1309,193 @@ mod tests {
         }
     }
 
+    /// Receives `datagrams` into `rx` as a backend's receive call does, through the headers of the
+    /// storage it acquires, after releasing what it last received into. Returns its batch.
+    fn receive_through(
+        rx: &mut Rx,
+        datagrams: &[(SocketAddr, &[u8], &[u8])],
+    ) -> Vec<(SocketAddr, Vec<u8>)> {
+        rx.release();
+        rx.acquire();
+        rx.storage.rearm();
+        let n = datagrams.len().min(rx.storage.hdrs.len());
+        for (i, &(src, control, data)) in datagrams.iter().take(n).enumerate() {
+            kernel_fill(rx, i, src, control, data);
+        }
+        assert_eq!(rx.parse::<true, true>(n, Instant::now(), 0), n);
+        rx.buffers()
+            .map(|(meta, data)| {
+                let got = (meta.src, data.to_vec());
+                data.fill(0xff);
+                got
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_pools_batch_reaches_its_storage_after_it_passes_between_receive_halves_and_stays_whole_while_held()
+     {
+        // Without a socket, so that it also runs under Miri, which checks that the headers of the
+        // pools' batch and of a receive half's own storage still write them after the batch has
+        // passed between receive halves that moved, and that a held batch is not overwritten.
+        let v4 = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4433));
+        let v6 = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 443));
+        let (control4, _) = received(v4, 0b10, Ecn::Ect0);
+        let (control6, _) = received(v6, 0b01, Ecn::Ect1);
+        let pools = IoPools::new(PoolOptions {
+            rx_batch: 2,
+            rx_buffer: 64,
+            ..PoolOptions::default()
+        });
+        let mut a = moved(Rx::pooled(&pools, true, true));
+        let mut b = moved(Rx::pooled(&pools, true, true));
+        for round in 0..3 {
+            let (x0, x1, y) = (
+                bytes(round, 10),
+                bytes(round + 10, 20),
+                bytes(round + 20, 30),
+            );
+            let x = receive_through(&mut a, &[(v4, &control4, &x0), (v4, &control4, &x1)]);
+            assert_eq!(
+                x,
+                [(v4, x0.clone()), (v4, x1.clone())],
+                "round {round}: A's batch"
+            );
+            let got = receive_through(&mut b, &[(v6, &control6, &y), (v6, &control6, &y)]);
+            assert_eq!(
+                got,
+                [(v6, y.clone())],
+                "round {round}: B receives into its one buffer while A holds the batch"
+            );
+            let held: Vec<_> = a
+                .buffers()
+                .map(|(meta, data)| (meta.src, data.to_vec()))
+                .collect();
+            assert_eq!(
+                held,
+                [(v4, vec![0xff; 10]), (v4, vec![0xff; 20])],
+                "round {round}: A's batch, as A wrote it"
+            );
+            a = moved(a);
+            b = moved(b);
+            // A's next call releases the batch, which B then receives into.
+            a.release();
+            let got = receive_through(&mut b, &[(v6, &control6, &x1), (v4, &control4, &y)]);
+            assert_eq!(got, [(v6, x1), (v4, y)], "round {round}: B, into the batch");
+            b.release();
+        }
+    }
+
+    /// Receives one call into `rx` as a backend does, through the storage it acquires after
+    /// releasing what it last received into: one datagram per control set of `controls`, cut
+    /// short where `truncated` says, parsed as `rx`'s own socket reads TTLs and stamps, at `now`
+    /// and `realtime`. Returns the valid buffers.
+    fn receive_into(
+        rx: &mut Rx,
+        controls: &[(CmsgSpace, usize)],
+        truncated: &[usize],
+        now: Instant,
+        realtime: u64,
+    ) -> usize {
+        rx.release();
+        rx.acquire();
+        fill(rx, controls);
+        for &i in truncated {
+            rx.storage.hdrs[i].msg_hdr.msg_flags = libc::MSG_TRUNC;
+        }
+        let n = controls.len();
+        match (rx.read_ttl, rx.stamps) {
+            (false, false) => rx.parse::<false, false>(n, now, 0),
+            (true, false) => rx.parse::<true, false>(n, now, 0),
+            (false, true) => rx.parse::<false, true>(n, now, realtime),
+            (true, true) => rx.parse::<true, true>(n, now, realtime),
+        }
+    }
+
+    #[test]
+    fn receive_halves_that_share_the_pools_batch_keep_their_own_times_samples_and_counts() {
+        // A socket that reads TTLs and receive stamps, and one that reads neither, on one set of
+        // pools, without sockets so that it also runs under Miri.
+        let pools = IoPools::new(PoolOptions {
+            rx_batch: RX_DELAY_EVERY as u16,
+            rx_buffer: 64,
+            ..PoolOptions::default()
+        });
+        let mut a = Rx::pooled(&pools, true, true);
+        let mut b = Rx::pooled(&pools, false, false);
+        let dst = IpAddr::from(Ipv4Addr::new(192, 0, 2, 2));
+        let realtime = 1_000 * NANOS_PER_SEC;
+        let stamp = |delay_us: u64| {
+            let ns = realtime - delay_us * 1000;
+            ((ns / NANOS_PER_SEC) as i64, (ns % NANOS_PER_SEC) as i64)
+        };
+        let ttl_stamped = |delay_us| {
+            stamped(
+                kernel_control(Family::V4, dst, 0, Some(64), None),
+                stamp(delay_us),
+            )
+        };
+        let start = Instant::now() + Duration::from_secs(1);
+
+        // A fills the batch, every buffer stamped 50 µs back but the last, 40 µs back, which
+        // gives A's one receive-delay sample and its never-earlier bound.
+        let mut controls = vec![ttl_stamped(50); RX_DELAY_EVERY - 1];
+        controls.push(ttl_stamped(40));
+        assert_eq!(
+            receive_into(&mut a, &controls, &[], start, realtime),
+            RX_DELAY_EVERY
+        );
+        let a_latest = start - Duration::from_micros(40);
+        assert_eq!(times(&mut a).last(), Some(&a_latest));
+        assert!(a.buffers().all(|(meta, _)| meta.ttl == Some(64)));
+
+        // B, after A's release, receives into the batch: its buffers carry nothing of A's.
+        a.release();
+        let plain = kernel_control(Family::V4, dst, 0, None, None);
+        let later = start + Duration::from_millis(1);
+        assert_eq!(
+            receive_into(&mut b, &[plain; RX_DELAY_EVERY], &[0], later, realtime),
+            RX_DELAY_EVERY - 1
+        );
+        let metas: Vec<_> = b
+            .buffers()
+            .map(|(meta, _)| (meta.ttl, meta.rx_time))
+            .collect();
+        assert_eq!(
+            metas,
+            vec![(None, RxTime::at(later)); RX_DELAY_EVERY - 1],
+            "B's buffers take B's call's time, and no TTL"
+        );
+
+        // A, while B holds the batch, receives into storage of its own a datagram stamped before
+        // A's never-earlier bound: it takes the call's time, as on A's own storage it always did.
+        let now = start + Duration::from_micros(5);
+        assert_eq!(
+            receive_into(&mut a, &[ttl_stamped(60)], &[], now, realtime),
+            1
+        );
+        assert_eq!(
+            times(&mut a),
+            [now],
+            "A's never-earlier bound, {a_latest:?}, is A's own"
+        );
+
+        let (delays, truncated) = a.samples();
+        assert_eq!(
+            (delays.samples(), *truncated),
+            (&[40][..], 0),
+            "A's sample and count"
+        );
+        let (delays, truncated) = b.samples();
+        assert_eq!((delays.samples(), *truncated), (&[][..], 1), "B's");
+    }
+
     /// Reads every header of `rx` and, through its pointers, the whole name, control space, iovec
     /// and buffer it reaches. Checks that every length is whole, that each header reaches its own
     /// buffer, and that it holds the source and control data of the last datagram written into it,
     /// as `last` records with the length of that control data.
     fn read_every_header(rx: &Rx, last: &[Option<(SocketAddr, usize, Cmsgs)>], at: &str) {
-        for (i, hdr) in rx.hdrs.iter().enumerate() {
+        for (i, hdr) in rx.storage.hdrs.iter().enumerate() {
             let msg = &hdr.msg_hdr;
             assert_eq!(
                 (msg.msg_namelen, msg.msg_controllen, msg.msg_iovlen),
@@ -1105,12 +1517,16 @@ mod tests {
                 )
             };
             assert_eq!(
-                iov.iov_len, rx.size,
+                iov.iov_len, rx.storage.size,
                 "{at}, header {i}: iov_len stays whole"
             );
-            // SAFETY: the iovec reaches its whole buffer in `rx.buf`, which outlives the slice.
+            // SAFETY: the iovec reaches its whole buffer in `rx.storage.buf`, which outlives the slice.
             let data = unsafe { slice::from_raw_parts(iov.iov_base.cast::<u8>(), iov.iov_len) };
-            assert_eq!(data, &rx.buf[i * rx.size..][..rx.size], "{at}, header {i}");
+            assert_eq!(
+                data,
+                &rx.storage.buf[i * rx.storage.size..][..rx.storage.size],
+                "{at}, header {i}"
+            );
             let (src, len, cmsgs) = match last[i] {
                 Some((src, len, cmsgs)) => (Some(src), len, cmsgs),
                 None => (None, cmsg::SPACE, Cmsgs::default()),
@@ -1151,7 +1567,7 @@ mod tests {
         let mut last = [None; BATCH];
         read_every_header(&rx, &last, "before the first call");
         for (round, batch) in batches.iter().enumerate() {
-            rx.rearm();
+            rx.storage.rearm();
             read_every_header(&rx, &last, &format!("round {round}, after rearm"));
             let seed = round as u8;
             for (i, &(src, tos, ecn)) in batch.iter().enumerate() {
@@ -1166,7 +1582,7 @@ mod tests {
             );
             assert_eq!(rx.drained(), batch.len() < BATCH, "round {round}");
             let whole = (size_of::<libc::sockaddr_storage>() as _, cmsg::SPACE as _);
-            for (i, hdr) in rx.hdrs.iter().enumerate() {
+            for (i, hdr) in rx.storage.hdrs.iter().enumerate() {
                 let lengths = (hdr.msg_hdr.msg_namelen, hdr.msg_hdr.msg_controllen);
                 assert_eq!(
                     lengths != whole,
@@ -1194,7 +1610,7 @@ mod tests {
             assert_eq!(got, want, "round {round}");
             rx = moved(rx);
         }
-        rx.rearm();
+        rx.storage.rearm();
         read_every_header(&rx, &last, "after the last rearm");
     }
 
@@ -1209,7 +1625,7 @@ mod tests {
     ) -> Vec<Instant> {
         let src = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4433));
         let set = kernel_control(Family::V4, src.ip(), 0, None, None);
-        rx.rearm();
+        rx.storage.rearm();
         for (i, delay) in delays.iter().enumerate() {
             let (control, len) = match delay {
                 Some(delay) => {
@@ -1237,13 +1653,13 @@ mod tests {
         let set = kernel_control(Family::V4, src.ip(), 0, None, None);
         let realtime: i64 = 1_795_302_827_000_000_000;
         let mut rx = Rx::new(32, 64, false, true);
-        rx.rearm();
+        rx.storage.rearm();
         for i in 0..20 {
             let stamp = realtime - (i as i64 + 1) * 1000;
             let (control, len) = stamped(set, (stamp / 1_000_000_000, stamp % 1_000_000_000));
             kernel_fill(&mut rx, i, src, &control.0[..len], &bytes(i as u8, 10));
         }
-        rx.hdrs[4].msg_len = 0;
+        rx.storage.hdrs[4].msg_len = 0;
         let now = Instant::now() + Duration::from_secs(1);
         assert_eq!(rx.parse::<false, true>(20, now, realtime as u64), 19);
         assert_eq!(rx.delays.samples(), [17]);
@@ -1371,7 +1787,7 @@ mod tests {
     /// `controls`.
     fn fill(rx: &mut Rx, controls: &[(CmsgSpace, usize)]) {
         let src = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4433));
-        rx.rearm();
+        rx.storage.rearm();
         for (i, (control, len)) in controls.iter().enumerate() {
             kernel_fill(rx, i, src, &control.0[..*len], &bytes(i as u8, 10));
         }
@@ -1514,8 +1930,8 @@ mod tests {
                 Some(realtime2 - 100_000),
             ],
         );
-        rx.hdrs[0].msg_len = 0;
-        rx.hdrs[1].msg_hdr.msg_flags = libc::MSG_TRUNC;
+        rx.storage.hdrs[0].msg_len = 0;
+        rx.storage.hdrs[1].msg_hdr.msg_flags = libc::MSG_TRUNC;
         assert_eq!(rx.parse::<false, true>(4, now2, realtime2), 2);
         assert_eq!(times(&mut rx), [now2, now2], "1 ns past the latest time");
 
@@ -1540,8 +1956,8 @@ mod tests {
             &mut rx,
             &[Some(realtime2 - 50_000), Some(realtime2 - 50_000)],
         );
-        rx.hdrs[0].msg_len = 0;
-        rx.hdrs[1].msg_len = 0;
+        rx.storage.hdrs[0].msg_len = 0;
+        rx.storage.hdrs[1].msg_len = 0;
         assert_eq!(rx.parse::<false, true>(2, now2, realtime2), 0);
         let now3 = now2 + Duration::from_millis(1);
         let realtime3 = realtime2 + 1_000_000;
@@ -1551,7 +1967,7 @@ mod tests {
         assert_eq!(times(&mut rx), [latest], "bounded by the call before");
         let (mut rx, latest) = started();
         fill_stamped(&mut rx, &[Some(realtime2 - 50_000)]);
-        rx.hdrs[0].msg_len = 0;
+        rx.storage.hdrs[0].msg_len = 0;
         assert_eq!(rx.parse::<false, true>(1, now2, realtime2), 0);
         let bound = nanos(now3, latest);
         fill_stamped(&mut rx, &[Some(realtime3 - bound - 1)]);
@@ -1688,6 +2104,49 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].4, [2; 10]);
         assert_eq!(rx.truncated, 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_gro_run_of_64_kib_arrives_whole_in_storage_of_its_own_and_in_the_pools_batch() {
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let open = || {
+            let socket = crate::socket::open(local, None, &SocketOptions::default()).unwrap();
+            let to = socket.local_addr().unwrap().as_socket().unwrap();
+            (socket, to)
+        };
+        let ((held, to_held), (busy, to_busy)) = (open(), open());
+        let from = sender(local, 0);
+        let from_addr = from.local_addr().unwrap();
+        let pools = IoPools::new(PoolOptions::default());
+        let mut a = Rx::pooled(&pools, false, false);
+        let mut b = Rx::pooled(&pools, false, false);
+
+        // A holds the pools' batch, so B receives into its one buffer of its own.
+        from.send_to(&[1; 10], to_held).unwrap();
+        assert_eq!(batch(&mut a, held.as_raw_fd()).len(), 1);
+        let run = bytes(3, 64 * 1000);
+        gso_send(&from, to_busy, &run, 1000);
+        let got = batch(&mut b, busy.as_raw_fd());
+        assert_eq!(b.storage.hdrs.len(), 1, "B received into its own buffer");
+        assert_eq!(b.truncated, 0, "nothing was cut short");
+        assert!(
+            got == [(from_addr, Some(to_busy.ip()), Ecn::NotEct, 1000, run)],
+            "the run arrives whole in B's own buffer"
+        );
+
+        // With the batch released, B receives a run into it.
+        a.release();
+        b.release();
+        let run = bytes(4, 64 * 1000);
+        gso_send(&from, to_busy, &run, 1000);
+        let got = batch(&mut b, busy.as_raw_fd());
+        assert_eq!(b.storage.hdrs.len(), 32, "B received into the pools' batch");
+        assert_eq!(b.truncated, 0, "nothing was cut short");
+        assert!(
+            got == [(from_addr, Some(to_busy.ip()), Ecn::NotEct, 1000, run)],
+            "the run arrives whole in the pools' batch"
+        );
     }
 
     #[test]
@@ -2298,15 +2757,15 @@ mod tests {
             "{at}"
         );
         #[allow(clippy::unnecessary_cast, reason = "msg_controllen is u32 on musl")]
-        let len = rx.hdrs[0].msg_hdr.msg_controllen as usize;
-        let walked = Cmsgs::walk::<TTL, STAMP>(&rx.control[0].0[..len]);
+        let len = rx.storage.hdrs[0].msg_hdr.msg_controllen as usize;
+        let walked = Cmsgs::walk::<TTL, STAMP>(&rx.storage.control[0].0[..len]);
         assert_eq!(
             walked.stamp != 0,
             STAMP,
             "{at}: a stamp exactly when asked for"
         );
         assert_eq!(
-            Cmsgs::known::<TTL, STAMP>(&rx.control[0], len),
+            Cmsgs::known::<TTL, STAMP>(&rx.storage.control[0], len),
             Some(walked),
             "{at}"
         );

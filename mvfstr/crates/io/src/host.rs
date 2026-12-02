@@ -48,6 +48,8 @@ use socket2::Socket;
 
 use crate::Backend;
 use crate::FlushOutcome;
+use crate::Footprint;
+use crate::IoPools;
 use crate::IoSamples;
 use crate::MmsgOptions;
 use crate::RxBackend;
@@ -216,8 +218,38 @@ impl<H: IoHost> HostBackend<H> {
     /// Fails with `InvalidInput` when `options` are invalid, and with the host's error when it
     /// cannot register the socket.
     pub fn from_socket(socket: Socket, host: H, options: &MmsgOptions) -> io::Result<Self> {
+        Self::open(socket, host, options, None)
+    }
+
+    /// [`from_socket`](Self::from_socket), with the backend's buffers from `pools`, which the
+    /// backends on the host's thread share. The backend receives into the pools' batch when no
+    /// other backend holds it, and otherwise into storage of its own, made the first time; it
+    /// holds what it received into until its next receive call, or its drop. The pools' receive
+    /// sizes replace `options`' `rx_batch` and `rx_buffer`. Its transmit slots start at the pools'
+    /// start and grow from their budget, up to `options`' slots, and what they grew by goes back
+    /// to the budget when the backend drops.
+    ///
+    /// Also fails with `InvalidInput` when the pools' receive storage would hold no buffer.
+    pub fn with_pools(
+        socket: Socket,
+        host: H,
+        options: &MmsgOptions,
+        pools: &IoPools,
+    ) -> io::Result<Self> {
+        Self::open(socket, host, options, Some(pools))
+    }
+
+    fn open(
+        socket: Socket,
+        host: H,
+        options: &MmsgOptions,
+        pools: Option<&IoPools>,
+    ) -> io::Result<Self> {
         options.validate()?;
-        let (tx, rx) = ready(&socket, options, true)?;
+        if let Some(pools) = pools {
+            pools.options().validate()?;
+        }
+        let (tx, rx) = ready(&socket, options, true, pools)?;
         let readiness = Readiness::default();
         let registration = host.register(socket.as_fd(), readiness.clone())?;
         Ok(Self {
@@ -238,6 +270,11 @@ impl<H: IoHost> HostBackend<H> {
     /// which counts here too. TX timestamp reports, which share the queue, do not count.
     pub fn icmp_errors(&self) -> u64 {
         self.tx.icmp_errors
+    }
+
+    /// Returns the bytes the backend's buffers hold, not counting a batch of its pools it holds.
+    pub fn footprint(&self) -> Footprint {
+        self.rx.footprint() + self.tx.footprint()
     }
 
     /// Reads the socket's send buffer into [`TxCaps::send_buffer`] again, for a caller that
@@ -313,6 +350,7 @@ impl<H: IoHost> RxBackend for HostBackend<H> {
     /// that queues errors, an ICMP error from `recvmmsg`, which the call retries past, and EAGAIN
     /// first drain the socket's error queue, which counts in [`icmp_errors`](Self::icmp_errors).
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        self.rx.release();
         if self.readiness.is_set(Interest::Read) {
             match self.rx.recv(self.socket.as_raw_fd(), &mut self.tx) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -343,6 +381,7 @@ impl<H: IoHost> RxBackend for HostBackend<H> {
 
     /// Makes one `recvmmsg` call whatever the readiness says, and leaves the readiness as it is.
     fn poll_recv_now(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        self.rx.release();
         match self.rx.recv(self.socket.as_raw_fd(), &mut self.tx) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
             result => Poll::Ready(result),
@@ -698,6 +737,7 @@ mod tests {
     use socket2::Type;
 
     use super::*;
+    use crate::PoolOptions;
     use crate::SocketOptions;
     use crate::sys;
 
@@ -915,6 +955,511 @@ mod tests {
             host.poll(Some(HANG_GUARD)).unwrap();
         }
         panic!("no batch within 8 host polls");
+    }
+
+    /// A socket's options for a burst: a receive buffer that holds it whole, so that any loss is
+    /// the backend's.
+    fn burst_options() -> MmsgOptions {
+        MmsgOptions {
+            socket: SocketOptions {
+                recv_buffer: Some(4 << 20),
+                ..SocketOptions::default()
+            },
+            ..MmsgOptions::default()
+        }
+    }
+
+    /// Opens a backend on `host` on an IPv4 loopback port with `options`, its buffers from
+    /// `pools` if given.
+    fn open_on(
+        host: &ManualHost,
+        options: &MmsgOptions,
+        pools: Option<&IoPools>,
+    ) -> HostBackend<ManualHost> {
+        let socket = socket::open(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            None,
+            &options.socket,
+        )
+        .unwrap();
+        match pools {
+            Some(pools) => HostBackend::with_pools(socket, host.clone(), options, pools).unwrap(),
+            None => HostBackend::from_socket(socket, host.clone(), options).unwrap(),
+        }
+    }
+
+    /// Sends `count` datagrams of `len` bytes to `to`, each with bytes of its own, and returns
+    /// them.
+    fn burst(sender: &UdpSocket, to: SocketAddr, count: usize, len: usize) -> Vec<Vec<u8>> {
+        (0..count)
+            .map(|i| {
+                let datagram: Vec<u8> = (0..len).map(|k| (i * 7 + k) as u8).collect();
+                sender.send_to(&datagram, to).unwrap();
+                datagram
+            })
+            .collect()
+    }
+
+    /// Receives `count` datagrams through `backend`, running `host` while it waits. Returns them
+    /// in order, and how many each receive call that returned datagrams gave.
+    fn receive_all(
+        host: &ManualHost,
+        backend: &mut HostBackend<ManualHost>,
+        count: usize,
+    ) -> (Vec<Vec<u8>>, Vec<usize>) {
+        let mut cx = Context::from_waker(Waker::noop());
+        let (mut got, mut batches) = (Vec::new(), Vec::new());
+        let mut idle = 0;
+        while got.len() < count {
+            match backend.poll_recv(&mut cx) {
+                Poll::Ready(n) => {
+                    let n = n.unwrap();
+                    if n > 0 {
+                        batches.push(n);
+                    }
+                    got.extend(datagrams(backend));
+                }
+                Poll::Pending => {
+                    idle += 1;
+                    assert!(idle < 8, "{} of {count} datagrams arrived", got.len());
+                    host.poll(Some(HANG_GUARD)).unwrap();
+                }
+            }
+        }
+        (got, batches)
+    }
+
+    /// Sends `runs` runs of two 1,200-byte datagrams from `backend` to `to`, each datagram filled
+    /// with its own number, and flushes them. Returns them, and the `sendmmsg` calls made.
+    fn send_burst(
+        backend: &mut HostBackend<ManualHost>,
+        to: SocketAddr,
+        runs: usize,
+    ) -> (Vec<Vec<u8>>, u64) {
+        let conn = ConnKey {
+            index: 1,
+            generation: 1,
+        };
+        backend.take_counters();
+        let mut built = Vec::new();
+        for run in 0..runs {
+            let mut sink = backend.sink(conn);
+            for k in 0..2 {
+                let byte = (2 * run + k) as u8;
+                let (_, slot) = sink.next_segment(1200, TxClass::Data).expect("a slot");
+                slot.fill(byte);
+                sink.end_segment(1200);
+                built.push(vec![byte; 1200]);
+            }
+            let start = 2 * run as u64;
+            sink.end_run(TxMeta {
+                path: PathId(0),
+                dst: to,
+                src_ip: None,
+                tos: 0,
+                segment_size: 1200,
+                segments: 2,
+                release: Release::Asap,
+                class: TxClass::Data,
+                tx: TxSeqRange {
+                    start,
+                    end: start + 2,
+                },
+                sealed: true,
+            });
+        }
+        backend.flush(Instant::now());
+        (built, backend.take_counters().calls)
+    }
+
+    /// Reads `count` datagrams from `socket`.
+    fn read_from(socket: &UdpSocket, count: usize) -> Vec<Vec<u8>> {
+        socket.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut buf = [0; 2048];
+        (0..count)
+            .map(|_| {
+                let len = socket.recv(&mut buf).unwrap();
+                buf[..len].to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_burst_to_an_endpoint_that_starts_small_arrives_whole_in_full_batches_growing_no_more_than_it_needs()
+     {
+        const BURST: usize = 256;
+        let host = ManualHost::new().unwrap();
+        let pools = IoPools::new(PoolOptions {
+            tx_budget: 1 << 20,
+            ..PoolOptions::default()
+        });
+        let mut pooled = open_on(&host, &burst_options(), Some(&pools));
+        let start = pooled.footprint();
+        assert!(
+            start.rx_buffers == 0 && start.tx_pool <= 131_072,
+            "the endpoint starts small: {start:?}"
+        );
+        assert_eq!(
+            pools.footprint(),
+            Footprint::default(),
+            "nothing pooled yet"
+        );
+
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let sent = burst(&sender, pooled.local_addr().unwrap(), BURST, 1200);
+        let (got, batches) = receive_all(&host, &mut pooled, BURST);
+        assert!(
+            got == sent,
+            "every datagram arrives byte for byte, in order"
+        );
+        assert_eq!(
+            batches,
+            [32; BURST / 32],
+            "once the burst is under way, each receive fills 32 buffers"
+        );
+        assert_eq!(
+            pooled.footprint(),
+            start,
+            "the endpoint grew nothing of its own: no receive storage, and no transmit growth \
+             without a send"
+        );
+        assert_eq!(
+            pools.footprint().rx_buffers,
+            32 * 65_536,
+            "the burst needed one batch of 32 buffers, the host's"
+        );
+
+        // The same burst to a backend without pools, which owns a full batch from its open.
+        let mut own = open_on(&host, &burst_options(), None);
+        let sent = burst(&sender, own.local_addr().unwrap(), BURST, 1200);
+        let (got, own_batches) = receive_all(&host, &mut own, BURST);
+        assert!(got == sent);
+        assert_eq!(
+            own_batches, batches,
+            "the same receive calls as without pools"
+        );
+        eprintln!(
+            "recvmmsg calls per datagram: {:.4} with pools, {:.4} without",
+            pooled.rx.calls as f64 / BURST as f64,
+            own.rx.calls as f64 / BURST as f64
+        );
+
+        // A burst the other way: the transmit half grows from its start as the burst needs.
+        const RUNS: usize = 32;
+        let to = sender.local_addr().unwrap();
+        let (built, small) = send_burst(&mut pooled, to, RUNS);
+        assert!(
+            read_from(&sender, 2 * RUNS) == built,
+            "sent whole, in order"
+        );
+        let grown = pooled.footprint();
+        assert!(
+            grown.tx_pool > start.tx_pool && grown.tx_pool <= 2 * (2 * RUNS + 4) * 1500,
+            "the transmit half grew no further than twice what the burst held: {grown:?}"
+        );
+        let (built, full) = send_burst(&mut pooled, to, RUNS);
+        assert!(read_from(&sender, 2 * RUNS) == built);
+        assert_eq!(
+            pooled.footprint(),
+            grown,
+            "a burst it holds grows it no more"
+        );
+        let (built, fixed) = send_burst(&mut own, to, RUNS);
+        assert!(read_from(&sender, 2 * RUNS) == built);
+        eprintln!(
+            "sendmmsg calls per datagram: {:.4} from the start, {:.4} grown, {:.4} without pools",
+            small as f64 / (2 * RUNS) as f64,
+            full as f64 / (2 * RUNS) as f64,
+            fixed as f64 / (2 * RUNS) as f64
+        );
+    }
+
+    /// Returns the source and bytes of each datagram of `backend`'s last batch.
+    fn sourced(backend: &mut HostBackend<ManualHost>) -> Vec<(SocketAddr, Vec<u8>)> {
+        backend
+            .buffers()
+            .map(|(meta, data)| (meta.src, data.to_vec()))
+            .collect()
+    }
+
+    /// Checks that a batch holds the datagrams `want`, with their sources, byte for byte.
+    #[track_caller]
+    fn assert_batch(got: &[(SocketAddr, Vec<u8>)], want: &[(SocketAddr, Vec<u8>)], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: datagrams in the batch");
+        if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
+            panic!(
+                "{what}: datagram {i} is {} B from {}, not {} B from {}",
+                got[i].1.len(),
+                got[i].0,
+                want[i].1.len(),
+                want[i].0
+            );
+        }
+    }
+
+    /// Returns each datagram of `sent` with `from`, its source.
+    fn from(from: &UdpSocket, sent: &[Vec<u8>]) -> Vec<(SocketAddr, Vec<u8>)> {
+        let src = from.local_addr().unwrap();
+        sent.iter()
+            .map(|datagram| (src, datagram.clone()))
+            .collect()
+    }
+
+    /// Polls `backend` once, after running `host` without waiting, and returns its batch if it
+    /// has one.
+    fn poll_once(
+        host: &ManualHost,
+        backend: &mut HostBackend<ManualHost>,
+    ) -> Option<Vec<(SocketAddr, Vec<u8>)>> {
+        host.poll(Some(Duration::ZERO)).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        match backend.poll_recv(&mut cx) {
+            Poll::Ready(n) => {
+                let got = sourced(backend);
+                assert_eq!(got.len(), n.unwrap());
+                Some(got)
+            }
+            Poll::Pending => None,
+        }
+    }
+
+    /// Waits until `backend`'s socket holds a datagram, then polls it once as
+    /// [`poll_once`] does, and returns its batch.
+    fn receive_once(
+        host: &ManualHost,
+        backend: &mut HostBackend<ManualHost>,
+    ) -> Option<Vec<(SocketAddr, Vec<u8>)>> {
+        let mut ready = libc::pollfd {
+            fd: backend.socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live `pollfd`; the timeout only guards against a hang.
+        assert_eq!(unsafe { libc::poll(&raw mut ready, 1, 20_000) }, 1);
+        poll_once(host, backend)
+    }
+
+    /// Opens two backends on `host` that share `pools`, and a sender for each.
+    fn two_on(host: &ManualHost, pools: &IoPools) -> [(HostBackend<ManualHost>, UdpSocket); 2] {
+        [(); 2].map(|()| {
+            (
+                open_on(host, &burst_options(), Some(pools)),
+                UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            )
+        })
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn an_endpoint_receives_while_another_holds_the_hosts_batch_which_stays_whole_until_its_next_call()
+     {
+        let host = ManualHost::new().unwrap();
+        let pools = IoPools::new(PoolOptions::default());
+        let [(mut a, from_a), (mut b, from_b)] = two_on(&host, &pools);
+
+        // A receives a full batch X into the host's batch, and holds it.
+        let sent = burst(&from_a, a.local_addr().unwrap(), 40, 300);
+        let x = receive_once(&host, &mut a).expect("A's batch");
+        assert_batch(&x, &from(&from_a, &sent[..32]), "X, into the host's batch");
+
+        // B, with datagrams waiting, receives before A's next call, into storage of its own.
+        let y = burst(&from_b, b.local_addr().unwrap(), 3, 500);
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let batch = receive_once(&host, &mut b).expect("B never waits for A's batch");
+            assert!(!batch.is_empty(), "B's call returns its datagrams");
+            got.extend(batch);
+        }
+        assert_batch(&got, &from(&from_b, &y), "B's datagrams");
+        assert_eq!(
+            b.footprint().rx_buffers,
+            65_536,
+            "B made one buffer of its own, once"
+        );
+        assert_batch(
+            &sourced(&mut a),
+            &x,
+            "A's batch is whole, with A's metadata",
+        );
+
+        // A's next call releases X and receives the rest into the host's batch; the one after,
+        // with A's socket empty, releases the batch.
+        let rest = receive_once(&host, &mut a).expect("the rest of A's datagrams");
+        assert_batch(
+            &rest,
+            &from(&from_a, &sent[32..]),
+            "the rest of A's datagrams",
+        );
+        assert!(poll_once(&host, &mut a).is_none(), "A's socket is empty");
+        let z = burst(&from_b, b.local_addr().unwrap(), 32, 200);
+        let batch = receive_once(&host, &mut b).expect("B's batch");
+        assert_batch(
+            &batch,
+            &from(&from_b, &z),
+            "with A's batch released, B receives 32 into the host's batch",
+        );
+        assert_eq!(
+            pools.footprint().rx_buffers,
+            32 * 65_536,
+            "one host batch, made once"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn an_endpoint_whose_socket_keeps_a_full_batch_never_makes_another_wait() {
+        const ROUNDS: usize = 4;
+        let host = ManualHost::new().unwrap();
+        let pools = IoPools::new(PoolOptions::default());
+        let [(mut a, from_a), (mut b, from_b)] = two_on(&host, &pools);
+        let (mut b_datagrams, b_calls) = (0, b.rx.calls);
+        for round in 0..ROUNDS {
+            // A's socket holds at least 32 datagrams at each of its calls, which releases the
+            // host's batch and takes it back.
+            let sent = burst(&from_a, a.local_addr().unwrap(), 32, 100 + round);
+            let x = receive_once(&host, &mut a).expect("A's batch");
+            assert_batch(
+                &x,
+                &from(&from_a, &sent),
+                &format!("round {round}: A's full batch"),
+            );
+            // A stops in the middle of its batch, as a work budget stops a driver.
+            let read: Vec<_> = a
+                .buffers()
+                .take(10)
+                .map(|(_, data)| data.to_vec())
+                .collect();
+            assert!(
+                read == sent[..10],
+                "round {round}: the part of X that A read"
+            );
+            // B, with datagrams waiting, receives its own before A's next call.
+            let y = burst(&from_b, b.local_addr().unwrap(), 1, 700 + round);
+            let batch = receive_once(&host, &mut b).expect("B never waits for A's batch");
+            assert_batch(
+                &batch,
+                &from(&from_b, &y),
+                &format!("round {round}: B's datagrams"),
+            );
+            b_datagrams += batch.len();
+            assert_batch(
+                &sourced(&mut a),
+                &x,
+                &format!("round {round}: A's held batch is whole"),
+            );
+        }
+        eprintln!(
+            "recvmmsg calls per datagram of an endpoint while another holds the host's batch: \
+             {:.4}",
+            (b.rx.calls - b_calls) as f64 / b_datagrams as f64
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_short_batch_frees_the_hosts_batch_at_the_endpoints_next_call_and_a_dropped_one_gives_it_back()
+     {
+        let host = ManualHost::new().unwrap();
+        let pools = IoPools::new(PoolOptions::default());
+        let [(mut a, from_a), (mut b, from_b)] = two_on(&host, &pools);
+
+        // A receives a short batch, which clears its readiness, and nothing more reaches it.
+        let sent = burst(&from_a, a.local_addr().unwrap(), 5, 100);
+        assert_batch(
+            &receive_once(&host, &mut a).expect("A's batch"),
+            &from(&from_a, &sent),
+            "A's short batch",
+        );
+        let made = pools.footprint();
+        let (count, waker) = counter();
+        let calls = a.rx.calls;
+        assert!(
+            a.poll_recv(&mut Context::from_waker(&waker)).is_pending(),
+            "A's socket is empty"
+        );
+        assert_eq!(a.rx.calls, calls, "with no system call");
+
+        // B, with 32 or more waiting, receives 32 in one call into the host's batch.
+        let y = burst(&from_b, b.local_addr().unwrap(), 40, 200);
+        let batch = receive_once(&host, &mut b).expect("B's batch");
+        assert_batch(
+            &batch,
+            &from(&from_b, &y[..32]),
+            "B receives 32 in one call",
+        );
+        assert_eq!(
+            (b.footprint().rx_buffers, pools.footprint()),
+            (0, made),
+            "no storage made or drawn for B"
+        );
+        host.poll(Some(Duration::ZERO)).unwrap();
+        assert_eq!(wakes(&count), 0, "A stays idle");
+
+        // B, dropped while it holds the host's batch, gives it back.
+        drop(b);
+        let z = burst(&from_a, a.local_addr().unwrap(), 32, 300);
+        let batch = receive_once(&host, &mut a).expect("A's batch");
+        assert_batch(
+            &batch,
+            &from(&from_a, &z),
+            "A receives 32 into the host's batch",
+        );
+        assert_eq!(
+            (a.footprint().rx_buffers, pools.footprint()),
+            (0, made),
+            "into the batch B gave back"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_backend_does_not_open_with_pools_whose_receive_storage_holds_no_buffer() {
+        let host = ManualHost::new().unwrap();
+        let options = MmsgOptions::default();
+        let open = |pools: PoolOptions| {
+            let socket = socket::open(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                None,
+                &options.socket,
+            )
+            .unwrap();
+            HostBackend::with_pools(socket, host.clone(), &options, &IoPools::new(pools))
+        };
+        for (field, pools) in [
+            (
+                "rx_batch",
+                PoolOptions {
+                    rx_batch: 0,
+                    ..PoolOptions::default()
+                },
+            ),
+            (
+                "rx_own",
+                PoolOptions {
+                    rx_own: 0,
+                    ..PoolOptions::default()
+                },
+            ),
+            (
+                "rx_buffer",
+                PoolOptions {
+                    rx_buffer: 0,
+                    ..PoolOptions::default()
+                },
+            ),
+        ] {
+            let refused = open(pools).err().map(|error| error.kind());
+            assert_eq!(
+                refused,
+                Some(io::ErrorKind::InvalidInput),
+                "pools with a {field} of 0 are refused"
+            );
+        }
+        assert!(
+            open(PoolOptions::default()).is_ok(),
+            "the default pools open"
+        );
     }
 
     #[test]

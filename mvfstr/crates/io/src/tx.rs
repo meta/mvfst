@@ -30,6 +30,8 @@ use mvfstr_proto::TxReport;
 use mvfstr_proto::TxSeqRange;
 use socket2::SockAddr;
 
+use crate::Footprint;
+use crate::IoPools;
 use crate::ReleaseSupport;
 use crate::Reservoir;
 use crate::SendError;
@@ -39,6 +41,7 @@ use crate::cmsg;
 use crate::cmsg::CmsgSpace;
 use crate::cmsg::Decoder;
 use crate::cmsg::Encoder;
+use crate::pool::bytes_of;
 use crate::sys;
 
 /// The most payload one UDP send carries over IPv4: 65,535 bytes less the IPv4 and UDP headers.
@@ -220,6 +223,12 @@ pub(crate) struct Tx {
     urgent_slots: usize,
     max_unsent: usize,
     slot_size: usize,
+    /// The most slots the pool grows to.
+    max_slots: usize,
+    /// The pools it grows from, if any.
+    pools: Option<IoPools>,
+    /// The bytes it drew from the pools' budget to grow, which go back when it drops.
+    drawn: usize,
     /// Every slot's bytes, `slot_size` each.
     pool: Box<[u8]>,
     /// The datagram length in each slot that holds one.
@@ -331,6 +340,8 @@ impl Tx {
     pub(crate) fn new(caps: TxCaps, config: TxConfig) -> Self {
         let slot_size = usize::from(caps.max_datagram);
         let slots = config.slots as usize;
+        // A call takes at most one message per slot.
+        let messages = config.batch.min(slots);
         Self {
             max_segments: caps.max_segments.max(1),
             gso_refusals: 0,
@@ -342,6 +353,9 @@ impl Tx {
             urgent_slots: usize::from(config.urgent_slots),
             max_unsent: config.max_unsent as usize,
             slot_size,
+            max_slots: slots,
+            pools: None,
+            drawn: 0,
             pool: vec![0; slots * slot_size].into_boxed_slice(),
             lens: vec![0; slots].into_boxed_slice(),
             starts: vec![0; slots].into_boxed_slice(),
@@ -358,11 +372,11 @@ impl Tx {
             sink_conn: None,
             unsent: 0,
             unsent_exact: false,
-            hdrs: Vec::with_capacity(config.batch),
+            hdrs: Vec::with_capacity(messages),
             iovs: Vec::with_capacity(slots),
-            msg_iovs: Vec::with_capacity(config.batch),
-            names: Vec::with_capacity(config.batch),
-            control: vec![CmsgSpace::default(); config.batch],
+            msg_iovs: Vec::with_capacity(messages),
+            names: Vec::with_capacity(messages),
+            control: vec![CmsgSpace::default(); messages],
             counters: TxCounters::default(),
             settle: Settle::new(config.sample_tx),
             next_key: 0,
@@ -395,6 +409,132 @@ impl Tx {
             cmsgs_sent: Vec::new(),
             #[cfg(test)]
             inspected: 0,
+        }
+    }
+
+    /// Creates the transmit half of a socket whose slots come from `pools`: it starts at their
+    /// start slots and grows from their budget, to `config`'s slots at most.
+    pub(crate) fn pooled(caps: TxCaps, config: TxConfig, pools: &IoPools) -> Self {
+        let start = pools
+            .options()
+            .tx_start
+            .clamp(u32::from(config.urgent_slots) + 1, config.slots);
+        let max_slots = config.slots as usize;
+        let mut tx = Self::new(
+            caps,
+            TxConfig {
+                slots: start,
+                ..config
+            },
+        );
+        tx.max_slots = max_slots;
+        tx.pools = Some(pools.clone());
+        tx
+    }
+
+    /// Grows a pool with pools toward twice its slots, at most to its maximum, by as many slots
+    /// as their budget covers, and draws what it grew by from the budget. Returns whether it grew.
+    /// No slot may be lent; the pool may move, as it holds no pointer between calls.
+    pub(crate) fn grow(&mut self) -> bool {
+        let Some(pools) = &self.pools else {
+            return false;
+        };
+        debug_assert!(self.lent.is_none(), "the pool grew with a slot lent");
+        let slots = self.lens.len();
+        let now = self.bytes_at(slots);
+        let left = pools.tx_budget_left();
+        let mut target = (2 * slots).min(self.max_slots);
+        if self.bytes_at(target) - now > left {
+            // The bytes grow with the slots, so search for the most the budget covers.
+            let (mut covered, mut beyond) = (slots, target);
+            while beyond - covered > 1 {
+                let mid = covered + (beyond - covered) / 2;
+                if self.bytes_at(mid) - now <= left {
+                    covered = mid;
+                } else {
+                    beyond = mid;
+                }
+            }
+            target = covered;
+        }
+        let bytes = self.bytes_at(target) - now;
+        if target == slots || !pools.draw(bytes) {
+            return false;
+        }
+        self.drawn += bytes;
+        self.resize(target);
+        true
+    }
+
+    /// Returns the bytes of a pool of `slots` slots and the arrays they size, as
+    /// [`footprint`](Self::footprint) counts them.
+    fn bytes_at(&self, slots: usize) -> usize {
+        let per_slot = self.slot_size
+            + size_of::<u16>()
+            + size_of::<usize>()
+            + 3 * size_of::<u32>()
+            + size_of::<Msg>()
+            + size_of::<libc::iovec>();
+        let per_message = size_of::<libc::mmsghdr>()
+            + size_of::<usize>()
+            + size_of::<SockAddr>()
+            + size_of::<CmsgSpace>();
+        slots * per_slot + self.batch.min(slots) * per_message
+    }
+
+    /// Gives the pool `slots` slots, more than it has, the new ones free and lent first, and the
+    /// arrays they size the capacity for them, exactly.
+    fn resize(&mut self, slots: usize) {
+        fn longer<T: Copy + Default>(old: &[T], len: usize) -> Box<[T]> {
+            let mut new = vec![T::default(); len].into_boxed_slice();
+            new[..old.len()].copy_from_slice(old);
+            new
+        }
+        let old = self.lens.len();
+        let messages = self.batch.min(slots);
+        self.pool = longer(&self.pool, slots * self.slot_size);
+        self.lens = longer(&self.lens, slots);
+        self.starts = longer(&self.starts, slots);
+        self.free.reserve_exact(slots - self.free.len());
+        self.free.extend((old as u32..slots as u32).rev());
+        self.open.reserve_exact(slots - self.open.len());
+        self.queue.reserve_exact(slots - self.queue.len());
+        self.queued.reserve_exact(slots - self.queued.len());
+        self.iovs.reserve_exact(slots - self.iovs.len());
+        self.hdrs.reserve_exact(messages - self.hdrs.len());
+        self.msg_iovs.reserve_exact(messages - self.msg_iovs.len());
+        self.names.reserve_exact(messages - self.names.len());
+        self.control.reserve_exact(messages - self.control.len());
+        self.control.resize(messages, CmsgSpace::default());
+    }
+
+    /// Returns the bytes the transmit half holds in its slots and the arrays they size.
+    pub(crate) fn footprint(&self) -> Footprint {
+        let lateness = bytes_of::<i64>(if self.settle.sample_tx {
+            TX_LATENESS_SAMPLES
+        } else {
+            0
+        });
+        let arrays = [
+            bytes_of::<u16>(self.lens.len()),
+            bytes_of::<usize>(self.starts.len()),
+            bytes_of::<u32>(self.free.capacity()),
+            bytes_of::<u32>(self.open.capacity()),
+            bytes_of::<Msg>(self.queue.capacity()),
+            bytes_of::<u32>(self.queued.capacity()),
+            bytes_of::<libc::mmsghdr>(self.hdrs.capacity()),
+            bytes_of::<libc::iovec>(self.iovs.capacity()),
+            bytes_of::<usize>(self.msg_iovs.capacity()),
+            bytes_of::<SockAddr>(self.names.capacity()),
+            bytes_of::<CmsgSpace>(self.control.capacity()),
+            bytes_of::<(u32, Tick)>(self.awaiting.capacity()),
+            lateness,
+        ];
+        Footprint {
+            tx_pool: self.pool.len(),
+            tx_side: arrays.iter().sum(),
+            largest: arrays.into_iter().fold(self.pool.len(), usize::max),
+            ..Footprint::default()
         }
     }
 
@@ -884,7 +1024,11 @@ impl Tx {
     ) -> Option<(SlotId, &mut [u8])> {
         self.abandon_lent(conn);
         if !self.has_room(class) && !self.blocked {
-            self.send(fd);
+            // A pool with budget left grows rather than send early.
+            self.grow();
+            if !self.has_room(class) {
+                self.send(fd);
+            }
         }
         let len = max_len.min(self.caps.max_datagram);
         // Data waits after EAGAIN until the backlog leaves, and while the connection has
@@ -1106,6 +1250,12 @@ impl Tx {
     /// many.
     fn prepare(&mut self) -> usize {
         let n = self.queue.len().min(self.batch);
+        debug_assert!(
+            self.iovs.capacity() >= self.lens.len()
+                && self.names.capacity() >= n
+                && self.control.len() >= n,
+            "a call's iovecs, names or control space do not hold its slots and messages"
+        );
         self.iovs.clear();
         self.msg_iovs.clear();
         self.names.clear();
@@ -1208,6 +1358,15 @@ impl Tx {
         }
         self.free.extend(self.queued.drain(..back).rev());
         self.held = retired - back;
+    }
+}
+
+impl Drop for Tx {
+    /// Gives what the pool grew by back to its pools' budget, for the other pools to grow from.
+    fn drop(&mut self) {
+        if let Some(pools) = &self.pools {
+            pools.refund(self.drawn);
+        }
     }
 }
 
@@ -1458,6 +1617,7 @@ mod tests {
     use socket2::Type;
 
     use super::*;
+    use crate::PoolOptions;
 
     /// Returns a 44-segment GSO send to `dst` from `src` with a DSCP and ECN byte.
     fn gso_msg(dst: SocketAddr, src: IpAddr, release: Release) -> Msg {
@@ -2424,6 +2584,257 @@ mod tests {
         check(&tx, 0, "every message left");
     }
 
+    /// The capabilities of a socket with 1,500-byte slots whose GSO sends hold up to 64
+    /// segments, without release support.
+    fn gso_caps() -> TxCaps {
+        TxCaps {
+            max_segments: 64,
+            max_datagram: 1500,
+            gro: true,
+            ecn: true,
+            pktinfo: true,
+            release: ReleaseSupport::None,
+            send_buffer: 212_992,
+        }
+    }
+
+    /// The sizing of a transmit half of at most `slots` slots, four urgent, and `batch` messages
+    /// per call.
+    fn upto(slots: u32, batch: usize) -> TxConfig {
+        TxConfig {
+            slots,
+            urgent_slots: 4,
+            max_unsent: 128 * 1024,
+            batch,
+            connected: false,
+            ipv6: false,
+            bound_ip: None,
+            sample_tx: false,
+        }
+    }
+
+    /// Returns the bytes a transmit half of `slots` slots without pools holds.
+    fn fixed_bytes(slots: u32) -> usize {
+        Tx::new(gso_caps(), upto(slots, 64)).footprint().total()
+    }
+
+    /// Builds `runs` runs of two 1,200-byte datagrams for one connection to `dst`, as a
+    /// connection's sink does, each datagram filled with its own number from `first`, then sends
+    /// what is left. Returns the datagrams and the `sendmmsg` calls made.
+    fn build(
+        tx: &mut Tx,
+        fd: BorrowedFd<'_>,
+        dst: SocketAddr,
+        first: usize,
+        runs: usize,
+    ) -> (Vec<Vec<u8>>, u64) {
+        let conn = ConnKey {
+            index: 1,
+            generation: 1,
+        };
+        let calls = tx.counters.calls;
+        let mut built = Vec::new();
+        for run in 0..runs {
+            tx.begin_sink(conn);
+            for k in 0..2 {
+                let byte = (first + 2 * run + k) as u8;
+                let (_, slot) = tx.lend(fd, conn, 1200, TxClass::Data).expect("a slot");
+                slot.fill(byte);
+                tx.end_segment(conn, 1200);
+                built.push(vec![byte; 1200]);
+            }
+            let start = (first + 2 * run) as u64;
+            tx.end_run(
+                fd,
+                conn,
+                TxMeta {
+                    path: PathId(0),
+                    dst,
+                    src_ip: None,
+                    tos: 0,
+                    segment_size: 1200,
+                    segments: 2,
+                    release: Release::Asap,
+                    class: TxClass::Data,
+                    tx: TxSeqRange {
+                        start,
+                        end: start + 2,
+                    },
+                    sealed: true,
+                },
+            );
+            tx.end_sink(conn);
+        }
+        tx.send(fd);
+        (built, tx.counters.calls - calls)
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_small_pool_grows_from_its_owners_budget_instead_of_sending_early_until_another_spent_it() {
+        const RUNS: usize = 30;
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let (fd, dst) = (socket.as_fd(), peer.local_addr().unwrap());
+        // Enough for one pool to grow from 8 slots to 64, which hold the 60 datagrams of the
+        // build beside the 4 urgent slots.
+        let budget = fixed_bytes(64) - fixed_bytes(8);
+        let pools = IoPools::new(PoolOptions {
+            tx_start: 8,
+            tx_budget: budget,
+            ..PoolOptions::default()
+        });
+        let mut a = Tx::pooled(gso_caps(), upto(512, 64), &pools);
+        let mut b = Tx::pooled(gso_caps(), upto(512, 64), &pools);
+        assert_eq!(a.footprint().total(), fixed_bytes(8), "A starts at 8 slots");
+
+        // A's connection builds more datagrams than A has slots: the pool grows instead of
+        // sending early, and the build leaves in one call.
+        let (built, a_calls) = build(&mut a, fd, dst, 0, RUNS);
+        assert!(
+            received(&peer, 2 * RUNS) == built,
+            "A's datagrams arrive whole, in order"
+        );
+        assert_eq!(a_calls, 1, "A's build leaves in one call");
+        assert_eq!(
+            (a.footprint().total(), pools.tx_budget_left()),
+            (fixed_bytes(64), 0),
+            "A grew to 64 slots, drawing the whole budget"
+        );
+
+        // B, on the same owner, finds the budget spent: it sends early at its 8 slots, as a
+        // fixed pool of 8 does.
+        let (built, b_calls) = build(&mut b, fd, dst, 2 * RUNS, RUNS);
+        assert!(
+            received(&peer, 2 * RUNS) == built,
+            "B's datagrams arrive whole, in order"
+        );
+        assert_eq!(b.footprint().total(), fixed_bytes(8), "B did not grow");
+        let mut eight = Tx::new(gso_caps(), upto(8, 64));
+        let (built, eight_calls) = build(&mut eight, fd, dst, 0, RUNS);
+        assert!(received(&peer, 2 * RUNS) == built);
+        assert_eq!(
+            b_calls, eight_calls,
+            "B sends early as a fixed pool of 8 slots does"
+        );
+        let mut full = Tx::new(gso_caps(), upto(512, 64));
+        let (built, full_calls) = build(&mut full, fd, dst, 0, RUNS);
+        assert!(received(&peer, 2 * RUNS) == built);
+        eprintln!(
+            "sendmmsg calls per datagram: A, grown, {:.4}; B, its growth limited by A's, {:.4}; \
+             512 slots without pools {:.4}",
+            a_calls as f64 / (2 * RUNS) as f64,
+            b_calls as f64 / (2 * RUNS) as f64,
+            full_calls as f64 / (2 * RUNS) as f64
+        );
+    }
+
+    #[test]
+    fn a_grown_pool_builds_a_calls_headers_without_moving_the_iovecs_and_names_they_point_into() {
+        // Without a socket, so that it also runs under Miri: a pool with room never sends early,
+        // which is the only use `lend` and `end_run` make of the descriptor.
+        let stdin = std::io::stdin();
+        let fd = stdin.as_fd();
+        let pools = IoPools::new(PoolOptions {
+            tx_start: 8,
+            tx_budget: usize::MAX,
+            ..PoolOptions::default()
+        });
+        // More messages per call than slots, so that no build sends.
+        let mut tx = Tx::pooled(gso_caps(), upto(64, 128), &pools);
+        while tx.grow() {}
+        assert_eq!(tx.lens.len(), 64, "the pool grew to its 64 slots");
+        let conn = ConnKey {
+            index: 1,
+            generation: 1,
+        };
+        // One message per slot, each to its own port so that no two make one GSO send; the last
+        // four take the urgent slots.
+        for i in 0..64u16 {
+            let class = if i < 60 {
+                TxClass::Data
+            } else {
+                TxClass::Urgent
+            };
+            let dst = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 1000 + i));
+            queue_run_as(&mut tx, fd, conn, dst, None, class, &[100]);
+        }
+        assert_eq!(
+            (tx.queue.len(), tx.free.len()),
+            (64, 0),
+            "a message on every slot"
+        );
+        let (iovs, names) = (tx.iovs.as_ptr(), tx.names.as_ptr());
+        assert_eq!(tx.prepare(), 64);
+        assert_eq!(
+            (tx.iovs.as_ptr(), tx.names.as_ptr()),
+            (iovs, names),
+            "neither moved while the headers were built"
+        );
+        // Only addresses are compared: each header's pointers come from a reborrow of the whole
+        // Vec, which Stacked Borrows takes to end the earlier headers' pointers.
+        let slots: Vec<u32> = tx.queued.iter().copied().collect();
+        for (i, hdr) in tx.hdrs.iter().enumerate() {
+            assert_eq!(
+                hdr.msg_hdr.msg_iov.cast_const(),
+                tx.iovs[i..].as_ptr(),
+                "header {i}'s iovec"
+            );
+            assert_eq!(
+                hdr.msg_hdr.msg_name.cast_const(),
+                tx.names[i].as_ptr().cast(),
+                "header {i}'s name"
+            );
+            let start = tx.starts[slots[i] as usize];
+            assert_eq!(
+                (tx.iovs[i].iov_base.cast_const(), tx.iovs[i].iov_len),
+                (tx.pool[start..].as_ptr().cast(), 100),
+                "header {i}'s iovec reaches its datagram"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dropped_pools_growth_goes_back_to_the_budget_for_another_pool_to_grow_from() {
+        // Without a socket, so that it also runs under Miri.
+        let budget = fixed_bytes(64) - fixed_bytes(8);
+        let pools = IoPools::new(PoolOptions {
+            tx_start: 8,
+            tx_budget: budget,
+            ..PoolOptions::default()
+        });
+        let mut grown = Tx::pooled(gso_caps(), upto(64, 64), &pools);
+        while grown.grow() {}
+        let small = Tx::pooled(gso_caps(), upto(64, 64), &pools);
+        assert_eq!(
+            pools.tx_budget_left(),
+            0,
+            "one pool grew by the whole budget"
+        );
+
+        drop(small);
+        assert_eq!(
+            pools.tx_budget_left(),
+            0,
+            "a pool that never grew gives nothing back"
+        );
+        drop(grown);
+        assert_eq!(
+            pools.tx_budget_left(),
+            budget,
+            "the grown pool's growth is back in the budget"
+        );
+        let mut next = Tx::pooled(gso_caps(), upto(64, 64), &pools);
+        while next.grow() {}
+        assert_eq!(
+            (next.footprint().total(), pools.tx_budget_left()),
+            (fixed_bytes(64), 0),
+            "the next pool grows to 64 slots from what the dropped one gave back"
+        );
+    }
+
     /// Returns the next `count` datagrams `peer` receives.
     fn received(peer: &UdpSocket, count: usize) -> Vec<Vec<u8>> {
         let mut buf = [0; 2048];
@@ -2489,7 +2900,7 @@ mod tests {
             let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
             socket.bind(&SocketAddr::from((bind, 0)).into()).unwrap();
             let (mut tx, _) =
-                crate::mmsg::ready(&socket, &crate::MmsgOptions::default(), false).unwrap();
+                crate::mmsg::ready(&socket, &crate::MmsgOptions::default(), false, None).unwrap();
             let fd = socket.as_fd();
             let src = Some(IpAddr::from(Ipv4Addr::LOCALHOST));
             let dst = peer.local_addr().unwrap();

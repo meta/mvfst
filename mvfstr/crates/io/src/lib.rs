@@ -25,7 +25,10 @@
 //! half drains the ICMP errors that the kernel queues. On a kernel-release socket, [`HostBackend`]
 //! samples how late messages leave from their software TX timestamps, which it reads from the
 //! socket's error queue in the same reads that count the ICMP errors there; [`MmsgBackend`] does
-//! not, since tokio takes a report on that queue for the socket's write side closing. Backends do
+//! not, since tokio takes a report on that queue for the socket's write side closing. A
+//! [`HostBackend`] opened [`with_pools`](HostBackend::with_pools) takes its buffers from the
+//! [`IoPools`] of its thread: it starts small and grows from budgets that the thread's backends
+//! share, so a thread of many sockets holds a bounded amount however busy they are. Backends do
 //! not support userspace or NIC release or recalling queued datagrams.
 
 pub mod backend;
@@ -35,6 +38,8 @@ mod cmsg;
 mod host;
 #[cfg(target_os = "linux")]
 mod mmsg;
+#[cfg(target_os = "linux")]
+mod pool;
 #[cfg(target_os = "linux")]
 mod rx;
 #[cfg(target_os = "linux")]
@@ -76,6 +81,12 @@ pub use host::Readiness;
 pub use mmsg::MmsgBackend;
 #[cfg(target_os = "linux")]
 pub use mmsg::MmsgOptions;
+#[cfg(target_os = "linux")]
+pub use pool::Footprint;
+#[cfg(target_os = "linux")]
+pub use pool::IoPools;
+#[cfg(target_os = "linux")]
+pub use pool::PoolOptions;
 #[cfg(target_os = "linux")]
 pub use socket::SocketOptions;
 #[cfg(target_os = "linux")]

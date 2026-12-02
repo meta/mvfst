@@ -34,6 +34,7 @@ use tokio::task::coop;
 
 use crate::Backend;
 use crate::FlushOutcome;
+use crate::IoPools;
 use crate::IoSamples;
 use crate::RxBackend;
 use crate::SocketOptions;
@@ -201,7 +202,7 @@ impl MmsgBackend {
         // tokio takes an error-queue report for the write side closing, which it never clears, so
         // the wait for room after an EAGAIN would end at once; this backend does not request TX
         // timestamps.
-        let (tx, rx) = ready(&socket, options, false)?;
+        let (tx, rx) = ready(&socket, options, false, None)?;
         // SAFETY: the socket owns its descriptor, which stays open until the `AsyncFd` drops it,
         // and `as_raw_fd` always returns that descriptor.
         let io = unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) }
@@ -395,12 +396,14 @@ fn register_for_writes(socket: &Socket) -> io::Result<AsyncFd<OwnedFd>> {
 
 /// Readies a socket for a backend opened with valid `options`, as
 /// [`MmsgBackend::from_socket`] describes, and builds the backend's transmit and receive halves
-/// for its capabilities. With kernel release, the socket reports the TX timestamps the transmit
-/// half samples if `sample_tx`; only a backend that drains the error queue may request them.
+/// for its capabilities, with their buffers from `pools` if given. With kernel release, the socket
+/// reports the TX timestamps the transmit half samples if `sample_tx`; only a backend that drains
+/// the error queue may request them.
 pub(crate) fn ready(
     socket: &Socket,
     options: &MmsgOptions,
     sample_tx: bool,
+    pools: Option<&IoPools>,
 ) -> io::Result<(Tx, Rx)> {
     socket.set_nonblocking(true)?;
     socket::prepare(socket, &options.socket, options.recv_errors);
@@ -422,15 +425,23 @@ pub(crate) fn ready(
         bound_ip: local.as_socket().and_then(bound_source),
         sample_tx: sampling,
     };
-    Ok((
-        Tx::new(caps, config).with_error_queue(socket::queues_errors(socket)),
-        Rx::new(
-            options.rx_batch as usize,
-            options.rx_buffer as usize,
-            options.socket.read_ttl,
-            options.socket.rx_timestamps,
+    let (read_ttl, stamps) = (options.socket.read_ttl, options.socket.rx_timestamps);
+    let (tx, rx) = match pools {
+        Some(pools) => (
+            Tx::pooled(caps, config, pools),
+            Rx::pooled(pools, read_ttl, stamps),
         ),
-    ))
+        None => (
+            Tx::new(caps, config),
+            Rx::new(
+                options.rx_batch as usize,
+                options.rx_buffer as usize,
+                read_ttl,
+                stamps,
+            ),
+        ),
+    };
+    Ok((tx.with_error_queue(socket::queues_errors(socket)), rx))
 }
 
 /// Opens the socket of a client connection to `remote`, on an ephemeral port, and returns it with
