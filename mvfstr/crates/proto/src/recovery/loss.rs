@@ -147,49 +147,47 @@ pub struct RateSample {
 }
 
 /// The newest (latest send, then largest number) and the largest-numbered of the on-path packets
-/// with send snapshots that an ACK frame newly acknowledges. Send times are offsets from the epoch
-/// of the space's ring; [`AckedSnapshots::send_times`] converts them once per frame.
+/// with send snapshots that an ACK frame newly acknowledges, as send times and packet numbers; the
+/// newest packet's snapshot is read from the ring once the walk ends. Send times are offsets from
+/// the epoch of the space's ring; [`AckedSnapshots::send_times`] converts them once per frame.
 #[derive(Default)]
 struct AckedSnapshots {
-    newest: Option<(u64, u64, SendSnapshot)>,
+    newest: Option<(u64, u64)>,
     largest: Option<(u64, u64)>,
 }
 
 impl AckedSnapshots {
-    /// Takes in a newly acknowledged packet `p` with its `snapshot`. Kept out of line so the
+    /// Takes in a newly acknowledged packet `p` that has a send snapshot. Kept out of line so the
     /// per-packet event path stays small enough to inline for connections without snapshots.
     #[inline(never)]
-    fn note(&mut self, p: &SentPacket<'_>, snapshot: &SendSnapshot) {
+    fn note(&mut self, p: &SentPacket<'_>) {
         let sent = p.sent_offset();
-        if self
-            .newest
-            .is_none_or(|(newest, pn, _)| (sent, p.pn) > (newest, pn))
-        {
-            self.newest = Some((sent, p.pn, *snapshot));
+        if self.newest.is_none_or(|newest| (sent, p.pn) > newest) {
+            self.newest = Some((sent, p.pn));
         }
         if self.largest.is_none_or(|(pn, _)| p.pn > pn) {
             self.largest = Some((p.pn, sent));
         }
     }
 
-    /// Returns the newest packet's send time with its snapshot, and the largest packet's send
-    /// time, as `Instant`s of `ring`. `summary` is the frame's
+    /// Returns the newest packet's send time, as an `Instant` of `ring`, with its packet number,
+    /// and the largest packet's send time as an offset and an `Instant`. `summary` is the frame's
     /// [`AckSummary::largest_newly_acked`], whose send time is taken when it names the largest
     /// packet, and a send time the two packets share is converted once.
     fn send_times(
         self,
         ring: &SentPackets,
         summary: Option<(u64, Instant)>,
-    ) -> (Option<(Instant, SendSnapshot)>, Option<Instant>) {
+    ) -> (Option<(Instant, u64)>, Option<(u64, Instant)>) {
         let largest = self.largest.map(|(pn, sent)| match summary {
             Some((largest, at)) if largest == pn => (sent, at),
             _ => (sent, ring.instant(sent)),
         });
-        let newest = self.newest.map(|(sent, _, snapshot)| match largest {
-            Some((offset, at)) if offset == sent => (at, snapshot),
-            _ => (ring.instant(sent), snapshot),
+        let newest = self.newest.map(|(sent, pn)| match largest {
+            Some((offset, at)) if offset == sent => (at, pn),
+            _ => (ring.instant(sent), pn),
         });
-        (newest, largest.map(|(_, at)| at))
+        (newest, largest)
     }
 }
 
@@ -257,6 +255,9 @@ pub struct LossRecovery {
     /// its cost.
     #[cfg(test)]
     keep_computed: u64,
+    /// Send snapshots that ACK processing read for rate samples, for tests of its cost.
+    #[cfg(test)]
+    snapshot_copies: u64,
 }
 
 /// The connection's delivery state across the spaces, as the BBR draft defines it, with the
@@ -272,10 +273,11 @@ struct Delivery {
     /// current path began.
     lost: u64,
     /// The last frame's largest acknowledged packet: its send time (C.first_send_time) and the
-    /// frame's adjusted ACK time (C.delivered_time).
-    last_ack: Option<(Instant, Instant)>,
-    /// The send time of the last packet sent into an empty pipe, which restarts the interval.
-    restart: Option<Instant>,
+    /// frame's adjusted ACK time (C.delivered_time), as offsets from the epoch.
+    last_ack: Option<(i64, i64)>,
+    /// The send time of the last packet sent into an empty pipe, which restarts the interval, as
+    /// an offset from the epoch.
+    restart: Option<i64>,
     /// Whether packets sent now are stamped application-limited.
     app_limited: bool,
     /// The mark that [`LossRecovery::mark_app_limited`] sets, kept after the flag clears.
@@ -283,6 +285,7 @@ struct Delivery {
     /// The send time of the latest on-path in-flight packet, kept across a path change.
     last_send: Option<Instant>,
     /// The connection's start, where an interval starts when it does not follow an ACK or restart.
+    /// It is also the epoch of the rings, from which send snapshots count their times.
     epoch: Instant,
 }
 
@@ -302,14 +305,34 @@ impl Delivery {
     }
 
     /// Returns the send time, ACK time and kind of the start of the delivery interval of a
-    /// packet sent now: the last restart if it came after the last ACK, else the last ACK, else
-    /// the connection's start.
-    fn interval_start(&self) -> (Instant, Instant, bool) {
+    /// packet sent now, as offsets from the epoch: the last restart if it came after the last ACK,
+    /// else the last ACK, else the connection's start.
+    fn interval_start(&self) -> (i64, i64, bool) {
         match (self.restart, self.last_ack) {
             (Some(restart), Some((_, acked))) if restart > acked => (restart, restart, true),
             (_, Some((sent, acked))) => (sent, acked, false),
             (Some(restart), None) => (restart, restart, true),
-            (None, None) => (self.epoch, self.epoch, true),
+            (None, None) => (0, 0, true),
+        }
+    }
+
+    /// Returns `t` as nanoseconds from the epoch, negative before it: the form of a send
+    /// snapshot's times. Saturates about 292 years either side.
+    fn offset(&self, t: Instant) -> i64 {
+        match t.checked_duration_since(self.epoch) {
+            Some(after) => i64::try_from(after.as_nanos()).unwrap_or(i64::MAX),
+            None => i64::try_from(self.epoch.duration_since(t).as_nanos())
+                .map_or(i64::MIN, |before| -before),
+        }
+    }
+
+    /// Returns the `Instant` `offset` nanoseconds from the epoch.
+    fn instant(&self, offset: i64) -> Instant {
+        let distance = Duration::from_nanos(offset.unsigned_abs());
+        if offset < 0 {
+            self.epoch - distance
+        } else {
+            self.epoch + distance
         }
     }
 
@@ -323,9 +346,10 @@ impl Delivery {
         adjusted: Instant,
     ) -> RateSample {
         let delivered = self.delivered.saturating_sub(snapshot.delivered);
-        let send_elapsed = sent.saturating_duration_since(snapshot.first_send_time);
+        let first_send_time = self.instant(snapshot.first_send_time);
+        let send_elapsed = sent.saturating_duration_since(first_send_time);
         let ack_time = if snapshot.from_send { now } else { adjusted };
-        let ack_elapsed = ack_time.saturating_duration_since(snapshot.delivered_time);
+        let ack_elapsed = ack_time.saturating_duration_since(self.instant(snapshot.delivered_time));
         let interval = send_elapsed.max(ack_elapsed);
         let micros = u64::try_from(interval.as_micros()).unwrap_or(u64::MAX);
         // Samples shorter than min_rtt are kept, and a zero interval has a rate of 0.
@@ -341,7 +365,7 @@ impl Delivery {
             is_app_limited: snapshot.app_limited
                 || self
                     .app_limited_mark
-                    .is_some_and(|mark| snapshot.first_send_time < mark),
+                    .is_some_and(|mark| first_send_time < mark),
             tx_in_flight: snapshot.tx_in_flight,
             lost: self.lost.saturating_sub(snapshot.lost),
             total_sent: snapshot.total_sent,
@@ -393,6 +417,8 @@ impl LossRecovery {
             lost_samples: Vec::new(),
             #[cfg(test)]
             keep_computed: 0,
+            #[cfg(test)]
+            snapshot_copies: 0,
         })
     }
 
@@ -594,7 +620,7 @@ impl LossRecovery {
         let d = &mut self.delivery;
         // A packet sent into an empty pipe restarts the interval, as in the BBR draft.
         if tx_in_flight == u64::from(size) {
-            d.restart = Some(now);
+            d.restart = Some(d.offset(now));
         }
         d.last_send = Some(now);
         let (first_send_time, delivered_time, from_send) = d.interval_start();
@@ -638,10 +664,10 @@ impl LossRecovery {
         let mut acked = AckedSnapshots::default();
         let ack = self.spaces[space.index()].on_ack(ranges, now, |event| {
             if let PacketEvent::Acked(p) = &event
-                && let Some(snapshot) = p.snapshot
+                && p.snapshot.is_some()
                 && p.on_path
             {
-                acked.note(p, snapshot);
+                acked.note(p);
             }
             on_event(event);
         })?;
@@ -672,19 +698,33 @@ impl LossRecovery {
         }
         if self.config.rate_samples {
             let adjusted = adjusted_ack_time(now, ack_delay);
-            let (newest, largest) =
-                acked.send_times(&self.spaces[space.index()], ack.largest_newly_acked);
-            outcome.largest_in_flight_sent = largest;
+            let ring = &self.spaces[space.index()];
+            let (newest, largest) = acked.send_times(ring, ack.largest_newly_acked);
+            outcome.largest_in_flight_sent = largest.map(|(_, at)| at);
             let d = &mut self.delivery;
             if let Some(sent) = outcome.largest_in_flight_sent
                 && d.app_limited_mark.is_none_or(|mark| mark <= sent)
             {
                 d.app_limited = false;
             }
-            outcome.rate =
-                newest.map(|(sent, snapshot)| self.delivery.sample(sent, &snapshot, now, adjusted));
-            if let Some(sent) = outcome.largest_in_flight_sent {
-                self.delivery.last_ack = Some((sent, adjusted));
+            // Pruning runs after the sample, so the ring still holds the newest packet's snapshot.
+            if let Some((sent, pn)) = newest
+                && let Some(snapshot) = ring.snapshot(pn)
+            {
+                #[cfg(test)]
+                {
+                    self.snapshot_copies += 1;
+                }
+                outcome.rate = Some(self.delivery.sample(sent, snapshot, now, adjusted));
+            }
+            if let Some((sent, _)) = largest {
+                debug_assert_eq!(
+                    ring.offset_of(self.delivery.epoch),
+                    Some(0),
+                    "the rings count send times from the delivery state's epoch"
+                );
+                let sent = i64::try_from(sent).unwrap_or(i64::MAX);
+                self.delivery.last_ack = Some((sent, self.delivery.offset(adjusted)));
             }
         }
         if space == Space::Handshake {
@@ -1937,6 +1977,46 @@ mod tests {
         assert!(
             conversions <= 2,
             "send times converted for an ACK whose newest packet is not its largest: {conversions}"
+        );
+    }
+
+    #[test]
+    fn an_ack_of_packets_with_send_snapshots_copies_one_snapshot() {
+        // Only the newest packet's snapshot goes into the rate sample. Each packet of an
+        // ascending range is the newest so far as the walk reaches it, so ACK processing reads
+        // the newest packet's snapshot once, after the walk, rather than copying one per packet.
+        let t0 = crate::recovery::test_epoch();
+        let config = RecoveryConfig {
+            rate_samples: true,
+            ..RecoveryConfig::default()
+        };
+        let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+        for pn in 0..32 {
+            r.on_packet_sent(Space::Data, pn, t0 + pn as u32 * MS, 1200, ELICITING, pn)
+                .unwrap();
+        }
+        let before = r.snapshot_copies;
+        let outcome = ack(&mut r, Space::Data, &[0..=31], Duration::ZERO, t0 + 40 * MS);
+        assert_eq!(outcome.ack.newly_acked, 32);
+        // Packet 31's snapshot: every interval starts at packet 0's send into the empty pipe, and
+        // the 40 ms since then is longer than the 31 ms of sending.
+        assert_eq!(
+            outcome.rate,
+            Some(RateSample {
+                prior_delivered: 0,
+                delivered: 32 * 1200,
+                interval: 40 * MS,
+                delivery_rate: 960_000,
+                is_app_limited: false,
+                tx_in_flight: 32 * 1200,
+                lost: 0,
+                total_sent: 32 * 1200,
+            })
+        );
+        assert_eq!(
+            r.snapshot_copies - before,
+            1,
+            "send snapshots copied for an ACK of 32 packets with send snapshots"
         );
     }
 }

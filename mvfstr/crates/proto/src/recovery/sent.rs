@@ -340,16 +340,18 @@ impl LossSummary {
 }
 
 /// What a packet's send recorded for the BBR draft's delivery-rate sampling: the connection's
-/// delivery state when an on-path in-flight packet was sent.
+/// delivery state when an on-path in-flight packet was sent. Times are nanoseconds from the epoch
+/// of the ring that holds it, negative before it, so the snapshot does not store an `Instant`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SendSnapshot {
     /// P.delivered: the bytes delivered on the connection when the packet was sent.
     pub delivered: u64,
     /// P.first_send_time: the send time that starts the packet's delivery interval.
-    pub first_send_time: Instant,
+    pub first_send_time: i64,
     /// P.delivered_time: the ACK time that starts the packet's delivery interval, with the ACK
-    /// Delay taken off, or the send time when the interval starts at a send.
-    pub delivered_time: Instant,
+    /// Delay taken off, or the send time when the interval starts at a send. The ACK Delay can
+    /// put it before the epoch.
+    pub delivered_time: i64,
     /// Whether the interval starts at a send, a restart or the connection's start rather than at
     /// an ACK; if so, its ACK elapsed time ends at the raw receive time.
     pub from_send: bool,
@@ -363,6 +365,8 @@ pub struct SendSnapshot {
     /// off-path packets excepted.
     pub total_sent: u64,
 }
+
+const _: () = assert!(size_of::<Option<SendSnapshot>>() == 56);
 
 /// An on-path in-flight packet loss detection declared lost, for the BBR draft's per-packet loss
 /// response.
@@ -476,6 +480,14 @@ pub struct SentPackets {
     /// Record times converted to an `Instant`, for tests of their cost.
     #[cfg(test)]
     instants: Cell<u64>,
+    /// Drains of the snapshot ring by [`SentPackets::set_last_snapshot`], for tests of their
+    /// cost.
+    #[cfg(test)]
+    snapshot_drains: u64,
+    /// Resizes of the snapshot ring by [`SentPackets::set_last_snapshot`], for tests of their
+    /// cost.
+    #[cfg(test)]
+    snapshot_resizes: u64,
 }
 
 impl SentPackets {
@@ -510,6 +522,10 @@ impl SentPackets {
             frame_drains: 0,
             #[cfg(test)]
             instants: Cell::new(0),
+            #[cfg(test)]
+            snapshot_drains: 0,
+            #[cfg(test)]
+            snapshot_resizes: 0,
         }
     }
 
@@ -538,8 +554,23 @@ impl SentPackets {
         // Drop the snapshots of the records pruned since the last call, so that `snapshots[i]`
         // belongs to `pkts[i]` again; records past its end do not have one.
         let pruned = (front - self.snapshots_from).min(self.snapshots.len() as u64);
-        self.snapshots.drain(..pruned as usize);
+        if pruned > 0 {
+            #[cfg(test)]
+            {
+                self.snapshot_drains += 1;
+            }
+            self.snapshots.drain(..pruned as usize);
+        }
         self.snapshots_from = front;
+        // Usually only the record just sent lacks a slot.
+        if self.snapshots.len() + 1 == self.pkts.len() {
+            self.snapshots.push_back(Some(snapshot));
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.snapshot_resizes += 1;
+        }
         self.snapshots.resize(self.pkts.len(), None);
         if let Some(last) = self.snapshots.back_mut() {
             *last = Some(snapshot);
@@ -990,6 +1021,15 @@ impl SentPackets {
     pub fn get(&self, pn: u64) -> Option<SentPacket<'_>> {
         let i = self.index(pn)?;
         (self.pkts[i].state != PktState::Skipped).then(|| self.view(i))
+    }
+
+    /// Returns the send snapshot of packet `pn`, if the ring tracks it and it has one.
+    pub(crate) fn snapshot(&self, pn: u64) -> Option<&SendSnapshot> {
+        self.index(pn)?;
+        // Every tracked record is at or above `snapshots_from`.
+        self.snapshots
+            .get((pn - self.snapshots_from) as usize)
+            .and_then(Option::as_ref)
     }
 
     /// Returns the ack-eliciting packets neither acknowledged nor declared lost, oldest first.
@@ -1855,8 +1895,8 @@ mod tests {
         let mut s = ring(t0, 6);
         s.set_last_snapshot(SendSnapshot {
             delivered: 0,
-            first_send_time: t0,
-            delivered_time: t0,
+            first_send_time: 0,
+            delivered_time: 0,
             from_send: true,
             app_limited: false,
             tx_in_flight: 7200,
@@ -1881,6 +1921,121 @@ mod tests {
         s.on_sent(6, t0 + 20 * MS, 1200, ELICITING, 6).unwrap();
         assert_eq!(frames(&s.get(6).unwrap()), vec![stream_frame(6000)]);
         assert_eq!(s.bytes_in_flight(), 1200);
+    }
+
+    #[test]
+    fn a_send_appends_its_snapshot_and_the_snapshot_ring_drains_only_after_a_prune() {
+        /// Returns the snapshot of each packet of `pns` that `get` returns, if it has one.
+        fn held(s: &SentPackets, pns: RangeInclusive<u64>) -> Vec<Option<Option<SendSnapshot>>> {
+            pns.map(|pn| s.get(pn).map(|p| p.snapshot.copied()))
+                .collect()
+        }
+
+        // A sender that takes rate samples records a snapshot after nearly every send. The
+        // snapshot ring drops the snapshots of pruned records only when there are some, and
+        // appends a snapshot that follows one new record; it resizes only when other records came
+        // in between, a packet without a snapshot or a skipped number. The snapshot each record
+        // holds stays the same.
+        let t0 = crate::recovery::test_epoch();
+        let mut s = SentPackets::new(t0, 0);
+        let snapshot = |delivered| SendSnapshot {
+            delivered,
+            first_send_time: 0,
+            delivered_time: 0,
+            from_send: true,
+            app_limited: false,
+            tx_in_flight: 1200,
+            lost: 0,
+            total_sent: delivered,
+        };
+        for pn in 0..10 {
+            s.on_sent(pn, t0 + pn as u32 * MS, 1200, ELICITING, pn)
+                .unwrap();
+            s.set_last_snapshot(snapshot(pn));
+        }
+        assert_eq!(
+            (s.snapshot_drains, s.snapshot_resizes),
+            (0, 0),
+            "drains and resizes for ten sends, each with its snapshot"
+        );
+        // An ACK-only packet without a snapshot, then packet 12, which skips 11.
+        s.on_sent(10, t0 + 10 * MS, 50, SentFlags::empty(), 10)
+            .unwrap();
+        s.on_sent(12, t0 + 11 * MS, 1200, ELICITING, 11).unwrap();
+        s.set_last_snapshot(snapshot(12));
+        assert_eq!(
+            (s.snapshot_drains, s.snapshot_resizes),
+            (0, 1),
+            "a snapshot three records after the last one resizes the ring"
+        );
+        // Packets 0 to 4 are acknowledged and pruned; the next snapshot drops theirs.
+        ack(&mut s, &[0..=4], t0 + 20 * MS).unwrap();
+        s.prune(t0);
+        s.on_sent(13, t0 + 20 * MS, 1200, ELICITING, 12).unwrap();
+        s.set_last_snapshot(snapshot(13));
+        assert_eq!(
+            (s.snapshot_drains, s.snapshot_resizes),
+            (1, 1),
+            "a snapshot after a prune drains the ring once"
+        );
+        let mut expected: Vec<_> = (5..10).map(|pn| Some(Some(snapshot(pn)))).collect();
+        // Packet 10 does not have a snapshot, and `get` does not return the skipped 11.
+        expected.extend([
+            Some(None),
+            None,
+            Some(Some(snapshot(12))),
+            Some(Some(snapshot(13))),
+        ]);
+        assert_eq!(held(&s, 5..=13), expected);
+        // Every record is acknowledged and pruned; the next snapshot drops all the others.
+        ack(&mut s, &[12..=13, 5..=10], t0 + 30 * MS).unwrap();
+        s.prune(t0);
+        assert_eq!(s.tracked(), 0);
+        s.on_sent(14, t0 + 30 * MS, 1200, ELICITING, 13).unwrap();
+        s.set_last_snapshot(snapshot(14));
+        assert_eq!((s.snapshot_drains, s.snapshot_resizes), (2, 1));
+        assert_eq!(held(&s, 14..=14), [Some(Some(snapshot(14)))]);
+        // A discard empties the ring, so the next snapshot has nothing to drop.
+        s.discard();
+        s.on_sent(15, t0 + 40 * MS, 1200, ELICITING, 14).unwrap();
+        s.set_last_snapshot(snapshot(15));
+        assert_eq!((s.snapshot_drains, s.snapshot_resizes), (2, 1));
+        assert_eq!(held(&s, 15..=15), [Some(Some(snapshot(15)))]);
+    }
+
+    #[test]
+    fn a_snapshot_is_found_by_packet_number_only_while_its_record_is_tracked() {
+        // ACK processing reads the newest packet's snapshot by its number. A pruned record's
+        // snapshot stays in the snapshot ring until the next snapshot drops it, but it is not
+        // returned.
+        let t0 = crate::recovery::test_epoch();
+        let mut s = SentPackets::new(t0, 0);
+        let snapshot = |delivered| SendSnapshot {
+            delivered,
+            first_send_time: 0,
+            delivered_time: -1,
+            from_send: false,
+            app_limited: false,
+            tx_in_flight: 1200,
+            lost: 0,
+            total_sent: delivered,
+        };
+        for pn in 0..4 {
+            s.on_sent(pn, t0, 1200, ELICITING, pn).unwrap();
+            s.set_last_snapshot(snapshot(pn));
+        }
+        s.on_sent(4, t0, 50, SentFlags::empty(), 4).unwrap();
+        assert_eq!(s.snapshot(2), Some(&snapshot(2)));
+        // Packet 4 does not have a snapshot, and packet 5 was not sent.
+        assert_eq!((s.snapshot(4), s.snapshot(5)), (None, None));
+        ack(&mut s, &[0..=1], t0 + 10 * MS).unwrap();
+        s.prune(t0);
+        assert_eq!(s.tracked(), 3);
+        assert_eq!(
+            (s.snapshot(1), s.snapshot(2), s.snapshot(3)),
+            (None, Some(&snapshot(2)), Some(&snapshot(3))),
+            "snapshots of a pruned record and of tracked ones"
+        );
     }
 
     #[test]

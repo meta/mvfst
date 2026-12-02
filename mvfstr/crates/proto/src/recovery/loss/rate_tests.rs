@@ -170,6 +170,69 @@ fn a_send_into_an_empty_pipe_restarts_the_interval_at_the_raw_ack_time() {
     assert_eq!(rate.delivery_rate, 20_000);
 }
 
+#[test]
+fn an_ack_delay_reaching_before_the_epoch_starts_the_next_interval_there() {
+    // An ACK Delay longer than the time since the connection began puts the adjusted ACK time
+    // before the epoch that send times count from. The ACK elapsed time of a packet whose
+    // interval starts at that ACK runs from there.
+    let t0 = crate::recovery::test_epoch();
+    let mut r = sampling(t0);
+    // The Handshake packet stays in flight, so the Application Data packets sent after the new
+    // path do not go into an empty pipe, and none of them restarts the interval.
+    send(&mut r, Space::Handshake, 1, 1200, t0);
+    r.reset_for_new_path();
+    send(&mut r, Space::Data, 1, 1200, t0 + 10 * MS);
+    // The ACK of packet 0 arrives 100 ms in with a 300 ms ACK Delay: 200 ms before the epoch.
+    let outcome = ack(&mut r, Space::Data, &[0..=0], 300 * MS, t0 + 100 * MS);
+    assert_eq!(outcome.rate.map(|rate| rate.interval), Some(100 * MS));
+    send(&mut r, Space::Data, 1, 1200, t0 + 110 * MS);
+    let outcome = ack(&mut r, Space::Data, &[1..=1], Duration::ZERO, t0 + 200 * MS);
+    // Packet 1's ACK elapsed time runs from 200 ms before the epoch to 200 ms after it, longer
+    // than its 100 ms of sending since packet 0.
+    assert_eq!(
+        outcome.rate,
+        Some(RateSample {
+            prior_delivered: 1200,
+            delivered: 1200,
+            interval: 400 * MS,
+            delivery_rate: 3000,
+            is_app_limited: false,
+            tx_in_flight: 2400,
+            lost: 0,
+            total_sent: 3600,
+        })
+    );
+}
+
+#[test]
+fn an_ack_time_before_the_epoch_leaves_the_interval_at_the_restart_after_it() {
+    // Packet 0 goes into the empty pipe at the epoch and restarts the interval there. An ACK
+    // whose adjusted time is before the epoch comes before that restart, so a packet sent after
+    // it still starts its interval at packet 0's send, and its ACK elapsed time ends at the raw
+    // receive time.
+    let t0 = crate::recovery::test_epoch();
+    let mut r = sampling(t0);
+    send(&mut r, Space::Data, 1, 1200, t0);
+    send(&mut r, Space::Data, 1, 1200, t0 + 10 * MS);
+    ack(&mut r, Space::Data, &[0..=0], 300 * MS, t0 + 100 * MS);
+    send(&mut r, Space::Data, 1, 1200, t0 + 110 * MS);
+    let outcome = ack(&mut r, Space::Data, &[1..=2], 20 * MS, t0 + 200 * MS);
+    // From the epoch to the 200 ms receive time, not to the 180 ms adjusted time.
+    assert_eq!(
+        outcome.rate,
+        Some(RateSample {
+            prior_delivered: 1200,
+            delivered: 2400,
+            interval: 200 * MS,
+            delivery_rate: 12_000,
+            is_app_limited: false,
+            tx_in_flight: 2400,
+            lost: 0,
+            total_sent: 3600,
+        })
+    );
+}
+
 /// Sends one PADDING-only packet of 1,200 bytes in the Application Data space at `at`: it
 /// counts in flight but is not ack-eliciting, so its ACK alone does not give an RTT sample.
 fn send_padding(r: &mut LossRecovery, at: Instant) -> u64 {
@@ -499,8 +562,8 @@ fn delivery_rates_are_as_in_u128_arithmetic_at_the_edges_of_64_bits() {
     // delivered bytes over `elapsed` in whole microseconds.
     let snapshot = SendSnapshot {
         delivered: 0,
-        first_send_time: t0,
-        delivered_time: t0,
+        first_send_time: 0,
+        delivered_time: 0,
         from_send: true,
         app_limited: false,
         tx_in_flight: 0,
