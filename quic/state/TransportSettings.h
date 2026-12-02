@@ -414,6 +414,9 @@ struct TransportSettings {
   // experimental flag to close ingress SM when invoking stopSending
   bool dropIngressOnStopSending{false};
   bool advertisedReliableResetStreamSupport{false};
+  // With advertisedReliableResetStreamSupport, also send reset_stream_at under
+  // the earlier draft's codepoint, for peers that only recognize that one.
+  bool advertisedReliableResetStreamLegacyParameter{false};
   bool advertisedKnobFrameSupport{false};
   // Advertise that this endpoint accepts TIMESTAMP frames from the peer.
   bool advertisedTimestampFrameSupport{false};

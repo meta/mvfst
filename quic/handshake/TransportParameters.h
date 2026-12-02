@@ -60,7 +60,8 @@ enum class TransportParameterId : uint64_t {
   client_direct_encap = 0x000042fc,
   server_direct_encap = 0x000042fd,
   reliable_stream_reset = 0x1d,
-  // Codepoint from earlier drafts. Accepted from peers but never sent.
+  // Codepoint from earlier drafts. Accepted from peers; sent only with
+  // advertisedReliableResetStreamLegacyParameter.
   reliable_stream_reset_legacy = 0x17f7586d2cb571,
   scone_supported = 0x219e,
   quic_experiment = 0x3a65db

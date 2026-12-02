@@ -185,6 +185,10 @@ std::vector<TransportParameter> getSupportedExtTransportParams(
 
   if (ts.advertisedReliableResetStreamSupport) {
     customTps.push_back(encodeEmptyParameter(TpId::reliable_stream_reset));
+    if (ts.advertisedReliableResetStreamLegacyParameter) {
+      customTps.push_back(
+          encodeEmptyParameter(TpId::reliable_stream_reset_legacy));
+    }
   }
 
   if (ts.advertisedExtendedAckFeatures) {

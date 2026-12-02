@@ -643,6 +643,44 @@ TEST(
               testing::Eq(TransportParameterId::reliable_stream_reset)))));
 }
 
+TEST(ServerStateMachineTest, TestEncodeReliableStreamResetLegacyParamEnabled) {
+  QuicServerConnectionState serverConn(
+      FizzServerQuicHandshakeContext::Builder().build());
+  serverConn.transportSettings.advertisedReliableResetStreamSupport = true;
+  serverConn.transportSettings.advertisedReliableResetStreamLegacyParameter =
+      true;
+  auto customTransportParams = getSupportedExtTransportParams(serverConn);
+  auto it = findParameter(
+      customTransportParams, TransportParameterId::reliable_stream_reset);
+  ASSERT_NE(it, customTransportParams.end());
+  EXPECT_TRUE(it->value->empty());
+  auto legacyIt = findParameter(
+      customTransportParams,
+      TransportParameterId::reliable_stream_reset_legacy);
+  ASSERT_NE(legacyIt, customTransportParams.end());
+  EXPECT_TRUE(legacyIt->value->empty());
+}
+
+TEST(
+    ServerStateMachineTest,
+    TestEncodeReliableStreamResetLegacyParamWithoutSupport) {
+  QuicServerConnectionState serverConn(
+      FizzServerQuicHandshakeContext::Builder().build());
+  serverConn.transportSettings.advertisedReliableResetStreamSupport = false;
+  serverConn.transportSettings.advertisedReliableResetStreamLegacyParameter =
+      true;
+  auto customTransportParams = getSupportedExtTransportParams(serverConn);
+  EXPECT_THAT(
+      customTransportParams,
+      Not(Contains(
+          testing::Field(
+              &TransportParameter::parameter,
+              testing::AnyOf(
+                  testing::Eq(TransportParameterId::reliable_stream_reset),
+                  testing::Eq(
+                      TransportParameterId::reliable_stream_reset_legacy))))));
+}
+
 TEST(ServerStateMachineTest, TestProcessActiveConnectionIdLimitNotSet) {
   QuicServerConnectionState serverConn(
       FizzServerQuicHandshakeContext::Builder().build());
