@@ -302,6 +302,11 @@ impl std::fmt::Debug for ConnRng {
 /// active_connection_id_limit allows.
 pub(crate) const MAX_LOCAL_CIDS: u64 = 8;
 
+/// The most IDs the peer retires that a connection records. Its 64th retirement ends its issuing,
+/// as RFC 9000 lets it stop replacing retired IDs, so it records none after: no later draw needs
+/// them.
+pub(crate) const MAX_RETIRED_CIDS: usize = 64;
+
 /// One issued local connection ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct LocalCid {
@@ -310,6 +315,31 @@ struct LocalCid {
     token: ResetToken,
     /// The delivery state of its NEW_CONNECTION_ID; the handshake's ID is not sent in one.
     delivery: Delivery,
+    /// The IDs drawn for its sequence number so far, the one it holds included.
+    draws: u8,
+}
+
+/// A local connection ID just drawn for a sequence number, as
+/// [`EndpointEvent::NewLocalCid`](crate::EndpointEvent::NewLocalCid) reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DrawnCid {
+    pub(crate) seq: u64,
+    pub(crate) cid: ConnectionId,
+    pub(crate) token: ResetToken,
+    /// The IDs drawn for the sequence number so far, this one included.
+    pub(crate) draws: u8,
+}
+
+/// What [`LocalCids::replace`] did with a sequence number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Replaced {
+    /// It holds a new ID.
+    Drawn(DrawnCid),
+    /// It ran out of draws, and it and every later sequence number were withdrawn, to be issued
+    /// again.
+    OutOfDraws,
+    /// The connection is exhausted, and it and every later sequence number were withdrawn.
+    Exhausted,
 }
 
 /// The connection IDs this endpoint issued and the peer has not retired (RFC 9000).
@@ -320,6 +350,9 @@ pub(crate) struct LocalCids {
     next_seq: u64,
     /// The largest sequence number sealed in a NEW_CONNECTION_ID frame, or 0 for the handshake's.
     sent: u64,
+    /// The IDs the peer retired, which are never issued again (RFC 9000), up to
+    /// [`MAX_RETIRED_CIDS`].
+    retired: Vec<ConnectionId>,
 }
 
 impl LocalCids {
@@ -331,9 +364,11 @@ impl LocalCids {
                 cid,
                 token,
                 delivery: Delivery::Delivered,
+                draws: 1,
             }],
             next_seq: 1,
             sent: 0,
+            retired: Vec::new(),
         }
     }
 
@@ -342,20 +377,34 @@ impl LocalCids {
         self.issued.len() as u64
     }
 
+    /// Returns whether the peer retired [`MAX_RETIRED_CIDS`] IDs, after which none is issued.
+    pub(crate) fn exhausted(&self) -> bool {
+        self.retired.len() >= MAX_RETIRED_CIDS
+    }
+
     /// Issues a new ID from `generator` under the next sequence number, to be sent in
-    /// NEW_CONNECTION_ID; returns it with its reset token, or `None` if `rng` keeps drawing IDs
-    /// still issued, since RFC 9000 forbids issuing an ID twice.
+    /// NEW_CONNECTION_ID; returns it with its reset token, or `None` once exhausted or if `rng`
+    /// keeps drawing IDs issued or retired, since RFC 9000 forbids issuing an ID twice.
     pub(crate) fn issue_new<R: Random>(
         &mut self,
         generator: &CidGenerator,
         rng: &mut R,
-    ) -> Option<(ConnectionId, ResetToken)> {
-        let cid = (0..CID_ATTEMPTS)
-            .map(|_| generator.generate(rng))
-            .find(|cid| self.issued.iter().all(|issued| issued.cid != *cid))?;
+    ) -> Option<DrawnCid> {
+        if self.exhausted() {
+            return None;
+        }
+        let (cid, draws) = self.draw(generator, rng, 0)?;
         let token = generator.reset_token(&cid);
-        self.issue(cid, token);
-        Some((cid, token))
+        let seq = self.issue(cid, token);
+        if let Some(issued) = self.by_seq(seq) {
+            issued.draws = draws;
+        }
+        Some(DrawnCid {
+            seq,
+            cid,
+            token,
+            draws,
+        })
     }
 
     /// Issues `cid` with `token` under the next sequence number, to be sent in NEW_CONNECTION_ID.
@@ -367,8 +416,73 @@ impl LocalCids {
             cid,
             token,
             delivery: Delivery::Pending,
+            draws: 1,
         });
         seq
+    }
+
+    /// Gives sequence number `seq`, issued and not yet sent, a new ID from `generator` in place
+    /// of the one it holds. Once it has drawn [`CID_ATTEMPTS`] IDs, or once the connection is
+    /// exhausted, it and every later sequence number, none of them sent, are withdrawn instead,
+    /// and the next issued is `seq`. Returns `None` if `seq` is not such a sequence number.
+    pub(crate) fn replace<R: Random>(
+        &mut self,
+        seq: u64,
+        generator: &CidGenerator,
+        rng: &mut R,
+    ) -> Option<Replaced> {
+        let index = self.issued.iter().position(|issued| issued.seq == seq)?;
+        let entry = self.issued[index];
+        if seq <= self.sent || entry.delivery != Delivery::Pending {
+            return None;
+        }
+        let drawn = if self.exhausted() {
+            Err(Replaced::Exhausted)
+        } else {
+            self.draw(generator, rng, entry.draws)
+                .ok_or(Replaced::OutOfDraws)
+        };
+        let (cid, draws) = match drawn {
+            Ok(drawn) => drawn,
+            Err(withdrawn) => {
+                self.issued.truncate(index);
+                self.next_seq = seq;
+                return Some(withdrawn);
+            }
+        };
+        let token = generator.reset_token(&cid);
+        self.issued[index] = LocalCid {
+            cid,
+            token,
+            draws,
+            ..entry
+        };
+        Some(Replaced::Drawn(DrawnCid {
+            seq,
+            cid,
+            token,
+            draws,
+        }))
+    }
+
+    /// Draws IDs from `generator` until one is neither issued nor retired, after `drawn` draws for
+    /// its sequence number, up to [`CID_ATTEMPTS`] in all; returns it with the draws, its own
+    /// included.
+    fn draw<R: Random>(
+        &self,
+        generator: &CidGenerator,
+        rng: &mut R,
+        drawn: u8,
+    ) -> Option<(ConnectionId, u8)> {
+        let mut draws = drawn;
+        while usize::from(draws) < CID_ATTEMPTS {
+            let cid = generator.generate(rng);
+            draws += 1;
+            if self.issued.iter().all(|issued| issued.cid != cid) && !self.retired.contains(&cid) {
+                return Some((cid, draws));
+            }
+        }
+        None
     }
 
     /// Records that the peer retired sequence number `seq` in a packet sent to `dcid` (RFC 9000);
@@ -394,7 +508,11 @@ impl LocalCids {
         if self.issued[index].cid == *dcid {
             return violation("RETIRE_CONNECTION_ID for the ID its packet was sent to");
         }
-        Ok(Some(self.issued.remove(index).cid))
+        let cid = self.issued.remove(index).cid;
+        if !self.exhausted() {
+            self.retired.push(cid);
+        }
+        Ok(Some(cid))
     }
 
     fn pending(&self) -> Option<&LocalCid> {
@@ -405,6 +523,28 @@ impl LocalCids {
 
     fn by_seq(&mut self, seq: u64) -> Option<&mut LocalCid> {
         self.issued.iter_mut().find(|issued| issued.seq == seq)
+    }
+
+    /// Returns the IDs issued and not retired, with their sequence numbers and tokens.
+    #[cfg(test)]
+    pub(crate) fn ids(&self) -> Vec<(u64, ConnectionId, ResetToken)> {
+        self.issued
+            .iter()
+            .map(|issued| (issued.seq, issued.cid, issued.token))
+            .collect()
+    }
+
+    /// Returns the next sequence number to issue and the largest sent.
+    #[cfg(test)]
+    pub(crate) fn seqs(&self) -> (u64, u64) {
+        (self.next_seq, self.sent)
+    }
+
+    /// Returns the length, capacity and buffer address of the list of retired IDs.
+    #[cfg(test)]
+    pub(crate) fn retired_list(&self) -> (usize, usize, usize) {
+        let list = &self.retired;
+        (list.len(), list.capacity(), list.as_ptr() as usize)
     }
 }
 
@@ -840,7 +980,6 @@ impl PeerCids {
     }
 
     /// Returns the peer's IDs this endpoint may use, with their sequence numbers and tokens.
-    #[cfg(test)]
     pub(crate) fn ids(&self) -> Vec<(u64, ConnectionId, Option<ResetToken>)> {
         self.active
             .iter()
@@ -1158,12 +1297,12 @@ mod tests {
     fn a_new_id_is_never_one_already_issued() {
         let generator = generator(7);
         let mut cids = cids(4);
-        let (fresh, reset_token) = cids
+        let fresh = cids
             .local
             .issue_new(&generator, &mut Zeros(2))
             .expect("an ID after two draws of the handshake ID");
-        assert_eq!(fresh, cid(&[1; 8]));
-        assert_eq!(reset_token, generator.reset_token(&fresh));
+        assert_eq!(fresh.cid, cid(&[1; 8]));
+        assert_eq!(fresh.token, generator.reset_token(&fresh.cid));
         assert_eq!(cids.local.active(), 2);
         assert_eq!(
             cids.local.issue_new(&generator, &mut Zeros(usize::MAX)),
@@ -1171,6 +1310,63 @@ mod tests {
             "a source that only repeats an issued ID issues nothing"
         );
         assert_eq!(cids.local.active(), 2);
+    }
+
+    /// A random source whose draws are the next numbers of a script, as big-endian bytes.
+    struct Script(std::collections::VecDeque<u64>);
+
+    impl Script {
+        fn of(draws: &[u64]) -> Self {
+            Self(draws.iter().copied().collect())
+        }
+    }
+
+    impl Random for Script {
+        fn fill(&mut self, dest: &mut [u8]) {
+            let draw = self.0.pop_front().expect("a draw left in the script");
+            dest.copy_from_slice(&draw.to_be_bytes()[..dest.len()]);
+        }
+    }
+
+    /// Seals the due NEW_CONNECTION_ID frame of `cids`.
+    fn seal_due(cids: &mut Cids) {
+        let (_, record) = write(cids);
+        let (kind, seq) = seq_of(record);
+        cids.on_sealed(kind, seq);
+    }
+
+    /// Issues the first ID of `draws` that `cids` takes, sends it and has the peer retire it.
+    fn issue_and_retire(cids: &mut Cids, generator: &CidGenerator, draws: &[u64]) -> DrawnCid {
+        let drawn = cids
+            .local
+            .issue_new(generator, &mut Script::of(draws))
+            .unwrap();
+        seal_due(cids);
+        assert_eq!(
+            cids.local.retire(drawn.seq, &cid(&[0; 8])),
+            Ok(Some(drawn.cid))
+        );
+        drawn
+    }
+
+    #[test]
+    fn a_retired_id_is_never_issued_again() {
+        let generator = v2_generator(0x12_3456, true, (0, 1));
+        let mut cids = cids(2);
+        let retired = issue_and_retire(&mut cids, &generator, &[1]);
+        let next = issue_and_retire(&mut cids, &generator, &[1, 2]);
+        assert_ne!(next.cid, retired.cid, "the redraw of a retired ID");
+        assert_eq!(next.draws, 2);
+        // 63 retirements in all, and the first ID is still not issued again.
+        for draw in 3..64 {
+            issue_and_retire(&mut cids, &generator, &[draw]);
+        }
+        let last = cids
+            .local
+            .issue_new(&generator, &mut Script::of(&[1, 64]))
+            .unwrap();
+        assert_eq!(last.cid, generator.generate(&mut Script::of(&[64])));
+        assert_eq!(last.draws, 2);
     }
 
     #[test]

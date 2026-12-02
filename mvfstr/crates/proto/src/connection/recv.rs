@@ -865,18 +865,22 @@ impl<P: Prioritizer> Connection<P> {
                         })?;
                 }
                 Frame::RetireConnectionId { seq } => {
-                    let retired = self
-                        .sources
-                        .cids
-                        .local
-                        .retire(seq.into_inner(), &info.dcid)
-                        .map_err(|e| ConnError {
-                            frame_type: Some(frame_type(kind)),
-                            ..e
-                        })?;
+                    let local = &mut self.sources.cids.local;
+                    let exhausted = local.exhausted();
+                    let retired =
+                        local
+                            .retire(seq.into_inner(), &info.dcid)
+                            .map_err(|e| ConnError {
+                                frame_type: Some(frame_type(kind)),
+                                ..e
+                            })?;
                     if let Some(cid) = retired {
                         self.endpoint_events
                             .push_back(crate::EndpointEvent::RetiredLocalCid { cid });
+                        if !exhausted && self.sources.cids.local.exhausted() {
+                            self.endpoint_events
+                                .push_back(crate::EndpointEvent::CidExhausted);
+                        }
                         self.issue_cids();
                     }
                 }

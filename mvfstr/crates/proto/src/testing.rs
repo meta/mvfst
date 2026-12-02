@@ -34,6 +34,7 @@ use crate::ConnEvent;
 use crate::ConnKey;
 use crate::ConnOptions;
 use crate::Connection;
+use crate::ConnectionId;
 use crate::Ecn;
 use crate::Endpoint;
 use crate::EndpointConfig;
@@ -426,6 +427,11 @@ impl Link {
     pub fn reordered(&self) -> usize {
         self.reordered
     }
+}
+
+/// Returns the peer's connection IDs that `conn` may send with, by sequence number.
+pub fn peer_cids(conn: &Connection) -> Vec<(u64, ConnectionId)> {
+    conn.peer_cids()
 }
 
 /// One side of a [`Pair`].
@@ -957,7 +963,9 @@ impl Pair {
             peer.events.push(event);
         }
         while let Some(event) = conn.poll_endpoint_event() {
-            peer.endpoint.handle_event(peer.key, event);
+            if let Some(taken) = peer.endpoint.handle_event(peer.key, event) {
+                let _ = conn.replace_pending_cid(taken.seq);
+            }
         }
     }
 }

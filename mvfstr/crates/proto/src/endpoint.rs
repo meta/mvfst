@@ -302,6 +302,16 @@ pub struct EndpointCounters {
     /// Packets routed to the linked worker (`packet_routed_to_linked_worker`). Not counted, as
     /// the endpoint does not route datagrams to takeover predecessors.
     pub routed_to_linked_worker: u32,
+    /// Connection IDs that a connection issued and the endpoint refused to route, because another
+    /// connection or a linked predecessor routes them (`quic_mvfstr_cid_collisions`).
+    pub cid_collisions: u32,
+    /// Sequence numbers of local connection IDs that were not issued
+    /// (`quic_mvfstr_cid_exhausted`).
+    pub cid_exhausted: u32,
+    /// The connection IDs routed to the endpoint's connections, by how many IDs were drawn for
+    /// each, at index draws less one: the handshake's and those sent in NEW_CONNECTION_ID
+    /// (`encoded_times_for_connection_id_creation`, one sample each).
+    pub cid_draws: [u32; CID_ATTEMPTS],
 }
 
 impl EndpointCounters {
@@ -325,6 +335,12 @@ impl EndpointCounters {
             None => &mut self.initials_unknown,
         };
         bump(counter);
+    }
+
+    /// Counts a connection ID routed after `draws` draws.
+    fn count_draws(&mut self, draws: u8) {
+        let index = usize::from(draws).clamp(1, CID_ATTEMPTS) - 1;
+        bump(&mut self.cid_draws[index]);
     }
 
     /// Counts what [`Endpoint::route`] decided for a datagram.
@@ -437,6 +453,13 @@ impl SrcPortState {
 pub trait NewConnectionGate: Send {
     /// Returns whether to refuse a new connection from `client`.
     fn rejects(&self, client: SocketAddr) -> bool;
+}
+
+/// Says whether a connection ID routes elsewhere than this endpoint, such as on a predecessor
+/// linked by socket takeover. See [`Endpoint::set_cid_chain`].
+pub trait CidChain {
+    /// Returns whether `cid` routes to a connection the endpoint does not hold.
+    fn routes(&self, cid: &ConnectionId) -> bool;
 }
 
 /// A handle, from [`Endpoint::src_port_drops`], to the count of datagrams an endpoint dropped for
@@ -552,6 +575,16 @@ impl fmt::Debug for StatelessReply {
     }
 }
 
+/// A new local connection ID that [`Endpoint::handle_event`] refused to route, because another
+/// connection or a linked predecessor already routes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CidTaken {
+    /// The ID's sequence number, which its replacement keeps.
+    pub seq: u64,
+    /// The IDs drawn for the sequence number so far, the refused one included.
+    pub draws: u8,
+}
+
 /// Why [`Endpoint::accept`] failed. The Initial is dropped.
 #[derive(Debug)]
 pub enum AcceptError {
@@ -612,7 +645,7 @@ pub struct Endpoint<P: Prioritizer = MvfstOrder> {
     /// The connection IDs routed to each connection: its own and, for a server, the client's
     /// first Destination Connection ID, which the client's Initials carry until it receives the
     /// server's.
-    routes: HashMap<ConnectionId, ConnKey>,
+    routes: HashMap<ConnectionId, ConnKey, RouteHasher>,
     /// The IDs routed to each connection, removed together when it drains.
     by_key: HashMap<ConnKey, Vec<ConnectionId>>,
     /// The stateless reset tokens of the peer connection IDs each connection sends with, keyed
@@ -634,6 +667,8 @@ pub struct Endpoint<P: Prioritizer = MvfstOrder> {
     shared_src_ports: Arc<SrcPortState>,
     /// What decides whether to turn a new connection away, asked about each client Initial.
     gate: Option<Box<dyn NewConnectionGate>>,
+    /// What else routes connection IDs, asked about each new local ID.
+    chain: Option<Box<dyn CidChain>>,
     /// How many host IDs the endpoint truncated to 24 bits.
     host_id_truncations: u64,
     /// What the endpoint counted since the last `take_counters`.
@@ -685,9 +720,16 @@ pub const MVFST_INVALID: Version = Version(0xface_b00f);
 /// The datagram a server answers its health check token with.
 pub(crate) const HEALTH_CHECK_ANSWER: &[u8] = b"OK";
 
-/// How many random connection IDs to try before giving up; only zero-length IDs or a broken
-/// random source get there.
-pub(crate) const CID_ATTEMPTS: usize = 16;
+/// The hasher of the route map; tests count the IDs it hashes.
+#[cfg(not(test))]
+type RouteHasher = std::collections::hash_map::RandomState;
+#[cfg(test)]
+type RouteHasher = tests::CountingHasher;
+
+/// How many random connection IDs to draw for one sequence number before giving up: for the
+/// handshake's ID, and for each ID a connection issues, over its replacements. Zero-length IDs, a
+/// broken random source or a crowded version 2 layout get there.
+pub const CID_ATTEMPTS: usize = 16;
 
 /// The shortest stateless reset (RFC 9000): five bytes that look like a short header, then the
 /// token.
@@ -716,7 +758,7 @@ impl<P: Prioritizer> Endpoint<P> {
             host_id_truncations: u64::from(config.cid_layout().has_wide_host_id()),
             config,
             server,
-            routes: HashMap::new(),
+            routes: HashMap::default(),
             by_key: HashMap::new(),
             peer_tokens: HashMap::new(),
             token_of: HashMap::new(),
@@ -725,6 +767,7 @@ impl<P: Prioritizer> Endpoint<P> {
             src_ports: None,
             shared_src_ports: Arc::default(),
             gate: None,
+            chain: None,
             counters: EndpointCounters::default(),
             #[cfg(test)]
             counting_calls: 0,
@@ -1083,6 +1126,13 @@ impl<P: Prioritizer> Endpoint<P> {
         self.gate = gate;
     }
 
+    /// Replaces what says whether a connection ID routes elsewhere; `None`, the default, says none
+    /// does. The endpoint routes no new local ID it claims: neither a handshake's nor one a
+    /// connection issues.
+    pub fn set_cid_chain(&mut self, chain: Option<Box<dyn CidChain>>) {
+        self.chain = chain;
+    }
+
     /// Returns a handle whose [`SrcPortDrops::get`] reads the count of datagrams dropped for their
     /// source port.
     pub fn src_port_drops(&self) -> SrcPortDrops {
@@ -1140,9 +1190,10 @@ impl<P: Prioritizer> Endpoint<P> {
         if self.routes.contains_key(&incoming.dcid) {
             return Err(AcceptError::CidInUse(incoming.dcid));
         }
-        let local_cid = self
-            .fresh_cid(cx.rng, Some(incoming.dcid))
-            .ok_or(AcceptError::NoConnectionId)?;
+        let Some((local_cid, draws)) = self.fresh_cid(cx.rng, Some(incoming.dcid)) else {
+            bump(&mut self.counters.cid_exhausted);
+            return Err(AcceptError::NoConnectionId);
+        };
         let mut rng_seed = [0; 32];
         cx.rng.fill(&mut rng_seed);
         let (without_alpn, alpn) = config.tls_without_alpn(incoming.version);
@@ -1183,8 +1234,13 @@ impl<P: Prioritizer> Endpoint<P> {
         if summary.packets == 0 {
             return Err(AcceptError::Undecryptable);
         }
-        self.insert_route(incoming.dcid, key);
-        self.insert_route(local_cid, key);
+        let chosen_routed = self.insert_route(incoming.dcid, key);
+        let own_routed = self.insert_route(local_cid, key);
+        debug_assert!(
+            chosen_routed && own_routed,
+            "both IDs were checked unrouted"
+        );
+        self.counters.count_draws(draws);
         Ok(conn)
     }
 
@@ -1202,9 +1258,10 @@ impl<P: Prioritizer> Endpoint<P> {
         if remote.ip().is_unspecified() || remote.port() == 0 {
             return Err(ConnectError::InvalidRemoteAddress(remote));
         }
-        let local_cid = self
-            .fresh_cid(cx.rng, None)
-            .ok_or(ConnectError::NoConnectionId)?;
+        let Some((local_cid, draws)) = self.fresh_cid(cx.rng, None) else {
+            bump(&mut self.counters.cid_exhausted);
+            return Err(ConnectError::NoConnectionId);
+        };
         // At least 8 unpredictable bytes, as RFC 9000 requires.
         let mut dcid = [0; 8];
         cx.rng.fill(&mut dcid);
@@ -1233,7 +1290,9 @@ impl<P: Prioritizer> Endpoint<P> {
         };
         let conn = Connection::client(setup, config.tls(), server_name)
             .map_err(|e| ConnectError::Tls(rustls_error(e)))?;
-        self.insert_route(local_cid, key);
+        let routed = self.insert_route(local_cid, key);
+        debug_assert!(routed, "fresh_cid checked the ID unrouted");
+        self.counters.count_draws(draws);
         Ok(conn)
     }
 
@@ -1328,10 +1387,20 @@ impl<P: Prioritizer> Endpoint<P> {
         self.counters.built(reply)
     }
 
-    /// Applies a routing change reported by the connection stored under `key`.
-    pub fn handle_event(&mut self, key: ConnKey, event: EndpointEvent) {
+    /// Applies a routing change reported by the connection stored under `key`. Returns the
+    /// sequence number of a new local connection ID it refused to route, which the connection
+    /// must replace with [`Connection::replace_pending_cid`] before it next transmits.
+    pub fn handle_event(&mut self, key: ConnKey, event: EndpointEvent) -> Option<CidTaken> {
         match event {
-            EndpointEvent::NewLocalCid { cid, .. } => self.insert_route(cid, key),
+            EndpointEvent::NewLocalCid {
+                seq, cid, draws, ..
+            } => {
+                if self.chain_routes(&cid) || !self.insert_route(cid, key) {
+                    bump(&mut self.counters.cid_collisions);
+                    return Some(CidTaken { seq, draws });
+                }
+                self.counters.count_draws(draws);
+            }
             EndpointEvent::RetiredLocalCid { cid } => {
                 if self.routes.get(&cid) == Some(&key) {
                     self.routes.remove(&cid);
@@ -1348,6 +1417,7 @@ impl<P: Prioritizer> Endpoint<P> {
                 }
                 self.token_of.insert(key, entries);
             }
+            EndpointEvent::CidExhausted => bump(&mut self.counters.cid_exhausted),
             EndpointEvent::Drained => {
                 self.forget_peer_tokens(key);
                 for cid in self.by_key.remove(&key).unwrap_or_default() {
@@ -1357,6 +1427,7 @@ impl<P: Prioritizer> Endpoint<P> {
                 }
             }
         }
+        None
     }
 
     fn forget_peer_tokens(&mut self, key: ConnKey) {
@@ -1367,31 +1438,56 @@ impl<P: Prioritizer> Endpoint<P> {
         }
     }
 
-    /// Routes `cid` to `key` unless it already routes elsewhere.
-    fn insert_route(&mut self, cid: ConnectionId, key: ConnKey) {
-        if *self.routes.entry(cid).or_insert(key) == key {
+    /// Routes `cid` to `key` unless it already routes elsewhere here; returns whether it now routes
+    /// to `key`.
+    fn insert_route(&mut self, cid: ConnectionId, key: ConnKey) -> bool {
+        let routed = *self.routes.entry(cid).or_insert(key) == key;
+        if routed {
             self.by_key.entry(key).or_default().push(cid);
         }
+        routed
     }
 
     /// Returns a random connection ID of the configured length, naming this worker, that is not
-    /// routed yet and is not `taken`, or `None` if the attempts do not find one. This endpoint does
-    /// not route zero-length IDs by address, so with them it holds one connection.
+    /// routed yet and is not `taken`, with the IDs drawn, or `None` if the attempts do not find
+    /// one. This endpoint does not route zero-length IDs by address, so with them it holds one
+    /// connection.
     fn fresh_cid<R: Random>(
         &self,
         rng: &mut R,
         taken: Option<ConnectionId>,
-    ) -> Option<ConnectionId> {
+    ) -> Option<(ConnectionId, u8)> {
+        let mut draws = 0;
         (0..CID_ATTEMPTS).find_map(|_| {
             let cid = self.cids.generate(rng);
-            (!self.routes.contains_key(&cid) && Some(cid) != taken).then_some(cid)
+            draws += 1;
+            let free =
+                !self.routes.contains_key(&cid) && Some(cid) != taken && !self.chain_routes(&cid);
+            free.then_some((cid, draws))
         })
+    }
+
+    /// Returns whether the chain, if there is one, routes `cid`.
+    fn chain_routes(&self, cid: &ConnectionId) -> bool {
+        self.chain.as_ref().is_some_and(|chain| chain.routes(cid))
     }
 
     /// Returns the number of connection IDs routed, for tests.
     #[cfg(test)]
     pub(crate) fn route_count(&self) -> usize {
         self.routes.len()
+    }
+
+    /// Returns every connection ID routed and its connection's key, for tests.
+    #[cfg(test)]
+    pub(crate) fn route_table(&self) -> Vec<(ConnectionId, ConnKey)> {
+        self.routes.iter().map(|(cid, key)| (*cid, *key)).collect()
+    }
+
+    /// Returns the connection IDs the endpoint holds for `key`, for tests.
+    #[cfg(test)]
+    pub(crate) fn routed_by(&self, key: ConnKey) -> &[ConnectionId] {
+        self.by_key.get(&key).map_or(&[], Vec::as_slice)
     }
 
     /// Returns the free pages of its connections, for tests.
@@ -1682,6 +1778,76 @@ mod tests {
         assert!(matches!(error, AcceptError::CidInUse(_)));
     }
 
+    /// A chain that routes one connection ID.
+    struct Claims(ConnectionId);
+
+    impl CidChain for Claims {
+        fn routes(&self, cid: &ConnectionId) -> bool {
+            *cid == self.0
+        }
+    }
+
+    #[test]
+    fn a_handshake_id_the_chain_routes_is_not_drawn() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (_, datagram) = client(&setup, now);
+        let incoming = incoming(endpoint.route(now, &meta(now), &datagram));
+        let mut rng = TestRng::new(2);
+        let claimed = endpoint.cids.generate(&mut rng.clone());
+        endpoint.set_cid_chain(Some(Box::new(Claims(claimed))));
+        let mut cx = Inputs {
+            now,
+            unix_now: unix_now(),
+            rng: &mut rng,
+        };
+        let config = setup.pair().server;
+        endpoint
+            .accept(&mut cx, KEY, incoming, &config, ConnOptions::default())
+            .unwrap();
+        let routes = endpoint.route_table();
+        assert_eq!(routes.len(), 2);
+        assert!(routes.iter().all(|(cid, _)| *cid != claimed), "{routes:?}");
+        assert_eq!(endpoint.take_counters().cid_draws[1], 1, "drawn twice");
+    }
+
+    thread_local! {
+        static ROUTE_HASHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The standard hasher, counting in [`ROUTE_HASHES`] each key it hashes.
+    #[derive(Clone, Default)]
+    pub(super) struct CountingHasher(std::collections::hash_map::RandomState);
+
+    impl std::hash::BuildHasher for CountingHasher {
+        type Hasher = std::collections::hash_map::DefaultHasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            ROUTE_HASHES.with(|hashes| hashes.set(hashes.get() + 1));
+            self.0.build_hasher()
+        }
+    }
+
+    #[test]
+    fn a_new_id_without_a_chain_costs_one_route_lookup() {
+        let mut endpoint = server(&Setup::default());
+        // Room enough that no insert rehashes.
+        endpoint.routes.reserve(8);
+        let event = |byte| EndpointEvent::NewLocalCid {
+            seq: 1,
+            cid: ConnectionId::new(&[byte; 8]).unwrap(),
+            reset_token: ResetToken([byte; 16]),
+            draws: 1,
+        };
+        // A lookup in an empty map hashes nothing, so one ID routes first.
+        assert_eq!(endpoint.handle_event(KEY, event(2)), None);
+        let hashes = || ROUTE_HASHES.with(std::cell::Cell::get);
+        let before = hashes();
+        assert_eq!(endpoint.handle_event(KEY, event(3)), None);
+        assert_eq!(hashes() - before, 1);
+    }
+
     #[test]
     fn an_initial_that_does_not_decrypt_leaves_nothing_behind() {
         let now = test_epoch();
@@ -1738,6 +1904,9 @@ mod tests {
         let error = connect(&mut endpoint, &mut cx, other).unwrap_err();
         assert!(matches!(error, ConnectError::NoConnectionId), "{error:?}");
         assert_eq!(endpoint.route_count(), 1);
+        let counters = endpoint.take_counters();
+        assert_eq!(counters.cid_draws[0], 1, "the first connection's ID");
+        assert_eq!(counters.cid_exhausted, 1, "the second's, not found");
         endpoint.handle_event(KEY, EndpointEvent::Drained);
         connect(&mut endpoint, &mut cx, other).unwrap();
 
@@ -1760,6 +1929,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, AcceptError::NoConnectionId), "{error:?}");
         assert_eq!(endpoint.route_count(), 2);
+        let counters = endpoint.take_counters();
+        assert_eq!(counters.cid_draws[0], 1, "the first connection's ID");
+        assert_eq!(counters.cid_exhausted, 1, "the second's, not found");
     }
 
     fn connect_to_server(endpoint: &mut Endpoint, setup: &Setup, now: Instant, index: u32) {
@@ -3375,7 +3547,9 @@ mod tests {
             client_endpoint.route(now, &meta(now), &datagram),
             Route::Existing(_)
         ));
-        assert_eq!(client_endpoint.take_counters(), EndpointCounters::default());
+        let mut handshake_id = EndpointCounters::default();
+        handshake_id.cid_draws[0] = 1;
+        assert_eq!(client_endpoint.take_counters(), handshake_id);
     }
 
     #[test]
@@ -3411,10 +3585,11 @@ mod tests {
         let (_, datagram) = client(&setup, now);
         let incoming = offer(&mut endpoint, now, &datagram);
         accept_as_key(&mut endpoint, &setup, now, incoming).unwrap();
-        let accepted = EndpointCounters {
+        let mut accepted = EndpointCounters {
             accept_packets: 1,
             ..EndpointCounters::default()
         };
+        accepted.cid_draws[0] = 1;
         assert_eq!(endpoint.take_counters(), accepted);
 
         let forged = offer(&mut endpoint, now, &initial(1200, 8));

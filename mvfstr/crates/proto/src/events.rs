@@ -212,12 +212,19 @@ pub enum StreamReady {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndpointEvent {
     /// Route a newly issued local connection ID to this connection, and answer unknown packets
-    /// for it with this reset token once the connection is gone.
+    /// for it with this reset token once the connection is gone. The endpoint refuses an ID that
+    /// already routes elsewhere, and the caller then has the connection replace it with
+    /// [`Connection::replace_pending_cid`](crate::Connection::replace_pending_cid).
     NewLocalCid {
+        /// The ID's sequence number, which a replacement keeps.
+        seq: u64,
         /// The connection ID.
         cid: ConnectionId,
         /// Its stateless reset token.
         reset_token: ResetToken,
+        /// The IDs drawn for the sequence number so far, at its issue and at each replacement,
+        /// this one included.
+        draws: u8,
     },
     /// Stop routing a retired local connection ID.
     RetiredLocalCid {
@@ -234,6 +241,10 @@ pub enum EndpointEvent {
         /// The alternate path's address and token, while there is one.
         alternate: Option<(SocketAddr, ResetToken)>,
     },
+    /// A local connection ID was not issued: a sequence number ran out of draws at its issue, or
+    /// at a replacement, when it and those after it were withdrawn, to be issued again later; or
+    /// the peer's retirements reached the cap after which the connection issues none.
+    CidExhausted,
     /// The connection is drained; remove every route to it.
     Drained,
 }

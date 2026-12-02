@@ -344,6 +344,13 @@ class QuicTransportStatsCallback {
 
   virtual void onConnectionIdCreated(size_t encodedTimes) = 0;
 
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  virtual void onConnectionIdCreatedBatch(uint32_t n, size_t encodedTimes) {
+    for (uint32_t i = 0; i < n; i++) {
+      onConnectionIdCreated(encodedTimes);
+    }
+  }
+
   virtual void onKeyUpdateAttemptInitiated() = 0;
 
   virtual void onKeyUpdateAttemptReceived() = 0;

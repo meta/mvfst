@@ -86,6 +86,16 @@ TEST(QuicTransportStatsCallbackTest, DefaultWriteErrorBatchKeepsItsErrorType) {
   stats.onUDPSocketWriteErrorBatch(3, SocketErrorType::NOBUFS);
 }
 
+TEST(
+    QuicTransportStatsCallbackTest,
+    DefaultConnectionIdBatchKeepsItsEncodings) {
+  StrictMock<MockQuicStats> stats;
+
+  EXPECT_CALL(stats, onConnectionIdCreated(3)).Times(2);
+  stats.onConnectionIdCreatedBatch(2, 3);
+  stats.onConnectionIdCreatedBatch(0, 1);
+}
+
 TEST(QuicTransportStatsCallbackTest, DefaultEventBatchesOfZeroReportNothing) {
   StrictMock<MockQuicStats> stats;
 

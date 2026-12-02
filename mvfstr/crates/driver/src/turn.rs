@@ -4024,10 +4024,19 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
         while let Some(event) = entry.conn.poll_endpoint_event() {
             #[cfg(test)]
-            if let EndpointEvent::NewLocalCid { cid, .. } = event {
-                self.issued.borrow_mut().push(cid);
+            let new_cid = match event {
+                EndpointEvent::NewLocalCid { cid, .. } => Some(cid),
+                _ => None,
+            };
+            let taken = self.endpoint.borrow_mut().handle_event(key, event);
+            if let Some(taken) = taken {
+                // The replacement is the next event polled, so no ID goes out before it routes.
+                let replaced = entry.conn.replace_pending_cid(taken.seq);
+                debug_assert!(replaced.is_ok(), "a refused connection ID went out");
+            } else {
+                #[cfg(test)]
+                self.issued.borrow_mut().extend(new_cid);
             }
-            self.endpoint.borrow_mut().handle_event(key, event);
         }
         self.stats
             .borrow_mut()

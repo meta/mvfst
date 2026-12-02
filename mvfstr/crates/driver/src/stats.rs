@@ -32,6 +32,7 @@ use bytes::Bytes;
 use mvfstr_io::SendError;
 use mvfstr_io::TxCounters;
 use mvfstr_proto::AppCode;
+use mvfstr_proto::CID_ATTEMPTS;
 use mvfstr_proto::CloseReason;
 use mvfstr_proto::CongestionControl;
 use mvfstr_proto::ConnCounters;
@@ -438,6 +439,15 @@ pub struct StatsBlock {
     pub congestion_controllers: [u64; 3],
     /// Pacing wakes served more than a tick of the host's wheel after they came due.
     pub pacer_lag: u64,
+    /// The connection IDs routed to the connections, by how many IDs were drawn for each, at
+    /// index draws less one (`encoded_times_for_connection_id_creation`, one sample each).
+    pub cid_draws: [u64; CID_ATTEMPTS],
+    /// New connection IDs the endpoint refused to route, because another connection or a linked
+    /// predecessor routes them (`quic_mvfstr_cid_collisions`).
+    pub cid_collisions: u64,
+    /// Sequence numbers of local connection IDs that were not issued
+    /// (`quic_mvfstr_cid_exhausted`).
+    pub cid_exhausted: u64,
     /// The connections' own counters.
     pub conn: ConnTotals,
 }
@@ -901,6 +911,9 @@ impl Collector {
             zero_rtt_buffered: _,
             zero_rtt_buffered_pruned: _,
             routed_to_linked_worker: _,
+            cid_collisions,
+            cid_exhausted,
+            cid_draws,
         } = counters;
         let steered = std::mem::take(&mut self.steered_unknown);
         let block = &mut self.block;
@@ -926,6 +939,11 @@ impl Collector {
         block.packets_processed += u64::from(accept_packets);
         add_drops(&mut block.drops, accept_drops);
         block.buffered_for_keys += u64::from(accept_buffered);
+        for (total, &count) in block.cid_draws.iter_mut().zip(&cid_draws) {
+            *total += u64::from(count);
+        }
+        block.cid_collisions += u64::from(cid_collisions);
+        block.cid_exhausted += u64::from(cid_exhausted);
     }
 
     /// Adds what the driver's cumulative counts gained since the last call: the server and own
@@ -1612,6 +1630,25 @@ mod tests {
         assert_eq!(c.drops[PacketDrop::DuplicatePacket.index()], 15);
         assert_eq!(c.drops[PacketDrop::InvalidSrcPort.index()], 0);
         assert_eq!(c.buffered_for_keys, 17);
+    }
+
+    #[test]
+    fn the_endpoint_s_connection_id_counts_carry_over() {
+        let mut collector = Collector::default();
+        let mut counters = EndpointCounters {
+            cid_collisions: 2,
+            cid_exhausted: 3,
+            ..EndpointCounters::default()
+        };
+        counters.cid_draws[0] = 7;
+        counters.cid_draws[2] = 1;
+        collector.fold_endpoint(counters);
+        let c = take(&mut collector);
+        let mut draws = [0; CID_ATTEMPTS];
+        draws[0] = 7;
+        draws[2] = 1;
+        assert_eq!(c.cid_draws, draws);
+        assert_eq!((c.cid_collisions, c.cid_exhausted), (2, 3));
     }
 
     #[test]

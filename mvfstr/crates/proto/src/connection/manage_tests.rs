@@ -9,6 +9,7 @@
 //! Negotiation, the address policy before confirmation, path validation and key updates.
 
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::ops::RangeInclusive;
@@ -31,6 +32,7 @@ use mvfstr_wire::TransportErrorCode;
 use mvfstr_wire::VarInt;
 use mvfstr_wire::Version;
 use mvfstr_wire::encode_version_negotiation;
+use rustls::pki_types::ServerName;
 
 use super::Connection;
 use super::MIN_DATAGRAM;
@@ -45,11 +47,15 @@ use super::tests::open_own_one_rtt;
 use super::tests::server_addr;
 use super::tests::start;
 use crate::AppCode;
+use crate::CID_ATTEMPTS;
+use crate::CidChain;
 use crate::ClockEpoch;
 use crate::CloseReason;
 use crate::CongestionControl;
 use crate::ConnCounters;
 use crate::ConnEvent;
+use crate::ConnKey;
+use crate::ConnOptions;
 use crate::DatagramSize;
 use crate::Ecn;
 use crate::Endpoint;
@@ -57,10 +63,12 @@ use crate::EndpointConfig;
 use crate::EndpointEvent;
 use crate::Initiator;
 use crate::InlineSealer;
+use crate::Inputs;
 use crate::KeyUpdatePolicy;
 use crate::PacketDrop;
 use crate::PathEvent;
 use crate::PathId;
+use crate::Random;
 use crate::Route;
 use crate::RxMeta;
 use crate::RxTime;
@@ -79,13 +87,17 @@ use crate::cc::CongestionSignal;
 use crate::cid::CidGenerator;
 use crate::cid::PeerCids;
 use crate::recovery::Space;
+use crate::recovery::test_epoch;
 use crate::sources::path::CHALLENGES;
 use crate::sources::path::CURRENT;
 use crate::testing::Pair;
 use crate::testing::PairConfig;
+use crate::testing::Peer;
 use crate::testing::SentDatagram;
+use crate::testing::TestRng;
 use crate::testing::VecSink;
 use crate::testing::fixtures::Setup;
+use crate::testing::fixtures::unix_now;
 
 fn transport(active_connection_id_limit: u64) -> Arc<TransportConfig> {
     TransportConfig::builder()
@@ -447,6 +459,603 @@ fn two_connection_ids_retired_in_one_packet_are_both_replaced_and_no_longer_rout
     for cid in replacements {
         assert!(matches!(route(cid), Route::Existing(_)), "{cid:?}");
     }
+}
+
+/// A key no connection of a pair has.
+const OTHER: ConnKey = ConnKey {
+    index: 77,
+    generation: 1,
+};
+
+/// Returns the next `n` connection IDs `conn` would draw.
+fn next_draws(conn: &Connection, n: usize) -> Vec<ConnectionId> {
+    let mut rng = conn.rng.clone();
+    (0..n).map(|_| conn.cid_gen.generate(&mut rng)).collect()
+}
+
+/// Routes `cid` to [`OTHER`] on `peer`'s endpoint, as another connection's ID.
+fn route_elsewhere(peer: &mut Peer, cid: ConnectionId) {
+    let event = EndpointEvent::NewLocalCid {
+        seq: 1,
+        cid,
+        reset_token: ResetToken([7; 16]),
+        draws: 1,
+    };
+    assert_eq!(peer.endpoint.handle_event(OTHER, event), None);
+}
+
+/// Applies the endpoint events of `peer`'s connection as the driver does, replacing each new ID
+/// the endpoint refuses before the next event; returns the events.
+fn vet(peer: &mut Peer) -> Vec<EndpointEvent> {
+    let mut events = Vec::new();
+    while let Some(event) = peer.conn_mut().poll_endpoint_event() {
+        events.push(event);
+        if let Some(taken) = peer.endpoint.handle_event(peer.key, event) {
+            peer.conn_mut().replace_pending_cid(taken.seq).unwrap();
+        }
+    }
+    events
+}
+
+/// Returns the key `peer`'s endpoint routes a short header for `cid` to, if any.
+fn routed_to(peer: &mut Peer, now: Instant, cid: ConnectionId) -> Option<ConnKey> {
+    match peer
+        .endpoint
+        .route(now, &meta(client_addr(), now), &short_header(&cid))
+    {
+        Route::Existing(key) => Some(key),
+        _ => None,
+    }
+}
+
+/// Has the server's connection receive, in a packet numbered `pn`, the client's retirement of the
+/// server's IDs with sequence numbers `seqs`.
+fn retire_server_ids(pair: &mut Pair, pn: u64, seqs: impl IntoIterator<Item = u64>) {
+    let frames: Vec<Frame<'static>> = seqs
+        .into_iter()
+        .map(|seq| Frame::RetireConnectionId {
+            seq: VarInt::from_u64(seq).unwrap(),
+        })
+        .collect();
+    let datagram = Forge::of(pair.client.conn(), Space::Data, pn, &frames).seal(pair.client.conn());
+    let now = pair.now;
+    deliver(pair.server.conn_mut(), now, client_addr(), datagram);
+}
+
+#[test]
+fn a_new_id_another_connection_routes_is_replaced_under_the_same_sequence_number() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    let taken = next_draws(pair.server.conn(), 1)[0];
+    route_elsewhere(&mut pair.server, taken);
+    retire_server_ids(&mut pair, 1000, [1]);
+    let events = vet(&mut pair.server);
+    let ids = pair.server.conn().sources.cids.local.ids();
+    let (seq, cid, token) = *ids.last().unwrap();
+    assert_eq!(seq, 2, "{ids:?}");
+    assert_ne!(cid, taken, "{events:?}");
+    assert_eq!(token, generator().reset_token(&cid));
+    assert!(
+        events.contains(&EndpointEvent::NewLocalCid {
+            seq: 2,
+            cid,
+            reset_token: token,
+            draws: 2,
+        }),
+        "{events:?}"
+    );
+    let server_key = pair.server.key;
+    assert_eq!(routed_to(&mut pair.server, now, cid), Some(server_key));
+    assert_eq!(routed_to(&mut pair.server, now, taken), Some(OTHER));
+    let sent = sent_frames(pair.server.conn_mut());
+    let issued: Vec<&String> = sent
+        .iter()
+        .flat_map(|(_, frames)| frames)
+        .filter(|frame| frame.starts_with("NewConnectionId"))
+        .collect();
+    assert_eq!(issued.len(), 1, "{sent:?}");
+    assert!(issued[0].contains(&format!("{cid:?}")), "{issued:?}");
+}
+
+/// A random source whose 32-byte draws, the seeds [`Endpoint::accept`] gives connections, are all
+/// the same, so that the connections an endpoint accepts with it draw the same connection IDs.
+struct SameSeeds(TestRng);
+
+impl Random for SameSeeds {
+    fn fill(&mut self, dest: &mut [u8]) {
+        if dest.len() == 32 {
+            dest.fill(0x5a);
+        } else {
+            self.0.fill(dest);
+        }
+    }
+}
+
+/// Clients of one server endpoint exchanging datagrams without delay, whose server connections
+/// all draw the same connection IDs. The server's endpoint events are applied as the driver
+/// applies them, after each datagram, and its routes are checked after each event.
+struct Crowd {
+    now: Instant,
+    config: PairConfig,
+    server: Endpoint,
+    rng: SameSeeds,
+    /// Each client's connection and its server connection, both under the key of its index.
+    members: Vec<(Connection, Option<Connection>)>,
+    /// The server connections' endpoint events, in the order applied.
+    applied: Vec<EndpointEvent>,
+    /// The new IDs the server's endpoint refused.
+    refused: usize,
+}
+
+fn crowd_key(index: usize) -> ConnKey {
+    ConnKey {
+        index: u32::try_from(index).unwrap(),
+        generation: 1,
+    }
+}
+
+fn crowd_addr(index: usize) -> SocketAddr {
+    SocketAddr::from(([10, 0, 1, u8::try_from(index + 1).unwrap()], 50_000))
+}
+
+/// Returns the datagrams `conn` sends now.
+fn datagrams_sent(conn: &mut Connection, now: Instant) -> Vec<Vec<u8>> {
+    let mut sink = VecSink::new(1500);
+    let limits = TxLimits {
+        now,
+        max_segments: 16,
+        max_datagram: 1500,
+        max_bytes: u32::MAX,
+        epoch: None,
+    };
+    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    sink.take().into_iter().map(|sent| sent.data).collect()
+}
+
+impl Crowd {
+    fn new(setup: &Setup, clients: usize) -> Self {
+        let config = setup.pair();
+        let now = test_epoch();
+        let server = Endpoint::new(config.endpoint.clone(), Some(config.server.clone()));
+        let mut client_endpoint = Endpoint::new(config.endpoint.clone(), None);
+        let mut rng = TestRng::new(9);
+        let members = (0..clients)
+            .map(|index| {
+                let mut cx = Inputs {
+                    now,
+                    unix_now: unix_now(),
+                    rng: &mut rng,
+                };
+                let client = client_endpoint
+                    .connect(
+                        &mut cx,
+                        crowd_key(index),
+                        server_addr(),
+                        ServerName::try_from("localhost").unwrap(),
+                        &config.client,
+                        ConnOptions::default(),
+                    )
+                    .unwrap();
+                (client, None)
+            })
+            .collect();
+        Self {
+            now,
+            config,
+            server,
+            rng: SameSeeds(TestRng::new(10)),
+            members,
+            applied: Vec::new(),
+            refused: 0,
+        }
+    }
+
+    /// Routes `cid` to [`OTHER`] on the server's endpoint, as a connection outside the crowd.
+    fn route_elsewhere(&mut self, cid: ConnectionId) {
+        let event = EndpointEvent::NewLocalCid {
+            seq: 1,
+            cid,
+            reset_token: ResetToken([7; 16]),
+            draws: 1,
+        };
+        assert_eq!(self.server.handle_event(OTHER, event), None);
+    }
+
+    /// Exchanges datagrams until none is sent.
+    fn run(&mut self) {
+        for _ in 0..100 {
+            if !self.round() {
+                return;
+            }
+        }
+        panic!("the crowd keeps sending");
+    }
+
+    /// Has each client send, then its server connection; returns whether any datagram was sent.
+    fn round(&mut self) -> bool {
+        let now = self.now;
+        let mut sent = false;
+        for index in 0..self.members.len() {
+            for data in datagrams_sent(&mut self.members[index].0, now) {
+                sent = true;
+                self.to_server(index, data);
+            }
+            let (client, server) = &mut self.members[index];
+            if let Some(server) = server {
+                for data in datagrams_sent(server, now) {
+                    sent = true;
+                    deliver(client, now, server_addr(), data);
+                }
+            }
+        }
+        sent
+    }
+
+    fn to_server(&mut self, index: usize, data: Vec<u8>) {
+        let (now, src, key) = (self.now, crowd_addr(index), crowd_key(index));
+        match self.server.route(now, &meta(src, now), &data) {
+            Route::Accept(incoming) => {
+                let mut cx = Inputs {
+                    now,
+                    unix_now: unix_now(),
+                    rng: &mut self.rng,
+                };
+                let conn = self
+                    .server
+                    .accept(
+                        &mut cx,
+                        key,
+                        incoming,
+                        &self.config.server,
+                        ConnOptions::default(),
+                    )
+                    .unwrap();
+                self.members[index].1 = Some(conn);
+            }
+            Route::Existing(routed) => {
+                assert_eq!(routed, key);
+                deliver(self.server_conn(index), now, src, data);
+            }
+            route => panic!("{route:?}"),
+        }
+        self.vet(index);
+    }
+
+    fn server_conn(&mut self, index: usize) -> &mut Connection {
+        self.members[index].1.as_mut().expect("accepted")
+    }
+
+    /// Applies the server connection's endpoint events as the driver does, checking the routes
+    /// after each; once they are applied, checks that no ID is issued by two connections.
+    fn vet(&mut self, index: usize) {
+        let key = crowd_key(index);
+        while let Some(event) = self.server_conn(index).poll_endpoint_event() {
+            self.applied.push(event);
+            if let Some(taken) = self.server.handle_event(key, event) {
+                self.refused += 1;
+                self.server_conn(index)
+                    .replace_pending_cid(taken.seq)
+                    .unwrap();
+            }
+            self.check_routes();
+        }
+        self.check_issued_once();
+    }
+
+    /// Checks that each route names a connection that holds the ID: one it issued, or the
+    /// Destination Connection ID of its client's first Initial.
+    fn check_routes(&self) {
+        for (cid, key) in self.server.route_table() {
+            assert!(self.server.routed_by(key).contains(&cid), "{cid:?}");
+            let Some((_, Some(conn))) = self.members.get(key.index as usize) else {
+                assert_eq!(
+                    key, OTHER,
+                    "{cid:?} routes to {key:?}, which is no connection"
+                );
+                continue;
+            };
+            let held = conn
+                .sources
+                .cids
+                .local
+                .ids()
+                .iter()
+                .any(|(_, id, _)| *id == cid)
+                || conn.conn_ids().client_chosen_dest == Some(cid);
+            assert!(held, "{cid:?} routes to {key:?}, which does not hold it");
+        }
+    }
+
+    fn check_issued_once(&self) {
+        let mut seen = HashSet::new();
+        for conn in self
+            .members
+            .iter()
+            .filter_map(|(_, server)| server.as_ref())
+        {
+            for (_, cid, _) in conn.sources.cids.local.ids() {
+                assert!(seen.insert(cid), "{cid:?} is issued by two connections");
+            }
+        }
+    }
+}
+
+#[test]
+fn no_route_names_a_connection_that_does_not_hold_its_id() {
+    let mut crowd = Crowd::new(&Setup::default().transport(transport(4)), 5);
+    crowd.run();
+    assert!(crowd.refused > 0, "no collision was forced");
+    for (client, server) in &crowd.members {
+        let issued: Vec<(u64, ConnectionId)> = server
+            .as_ref()
+            .unwrap()
+            .sources
+            .cids
+            .local
+            .ids()
+            .into_iter()
+            .map(|(seq, cid, _)| (seq, cid))
+            .collect();
+        let held: Vec<(u64, ConnectionId)> = client
+            .sources
+            .cids
+            .peer
+            .ids()
+            .into_iter()
+            .map(|(seq, cid, _)| (seq, cid))
+            .collect();
+        assert_eq!(issued.len(), 4);
+        assert_eq!(held, issued);
+    }
+}
+
+/// Returns the sequence numbers of the IDs `conn` issued and the peer has not retired.
+fn issued_seqs(conn: &Connection) -> Vec<u64> {
+    let ids = conn.sources.cids.local.ids();
+    ids.into_iter().map(|(seq, ..)| seq).collect()
+}
+
+#[test]
+fn a_sequence_number_out_of_draws_is_withdrawn_with_those_after_it() {
+    let mut crowd = Crowd::new(&Setup::default().transport(transport(8)), 1);
+    // The server accepts and answers; its handshake completes, issuing 1-7, in the next round.
+    assert!(crowd.round());
+    let server = crowd.members[0].1.as_ref().unwrap();
+    assert_eq!(issued_seqs(server), [0]);
+    let draws = next_draws(server, 7 + CID_ATTEMPTS);
+    // Sequence number 4's ID and each of its redraws are taken; 1-3 and 5-7 are not.
+    crowd.route_elsewhere(draws[3]);
+    for cid in &draws[7..7 + CID_ATTEMPTS - 1] {
+        crowd.route_elsewhere(*cid);
+    }
+    crowd.run();
+    let (client, server) = &crowd.members[0];
+    let server = server.as_ref().unwrap();
+    assert_eq!(issued_seqs(server), [0, 1, 2, 3]);
+    assert_eq!(
+        server.sources.cids.local.seqs(),
+        (4, 3),
+        "next and largest sent"
+    );
+    assert_eq!(crowd.refused, CID_ATTEMPTS);
+    let routed_later = crowd.applied.iter().any(|event| {
+        matches!(event, EndpointEvent::NewLocalCid { seq, cid, .. }
+            if *seq > 4 || (*seq == 4 && !draws.contains(cid)))
+    });
+    assert!(!routed_later, "{:?}", crowd.applied);
+    let held: Vec<u64> = client
+        .sources
+        .cids
+        .peer
+        .ids()
+        .into_iter()
+        .map(|(seq, ..)| seq)
+        .collect();
+    assert_eq!(held, [0, 1, 2, 3], "no NEW_CONNECTION_ID for 4-7 went out");
+    assert_eq!(crowd.server.take_counters().cid_exhausted, 1);
+    crowd.server_conn(0).issue_cids();
+    crowd.vet(0);
+    let server = crowd.members[0].1.as_ref().unwrap();
+    assert_eq!(issued_seqs(server), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(crowd.server.take_counters().cid_exhausted, 0);
+}
+
+/// Has the server's connection receive, at `at` in a packet numbered `pn`, the client's
+/// retirement of its ID `seq`, apply its endpoint events and send.
+fn retire_and_send(pair: &mut Pair, at: Instant, pn: u64, seq: u64) {
+    pair.now = at;
+    retire_server_ids(pair, pn, [seq]);
+    vet(&mut pair.server);
+    sent_frames(pair.server.conn_mut());
+}
+
+#[test]
+fn the_sixty_fourth_retirement_ends_issuing_for_the_connection() {
+    let mut pair = settled(&Setup::default().transport(transport(8)));
+    let start = pair.now;
+    pair.server.endpoint.take_counters();
+    // Each retirement of 1-63 issues one ID in its place, 8-70.
+    for seq in 1..64 {
+        retire_and_send(
+            &mut pair,
+            start + Duration::from_millis(seq),
+            1000 + seq,
+            seq,
+        );
+        assert_eq!(
+            pair.server.conn().sources.cids.local.seqs(),
+            (seq + 8, seq + 7)
+        );
+    }
+    assert_eq!(
+        issued_seqs(pair.server.conn()),
+        [0, 64, 65, 66, 67, 68, 69, 70]
+    );
+    assert_eq!(pair.server.endpoint.take_counters().cid_exhausted, 0);
+    retire_and_send(&mut pair, start + Duration::from_millis(64), 1064, 64);
+    assert_eq!(pair.server.endpoint.take_counters().cid_exhausted, 1);
+    let server = pair.server.conn();
+    assert_eq!(
+        issued_seqs(server),
+        [0, 65, 66, 67, 68, 69, 70],
+        "none issued"
+    );
+    let (len, capacity, buffer) = server.sources.cids.local.retired_list();
+    assert_eq!((len, capacity), (64, 64));
+    // The peer retires every ID it holds but the one its packets use.
+    let held = server.sources.cids.local.ids();
+    for (seq, cid, _) in held.into_iter().skip(1) {
+        let at = start + Duration::from_millis(seq);
+        retire_and_send(&mut pair, at, 1000 + seq, seq);
+        assert_eq!(routed_to(&mut pair.server, at, cid), None, "{seq}");
+    }
+    let server = pair.server.conn_mut();
+    assert_eq!(issued_seqs(server), [0]);
+    assert_eq!(
+        server.sources.cids.local.retired_list(),
+        (64, 64, buffer),
+        "the list neither grows nor moves"
+    );
+    assert_eq!(pair.server.endpoint.take_counters().cid_exhausted, 0);
+    // The connection still delivers on its last ID.
+    let at = start + Duration::from_millis(80);
+    let frames = [Frame::Ping];
+    let datagram =
+        Forge::of(pair.client.conn(), Space::Data, 1100, &frames).seal(pair.client.conn());
+    let server = pair.server.conn_mut();
+    assert_eq!(deliver(server, at, client_addr(), datagram).packets, 1);
+    assert!(!sent_frames(server).is_empty());
+    assert!(
+        !events(server)
+            .iter()
+            .any(|event| matches!(event, ConnEvent::Closed { .. })),
+        "the connection stays open"
+    );
+}
+
+#[test]
+fn a_redraw_due_when_the_sixty_fourth_retirement_arrives_is_withdrawn() {
+    let mut pair = settled(&Setup::default().transport(transport(8)));
+    let start = pair.now;
+    for seq in 1..63 {
+        retire_and_send(
+            &mut pair,
+            start + Duration::from_millis(seq),
+            1000 + seq,
+            seq,
+        );
+    }
+    assert_eq!(
+        issued_seqs(pair.server.conn()),
+        [0, 63, 64, 65, 66, 67, 68, 69]
+    );
+    pair.server.endpoint.take_counters();
+    let taken = next_draws(pair.server.conn(), 1)[0];
+    route_elsewhere(&mut pair.server, taken);
+    // In one packet, the 63rd retirement issues 70, whose first draw is taken, and the 64th
+    // follows it.
+    pair.now = start + Duration::from_millis(63);
+    retire_server_ids(&mut pair, 1063, [63, 64]);
+    let events = vet(&mut pair.server);
+    let server = pair.server.conn_mut();
+    assert_eq!(issued_seqs(server), [0, 65, 66, 67, 68, 69], "{events:?}");
+    assert_eq!(server.sources.cids.local.seqs().0, 70);
+    let sent = sent_frames(server);
+    assert!(
+        sent.iter()
+            .flat_map(|(_, frames)| frames)
+            .all(|frame| !frame.starts_with("NewConnectionId")),
+        "{sent:?}"
+    );
+    assert_eq!(pair.server.endpoint.take_counters().cid_exhausted, 1);
+    let now = pair.now;
+    assert_eq!(routed_to(&mut pair.server, now, taken), Some(OTHER));
+}
+
+#[test]
+fn a_sequence_number_out_of_draws_at_its_issue_is_counted_and_issued_later() {
+    let mut pair = settled(&Setup::default().transport(transport(8)));
+    let start = pair.now;
+    let rewound = pair.server.conn().rng.clone();
+    let draws = next_draws(pair.server.conn(), CID_ATTEMPTS);
+    // Retiring 1-16 issues 8-23 from the next 16 draws, and 8-16 are retired with them.
+    for seq in 1..=16 {
+        retire_and_send(
+            &mut pair,
+            start + Duration::from_millis(seq),
+            1000 + seq,
+            seq,
+        );
+    }
+    let ids = pair.server.conn().sources.cids.local.ids();
+    let held: Vec<ConnectionId> = ids.into_iter().map(|(_, cid, _)| cid).collect();
+    assert_eq!(held[1..], draws[9..], "17-23 hold the last 7 draws");
+    pair.server.endpoint.take_counters();
+    // Drawn again, each of the 16 is an ID issued or retired.
+    pair.server.conn_mut().rng = rewound;
+    retire_and_send(&mut pair, start + Duration::from_millis(17), 1017, 17);
+    let server = pair.server.conn();
+    assert_eq!(issued_seqs(server), [0, 18, 19, 20, 21, 22, 23]);
+    assert_eq!(server.sources.cids.local.seqs().0, 24, "no number is spent");
+    assert_eq!(pair.server.endpoint.take_counters().cid_exhausted, 1);
+    // The next retirement draws past them.
+    retire_and_send(&mut pair, start + Duration::from_millis(18), 1018, 18);
+    assert_eq!(
+        issued_seqs(pair.server.conn()),
+        [0, 19, 20, 21, 22, 23, 24, 25]
+    );
+    assert_eq!(pair.server.endpoint.take_counters().cid_exhausted, 0);
+}
+
+#[test]
+fn each_routed_id_counts_its_draws() {
+    let mut crowd = Crowd::new(&Setup::default().transport(transport(8)), 1);
+    assert!(crowd.round());
+    let mut handshake = [0; CID_ATTEMPTS];
+    handshake[0] = 1;
+    assert_eq!(crowd.server.take_counters().cid_draws, handshake);
+    let draws = next_draws(crowd.members[0].1.as_ref().unwrap(), 9);
+    // Sequence number 2's ID and its first redraw are taken, so it draws 3 IDs.
+    crowd.route_elsewhere(draws[1]);
+    crowd.route_elsewhere(draws[7]);
+    crowd.server.take_counters();
+    crowd.run();
+    let counters = crowd.server.take_counters();
+    // With the handshake's, 7 IDs took one draw.
+    let mut issued = [0; CID_ATTEMPTS];
+    issued[0] = 6;
+    issued[2] = 1;
+    assert_eq!(counters.cid_draws, issued);
+    assert_eq!(counters.cid_collisions, 2);
+}
+
+/// A chain that routes one connection ID.
+struct Claims(ConnectionId);
+
+impl CidChain for Claims {
+    fn routes(&self, cid: &ConnectionId) -> bool {
+        *cid == self.0
+    }
+}
+
+#[test]
+fn a_new_id_the_chain_routes_is_replaced() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    let claimed = next_draws(pair.server.conn(), 1)[0];
+    pair.server
+        .endpoint
+        .set_cid_chain(Some(Box::new(Claims(claimed))));
+    pair.server.endpoint.take_counters();
+    retire_server_ids(&mut pair, 1000, [1]);
+    let events = vet(&mut pair.server);
+    let (seq, cid, _) = *pair.server.conn().sources.cids.local.ids().last().unwrap();
+    assert_eq!(seq, 2);
+    assert_ne!(cid, claimed, "{events:?}");
+    let server_key = pair.server.key;
+    assert_eq!(routed_to(&mut pair.server, now, cid), Some(server_key));
+    assert_eq!(routed_to(&mut pair.server, now, claimed), None);
+    assert_eq!(pair.server.endpoint.take_counters().cid_collisions, 1);
 }
 
 #[test]

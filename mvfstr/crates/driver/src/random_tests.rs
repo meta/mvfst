@@ -18,6 +18,7 @@ use std::sync::atomic::Ordering;
 use mvfstr_io::Backend;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::ConnOptions;
+use mvfstr_proto::ConnectionId;
 use mvfstr_proto::ServerConfig;
 use mvfstr_proto::ServerTls;
 use mvfstr_tls::testing::RustlsHost;
@@ -43,24 +44,44 @@ type Handle = EndpointHandle<LabApp, MemBackend>;
 /// The bytes each session sends on each stream it opens.
 const DATA: usize = 32 * 1024;
 
-/// A random source that counts its draws and takes its bytes from the default provider's source.
-/// Each test has its own `static` one.
+/// A random source that counts its draws and takes its bytes from the default provider's source,
+/// or fills every 32-byte draw with the same bytes if it repeats seeds. Each test has its own
+/// `static` one.
 #[derive(Debug)]
-struct Counting(AtomicUsize);
+struct Counting {
+    draws: AtomicUsize,
+    repeats_seeds: bool,
+}
 
 impl Counting {
     const fn new() -> Self {
-        Self(AtomicUsize::new(0))
+        Self {
+            draws: AtomicUsize::new(0),
+            repeats_seeds: false,
+        }
+    }
+
+    /// Returns a source whose 32-byte draws, among them the seed of each connection the server
+    /// accepts, are all the same, so that its connections draw the same connection IDs.
+    const fn repeating_seeds() -> Self {
+        Self {
+            draws: AtomicUsize::new(0),
+            repeats_seeds: true,
+        }
     }
 
     fn draws(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
+        self.draws.load(Ordering::SeqCst)
     }
 }
 
 impl SecureRandom for Counting {
     fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.draws.fetch_add(1, Ordering::SeqCst);
+        if self.repeats_seeds && buf.len() == 32 {
+            buf.fill(0x5a);
+            return Ok(());
+        }
         mvfstr_crypto::default_provider().secure_random.fill(buf)
     }
 }
@@ -295,4 +316,34 @@ fn an_external_server_draws_once_as_its_driver_is_built_before_its_first_poll() 
     let client = scene.connect(0);
     scene.run_until_connected(&client, 0);
     assert_drawn_once_before_polls(&scene.server.tx_record().marks, "an External server");
+}
+
+/// Returns the server IDs each client connection may send to, in slot order.
+fn server_ids(scene: &Scene) -> Vec<Vec<ConnectionId>> {
+    let client = scene.client.core().expect("the client runs");
+    client.read_conns(|conn| {
+        let ids = mvfstr_proto::testing::peer_cids(conn);
+        ids.into_iter().map(|(_, cid)| cid).collect()
+    })
+}
+
+#[test]
+fn a_new_id_another_connection_routes_is_replaced_before_it_is_sent() {
+    static RANDOM: Counting = Counting::repeating_seeds();
+    let scene = Scene::new(&RANDOM, Tls::Rustls);
+    let first = scene.connect(0);
+    scene
+        .lab
+        .run_until(|| first.connected.get() && server_ids(&scene)[0].len() > 1);
+    // The second server connection draws the first's IDs, as its seed is the same, and the
+    // handshake's receive batch issues them.
+    let second = scene.connect(0);
+    scene.lab.run_until(|| {
+        second.connected.get() && server_ids(&scene).get(1).is_some_and(|ids| ids.len() > 1)
+    });
+    let ids = server_ids(&scene);
+    assert!(
+        ids[1].iter().all(|cid| !ids[0].contains(cid)),
+        "the second connection was sent the first's IDs: {ids:?}"
+    );
 }

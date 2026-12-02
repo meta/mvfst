@@ -136,9 +136,11 @@ use crate::cc::CongestionSignal;
 use crate::cid::CidGenerator;
 use crate::cid::Cids;
 use crate::cid::ConnRng;
+use crate::cid::DrawnCid;
 use crate::cid::LocalCids;
 use crate::cid::MAX_LOCAL_CIDS;
 use crate::cid::PeerCids;
+use crate::cid::Replaced;
 use crate::datagram;
 use crate::endpoint::SrcPortState;
 use crate::pacer::Bursts;
@@ -1700,7 +1702,9 @@ impl<P: Prioritizer> Connection<P> {
 
     /// Issues local connection IDs until the peer holds as many as its
     /// active_connection_id_limit allows, at most [`MAX_LOCAL_CIDS`] (RFC 9000). A
-    /// zero-length ID cannot be replaced.
+    /// zero-length ID cannot be replaced. When every draw for the next sequence number is an ID
+    /// issued or retired, it reports [`EndpointEvent::CidExhausted`] and stops; the next call
+    /// draws again.
     fn issue_cids(&mut self) {
         let Some(peer) = &self.handshake.peer_params else {
             return;
@@ -1714,17 +1718,54 @@ impl<P: Prioritizer> Connection<P> {
             .into_inner()
             .min(MAX_LOCAL_CIDS);
         while self.sources.cids.local.active() < limit {
-            let Some((cid, reset_token)) = self
+            let Some(drawn) = self
                 .sources
                 .cids
                 .local
                 .issue_new(&self.cid_gen, &mut self.rng)
             else {
+                // An exhausted connection was counted when it became so.
+                if !self.sources.cids.local.exhausted() {
+                    self.endpoint_events.push_back(EndpointEvent::CidExhausted);
+                }
                 break;
             };
-            self.endpoint_events
-                .push_back(EndpointEvent::NewLocalCid { cid, reset_token });
+            self.endpoint_events.push_back(new_local_cid(drawn));
         }
+    }
+
+    /// Returns the peer's connection IDs this connection may send with, by sequence number, for
+    /// [`testing::peer_cids`](crate::testing::peer_cids).
+    pub(crate) fn peer_cids(&self) -> Vec<(u64, ConnectionId)> {
+        let ids = self.sources.cids.peer.ids();
+        ids.into_iter().map(|(seq, cid, _)| (seq, cid)).collect()
+    }
+
+    /// Gives sequence number `seq`, a local connection ID issued and not yet sent in
+    /// NEW_CONNECTION_ID, a new ID in place of the one the endpoint refused to route
+    /// ([`Endpoint::handle_event`](crate::Endpoint::handle_event)). It keeps the sequence number,
+    /// as RFC 9000 numbers each ID once, and its [`EndpointEvent::NewLocalCid`] is the next
+    /// endpoint event. Call it before the next transmit attempt, so that the refused ID is never
+    /// sent.
+    pub fn replace_pending_cid(&mut self, seq: u64) -> Result<(), CidNotPending> {
+        let replaced = self
+            .sources
+            .cids
+            .local
+            .replace(seq, &self.cid_gen, &mut self.rng)
+            .ok_or(CidNotPending)?;
+        if let Replaced::Drawn(drawn) = replaced {
+            self.endpoint_events.push_front(new_local_cid(drawn));
+            return Ok(());
+        }
+        self.endpoint_events.retain(|event| {
+            !matches!(event, EndpointEvent::NewLocalCid { seq: later, .. } if *later >= seq)
+        });
+        // An exhausted connection was counted when it became so.
+        if replaced == Replaced::OutOfDraws {
+            self.endpoint_events.push_front(EndpointEvent::CidExhausted);
+        }
+        Ok(())
     }
 
     /// Initiates a key update: the next 1-RTT keys become current in both directions, and the
@@ -2055,6 +2096,30 @@ pub struct ConnStats {
     /// Bytes sent in Initial and Handshake packets before the connection closed, mvfst's
     /// `numHandshakeBytesSent`.
     pub handshake_sent_bytes: u64,
+}
+
+/// Why [`Connection::replace_pending_cid`] replaced nothing: its sequence number names no local
+/// connection ID that is issued and not yet sent in NEW_CONNECTION_ID. The connection is
+/// unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CidNotPending;
+
+impl fmt::Display for CidNotPending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("no issued connection ID waits to be sent under this sequence number")
+    }
+}
+
+impl std::error::Error for CidNotPending {}
+
+/// Returns the endpoint event that routes `drawn`.
+fn new_local_cid(drawn: DrawnCid) -> EndpointEvent {
+    EndpointEvent::NewLocalCid {
+        seq: drawn.seq,
+        cid: drawn.cid,
+        reset_token: drawn.token,
+        draws: drawn.draws,
+    }
 }
 
 /// The connection IDs mvfst's transport reports: `getClientConnectionId`,
