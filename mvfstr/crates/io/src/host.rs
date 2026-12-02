@@ -136,13 +136,22 @@ pub trait IoHost: 'static {
 
     /// Registers `fd` for reads for as long as the registration lives: whenever the loop finds
     /// `fd` readable, or with an error to report, it calls `readiness.set(Interest::Read)`. A
-    /// backend registers each socket once and never changes its read interest.
+    /// backend registers each socket once, and changes its read interest only through
+    /// [`set_read_interest`](Self::set_read_interest).
     fn register(&self, fd: BorrowedFd<'_>, readiness: Readiness) -> io::Result<Self::Registration>;
 
     /// Requests one `set(Interest::Write)` on the registration's readiness once its socket is
     /// writable. A backend calls it only after a send returned EAGAIN, and after a failure here it
     /// calls it again at its next poll.
     fn watch_writable(&self, registration: &Self::Registration) -> io::Result<()>;
+
+    /// Stops reporting the registration's socket readable while `on` is false, and reports it
+    /// again once it is true; a requested write report still comes. The default does neither and
+    /// returns `Unsupported`.
+    fn set_read_interest(&self, registration: &Self::Registration, on: bool) -> io::Result<()> {
+        let _ = (registration, on);
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// Settings for every [`HostBackend`] a driver opens.
@@ -346,6 +355,11 @@ impl<H: IoHost> RxBackend for HostBackend<H> {
 
     fn buffers(&mut self) -> impl Iterator<Item = (&RxMeta, &mut [u8])> {
         self.rx.buffers()
+    }
+
+    /// Turns the host's read interest in the socket off.
+    fn pause_reads(&mut self) -> io::Result<()> {
+        self.host.set_read_interest(&self.registration, false)
     }
 }
 
@@ -704,6 +718,41 @@ mod tests {
 
     fn wakes(count: &Count) -> usize {
         count.0.load(Ordering::Relaxed)
+    }
+
+    /// A host that registers nothing and records the read interest each call asks for.
+    #[derive(Clone, Default)]
+    struct Interests(Rc<RefCell<Vec<bool>>>);
+
+    impl IoHost for Interests {
+        type Registration = ();
+
+        fn register(&self, _: BorrowedFd<'_>, _: Readiness) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn watch_writable(&self, (): &()) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_read_interest(&self, (): &(), on: bool) -> io::Result<()> {
+            self.0.borrow_mut().push(on);
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn pausing_reads_turns_the_hosts_read_interest_off() {
+        let host = Interests::default();
+        let options = HostOptions {
+            host: Some(host.clone()),
+            mmsg: MmsgOptions::default(),
+        };
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let mut backend = HostBackend::bind(addr, &options).unwrap();
+        backend.pause_reads().unwrap();
+        assert_eq!(*host.0.borrow(), [false]);
     }
 
     #[test]

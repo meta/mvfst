@@ -432,6 +432,8 @@ pub struct StatsBlock {
     /// Datagrams for another worker's connection dropped instead of forwarded
     /// (`quic_mvfstr_forward_dropped`).
     pub forward_dropped: u64,
+    /// Datagrams handed to the linked driver that routes them (`packet_routed_to_linked_worker`).
+    pub routed_to_linked_worker: u64,
     /// Client Initials the new connection gate turned away (`new_connection_attempts_rejected`).
     pub gate_refusals: u64,
     /// Connection attempts the application or a quiesce refused, ignored or shed
@@ -459,8 +461,8 @@ pub struct StatsBlock {
     /// The connection IDs routed to the connections, by how many IDs were drawn for each, at
     /// index draws less one (`encoded_times_for_connection_id_creation`, one sample each).
     pub cid_draws: [u64; CID_ATTEMPTS],
-    /// New connection IDs the endpoint refused to route, because another connection or a linked
-    /// predecessor routes them (`quic_mvfstr_cid_collisions`).
+    /// New connection IDs the endpoint refused to route, because another connection or another
+    /// driver of its chain routes them (`quic_mvfstr_cid_collisions`).
     pub cid_collisions: u64,
     /// Sequence numbers of local connection IDs that were not issued
     /// (`quic_mvfstr_cid_exhausted`).
@@ -594,6 +596,9 @@ pub(crate) struct Collector {
     seen_dropped_initials: u64,
     /// The driver's forwarding counts as of the last fold: handed out, taken, dropped.
     seen_forwarding: [u64; 3],
+    /// The driver's counts of datagrams handed to linked drivers and dropped instead, as of the
+    /// last fold.
+    seen_chained: [u64; 2],
 }
 
 impl Collector {
@@ -1011,6 +1016,16 @@ impl Collector {
         block.forwarded_in += taken.saturating_sub(seen_taken);
         block.forward_dropped += dropped.saturating_sub(seen_dropped);
         self.seen_forwarding = [out, taken, dropped];
+    }
+
+    /// Adds what the driver's cumulative counts of datagrams handed to linked drivers, and of those
+    /// dropped as their inboxes were full, gained since the last call. The drops count as
+    /// connections not found.
+    pub(crate) fn fold_chain(&mut self, handed: u64, dropped: u64) {
+        let [seen_handed, seen_dropped] = self.seen_chained;
+        self.block.routed_to_linked_worker += handed.saturating_sub(seen_handed);
+        self.block.connection_not_found += dropped.saturating_sub(seen_dropped);
+        self.seen_chained = [handed, dropped];
     }
 
     /// Hands the counts since the last take and the side array's samples to `delta`, and starts

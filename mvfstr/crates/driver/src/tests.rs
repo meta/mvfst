@@ -83,6 +83,7 @@ use mvfstr_proto::testing::VecSink;
 use roxygen_runtime::managed::RuntimeConfig;
 use roxygen_runtime::managed::RuntimeOwner;
 use roxygen_runtime::tokio_host::ManagedWorker;
+use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerHandle;
 use rustls::NamedGroup;
 use rustls::client::ClientSessionStore;
@@ -110,6 +111,7 @@ use crate::QuicApplication;
 use crate::QuicSession;
 use crate::Refusal;
 use crate::SendSink;
+use crate::StatsBlock;
 use crate::StatsDelta;
 use crate::Steering;
 use crate::UnitKind;
@@ -11568,4 +11570,146 @@ fn a_visit_that_hands_only_a_readiness_edge_does_not_record_an_empty_app_visit()
         0,
         "the visit that hands the edge is not empty: {after:?}"
     );
+}
+
+/// The configs of an echo server driver that a command starts on a socket it is given.
+#[derive(Clone)]
+struct EchoServer {
+    endpoint: Arc<EndpointConfig>,
+    config: Arc<ServerConfig>,
+    options: MmsgOptions,
+    reports: mpsc::Sender<Report>,
+}
+
+impl EchoServer {
+    fn start(&self, worker: &WorkerContext, backend: MmsgBackend) -> Handle<Echo> {
+        let reports = self.reports.clone();
+        let app = App::new(move |_| Ok(Echo::new(reports.clone())));
+        EndpointDriver::<_, MmsgBackend>::builder(Arc::clone(&self.endpoint), app)
+            .serve(backend, Arc::clone(&self.config))
+            .backend_options(self.options.clone())
+            .spawn(worker)
+            .expect("the server driver starts")
+    }
+}
+
+thread_local! {
+    /// The drivers of the chain test on this worker thread: the predecessor, then the successor.
+    static CHAIN: RefCell<Vec<Handle<Echo>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Returns, for each driver of the chain test on `worker`, its counters, its QUIC stats since
+/// the last call, and the wakes that hand-offs into its chain inbox made.
+fn chain_counters(worker: &ManagedWorker) -> Vec<(crate::EndpointStats, StatsBlock, u64)> {
+    let (tx, rx) = mpsc::channel();
+    worker
+        .handle()
+        .submit(move |_| {
+            let counters = CHAIN.with(|chain| {
+                let chain = chain.borrow();
+                let counters = chain.iter().map(|handle| {
+                    let mut delta = StatsDelta::default();
+                    handle.take_stats(&mut delta);
+                    let wakes = handle.core().map_or(0, |core| core.chain_wakes());
+                    (handle.stats(), delta.counters, wakes)
+                });
+                counters.collect()
+            });
+            let _ = tx.send(counters);
+        })
+        .expect("the worker takes commands");
+    rx.recv_timeout(WAIT).expect("the worker answers")
+}
+
+#[test]
+fn a_paused_predecessors_echoes_finish_through_a_successor_on_a_duplicate_of_its_socket() {
+    const CONNECTIONS: usize = 3;
+    const LEN: usize = 4_000_000;
+    let harness = Harness::new();
+    let (tx, rx) = mpsc::channel();
+    let server = EchoServer {
+        endpoint: harness.endpoint.clone(),
+        config: harness.server_config.clone(),
+        options: harness.options.clone(),
+        reports: tx.clone(),
+    };
+    let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let socket = mvfstr_io::socket::open(any, None, &server.options.socket).expect("a socket");
+    let dup = socket.try_clone().expect("a second descriptor");
+    let (started_tx, started) = mpsc::channel();
+    let older = server.clone();
+    harness
+        .server
+        .handle()
+        .submit(move |worker| {
+            let backend = MmsgBackend::from_socket(socket, &older.options).expect("a backend");
+            let a = older.start(worker, backend);
+            let _ = started_tx.send(a.local_addr().expect("A serves"));
+            CHAIN.with(|chain| chain.borrow_mut().push(a));
+        })
+        .expect("the server worker takes commands");
+    let addr = started.recv_timeout(WAIT).expect("A starts");
+    let _old: Vec<ConnHandle> = (0..CONNECTIONS)
+        .map(|_| {
+            let tx = tx.clone();
+            harness.connect(addr, move || PushClient::new(1, payload(LEN), tx))
+        })
+        .collect();
+    let opened = (0..CONNECTIONS).map(|_| Report::Opened("server", client_bidi(0)));
+    await_reports(&rx, opened.collect());
+
+    // In one command, so that no datagram reaches B before it links.
+    let (linked_tx, linked) = mpsc::channel();
+    harness
+        .server
+        .handle()
+        .submit(move |worker| {
+            let backend = MmsgBackend::from_socket(dup, &server.options).expect("a backend");
+            let b = server.start(worker, backend);
+            CHAIN.with(|chain| {
+                let mut chain = chain.borrow_mut();
+                let _ = linked_tx.send(b.set_predecessor(&chain[0]));
+                chain[0].pause_reads();
+                chain.push(b);
+            });
+        })
+        .expect("the server worker takes commands");
+    linked
+        .recv_timeout(WAIT)
+        .expect("B starts")
+        .expect("B links behind A");
+    let before = chain_counters(&harness.server);
+    let echoed = (0..CONNECTIONS).map(|_| Report::Echoed(client_bidi(0), true));
+    await_reports(&rx, echoed.collect());
+    let after = chain_counters(&harness.server);
+    let (a, b) = (&after[0], &after[1]);
+    assert_eq!(
+        a.0.server_rx_batches, before[0].0.server_rx_batches,
+        "a paused driver does not read"
+    );
+    let chained = b.1.routed_to_linked_worker;
+    assert!(chained > 0, "B handed A's datagrams to A: {:?}", b.1);
+    assert_eq!((a.1.stateless_resets, b.1.stateless_resets), (0, 0));
+    let per = |count: u64| count as f64 / chained as f64;
+    eprintln!(
+        "per chained datagram, of {chained}: B's receive calls {:.3}, B's sendmmsg calls {:.3}, \
+         A's sendmmsg calls {:.3}, A's wakes by hand-off {:.3}",
+        per(b.0.server_rx_batches - before[1].0.server_rx_batches),
+        per(b.0.sendmmsg_calls - before[1].0.sendmmsg_calls),
+        per(a.0.sendmmsg_calls - before[0].0.sendmmsg_calls),
+        per(a.2 - before[0].2),
+    );
+
+    let _later = harness.connect(addr, move || PushClient::new(1, payload(1_000), tx));
+    await_reports(&rx, vec![Report::Echoed(client_bidi(0), true)]);
+    let opened = chain_counters(&harness.server);
+    assert_eq!(
+        (
+            opened[0].1.connections_opened,
+            opened[1].1.connections_opened
+        ),
+        (0, 1),
+        "the later connection is B's"
+    );
+    harness.shutdown();
 }

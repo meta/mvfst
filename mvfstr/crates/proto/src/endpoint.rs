@@ -23,12 +23,18 @@
 //!
 //! Under [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2), a miss of a short header, or of a long
 //! header other than Initial and 0-RTT, is classified by the ID's fields as an mvfst server
-//! classifies it: an ID mvfst does not parse is dropped, one of another host, or of this worker in
-//! the other process, gets a stateless reset, one of another worker routes to that worker, and one
-//! of this worker and process routes to the predecessor whose [`CidChain`] holds it, or else gets a
-//! reset. Long headers never get a reset. A client's Initial or 0-RTT packet for a version 2 ID of
-//! this host and another worker routes to that worker. The endpoint does not buffer 0-RTT packets
-//! or send Retry.
+//! classifies it: an ID mvfst does not parse is dropped, one of another worker routes to that
+//! worker, and one of another host, of this worker in the other process, or of this worker and
+//! process gets a stateless reset. Long headers never get a reset. A client's Initial or 0-RTT
+//! packet for a version 2 ID of this host and another worker routes to that worker. The endpoint
+//! does not buffer 0-RTT packets or send Retry.
+//!
+//! An endpoint linked by a [`CidChain`] to the other endpoints of a server rebound in process asks
+//! the chain before it resets or drops a miss, and before it accepts an Initial, and routes the
+//! datagram to the member that holds the ID as [`Route::Predecessor`]. It does not ask about an ID
+//! it cannot parse, nor about one that names another worker, whose own chain is asked there. Once
+//! linked, it reads a version 2 ID's worker before its host for the rest of its life, as mvfst
+//! hops each ID it issued to the worker the ID names before it checks the host.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -132,9 +138,8 @@ pub enum Route {
     /// To the worker with this index on the same address, which the destination connection ID
     /// names.
     OtherWorker(u16),
-    /// To the predecessor that the endpoint's [`CidChain`] links, which routes the destination
-    /// connection ID.
-    Predecessor,
+    /// To the member of the endpoint's [`CidChain`] that routes the destination connection ID.
+    Predecessor(MemberId),
 }
 
 /// Why [`Endpoint::route`] dropped a datagram.
@@ -343,11 +348,12 @@ pub struct EndpointCounters {
     /// Buffered 0-RTT packets pruned (`zero_rtt_buffered_pruned`). Not counted, as the endpoint
     /// does not buffer 0-RTT packets.
     pub zero_rtt_buffered_pruned: u32,
-    /// Packets routed to the linked worker (`packet_routed_to_linked_worker`). Not counted, as
-    /// no driver delivers [`Route::Predecessor`] yet.
+    /// Packets routed to the linked worker (`packet_routed_to_linked_worker`). Not counted here:
+    /// the driver counts each datagram it hands to the member a [`Route::Predecessor`] names, as
+    /// only it knows whether the member took it.
     pub routed_to_linked_worker: u32,
     /// Connection IDs that a connection issued and the endpoint refused to route, because another
-    /// connection or a linked predecessor routes them (`quic_mvfstr_cid_collisions`).
+    /// connection or another member of its chain routes them (`quic_mvfstr_cid_collisions`).
     pub cid_collisions: u32,
     /// Sequence numbers of local connection IDs that were not issued
     /// (`quic_mvfstr_cid_exhausted`).
@@ -390,7 +396,7 @@ impl EndpointCounters {
     /// Counts what [`Endpoint::route`] decided for a datagram.
     fn count_route(&mut self, route: &Route) {
         let counter = match route {
-            Route::Existing(_) | Route::Accept(_) | Route::Predecessor => return,
+            Route::Existing(_) | Route::Accept(_) | Route::Predecessor(_) => return,
             Route::OtherWorker(_) => &mut self.other_worker,
             Route::Stateless(reply) => return self.count_reply(reply.kind),
             Route::Drop(reason) => match reason {
@@ -521,8 +527,25 @@ pub trait NewConnectionGate: Send {
 /// Says whether a connection ID routes elsewhere than this endpoint, such as on a predecessor
 /// linked by socket takeover. See [`Endpoint::set_cid_chain`].
 pub trait CidChain {
-    /// Returns whether `cid` routes to a connection the endpoint does not hold.
-    fn routes(&self, cid: &ConnectionId) -> bool;
+    /// Returns the member that routes `cid` to a connection the endpoint does not hold, if any.
+    fn routes(&self, cid: &ConnectionId) -> Option<MemberId>;
+}
+
+/// A member of a [`CidChain`], by the number the chain gave it, which the chain gives no other
+/// member while it lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MemberId(u32);
+
+impl MemberId {
+    /// Returns the member numbered `n`.
+    pub const fn new(n: u32) -> Self {
+        Self(n)
+    }
+
+    /// Returns the member's number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
 }
 
 /// A handle, from [`Endpoint::src_port_drops`], to the count of datagrams an endpoint dropped for
@@ -571,6 +594,11 @@ impl Incoming {
     /// reports it.
     pub fn ttl(&self) -> Option<u8> {
         self.meta.ttl
+    }
+
+    /// Returns the client's first datagram and what the socket reported with it.
+    pub fn datagram(&self) -> (&RxMeta, &[u8]) {
+        (&self.meta, &self.datagram)
     }
 }
 
@@ -639,7 +667,7 @@ impl fmt::Debug for StatelessReply {
 }
 
 /// A new local connection ID that [`Endpoint::handle_event`] refused to route, because another
-/// connection or a linked predecessor already routes it.
+/// connection or another member of its chain already routes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CidTaken {
     /// The ID's sequence number, which its replacement keeps.
@@ -730,8 +758,12 @@ pub struct Endpoint<P: Prioritizer = MvfstOrder> {
     shared_src_ports: Arc<SrcPortState>,
     /// What decides whether to turn a new connection away, asked about each client Initial.
     gate: Option<Box<dyn NewConnectionGate>>,
-    /// What else routes connection IDs, asked about each new local ID.
+    /// What else routes connection IDs, asked about each new local ID and each miss it would
+    /// otherwise reset, drop or accept.
     chain: Option<Box<dyn CidChain>>,
+    /// Whether the endpoint has ever had a chain: from then on, a route miss reads a version 2
+    /// ID's worker before its host.
+    linked: bool,
     /// How many host IDs the endpoint truncated to 24 bits.
     host_id_truncations: u64,
     /// The host ID before the last change, 24 bits, whose version 2 IDs a route miss reads as
@@ -755,8 +787,6 @@ pub struct Endpoint<P: Prioritizer = MvfstOrder> {
 enum Miss {
     /// It names another worker on the address, by its index.
     OtherWorker(u16),
-    /// The endpoint's predecessor routes it.
-    Predecessor,
     /// It names no worker that holds it, for this reason.
     Unrouted(RxDropReason),
 }
@@ -859,6 +889,7 @@ impl<P: Prioritizer> Endpoint<P> {
             shared_src_ports: Arc::default(),
             gate: None,
             chain: None,
+            linked: false,
             counters: EndpointCounters::default(),
             #[cfg(test)]
             counting_calls: 0,
@@ -881,6 +912,19 @@ impl<P: Prioritizer> Endpoint<P> {
             return Route::Existing(key);
         }
         self.route_rest(now, meta, datagram, header, true)
+    }
+
+    /// Routes a datagram that another member of the endpoint's [`CidChain`] handed over, as one
+    /// whose destination connection ID this endpoint routes: to that connection, or, once no
+    /// connection here has the ID, nowhere, counted as an unknown connection. It never answers
+    /// such a datagram, and never routes it along the chain again.
+    pub fn route_chained(&mut self, datagram: &[u8]) -> Option<ConnKey> {
+        let header = Header::parse(datagram, self.config.local_cid_len());
+        let key = header.ok().and_then(|header| self.routed(header.dcid()));
+        if key.is_none() {
+            bump(&mut self.counters.unknown_connection);
+        }
+        key
     }
 
     /// Routes a datagram a second time, such as an Initial kept for a later turn, without
@@ -991,6 +1035,9 @@ impl<P: Prioritizer> Endpoint<P> {
                 if let Some(worker) = self.client_chosen_worker(&dcid) {
                     return Route::OtherWorker(worker);
                 }
+                if let Some(member) = self.chain_owner(h.dcid()) {
+                    return Route::Predecessor(member);
+                }
                 Route::Accept(Incoming {
                     meta: *meta,
                     version,
@@ -1009,8 +1056,11 @@ impl<P: Prioritizer> Endpoint<P> {
                 self.short_miss(now, meta, datagram, h.dcid())
             }
             Header::Protected(h) if h.ty() == PacketType::ZeroRtt => {
-                match self.client_chosen_worker(h.dcid()) {
-                    Some(worker) => Route::OtherWorker(worker),
+                if let Some(worker) = self.client_chosen_worker(h.dcid()) {
+                    return Route::OtherWorker(worker);
+                }
+                match self.chain_owner(h.dcid()) {
+                    Some(member) => Route::Predecessor(member),
                     None => Route::Drop(RxDropReason::UnknownConnection),
                 }
             }
@@ -1031,9 +1081,13 @@ impl<P: Prioritizer> Endpoint<P> {
     fn short_miss(&mut self, now: Instant, meta: &RxMeta, datagram: &[u8], dcid: &[u8]) -> Route {
         let reason = match self.classify(dcid) {
             Miss::OtherWorker(worker) => return Route::OtherWorker(worker),
-            Miss::Predecessor => return Route::Predecessor,
             Miss::Unrouted(reason) => reason,
         };
+        if reason != RxDropReason::UnknownCidVersion
+            && let Some(member) = self.chain_owner(dcid)
+        {
+            return Route::Predecessor(member);
+        }
         self.counters.count_miss(reason);
         if reason == RxDropReason::UnknownCidVersion {
             Route::Drop(reason)
@@ -1047,24 +1101,30 @@ impl<P: Prioritizer> Endpoint<P> {
     /// [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2), by what [`classify`](Self::classify)
     /// reads in the ID; but it never gets a reset, as its sender may not hold a reset token yet.
     fn long_miss(&mut self, dcid: &[u8]) -> Route {
-        if self.cids.v2().is_none() {
-            return Route::Drop(RxDropReason::UnknownConnection);
-        }
-        // No mvfst server ID is shorter than 4 bytes.
-        let miss = if dcid.len() < 4 {
+        let miss = if self.cids.v2().is_none() {
+            Miss::Unrouted(RxDropReason::NotFound)
+        } else if dcid.len() < 4 {
+            // No mvfst server ID is shorter than 4 bytes.
             Miss::Unrouted(RxDropReason::InvalidPacketCid)
         } else {
             self.classify(dcid)
         };
-        match miss {
-            Miss::OtherWorker(worker) => Route::OtherWorker(worker),
-            Miss::Predecessor => Route::Predecessor,
-            Miss::Unrouted(RxDropReason::NotFound) => Route::Drop(RxDropReason::UnknownConnection),
-            Miss::Unrouted(reason) => {
-                self.counters.count_miss(reason);
-                Route::Drop(reason)
-            }
+        let reason = match miss {
+            Miss::OtherWorker(worker) => return Route::OtherWorker(worker),
+            Miss::Unrouted(reason) => reason,
+        };
+        if !matches!(
+            reason,
+            RxDropReason::UnknownCidVersion | RxDropReason::InvalidPacketCid
+        ) && let Some(member) = self.chain_owner(dcid)
+        {
+            return Route::Predecessor(member);
         }
+        if reason == RxDropReason::NotFound {
+            return Route::Drop(RxDropReason::UnknownConnection);
+        }
+        self.counters.count_miss(reason);
+        Route::Drop(reason)
     }
 
     /// Returns the other worker that `dcid`, a connection ID a client chose, names under
@@ -1102,7 +1162,12 @@ impl<P: Prioritizer> Endpoint<P> {
             None | Some(MvfstCid::V0) => Miss::Unrouted(RxDropReason::UnknownCidVersion),
             Some(MvfstCid::V3) if dcid.len() < 7 => Miss::Unrouted(RxDropReason::UnknownCidVersion),
             Some(MvfstCid::V1 | MvfstCid::V3) => Miss::Unrouted(RxDropReason::WrongHost),
-            Some(MvfstCid::V2(fields)) if !self.is_this_host(own, fields.host_id) => {
+            // Once linked, the worker comes first, as mvfst hops every ID it issued to the worker
+            // that it names before any host check: that worker's chain may hold the ID.
+            Some(MvfstCid::V2(fields))
+                if !self.is_this_host(own, fields.host_id)
+                    && !(self.linked && u16::from(fields.worker) % count != index) =>
+            {
                 Miss::Unrouted(RxDropReason::WrongHost)
             }
             Some(MvfstCid::V2(fields)) if u16::from(fields.worker) % count != index => {
@@ -1110,11 +1175,6 @@ impl<P: Prioritizer> Endpoint<P> {
             }
             Some(MvfstCid::V2(fields)) if fields.process != own.process => {
                 Miss::Unrouted(RxDropReason::CannotForward)
-            }
-            Some(MvfstCid::V2(_))
-                if ConnectionId::new(dcid).is_ok_and(|cid| self.chain_routes(&cid)) =>
-            {
-                Miss::Predecessor
             }
             Some(MvfstCid::V2(_)) => Miss::Unrouted(RxDropReason::NotFound),
         }
@@ -1324,9 +1384,11 @@ impl<P: Prioritizer> Endpoint<P> {
     }
 
     /// Replaces what says whether a connection ID routes elsewhere; `None`, the default, says none
-    /// does. The endpoint routes no new local ID it claims: neither a handshake's nor one a
-    /// connection issues.
+    /// does. The endpoint routes no new local ID it claims, neither a handshake's nor one a
+    /// connection issues, and routes a miss whose ID it claims to the member that holds it, as the
+    /// module documentation describes.
     pub fn set_cid_chain(&mut self, chain: Option<Box<dyn CidChain>>) {
+        self.linked |= chain.is_some();
         self.chain = chain;
     }
 
@@ -1374,6 +1436,13 @@ impl<P: Prioritizer> Endpoint<P> {
     /// [`RxDropReason::InvalidSrcPort`].
     pub fn recheck_src_port(&self, incoming: Incoming) -> Option<Incoming> {
         (!self.refuses_src_port(incoming.meta.src.port())).then_some(incoming)
+    }
+
+    /// Returns the member of the endpoint's [`CidChain`], if it has one, that now routes the
+    /// connection ID the client chose for a connection attempt that [`route`](Self::route)
+    /// returned earlier: that member took the client's Initial sent again since.
+    pub fn recheck_chain(&self, incoming: &Incoming) -> Option<MemberId> {
+        self.chain.as_ref()?.routes(&incoming.dcid)
     }
 
     /// Returns whether the list in force blocks `port`, and counts the datagram from it as
@@ -1685,7 +1754,20 @@ impl<P: Prioritizer> Endpoint<P> {
 
     /// Returns whether the chain, if there is one, routes `cid`.
     fn chain_routes(&self, cid: &ConnectionId) -> bool {
-        self.chain.as_ref().is_some_and(|chain| chain.routes(cid))
+        self.chain
+            .as_ref()
+            .is_some_and(|chain| chain.routes(cid).is_some())
+    }
+
+    /// Returns the member of the chain, if there is one, that routes `dcid`.
+    fn chain_owner(&self, dcid: &[u8]) -> Option<MemberId> {
+        let chain = self.chain.as_ref()?;
+        chain.routes(&ConnectionId::new(dcid).ok()?)
+    }
+
+    /// Returns whether `cid` routes to one of the endpoint's connections.
+    pub fn holds(&self, cid: &ConnectionId) -> bool {
+        self.routes.contains_key(cid)
     }
 
     /// Returns the connection IDs routed to the connection stored under `key`: those it issued and
@@ -2045,8 +2127,8 @@ mod tests {
     struct Claims(ConnectionId);
 
     impl CidChain for Claims {
-        fn routes(&self, cid: &ConnectionId) -> bool {
-            *cid == self.0
+        fn routes(&self, cid: &ConnectionId) -> Option<MemberId> {
+            (*cid == self.0).then_some(MemberId::new(7))
         }
     }
 
@@ -2553,7 +2635,10 @@ mod tests {
         let claimed = ConnectionId::new(&cid).unwrap();
         endpoint.set_cid_chain(Some(Box::new(Claims(claimed))));
         let route = endpoint.route(now, &meta(now), &short_header(cid, 100));
-        assert!(matches!(route, Route::Predecessor), "{route:?}");
+        assert!(
+            matches!(route, Route::Predecessor(member) if member.get() == 7),
+            "{route:?}"
+        );
         assert_eq!(endpoint.take_counters(), EndpointCounters::default());
     }
 
@@ -2842,7 +2927,115 @@ mod tests {
         let cid = v2_cid(HOST, 0, false);
         endpoint.set_cid_chain(Some(Box::new(Claims(ConnectionId::new(&cid).unwrap()))));
         let got = endpoint.route(now, &meta(now), &long_header(HANDSHAKE, &cid));
-        assert!(matches!(got, Route::Predecessor), "{got:?}");
+        assert!(
+            matches!(got, Route::Predecessor(member) if member.get() == 7),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_chain_is_asked_before_every_miss_but_one_whose_id_does_not_parse_or_names_another_worker()
+    {
+        const HANDSHAKE: u8 = 0xe0;
+        const ZERO_RTT: u8 = 0xd0;
+        const CHAINED: &str = "Predecessor(MemberId(7))";
+        let now = test_epoch();
+        let [_, h1, h2, h3] = HOST.to_be_bytes();
+        let short = |dcid: &[u8]| {
+            let mut out = vec![0x41];
+            out.extend_from_slice(dcid);
+            out.resize(100, 0x5a);
+            out
+        };
+        let other_process = v2_cid(PREV_HOST, 0, true);
+        let other_host = v2_cid(0x77_7777, 0, false);
+        let other_worker = v2_cid(HOST, 1, false);
+        let unknown_version = [0x05, h1, h2, h3, 0, 0, 1, 2];
+        let cases: [(&str, Endpoint, &[u8], Vec<u8>, &str); 11] = [
+            (
+                "a short header of the other process",
+                v2_worker(),
+                &other_process,
+                short(&other_process),
+                CHAINED,
+            ),
+            (
+                "a short header of another host",
+                v2_worker(),
+                &other_host,
+                short(&other_host),
+                CHAINED,
+            ),
+            (
+                "a Handshake of the other process",
+                v2_worker(),
+                &other_process,
+                long_header(HANDSHAKE, &other_process),
+                CHAINED,
+            ),
+            (
+                "a Handshake of another host",
+                v2_worker(),
+                &other_host,
+                long_header(HANDSHAKE, &other_host),
+                CHAINED,
+            ),
+            (
+                "a 0-RTT packet",
+                v2_worker(),
+                &unknown_version,
+                long_header(ZERO_RTT, &unknown_version),
+                CHAINED,
+            ),
+            (
+                "a Handshake under the byte-0 layout",
+                worker(0, 2),
+                &[2, 1, 2, 3, 4, 5, 6, 7],
+                long_header(HANDSHAKE, &[2, 1, 2, 3, 4, 5, 6, 7]),
+                CHAINED,
+            ),
+            (
+                "a short header of an unknown ID version",
+                v2_worker(),
+                &unknown_version,
+                short(&unknown_version),
+                "Drop(UnknownCidVersion)",
+            ),
+            (
+                "a Handshake of an unknown ID version",
+                v2_worker(),
+                &unknown_version,
+                long_header(HANDSHAKE, &unknown_version),
+                "Drop(UnknownCidVersion)",
+            ),
+            (
+                "a Handshake for an ID under 4 bytes",
+                v2_worker(),
+                &[0x85, 0x12, 0x34],
+                long_header(HANDSHAKE, &[0x85, 0x12, 0x34]),
+                "Drop(InvalidPacketCid)",
+            ),
+            (
+                "a short header of another worker",
+                v2_worker(),
+                &other_worker,
+                short(&other_worker),
+                "OtherWorker(1)",
+            ),
+            (
+                "a Handshake of another worker",
+                v2_worker(),
+                &other_worker,
+                long_header(HANDSHAKE, &other_worker),
+                "OtherWorker(1)",
+            ),
+        ];
+        for (case, mut endpoint, dcid, datagram, route) in cases {
+            let claimed = ConnectionId::new(dcid).unwrap();
+            endpoint.set_cid_chain(Some(Box::new(Claims(claimed))));
+            let got = endpoint.route(now, &meta(now), &datagram);
+            assert_eq!(format!("{got:?}"), route, "{case}");
+        }
     }
 
     #[test]

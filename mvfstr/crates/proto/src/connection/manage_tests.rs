@@ -66,6 +66,7 @@ use crate::Initiator;
 use crate::InlineSealer;
 use crate::Inputs;
 use crate::KeyUpdatePolicy;
+use crate::MemberId;
 use crate::PacketDrop;
 use crate::PathEvent;
 use crate::PathId;
@@ -1140,8 +1141,8 @@ fn each_routed_id_counts_its_draws() {
 struct Claims(ConnectionId);
 
 impl CidChain for Claims {
-    fn routes(&self, cid: &ConnectionId) -> bool {
-        *cid == self.0
+    fn routes(&self, cid: &ConnectionId) -> Option<MemberId> {
+        (*cid == self.0).then_some(MemberId::new(7))
     }
 }
 

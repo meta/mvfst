@@ -14,6 +14,7 @@
 
 use std::any::Any;
 use std::cell::Cell;
+use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -55,6 +56,7 @@ use mvfstr_proto::EndpointEvent;
 use mvfstr_proto::Incoming;
 use mvfstr_proto::InlineSealer;
 use mvfstr_proto::Inputs;
+use mvfstr_proto::MemberId;
 use mvfstr_proto::NewConnectionGate;
 use mvfstr_proto::PacketDrop;
 use mvfstr_proto::PathId;
@@ -106,6 +108,9 @@ use crate::Steering;
 use crate::UnitKind;
 use crate::WorkBudget;
 use crate::budget::FlushCost;
+use crate::chain;
+use crate::chain::ChainMember;
+use crate::chain::Linked;
 use crate::slab::Slab;
 use crate::stats::CloseCode;
 use crate::stats::Collector;
@@ -331,6 +336,10 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     forwarded_out: Cell<u64>,
     forwarded_in: Cell<u64>,
     forward_dropped: Cell<u64>,
+    /// Datagrams handed to the linked driver that routes them.
+    chained_out: Cell<u64>,
+    /// Datagrams for a linked driver dropped instead, as its inbox was full.
+    chain_dropped: Cell<u64>,
     sent_packets: Cell<u64>,
     sent_datagrams: Cell<u64>,
     phase_pacing_wakes: Cell<u64>,
@@ -378,6 +387,8 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     budget: Option<WorkBudget>,
     /// The TLS host that runs the handshakes of connections with an External TLS backend, if any.
     tls: Option<TlsHosting>,
+    /// The driver's link state, once it has linked.
+    linked: OnceCell<Linked>,
     /// The phase the next turn starts at: the intake, or the phase after the one a check stopped.
     resume: Cell<Phase>,
     /// Whether a transmit phase has stopped since the last receive phase began.
@@ -557,7 +568,7 @@ pub(crate) struct WaitingQueue {
 
 impl WaitingQueue {
     /// Returns the bytes charged for a datagram of `len` bytes.
-    fn charge(len: usize) -> usize {
+    pub(crate) fn charge(len: usize) -> usize {
         len.max(MIN_INITIAL_DATAGRAM)
     }
 
@@ -1206,6 +1217,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             forwarded_out: Cell::new(0),
             forwarded_in: Cell::new(0),
             forward_dropped: Cell::new(0),
+            chained_out: Cell::new(0),
+            chain_dropped: Cell::new(0),
             sent_packets: Cell::new(0),
             sent_datagrams: Cell::new(0),
             phase_pacing_wakes: Cell::new(0),
@@ -1234,6 +1247,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             steering,
             budget: None,
             tls: None,
+            linked: OnceCell::new(),
             resume: Cell::new(Phase::Intake),
             rx_owed: Cell::new(false),
             stopped: Cell::new(false),
@@ -1288,6 +1302,35 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     pub(crate) fn tls_waker(&self) -> Option<Waker> {
         let tls = self.tls.as_ref()?;
         Some(Waker::from(Arc::clone(&tls.ready)))
+    }
+
+    /// Returns the allocations the driver's chain inbox has made.
+    #[cfg(test)]
+    pub(crate) fn chain_allocations(&self) -> u64 {
+        self.linked
+            .get()
+            .map_or(0, |linked| linked.inbox.borrow().allocations)
+    }
+
+    /// Returns the wakes that hand-offs into the driver's chain inbox made.
+    #[cfg(test)]
+    pub(crate) fn chain_wakes(&self) -> u64 {
+        self.linked.get().map_or(0, |linked| linked.wakes.get())
+    }
+
+    /// Wakes the driver's task.
+    #[cfg(test)]
+    pub(crate) fn wake(&self) {
+        self.shared.wake_task();
+    }
+
+    /// Stops reading the server socket for good.
+    pub(crate) fn pause_reads(&self) {
+        self.link().paused.set(true);
+        if let Some(server) = &self.server {
+            // A backend that cannot stop the host's read reports leaves the driver to skip reads.
+            let _ = server.socket.borrow_mut().pause_reads();
+        }
     }
 
     /// Makes the next turn panic outside every connection's guard.
@@ -1667,6 +1710,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             self.forwarded_in.get(),
             self.forward_dropped.get(),
         );
+        stats.fold_chain(self.chained_out.get(), self.chain_dropped.get());
     }
 
     /// Returns the QUIC stats, for the driver's handles.
@@ -3590,6 +3634,16 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         if self.stopped.get() {
             return;
         }
+        let paused = match self.linked.get() {
+            None => false,
+            Some(linked) => {
+                self.serve_chained(linked);
+                if self.stopped.get() {
+                    return;
+                }
+                linked.paused.get()
+            }
+        };
         let reading = self.serve_forwarded(replies);
         if self.stopped.get() {
             return;
@@ -3604,6 +3658,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             let (start, force) = match resume.take() {
                 Some(start) => (start, None),
                 None => {
+                    if paused {
+                        return;
+                    }
                     if calls == self.limits.server_rx_calls.get() {
                         self.sched.borrow_mut().rx_more = true;
                         self.server_rx_bound_hits
@@ -3709,15 +3766,24 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
 
     /// Takes up the connection attempt a stop came before, if any. It comes before the receive
     /// phase's other work, as it would have without the stop, so the Initials routed after it
-    /// find its connection, and it is the phase's first attempt, within the turn's cap.
+    /// find its connection, and it is the phase's first attempt, within the turn's cap. One whose
+    /// connection another driver of its chain has taken since goes to that driver instead.
     fn accept_kept(&self, server: &Server<B>, replies: &mut Vec<StatelessReply>) {
         let Some(incoming) = self.sched.borrow_mut().kept_accept.take() else {
             return;
         };
+        let endpoint = self.endpoint.borrow();
         // A blocklist posted since the attempt was routed applies to it.
-        let Some(incoming) = self.endpoint.borrow().recheck_src_port(incoming) else {
+        let Some(incoming) = endpoint.recheck_src_port(incoming) else {
             return;
         };
+        let owner = endpoint.recheck_chain(&incoming);
+        drop(endpoint);
+        if let Some(member) = owner {
+            let (meta, datagram) = incoming.datagram();
+            self.chain_hand(member, meta, datagram);
+            return;
+        }
         let now = self.clock();
         if !self.gate(UnitKind::Accept, Some(now)) {
             self.sched.borrow_mut().kept_accept = Some(incoming);
@@ -3729,6 +3795,32 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         );
         self.turn_handshakes.set(self.turn_handshakes.get() + 1);
         replies.extend(self.accept(server, now, incoming));
+    }
+
+    /// Routes the datagrams the other drivers of its chain handed this one, oldest first, also while
+    /// its reads are paused. Under a work budget each chunk of up to [`BUDGET_BATCH`] is a unit of
+    /// work, and a stop leaves the rest for a later receive phase.
+    fn serve_chained(&self, linked: &Linked) {
+        let chunk = match self.budget {
+            Some(_) => BUDGET_BATCH,
+            None => usize::MAX,
+        };
+        while !linked.inbox.borrow().is_empty() {
+            let now = self.clock();
+            if !self.gate(UnitKind::ReceiveChunk, Some(now)) {
+                return;
+            }
+            for _ in 0..chunk {
+                let Some((meta, mut datagram)) = linked.inbox.borrow_mut().pop() else {
+                    break;
+                };
+                let key = self.endpoint.borrow_mut().route_chained(&datagram);
+                if let Some(key) = key {
+                    self.deliver_one(key, now, &meta, &mut datagram);
+                }
+                linked.inbox.borrow_mut().recycle(datagram);
+            }
+        }
     }
 
     /// Routes the forwarded datagrams a stop left, then takes the datagrams other workers handed
@@ -3793,7 +3885,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             .borrow_mut()
             .route_again(now, &waiting.meta, &waiting.datagram);
         match route {
-            Route::Existing(key) => self.deliver_waiting(key, now, &mut waiting),
+            Route::Existing(key) => {
+                self.deliver_one(key, now, &waiting.meta, &mut waiting.datagram)
+            }
             Route::Accept(_) => {
                 waiting.entered = now;
                 waiting.forwarded = false;
@@ -3802,20 +3896,17 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             Route::Stateless(reply) => replies.push(reply),
             Route::Drop(_) => {}
             Route::OtherWorker(_) => self.forward_dropped.set(self.forward_dropped.get() + 1),
-            // Dropped until a driver links its endpoint to a predecessor.
-            Route::Predecessor => {
-                debug_assert!(false, "no endpoint is linked to a predecessor");
+            Route::Predecessor(member) => {
+                self.chain_hand(member, &waiting.meta, &waiting.datagram);
             }
         }
     }
 
-    /// Delivers to the connection at `key`, at `now`, a datagram that waited.
-    fn deliver_waiting(&self, key: ConnKey, now: Instant, waiting: &mut Waiting) {
+    /// Delivers to the connection at `key`, at `now`, a datagram that waited or another driver
+    /// handed over.
+    fn deliver_one(&self, key: ConnKey, now: Instant, meta: &RxMeta, data: &mut [u8]) {
         self.with_entry(key, "receive", |entry| {
-            let datagram = RxDatagram {
-                meta: &waiting.meta,
-                data: &mut waiting.datagram,
-            };
+            let datagram = RxDatagram { meta, data };
             let summary = entry.conn.recv_batch(now, &mut [datagram]);
             self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
             self.stats.borrow_mut().summary(&summary);
@@ -3861,7 +3952,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     .borrow_mut()
                     .route_again(now, &waiting.meta, &waiting.datagram);
             match route {
-                Route::Existing(key) => self.deliver_waiting(key, now, &mut waiting),
+                Route::Existing(key) => {
+                    self.deliver_one(key, now, &waiting.meta, &mut waiting.datagram);
+                }
                 Route::Accept(incoming) => {
                     if !self.gate(UnitKind::Accept, None) {
                         self.sched.borrow_mut().kept_accept = Some(incoming);
@@ -3874,9 +3967,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 Route::Drop(_) => {}
                 // This worker forwards only what its socket receives.
                 Route::OtherWorker(_) => self.forward_dropped.set(self.forward_dropped.get() + 1),
-                // Dropped until a driver links its endpoint to a predecessor.
-                Route::Predecessor => {
-                    debug_assert!(false, "no endpoint is linked to a predecessor");
+                Route::Predecessor(member) => {
+                    self.chain_hand(member, &waiting.meta, &waiting.datagram);
                 }
             }
         }
@@ -3983,10 +4075,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     }
                     Route::Drop(_) => {}
                     Route::OtherWorker(worker) => self.forward(worker, meta, datagram),
-                    // Dropped until a driver links its endpoint to a predecessor.
-                    Route::Predecessor => {
-                        debug_assert!(false, "no endpoint is linked to a predecessor");
-                    }
+                    Route::Predecessor(member) => self.chain_hand(member, meta, datagram),
                 }
             }
             at.buffers += 1;
@@ -4021,6 +4110,23 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             walked,
         });
         (at, incoming, more)
+    }
+
+    /// Hands a datagram for a connection of the linked driver `member` to that driver, or drops it
+    /// when that driver's inbox is full or the driver has gone; it never answers one with a reset.
+    #[cold]
+    #[inline(never)]
+    fn chain_hand(&self, member: MemberId, meta: &RxMeta, datagram: &[u8]) {
+        let handed = self
+            .linked
+            .get()
+            .is_some_and(|linked| linked.hand(member, meta, datagram));
+        let count = if handed {
+            &self.chained_out
+        } else {
+            &self.chain_dropped
+        };
+        count.set(count.get() + 1);
     }
 
     /// Hands a datagram for a connection of worker `target` to that worker, if the driver's group
@@ -4713,8 +4819,61 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     }
 }
 
+impl<A: QuicApplication, B: Backend> ChainMember for Core<A, B> {
+    fn local_addr(&self) -> Option<SocketAddr> {
+        Core::local_addr(self)
+    }
+
+    fn stopped(&self) -> bool {
+        self.aborted.get()
+    }
+
+    fn linked(&self) -> Option<&Linked> {
+        self.linked.get()
+    }
+
+    fn link(&self) -> &Linked {
+        self.linked.get_or_init(Linked::default)
+    }
+
+    fn holds(&self, cid: &mvfstr_proto::ConnectionId) -> bool {
+        let Ok(endpoint) = self.endpoint.try_borrow() else {
+            debug_assert!(false, "a linked endpoint is borrowed while another asks it");
+            return true;
+        };
+        endpoint.holds(cid)
+    }
+
+    fn set_hook(&self, hook: Option<Box<dyn mvfstr_proto::CidChain>>) {
+        let Ok(mut endpoint) = self.endpoint.try_borrow_mut() else {
+            debug_assert!(
+                false,
+                "a linked endpoint is borrowed while its chain changes"
+            );
+            return;
+        };
+        endpoint.set_cid_chain(hook);
+    }
+
+    fn hand(&self, meta: &RxMeta, datagram: &[u8]) -> bool {
+        let mut inbox = self.link().inbox.borrow_mut();
+        let woke = inbox.is_empty();
+        if !inbox.push(meta, datagram, self.limits.waiting_initial_bytes) {
+            return false;
+        }
+        drop(inbox);
+        if woke {
+            self.shared.wake_task();
+            #[cfg(test)]
+            self.link().wakes.set(self.link().wakes.get() + 1);
+        }
+        true
+    }
+}
+
 impl<A: QuicApplication, B: Backend> Drop for Core<A, B> {
     fn drop(&mut self) {
+        chain::leave(self);
         self.last.set(self.stats());
         // What the driver counted stays for the endpoint handle's last take.
         let stats = Rc::clone(&self.stats);

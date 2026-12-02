@@ -228,6 +228,8 @@ struct NetState {
     held: RefCell<Option<(SocketAddr, Vec<Arrival>)>>,
     /// Whether reads of the host clock are logged.
     log_clock: Cell<bool>,
+    /// The calls to [`RxBackend::pause_reads`] on every socket.
+    read_pauses: Cell<u32>,
 }
 
 /// The in-memory network and the test clock.
@@ -249,7 +251,13 @@ impl Net {
             flushes: RefCell::default(),
             held: RefCell::default(),
             log_clock: Cell::new(false),
+            read_pauses: Cell::new(0),
         }))
+    }
+
+    /// Returns the calls to [`RxBackend::pause_reads`] on every socket so far.
+    pub(crate) fn read_pauses(&self) -> u32 {
+        self.0.read_pauses.get()
     }
 
     /// Logs every read of the host clock from now on as a [`NetEvent::Clock`].
@@ -814,6 +822,11 @@ impl RxBackend for MemBackend {
         self.batch.len() == RX_BATCH
     }
 
+    fn pause_reads(&mut self) -> io::Result<()> {
+        self.net.0.read_pauses.set(self.net.0.read_pauses.get() + 1);
+        Ok(())
+    }
+
     fn buffers(&mut self) -> impl Iterator<Item = (&RxMeta, &mut [u8])> {
         self.net.charge(self.net.costs().chunk);
         self.net.log(NetEvent::Chunk(self.addr));
@@ -1083,6 +1096,11 @@ impl Lab {
     /// each refills the budgets given to [`refill_each_iteration`](Self::refill_each_iteration),
     /// then polls the tasks queued as it starts, in wake order.
     pub(crate) fn settle_except(&self, skip: Option<usize>) {
+        self.settle_skipping(skip.as_slice());
+    }
+
+    /// Polls the queued tasks but those in `skip` as [`settle_except`](Self::settle_except) does.
+    pub(crate) fn settle_skipping(&self, skip: &[usize]) {
         for _ in 0..100_000 {
             for budget in self.budgets.borrow().iter() {
                 budget.refill();
@@ -1092,7 +1110,7 @@ impl Lab {
                 ready
                     .iter()
                     .copied()
-                    .filter(|&task| Some(task) != skip)
+                    .filter(|task| !skip.contains(task))
                     .collect()
             };
             if batch.is_empty() {

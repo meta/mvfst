@@ -298,6 +298,12 @@ pub trait RxBackend {
     /// Returns the buffers of the last batch with their metadata. A buffer holds one datagram or a
     /// GRO run of datagrams of `meta.stride` bytes, the last possibly shorter.
     fn buffers(&mut self) -> impl Iterator<Item = (&RxMeta, &mut [u8])>;
+
+    /// Asks the backend's readiness source to stop waking it for reads, for a caller that stops
+    /// reading the socket for good. The default returns `Unsupported`.
+    fn pause_reads(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// A backend on one UDP socket, as the driver opens it: on the server socket, and by default on a

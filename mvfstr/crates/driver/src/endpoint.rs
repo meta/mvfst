@@ -41,6 +41,7 @@ use roxygen_runtime::worker::CleanupRegistrationError;
 use roxygen_runtime::worker::WorkerContext;
 use rustls::pki_types::ServerName;
 
+use crate::ChainError;
 use crate::CloseCode;
 use crate::ConnHandle;
 use crate::HostTimers;
@@ -49,6 +50,7 @@ use crate::RxProbe;
 use crate::StatsDelta;
 use crate::Steering;
 use crate::WorkBudget;
+use crate::chain;
 use crate::stats::Collector;
 #[cfg(test)]
 use crate::timers::Kind;
@@ -563,6 +565,14 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
         self.core.upgrade().map_or(0, |core| core.waiting_bytes())
     }
 
+    /// Wakes the driver's task.
+    #[cfg(test)]
+    pub(crate) fn wake(&self) {
+        if let Some(core) = self.core.upgrade() {
+            core.wake();
+        }
+    }
+
     /// Makes the driver's next turn panic outside every connection's guard.
     #[cfg(test)]
     pub(crate) fn fail_next_turn(&self) {
@@ -593,6 +603,36 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
     pub fn abort(&self) {
         if let Some(core) = self.core.upgrade() {
             core.abort();
+        }
+    }
+
+    /// Links this driver behind `older`, a server driver on the same thread and server address, as
+    /// mvfst's `setPredecessor` links the workers of a server rebound in process. Only a driver that
+    /// is not linked joins, and only behind the newest driver of a chain, so no link makes a cycle.
+    pub fn set_predecessor<A2: QuicApplication, B2: Backend>(
+        &self,
+        older: &EndpointHandle<A2, B2>,
+    ) -> Result<(), ChainError> {
+        let (Some(newer), Some(older)) = (self.core.upgrade(), older.core.upgrade()) else {
+            return Err(ChainError::Stopped);
+        };
+        chain::link(newer, older)
+    }
+
+    /// Takes this driver out of its chain, as mvfst's `unlinkFromChain` does: the drivers before
+    /// and after it stay linked to each other.
+    pub fn unlink(&self) {
+        if let Some(core) = self.core.upgrade() {
+            chain::leave(&*core);
+        }
+    }
+
+    /// Stops reading the server socket for good, as mvfst's `pauseRead` does, while the driver
+    /// keeps transmitting, running its timers and serving the datagrams the other drivers of its
+    /// chain hand it. Does nothing once the driver has stopped.
+    pub fn pause_reads(&self) {
+        if let Some(core) = self.core.upgrade() {
+            core.pause_reads();
         }
     }
 }

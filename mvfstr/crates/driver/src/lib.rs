@@ -30,6 +30,9 @@ mod app;
 mod budget;
 #[cfg(test)]
 mod budget_tests;
+mod chain;
+#[cfg(test)]
+mod chain_tests;
 mod conn;
 mod endpoint;
 #[cfg(test)]
@@ -73,6 +76,7 @@ pub use budget::BudgetStats;
 pub use budget::PollOutcome;
 pub use budget::UnitKind;
 pub use budget::WorkBudget;
+pub use chain::ChainError;
 pub use conn::Conn;
 pub use conn::ConnHandle;
 pub use conn::DatagramSink;

@@ -849,7 +849,7 @@ impl Pair {
                 Route::Existing(_)
                 | Route::Accept(_)
                 | Route::OtherWorker(_)
-                | Route::Predecessor => peer.drops.push(RxDropReason::UnknownConnection),
+                | Route::Predecessor(_) => peer.drops.push(RxDropReason::UnknownConnection),
             }
         }
         recv(peer, now, src, batch);
