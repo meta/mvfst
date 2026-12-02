@@ -14,12 +14,20 @@
 //! [`EndpointEvent`]s instead of calling the endpoint.
 //!
 //! With several workers on one address, every issued connection ID names its worker, and a
-//! short-header packet for an unknown ID of another worker is dropped as
-//! [`RxDropReason::OtherWorker`] rather than reset, since that worker may still serve the
-//! connection and a reset would end it. The endpoint does not forward datagrams between workers.
-//! With the driver's steering, the kernel delivers each packet to the worker its ID names, and the
-//! driver hands a new connection's first Initial, whose ID the client picked, to the worker it
-//! chooses. The endpoint does not route datagrams to takeover predecessors, buffer 0-RTT packets
+//! short-header packet for an unknown ID of another worker routes to that worker as
+//! [`Route::OtherWorker`] rather than getting a reset, since that worker may still serve the
+//! connection and a reset would end it. The driver does not forward datagrams between workers, so
+//! it drops them. With the driver's steering, the kernel delivers each packet to the worker its ID
+//! names, and the driver hands a new connection's first Initial, whose ID the client picked, to the
+//! worker it chooses.
+//!
+//! Under [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2), a miss of a short header, or of a long
+//! header other than Initial and 0-RTT, is classified by the ID's fields as an mvfst server
+//! classifies it: an ID mvfst does not parse is dropped, one of another host, or of this worker in
+//! the other process, gets a stateless reset, one of another worker routes to that worker, and one
+//! of this worker and process routes to the predecessor whose [`CidChain`] holds it, or else gets a
+//! reset. Long headers never get a reset. A client's Initial or 0-RTT packet for a version 2 ID of
+//! this host and another worker routes to that worker. The endpoint does not buffer 0-RTT packets
 //! or send Retry.
 
 use std::collections::HashMap;
@@ -63,7 +71,9 @@ use crate::ConnOptions;
 use crate::Connection;
 use crate::EndpointConfig;
 use crate::EndpointEvent;
+use crate::MvfstCid;
 use crate::MvfstOrder;
+use crate::MvfstV2Fields;
 use crate::PacketDrop;
 use crate::Prioritizer;
 use crate::RecvSummary;
@@ -71,6 +81,7 @@ use crate::RxDatagram;
 use crate::RxMeta;
 use crate::ServerConfig;
 use crate::cid::CidGenerator;
+use crate::cid::parse_v2;
 use crate::connection::ConnSetup;
 use crate::connection::DatagramPool;
 use crate::connection::MIN_DATAGRAM;
@@ -117,6 +128,12 @@ pub enum Route {
     Stateless(StatelessReply),
     /// Drop it.
     Drop(RxDropReason),
+    /// To the worker with this index on the same address, which the destination connection ID
+    /// names.
+    OtherWorker(u16),
+    /// To the predecessor that the endpoint's [`CidChain`] links, which routes the destination
+    /// connection ID.
+    Predecessor,
 }
 
 /// Why [`Endpoint::route`] dropped a datagram.
@@ -124,8 +141,8 @@ pub enum Route {
 pub enum RxDropReason {
     /// The datagram is not a well-formed QUIC packet.
     Malformed,
-    /// A packet for an unknown connection that does not get a stateless reset: a long header, or a
-    /// short header too small for a reset or with a zero-length connection ID.
+    /// A packet for an unknown connection that gets neither a stateless reset nor a reason of its
+    /// own: a long header, or a short header too short to open.
     UnknownConnection,
     /// An Initial in a datagram smaller than 1200 bytes, which RFC 9000 requires a server to drop.
     ShortInitial,
@@ -135,11 +152,28 @@ pub enum RxDropReason {
     NotListening,
     /// A stateless reply was due, but the rate limit refused it.
     RateLimited,
-    /// A short-header packet for an unknown connection ID that names another worker.
-    OtherWorker,
     /// A datagram for an unknown connection from a source port on the endpoint's
     /// [`SrcPortBlocklist`].
     InvalidSrcPort,
+    /// Under [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2), a packet for an unknown connection
+    /// ID that mvfst does not parse as a server ID: one with the version bits `00`, or too short
+    /// for its version.
+    UnknownCidVersion,
+    /// Under [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2), a packet for an unknown connection
+    /// ID of another host: a version 1 or 3 ID, or a version 2 ID whose host is neither the
+    /// endpoint's current one nor its previous one.
+    WrongHost,
+    /// Under [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2), a packet for an unknown connection
+    /// ID of this host and worker that names the other process, which the endpoint cannot forward
+    /// to.
+    CannotForward,
+    /// Under [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2), a long-header packet other than an
+    /// Initial or 0-RTT whose Destination Connection ID is shorter than 4 bytes, which no server
+    /// ID is.
+    InvalidPacketCid,
+    /// A short-header packet for an unknown connection ID of this worker and process, too small
+    /// for a stateless reset or with a zero-length connection ID.
+    NotFound,
 }
 
 /// The source ports a server does not accept connections from or move connections to: every port
@@ -251,8 +285,12 @@ pub struct EndpointCounters {
     pub unsupported_version: u32,
     /// Datagrams dropped as [`RxDropReason::NotListening`].
     pub not_listening: u32,
-    /// Datagrams dropped as [`RxDropReason::OtherWorker`].
+    /// Datagrams routed to another worker as [`Route::OtherWorker`].
     pub other_worker: u32,
+    /// Short headers for an unknown connection ID of this worker and process that no linked
+    /// predecessor routes, each counted as it is classified, whether or not its stateless reset
+    /// is built (`CONNECTION_NOT_FOUND`).
+    pub not_found: u32,
     /// Version Negotiation packets built, whatever asked for them.
     pub version_negotiations: u32,
     /// Stateless resets built (`stateless_reset`).
@@ -278,14 +316,18 @@ pub struct EndpointCounters {
     /// Packets buffered in that datagram until they can be opened
     /// (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`).
     pub accept_buffered: u32,
-    /// Datagrams for another host (`ROUTING_ERROR_WRONG_HOST`). Not counted, as a route miss
-    /// does not check the host.
+    /// Route misses for another host, [`RxDropReason::WrongHost`], each counted as it is
+    /// classified, whether or not its stateless reset is built (`ROUTING_ERROR_WRONG_HOST`).
     pub wrong_host: u32,
-    /// Connection IDs of an unknown version (`UNKNOWN_CID_VERSION`). Not counted.
+    /// Route misses for a connection ID that mvfst does not parse,
+    /// [`RxDropReason::UnknownCidVersion`] (`UNKNOWN_CID_VERSION`).
     pub unknown_cid_version: u32,
-    /// Datagrams that could not be forwarded (`CANNOT_FORWARD_DATA`). Not counted, as the
-    /// endpoint does not forward datagrams.
+    /// Route misses for this worker in the other process, [`RxDropReason::CannotForward`], each
+    /// counted as it is classified, whether or not its stateless reset is built
+    /// (`CANNOT_FORWARD_DATA`).
     pub cannot_forward: u32,
+    /// Datagrams dropped as [`RxDropReason::InvalidPacketCid`] (`INVALID_PACKET_CID`).
+    pub invalid_packet_cid: u32,
     /// Connections that a limit on new connections answered with a Retry or a refusal
     /// (`conns_rate_limited`). Not counted.
     pub conns_rate_limited: u32,
@@ -300,7 +342,7 @@ pub struct EndpointCounters {
     /// does not buffer 0-RTT packets.
     pub zero_rtt_buffered_pruned: u32,
     /// Packets routed to the linked worker (`packet_routed_to_linked_worker`). Not counted, as
-    /// the endpoint does not route datagrams to takeover predecessors.
+    /// no driver delivers [`Route::Predecessor`] yet.
     pub routed_to_linked_worker: u32,
     /// Connection IDs that a connection issued and the endpoint refused to route, because another
     /// connection or a linked predecessor routes them (`quic_mvfstr_cid_collisions`).
@@ -346,7 +388,8 @@ impl EndpointCounters {
     /// Counts what [`Endpoint::route`] decided for a datagram.
     fn count_route(&mut self, route: &Route) {
         let counter = match route {
-            Route::Existing(_) | Route::Accept(_) => return,
+            Route::Existing(_) | Route::Accept(_) | Route::Predecessor => return,
+            Route::OtherWorker(_) => &mut self.other_worker,
             Route::Stateless(reply) => return self.count_reply(reply.kind),
             Route::Drop(reason) => match reason {
                 RxDropReason::Malformed => &mut self.malformed,
@@ -355,10 +398,28 @@ impl EndpointCounters {
                 RxDropReason::UnsupportedVersion => &mut self.unsupported_version,
                 RxDropReason::NotListening => &mut self.not_listening,
                 RxDropReason::RateLimited => &mut self.replies_rate_limited,
-                RxDropReason::OtherWorker => &mut self.other_worker,
                 // SrcPortDrops counts these.
                 RxDropReason::InvalidSrcPort => return,
+                // The route miss counts these as it classifies the connection ID.
+                RxDropReason::UnknownCidVersion
+                | RxDropReason::WrongHost
+                | RxDropReason::CannotForward
+                | RxDropReason::InvalidPacketCid
+                | RxDropReason::NotFound => return,
             },
+        };
+        bump(counter);
+    }
+
+    /// Counts a route miss under what its connection ID was classified as.
+    fn count_miss(&mut self, reason: RxDropReason) {
+        let counter = match reason {
+            RxDropReason::UnknownCidVersion => &mut self.unknown_cid_version,
+            RxDropReason::WrongHost => &mut self.wrong_host,
+            RxDropReason::CannotForward => &mut self.cannot_forward,
+            RxDropReason::InvalidPacketCid => &mut self.invalid_packet_cid,
+            RxDropReason::NotFound => &mut self.not_found,
+            _ => return,
         };
         bump(counter);
     }
@@ -671,6 +732,9 @@ pub struct Endpoint<P: Prioritizer = MvfstOrder> {
     chain: Option<Box<dyn CidChain>>,
     /// How many host IDs the endpoint truncated to 24 bits.
     host_id_truncations: u64,
+    /// The host ID before the last change, 24 bits, whose version 2 IDs a route miss reads as
+    /// this host's.
+    prev_host_id: u32,
     /// What the endpoint counted since the last `take_counters`.
     counters: EndpointCounters,
     /// The calls that counted a datagram's client Initial or route outcome, so that tests can
@@ -682,6 +746,17 @@ pub struct Endpoint<P: Prioritizer = MvfstOrder> {
     /// Free pages for the data its connections receive.
     pages: PagePool,
     _plug: PhantomData<fn() -> P>,
+}
+
+/// What a connection ID that routes to no connection says, from [`Endpoint::classify`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Miss {
+    /// It names another worker on the address, by its index.
+    OtherWorker(u16),
+    /// The endpoint's predecessor routes it.
+    Predecessor,
+    /// It names no worker that holds it, for this reason.
+    Unrouted(RxDropReason),
 }
 
 /// A token bucket for stateless replies: RFC 9000 lets a server limit the Version Negotiation
@@ -756,6 +831,7 @@ impl<P: Prioritizer> Endpoint<P> {
         Self {
             cids: CidGenerator::new(&config),
             host_id_truncations: u64::from(config.cid_layout().has_wide_host_id()),
+            prev_host_id: config.cid_layout().prev_host_id(),
             config,
             server,
             routes: HashMap::default(),
@@ -897,6 +973,9 @@ impl<P: Prioritizer> Endpoint<P> {
                 if dcid.len() < 8 {
                     return Route::Drop(RxDropReason::Malformed);
                 }
+                if let Some(worker) = self.client_chosen_worker(&dcid) {
+                    return Route::OtherWorker(worker);
+                }
                 Route::Accept(Incoming {
                     meta: *meta,
                     version,
@@ -911,23 +990,114 @@ impl<P: Prioritizer> Endpoint<P> {
                 }
                 self.negotiate(now, meta, datagram.len(), h.dcid(), h.scid())
             }
-            Header::Protected(h)
-                if h.ty() == PacketType::OneRtt
-                    && self
-                        .cids
-                        .worker_of(h.dcid())
-                        .is_some_and(|worker| worker != self.config.worker().0) =>
-            {
-                Route::Drop(RxDropReason::OtherWorker)
-            }
             Header::Protected(h) if h.ty() == PacketType::OneRtt => {
-                self.reset(now, meta, datagram, h.dcid())
+                self.short_miss(now, meta, datagram, h.dcid())
             }
-            // Version Negotiation and Retry packets only matter to an existing connection, and
-            // the sender of a long header may not hold a reset token yet.
+            Header::Protected(h) if h.ty() == PacketType::ZeroRtt => {
+                match self.client_chosen_worker(h.dcid()) {
+                    Some(worker) => Route::OtherWorker(worker),
+                    None => Route::Drop(RxDropReason::UnknownConnection),
+                }
+            }
+            // The arms above take Initial, 0-RTT and 1-RTT, so this is a Handshake packet, a Retry
+            // or Version Negotiation.
             Header::Protected(_) | Header::Retry(_) | Header::VersionNegotiation(_) => {
-                Route::Drop(RxDropReason::UnknownConnection)
+                self.long_miss(header.dcid())
             }
+        }
+    }
+
+    /// Routes a short header whose connection ID `dcid` routes to no connection, by what
+    /// [`classify`](Self::classify) reads in the ID.
+    fn short_miss(&mut self, now: Instant, meta: &RxMeta, datagram: &[u8], dcid: &[u8]) -> Route {
+        let reason = match self.classify(dcid) {
+            Miss::OtherWorker(worker) => return Route::OtherWorker(worker),
+            Miss::Predecessor => return Route::Predecessor,
+            Miss::Unrouted(reason) => reason,
+        };
+        self.counters.count_miss(reason);
+        if reason == RxDropReason::UnknownCidVersion {
+            Route::Drop(reason)
+        } else {
+            self.reset(now, meta, datagram, dcid, reason)
+        }
+    }
+
+    /// Routes a Handshake, Retry or Version Negotiation packet whose connection ID `dcid` routes to
+    /// no connection. Under [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2), by what
+    /// [`classify`](Self::classify) reads in the ID; but it never gets a reset, as its sender may
+    /// not hold a reset token yet.
+    fn long_miss(&mut self, dcid: &[u8]) -> Route {
+        if self.cids.v2().is_none() {
+            return Route::Drop(RxDropReason::UnknownConnection);
+        }
+        // No mvfst server ID is shorter than 4 bytes.
+        let miss = if dcid.len() < 4 {
+            Miss::Unrouted(RxDropReason::InvalidPacketCid)
+        } else {
+            self.classify(dcid)
+        };
+        match miss {
+            Miss::OtherWorker(worker) => Route::OtherWorker(worker),
+            Miss::Predecessor => Route::Predecessor,
+            Miss::Unrouted(RxDropReason::NotFound) => Route::Drop(RxDropReason::UnknownConnection),
+            Miss::Unrouted(reason) => {
+                self.counters.count_miss(reason);
+                Route::Drop(reason)
+            }
+        }
+    }
+
+    /// Returns the other worker that `dcid`, a connection ID a client chose, names under
+    /// [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2): as mvfst reads it, a version 2 ID of this
+    /// host, current or previous, and another worker.
+    fn client_chosen_worker(&self, dcid: &[u8]) -> Option<u16> {
+        let own = self.cids.v2()?;
+        let Some(MvfstCid::V2(fields)) = parse_v2(dcid) else {
+            return None;
+        };
+        let (index, count) = self.config.worker();
+        let worker = u16::from(fields.worker) % count;
+        (self.is_this_host(own, fields.host_id) && worker != index).then_some(worker)
+    }
+
+    /// Returns whether `host_id`, read in a version 2 ID, is the current host ID, as in `own`, or
+    /// the previous one.
+    fn is_this_host(&self, own: MvfstV2Fields, host_id: u32) -> bool {
+        host_id == own.host_id || host_id == self.prev_host_id
+    }
+
+    /// Reads a connection ID that routes to no connection as mvfst reads it on a server: under
+    /// the byte-0 layout, the worker in its first byte, and under [`CidLayout::MvfstV2`](
+    /// crate::CidLayout::MvfstV2) its fields, parsed once.
+    fn classify(&self, dcid: &[u8]) -> Miss {
+        let (index, count) = self.config.worker();
+        let Some(own) = self.cids.v2() else {
+            return match self.cids.worker_of(dcid) {
+                Some(worker) if worker != index => Miss::OtherWorker(worker),
+                _ => Miss::Unrouted(RxDropReason::NotFound),
+            };
+        };
+        match parse_v2(dcid) {
+            // mvfst parses a version 2 ID from 6 bytes and a version 3 ID from 7.
+            None | Some(MvfstCid::V0) => Miss::Unrouted(RxDropReason::UnknownCidVersion),
+            Some(MvfstCid::V3) if dcid.len() < 7 => Miss::Unrouted(RxDropReason::UnknownCidVersion),
+            Some(MvfstCid::V1 | MvfstCid::V3) => Miss::Unrouted(RxDropReason::WrongHost),
+            Some(MvfstCid::V2(fields)) if !self.is_this_host(own, fields.host_id) => {
+                Miss::Unrouted(RxDropReason::WrongHost)
+            }
+            Some(MvfstCid::V2(fields)) if u16::from(fields.worker) % count != index => {
+                Miss::OtherWorker(u16::from(fields.worker) % count)
+            }
+            Some(MvfstCid::V2(fields)) if fields.process != own.process => {
+                Miss::Unrouted(RxDropReason::CannotForward)
+            }
+            Some(MvfstCid::V2(_))
+                if ConnectionId::new(dcid).is_ok_and(|cid| self.chain_routes(&cid)) =>
+            {
+                Miss::Predecessor
+            }
+            Some(MvfstCid::V2(_)) => Miss::Unrouted(RxDropReason::NotFound),
         }
     }
 
@@ -985,12 +1155,12 @@ impl<P: Prioritizer> Endpoint<P> {
         else {
             return Route::Drop(RxDropReason::Malformed);
         };
-        if self
+        if let Some(worker) = self
             .cids
             .worker_of(dcid)
-            .is_some_and(|worker| worker != self.config.worker().0)
+            .filter(|&worker| worker != self.config.worker().0)
         {
-            Route::Drop(RxDropReason::OtherWorker)
+            Route::OtherWorker(worker)
         } else if self.routed(dcid).is_some() {
             Route::Drop(RxDropReason::Malformed)
         } else {
@@ -1071,15 +1241,23 @@ impl<P: Prioritizer> Endpoint<P> {
 
     /// Answers a short-header packet for an unknown connection ID with a stateless reset: a short
     /// header of unpredictable bits ending in the ID's token, shorter than the trigger so that two
-    /// endpoints that lost state cannot reset each other forever.
-    fn reset(&mut self, now: Instant, meta: &RxMeta, datagram: &[u8], dcid: &[u8]) -> Route {
+    /// endpoints that lost state cannot reset each other forever. Without one, drops it for
+    /// `reason`, the miss's, which is counted already.
+    fn reset(
+        &mut self,
+        now: Instant,
+        meta: &RxMeta,
+        datagram: &[u8],
+        dcid: &[u8],
+        reason: RxDropReason,
+    ) -> Route {
         let len = datagram.len().saturating_sub(1).min(MAX_RESET);
         let Ok(dcid) = ConnectionId::new(dcid) else {
             return Route::Drop(RxDropReason::Malformed);
         };
         // With zero-length IDs every connection would share one token.
         if dcid.is_empty() || len < MIN_RESET {
-            return Route::Drop(RxDropReason::UnknownConnection);
+            return Route::Drop(reason);
         }
         if !self.limiter.allow(now) {
             return Route::Drop(RxDropReason::RateLimited);
@@ -1553,11 +1731,8 @@ mod tests {
     use crate::Ecn;
     use crate::FairShare;
     use crate::Initiator;
-    use crate::MvfstCid;
-    use crate::MvfstV2Fields;
     use crate::RxTime;
     use crate::TxLimits;
-    use crate::parse_v2;
     use crate::recovery::test_epoch;
     use crate::streams::prioritizer::MirroredUrgency;
     use crate::testing::TestRng;
@@ -1984,19 +2159,24 @@ mod tests {
     }
 
     #[test]
-    fn short_headers_for_other_workers_are_dropped() {
+    fn short_headers_for_other_workers_route_to_them() {
         let now = test_epoch();
         let mut endpoint = worker(2, 4);
         for first in [0, 1, 3, 4, 7, 255] {
             let packet = short_header([first, 1, 2, 3, 4, 5, 6, 7], 100);
+            let route = endpoint.route(now, &meta(now), &packet);
             assert!(
-                matches!(
-                    endpoint.route(now, &meta(now), &packet),
-                    Route::Drop(RxDropReason::OtherWorker)
-                ),
-                "{first}"
+                matches!(route, Route::OtherWorker(worker) if worker == u16::from(first) % 4),
+                "{first}: {route:?}"
             );
         }
+        assert_eq!(
+            endpoint.take_counters(),
+            EndpointCounters {
+                other_worker: 6,
+                ..EndpointCounters::default()
+            }
+        );
     }
 
     fn v2_layout(host_id: u32, process: bool) -> CidLayout {
@@ -2085,12 +2265,10 @@ mod tests {
         // Byte 0 is congruent to this worker, so only byte 4 names another one.
         for worker in [1, 3, 5, 255] {
             let packet = short_header([0x82, 0x12, 0x34, 0x56, worker, 0, 1, 2], 100);
+            let route = endpoint.route(now, &meta(now), &packet);
             assert!(
-                matches!(
-                    endpoint.route(now, &meta(now), &packet),
-                    Route::Drop(RxDropReason::OtherWorker)
-                ),
-                "worker byte {worker}"
+                matches!(route, Route::OtherWorker(named) if named == u16::from(worker) % 4),
+                "worker byte {worker}: {route:?}"
             );
         }
         // Byte 0 is not, and byte 4 names this worker modulo the count.
@@ -2143,6 +2321,498 @@ mod tests {
         }
     }
 
+    /// The host ID of [`v2_worker`].
+    const HOST: u32 = 0x12_3456;
+    /// The previous host ID of [`v2_worker`].
+    const PREV_HOST: u32 = 0x65_4321;
+
+    /// Returns worker 0 of 2 under the version 2 layout of [`HOST`], previous host [`PREV_HOST`]
+    /// and process 0.
+    fn v2_worker() -> Endpoint {
+        worker_with(
+            0,
+            2,
+            CidLayout::MvfstV2 {
+                host_id: HOST,
+                prev_host_id: PREV_HOST,
+                process: false,
+            },
+        )
+    }
+
+    /// Returns the version 2 connection ID of `host_id`, `worker` and `process`.
+    fn v2_cid(host_id: u32, worker: u8, process: bool) -> [u8; 8] {
+        let fields = MvfstV2Fields {
+            host_id,
+            worker,
+            process,
+        };
+        fields.encode([0x15, 0, 0, 0, 0, 0x2a, 3, 4])[..]
+            .try_into()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_short_header_for_a_version_1_or_3_id_gets_a_reset_counted_as_wrong_host() {
+        let now = test_epoch();
+        for first in [0x45, 0xc5] {
+            let mut endpoint = v2_worker();
+            let packet = short_header([first, 0x12, 0x34, 0x56, 0, 0, 1, 2], 100);
+            let reset = reply(endpoint.route(now, &meta(now), &packet));
+            assert_eq!(reset.kind(), StatelessKind::Reset, "{first:#x}");
+            assert_eq!(
+                endpoint.take_counters(),
+                EndpointCounters {
+                    wrong_host: 1,
+                    stateless_resets: 1,
+                    ..EndpointCounters::default()
+                },
+                "{first:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_header_for_a_version_2_id_of_another_host_gets_a_reset_counted_as_wrong_host() {
+        let now = test_epoch();
+        // The host is read before the worker, so one naming another worker gets a reset too.
+        for worker in [0, 1] {
+            let mut endpoint = v2_worker();
+            let packet = short_header(v2_cid(0x77_7777, worker, false), 100);
+            let reset = reply(endpoint.route(now, &meta(now), &packet));
+            assert_eq!(reset.kind(), StatelessKind::Reset, "worker {worker}");
+            assert_eq!(
+                endpoint.take_counters(),
+                EndpointCounters {
+                    wrong_host: 1,
+                    stateless_resets: 1,
+                    ..EndpointCounters::default()
+                },
+                "worker {worker}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_header_of_this_worker_for_this_or_the_previous_host_counts_as_not_found() {
+        let now = test_epoch();
+        let unchanged = CidLayout::MvfstV2 {
+            host_id: HOST,
+            prev_host_id: 0,
+            process: false,
+        };
+        // As in mvfst, a host ID that never changed leaves 0 as the previous one.
+        for (mut endpoint, host_id) in [
+            (v2_worker(), HOST),
+            (v2_worker(), PREV_HOST),
+            (worker_with(0, 2, unchanged), 0),
+        ] {
+            let packet = short_header(v2_cid(host_id, 2, false), 100);
+            let reset = reply(endpoint.route(now, &meta(now), &packet));
+            assert_eq!(reset.kind(), StatelessKind::Reset, "{host_id:#x}");
+            assert_eq!(
+                endpoint.take_counters(),
+                EndpointCounters {
+                    not_found: 1,
+                    stateless_resets: 1,
+                    ..EndpointCounters::default()
+                },
+                "{host_id:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_header_of_this_worker_in_the_other_process_gets_a_reset_counted_as_cannot_forward() {
+        let now = test_epoch();
+        for host_id in [HOST, PREV_HOST] {
+            let mut endpoint = v2_worker();
+            let packet = short_header(v2_cid(host_id, 0, true), 100);
+            let reset = reply(endpoint.route(now, &meta(now), &packet));
+            assert_eq!(reset.kind(), StatelessKind::Reset, "{host_id:#x}");
+            assert_eq!(
+                endpoint.take_counters(),
+                EndpointCounters {
+                    cannot_forward: 1,
+                    stateless_resets: 1,
+                    ..EndpointCounters::default()
+                },
+                "{host_id:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_header_of_this_worker_and_process_that_no_chain_routes_gets_a_reset() {
+        let now = test_epoch();
+        let cid = v2_cid(HOST, 0, false);
+        let other = ConnectionId::new(&v2_cid(HOST, 0, true)).unwrap();
+        for chain in [None, Some(Claims(other))] {
+            let mut endpoint = v2_worker();
+            let linked = chain.is_some();
+            endpoint.set_cid_chain(chain.map(|chain| Box::new(chain) as Box<dyn CidChain>));
+            let reset = reply(endpoint.route(now, &meta(now), &short_header(cid, 100)));
+            assert_eq!(reset.kind(), StatelessKind::Reset, "linked {linked}");
+            assert_eq!(endpoint.take_counters().not_found, 1, "linked {linked}");
+        }
+    }
+
+    #[test]
+    fn a_short_header_of_this_worker_and_process_that_the_chain_routes_goes_to_the_predecessor() {
+        let now = test_epoch();
+        let cid = v2_cid(HOST, 0, false);
+        let mut endpoint = v2_worker();
+        let claimed = ConnectionId::new(&cid).unwrap();
+        endpoint.set_cid_chain(Some(Box::new(Claims(claimed))));
+        let route = endpoint.route(now, &meta(now), &short_header(cid, 100));
+        assert!(matches!(route, Route::Predecessor), "{route:?}");
+        assert_eq!(endpoint.take_counters(), EndpointCounters::default());
+    }
+
+    /// Returns a version 1 long-header packet whose first byte is `first`, for the Destination
+    /// Connection ID `dcid`; its payload is not encrypted, and routing does not read it.
+    fn long_header(first: u8, dcid: &[u8]) -> Vec<u8> {
+        let mut out = vec![first, 0, 0, 0, 1, u8::try_from(dcid.len()).unwrap()];
+        out.extend_from_slice(dcid);
+        out.extend_from_slice(&[8, 2, 2, 2, 2, 2, 2, 2, 2]);
+        out.extend_from_slice(&(0x4000_u16 | 40).to_be_bytes());
+        out.resize(out.len() + 40, 0x33);
+        out
+    }
+
+    #[test]
+    fn a_long_header_that_misses_is_classified_but_never_gets_a_reset() {
+        const HANDSHAKE: u8 = 0xe0;
+        const RETRY: u8 = 0xf0;
+        let now = test_epoch();
+        let none = EndpointCounters::default();
+        let [_, h1, h2, h3] = HOST.to_be_bytes();
+        let unknown_cid_version = EndpointCounters {
+            unknown_cid_version: 1,
+            ..none
+        };
+        let wrong_host = EndpointCounters {
+            wrong_host: 1,
+            ..none
+        };
+        let unknown_connection = EndpointCounters {
+            unknown_connection: 1,
+            ..none
+        };
+        let cases: [(&str, u8, Vec<u8>, &str, EndpointCounters); 12] = [
+            (
+                "version bits 0",
+                HANDSHAKE,
+                vec![0x05, h1, h2, h3, 0, 0, 1, 2],
+                "Drop(UnknownCidVersion)",
+                unknown_cid_version,
+            ),
+            (
+                "version 1",
+                HANDSHAKE,
+                vec![0x45, h1, h2, h3, 0, 0, 1, 2],
+                "Drop(WrongHost)",
+                wrong_host,
+            ),
+            (
+                "version 3",
+                HANDSHAKE,
+                vec![0xc5, h1, h2, h3, 0, 0, 1, 2],
+                "Drop(WrongHost)",
+                wrong_host,
+            ),
+            (
+                "a version 1 Retry",
+                RETRY,
+                vec![0x45, h1, h2, h3, 0, 0, 1, 2],
+                "Drop(WrongHost)",
+                wrong_host,
+            ),
+            (
+                "another host",
+                HANDSHAKE,
+                v2_cid(0x77_7777, 0, false).to_vec(),
+                "Drop(WrongHost)",
+                wrong_host,
+            ),
+            (
+                "another worker",
+                HANDSHAKE,
+                v2_cid(HOST, 3, false).to_vec(),
+                "OtherWorker(1)",
+                EndpointCounters {
+                    other_worker: 1,
+                    ..none
+                },
+            ),
+            (
+                "the other process",
+                HANDSHAKE,
+                v2_cid(PREV_HOST, 0, true).to_vec(),
+                "Drop(CannotForward)",
+                EndpointCounters {
+                    cannot_forward: 1,
+                    ..none
+                },
+            ),
+            (
+                "this worker and process",
+                HANDSHAKE,
+                v2_cid(HOST, 0, false).to_vec(),
+                "Drop(UnknownConnection)",
+                unknown_connection,
+            ),
+            (
+                "the previous host",
+                HANDSHAKE,
+                v2_cid(PREV_HOST, 2, false).to_vec(),
+                "Drop(UnknownConnection)",
+                unknown_connection,
+            ),
+            // mvfst parses a version 2 ID from 6 bytes and a version 3 ID from 7.
+            (
+                "a 5-byte version 2 ID",
+                HANDSHAKE,
+                vec![0x85, h1, h2, h3, 0],
+                "Drop(UnknownCidVersion)",
+                unknown_cid_version,
+            ),
+            (
+                "a 6-byte version 3 ID",
+                HANDSHAKE,
+                vec![0xc5, h1, h2, h3, 0, 0],
+                "Drop(UnknownCidVersion)",
+                unknown_cid_version,
+            ),
+            (
+                "a 7-byte version 3 ID",
+                HANDSHAKE,
+                vec![0xc5, h1, h2, h3, 0, 0, 1],
+                "Drop(WrongHost)",
+                wrong_host,
+            ),
+        ];
+        for (case, first, dcid, route, counters) in cases {
+            let mut endpoint = v2_worker();
+            let got = endpoint.route(now, &meta(now), &long_header(first, &dcid));
+            assert_eq!(format!("{got:?}"), route, "{case}");
+            assert_eq!(endpoint.take_counters(), counters, "{case}");
+        }
+        let mut endpoint = v2_worker();
+        let cid = v2_cid(HOST, 0, false);
+        endpoint.set_cid_chain(Some(Box::new(Claims(ConnectionId::new(&cid).unwrap()))));
+        let got = endpoint.route(now, &meta(now), &long_header(HANDSHAKE, &cid));
+        assert!(matches!(got, Route::Predecessor), "{got:?}");
+    }
+
+    #[test]
+    fn a_handshake_for_a_connection_id_under_4_bytes_is_dropped_as_an_invalid_packet_id() {
+        let now = test_epoch();
+        for dcid in [&[][..], &[0x85, 0x12, 0x34]] {
+            let mut endpoint = v2_worker();
+            let got = endpoint.route(now, &meta(now), &long_header(0xe0, dcid));
+            assert!(
+                matches!(got, Route::Drop(RxDropReason::InvalidPacketCid)),
+                "{dcid:?}: {got:?}"
+            );
+            assert_eq!(
+                endpoint.take_counters(),
+                EndpointCounters {
+                    invalid_packet_cid: 1,
+                    ..EndpointCounters::default()
+                },
+                "{dcid:?}"
+            );
+        }
+    }
+
+    /// Returns a Version Negotiation packet for the Destination Connection ID `dcid`, listing
+    /// version 1.
+    fn version_negotiation_for(dcid: &[u8]) -> Vec<u8> {
+        let mut out = vec![0xaa, 0, 0, 0, 0, u8::try_from(dcid.len()).unwrap()];
+        out.extend_from_slice(dcid);
+        out.extend_from_slice(&[8, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 1]);
+        out
+    }
+
+    #[test]
+    fn a_version_negotiation_packet_that_misses_is_classified_as_a_long_header() {
+        let now = test_epoch();
+        let none = EndpointCounters::default();
+        let [_, h1, h2, h3] = HOST.to_be_bytes();
+        let cases: [(&str, Vec<u8>, &str, EndpointCounters); 6] = [
+            (
+                "a 3-byte ID",
+                vec![0x85, h1, h2],
+                "Drop(InvalidPacketCid)",
+                EndpointCounters {
+                    invalid_packet_cid: 1,
+                    ..none
+                },
+            ),
+            (
+                "version bits 0",
+                vec![0x05, h1, h2, h3, 0, 0, 1, 2],
+                "Drop(UnknownCidVersion)",
+                EndpointCounters {
+                    unknown_cid_version: 1,
+                    ..none
+                },
+            ),
+            (
+                "another host",
+                v2_cid(0x77_7777, 0, false).to_vec(),
+                "Drop(WrongHost)",
+                EndpointCounters {
+                    wrong_host: 1,
+                    ..none
+                },
+            ),
+            (
+                "another worker",
+                v2_cid(HOST, 3, false).to_vec(),
+                "OtherWorker(1)",
+                EndpointCounters {
+                    other_worker: 1,
+                    ..none
+                },
+            ),
+            (
+                "the other process",
+                v2_cid(HOST, 0, true).to_vec(),
+                "Drop(CannotForward)",
+                EndpointCounters {
+                    cannot_forward: 1,
+                    ..none
+                },
+            ),
+            (
+                "this worker and process",
+                v2_cid(HOST, 0, false).to_vec(),
+                "Drop(UnknownConnection)",
+                EndpointCounters {
+                    unknown_connection: 1,
+                    ..none
+                },
+            ),
+        ];
+        for (case, dcid, route, counters) in cases {
+            let mut endpoint = v2_worker();
+            let packet = version_negotiation_for(&dcid);
+            assert!(
+                matches!(Header::parse(&packet, 8), Ok(Header::VersionNegotiation(_))),
+                "{case}"
+            );
+            let got = endpoint.route(now, &meta(now), &packet);
+            assert_eq!(format!("{got:?}"), route, "{case}");
+            assert_eq!(endpoint.take_counters(), counters, "{case}");
+        }
+        // The byte-0 layout does not classify long headers.
+        let mut endpoint = worker(0, 2);
+        let got = endpoint.route(now, &meta(now), &version_negotiation_for(&[1, 2, 3]));
+        assert!(
+            matches!(got, Route::Drop(RxDropReason::UnknownConnection)),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn an_initial_or_0rtt_packet_for_this_host_and_another_worker_routes_to_that_worker() {
+        let now = test_epoch();
+        let initial_for = |cid: [u8; 8]| {
+            let mut packet = initial(1200, 8);
+            packet[6..14].copy_from_slice(&cid);
+            packet
+        };
+        let zero_rtt_for = |cid: [u8; 8]| long_header(0xd0, &cid);
+        let other_host = 0x77_7777;
+        let cases = [
+            (
+                "an Initial",
+                initial_for(v2_cid(HOST, 1, false)),
+                "OtherWorker(1)",
+            ),
+            (
+                "an Initial of the previous host",
+                initial_for(v2_cid(PREV_HOST, 3, true)),
+                "OtherWorker(1)",
+            ),
+            (
+                "an Initial of another host",
+                initial_for(v2_cid(other_host, 1, false)),
+                "Accept",
+            ),
+            (
+                "an Initial of this worker",
+                initial_for(v2_cid(HOST, 2, false)),
+                "Accept",
+            ),
+            (
+                "a 0-RTT packet",
+                zero_rtt_for(v2_cid(HOST, 1, false)),
+                "OtherWorker(1)",
+            ),
+            (
+                "a 0-RTT packet of another host",
+                zero_rtt_for(v2_cid(other_host, 1, false)),
+                "Drop(UnknownConnection)",
+            ),
+            (
+                "a 0-RTT packet of this worker",
+                zero_rtt_for(v2_cid(HOST, 0, false)),
+                "Drop(UnknownConnection)",
+            ),
+        ];
+        for (case, packet, expected) in cases {
+            let mut endpoint = v2_worker();
+            let got = match endpoint.route(now, &meta(now), &packet) {
+                Route::Accept(_) => "Accept".to_owned(),
+                route => format!("{route:?}"),
+            };
+            assert_eq!(got, expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_short_header_naming_another_worker_routes_to_it_modulo_the_worker_count() {
+        let now = test_epoch();
+        let mut endpoint = v2_worker();
+        // As one too short to open; both name the worker in byte 4.
+        for len in [100, 28] {
+            for (byte, worker) in [(1, 1), (3, 1)] {
+                let packet = short_header(v2_cid(HOST, byte, false), len);
+                let route = endpoint.route(now, &meta(now), &packet);
+                assert!(
+                    matches!(route, Route::OtherWorker(named) if named == worker),
+                    "{len} bytes, worker byte {byte}: {route:?}"
+                );
+            }
+        }
+        // A worker byte of 2 names this worker, worker 0 of 2.
+        let packet = short_header(v2_cid(HOST, 2, false), 100);
+        let reset = reply(endpoint.route(now, &meta(now), &packet));
+        assert_eq!(reset.kind(), StatelessKind::Reset);
+    }
+
+    #[test]
+    fn a_short_header_for_an_id_with_version_bits_0_is_dropped_without_a_reset() {
+        let now = test_epoch();
+        let mut endpoint = v2_worker();
+        let packet = short_header([0x05, 0x12, 0x34, 0x56, 0, 0, 1, 2], 100);
+        let route = endpoint.route(now, &meta(now), &packet);
+        assert!(
+            matches!(route, Route::Drop(RxDropReason::UnknownCidVersion)),
+            "{route:?}"
+        );
+        assert_eq!(
+            endpoint.take_counters(),
+            EndpointCounters {
+                unknown_cid_version: 1,
+                ..EndpointCounters::default()
+            }
+        );
+    }
+
     #[test]
     fn unknown_short_headers_get_a_smaller_stateless_reset() {
         let now = test_epoch();
@@ -2190,10 +2860,7 @@ mod tests {
             );
         }
         let route = endpoint.route(now, &meta(now), &short_header([7; 8], 28));
-        assert!(
-            matches!(route, Route::Drop(RxDropReason::OtherWorker)),
-            "{route:?}"
-        );
+        assert!(matches!(route, Route::OtherWorker(3)), "{route:?}");
         let route = endpoint.route(now, &meta(now), &short_header([6; 8], 8));
         assert!(
             matches!(route, Route::Drop(RxDropReason::Malformed)),
@@ -2214,7 +2881,7 @@ mod tests {
         let mut endpoint = Endpoint::new(zero, Some(setup.pair().server));
         assert!(matches!(
             endpoint.route(now, &meta(now), &[0x41; 100]),
-            Route::Drop(RxDropReason::UnknownConnection)
+            Route::Drop(RxDropReason::NotFound)
         ));
 
         let mut endpoint = server(&setup);
@@ -3280,7 +3947,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_the_limiter_refuses_counts_only_the_rate_limit() {
+    fn a_reset_the_limiter_refuses_counts_the_rate_limit_besides_the_miss() {
         let now = test_epoch();
         let mut endpoint = worker(2, 4);
         let trigger = short_header([6, 1, 2, 3, 4, 5, 6, 7], 100);
@@ -3288,10 +3955,77 @@ mod tests {
             reply(endpoint.route(now, &meta(now), &trigger));
         }
         let expected = EndpointCounters {
+            not_found: 1,
             replies_rate_limited: 1,
             ..EndpointCounters::default()
         };
         assert_eq!(counted(&mut endpoint, now, &trigger), expected);
+    }
+
+    #[test]
+    fn a_classified_miss_counts_once_whatever_becomes_of_its_reset() {
+        let now = test_epoch();
+        let none = EndpointCounters::default();
+        let cases = [
+            (
+                "wrong host",
+                v2_worker(),
+                short_header(v2_cid(0x77_7777, 0, false), 100),
+                EndpointCounters {
+                    wrong_host: 1,
+                    ..none
+                },
+            ),
+            (
+                "not found",
+                v2_worker(),
+                short_header(v2_cid(HOST, 0, false), 100),
+                EndpointCounters {
+                    not_found: 1,
+                    ..none
+                },
+            ),
+            (
+                "not found under the byte-0 layout",
+                worker(2, 4),
+                short_header([6, 1, 2, 3, 4, 5, 6, 7], 100),
+                EndpointCounters {
+                    not_found: 1,
+                    ..none
+                },
+            ),
+        ];
+        for (case, mut endpoint, trigger, reason) in cases {
+            let built = EndpointCounters {
+                stateless_resets: 1,
+                ..reason
+            };
+            assert_eq!(counted(&mut endpoint, now, &trigger), built, "{case}");
+            for _ in 1..ReplyLimiter::BURST {
+                reply(endpoint.route(now, &meta(now), &trigger));
+            }
+            let refused = EndpointCounters {
+                replies_rate_limited: 1,
+                ..reason
+            };
+            assert_eq!(counted(&mut endpoint, now, &trigger), refused, "{case}");
+        }
+        // With zero-length IDs, a trigger of 21 bytes parses, and is too short for a reset.
+        let zero = EndpointConfig::builder([7; 32])
+            .local_cid_len(0)
+            .build()
+            .unwrap();
+        let mut endpoint = Endpoint::new(zero, Some(Setup::default().pair().server));
+        let route = endpoint.route(now, &meta(now), &[0x41; 21]);
+        assert!(
+            matches!(route, Route::Drop(RxDropReason::NotFound)),
+            "{route:?}"
+        );
+        let not_found = EndpointCounters {
+            not_found: 1,
+            ..none
+        };
+        assert_eq!(endpoint.take_counters(), not_found);
     }
 
     #[test]
@@ -3382,6 +4116,7 @@ mod tests {
         assert_eq!(
             counted(&mut worker(2, 4), now, &reset),
             EndpointCounters {
+                not_found: 1,
                 stateless_resets: 1,
                 ..none
             }

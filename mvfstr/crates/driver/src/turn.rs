@@ -3611,6 +3611,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 }
                 Route::Stateless(reply) => replies.push(reply),
                 Route::Drop(_) => {}
+                // Dropped, as the endpoint counted it, until the workers forward to each other.
+                Route::OtherWorker(_) => {}
+                // Dropped until a driver links its endpoint to a predecessor.
+                Route::Predecessor => {
+                    debug_assert!(false, "no endpoint is linked to a predecessor");
+                }
             }
         }
     }
@@ -3714,6 +3720,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                         }
                     }
                     Route::Drop(_) => {}
+                    // Dropped, as the endpoint counted it, until the workers forward to each other.
+                    Route::OtherWorker(_) => {}
+                    // Dropped until a driver links its endpoint to a predecessor.
+                    Route::Predecessor => {
+                        debug_assert!(false, "no endpoint is linked to a predecessor");
+                    }
                 }
             }
             at.buffers += 1;

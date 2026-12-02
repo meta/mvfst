@@ -20,6 +20,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use mvfstr_io::Backend;
 use mvfstr_proto::AppCode;
+use mvfstr_proto::CidLayout;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::CongestionControl;
 use mvfstr_proto::ConnEvent;
@@ -149,6 +150,10 @@ struct Plan {
     limits: Limits,
     /// The steering group the server is worker 0 of.
     steering: Option<Arc<Steering>>,
+    /// The worker index and count of a server without a steering group.
+    worker: Option<(u16, u16)>,
+    /// The layout of the connection IDs the server issues.
+    cid_layout: CidLayout,
     /// The health check token the server answers, if any.
     health_check: Option<&'static [u8]>,
 }
@@ -163,6 +168,8 @@ impl Default for Plan {
             len: Some(0),
             limits: Limits::default(),
             steering: None,
+            worker: None,
+            cid_layout: CidLayout::Random,
             health_check: None,
         }
     }
@@ -224,6 +231,8 @@ impl Rig {
             len,
             limits,
             steering,
+            worker,
+            cid_layout,
             health_check,
         } = plan;
         let endpoint = match health_check {
@@ -256,7 +265,15 @@ impl Rig {
             net: Some(lab.net.clone()),
             ..MemOptions::default()
         };
-        let mut server = EndpointDriver::builder(Arc::clone(&endpoint), app);
+        let server_endpoint = endpoint
+            .to_builder()
+            .cid_layout(cid_layout)
+            .build()
+            .expect("an endpoint config");
+        let mut server = EndpointDriver::builder(server_endpoint, app);
+        if let Some((index, count)) = worker {
+            server = server.worker(index, count);
+        }
         if let Some(group) = steering {
             server = server.worker(0, group.workers()).steering(group);
         }
@@ -767,6 +784,49 @@ fn an_unknown_short_or_long_header_counts_connection_not_found_once() {
         (counters.connection_not_found, counters.stateless_resets),
         (2, 1)
     );
+}
+
+#[test]
+fn a_short_header_for_another_worker_without_a_group_is_dropped_and_counted_forwarded_out() {
+    let host_id = 0x12_3456;
+    let [_, h1, h2, h3] = u32::to_be_bytes(host_id);
+    let v2 = CidLayout::MvfstV2 {
+        host_id,
+        prev_host_id: 0,
+        process: false,
+    };
+    for (cid_layout, dcid) in [
+        (CidLayout::Random, [1, 2, 3, 4, 5, 6, 7, 8]),
+        (v2, [0x85, h1, h2, h3, 1, 0, 7, 8]),
+    ] {
+        let rig = Rig::new(Plan {
+            worker: Some((0, 2)),
+            cid_layout,
+            ..Plan::default()
+        });
+        let mut data = unknown_short_header(100);
+        data[1..9].copy_from_slice(&dcid);
+        rig.lab.net.inject(
+            SERVER,
+            Arrival {
+                src: nth_socket(50),
+                stride: 100,
+                data,
+            },
+        );
+        rig.lab.settle();
+        let c = rig.take_server().counters;
+        assert_eq!(
+            (
+                c.forwarded_out,
+                c.connection_not_found,
+                c.stateless_resets,
+                c.packets_sent
+            ),
+            (1, 0, 0, 0),
+            "{cid_layout:?}"
+        );
+    }
 }
 
 #[test]

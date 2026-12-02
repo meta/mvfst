@@ -141,9 +141,9 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
     }
 
     /// Makes the driver worker `index` of `count` workers whose drivers bind the same server
-    /// address. Every connection ID its endpoint issues then names that worker, and a short-header
-    /// packet that names another worker is dropped rather than answered with a stateless reset.
-    /// Without this call the endpoint config is used as given.
+    /// address. Every connection ID its endpoint issues then names that worker, and a packet that
+    /// names another worker is dropped rather than answered with a stateless reset. Without this
+    /// call the endpoint config is used as given.
     pub fn worker(mut self, index: u16, count: u16) -> Self {
         self.worker = Some((index, count));
         self

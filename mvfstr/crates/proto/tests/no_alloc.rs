@@ -19,6 +19,9 @@
 //! short-request and first-push censuses pin their count, and the other censuses assert their count
 //! as an upper bound. A global allocator counts every allocation on each test's thread, and the
 //! binary holds only these tests.
+//!
+//! Bulk send is counted under the version 2 connection ID layout too, where route misses that
+//! drop allocate nothing.
 
 use std::alloc::GlobalAlloc;
 use std::alloc::Layout;
@@ -35,6 +38,7 @@ use mvfstr_crypto::KeyUpdater;
 use mvfstr_crypto::TrafficSecret;
 use mvfstr_proto::AcceptError;
 use mvfstr_proto::Bytes;
+use mvfstr_proto::CidLayout;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::CongestionControl;
 use mvfstr_proto::ConnKey;
@@ -925,6 +929,115 @@ fn census_bulk_receive_under_one_percent_loss() {
         "bulk receive with consume under one percent loss: {}",
         window.allocations
     );
+}
+
+/// The host ID of a census server that issues version 2 connection IDs.
+const V2_HOST: u32 = 0x0a_0b0c;
+
+/// Returns a census config whose server is worker 0 of 2 and issues version 2 connection IDs of
+/// [`V2_HOST`] and process 0, and whose client keeps the default layout.
+fn v2_census_config() -> PairConfig {
+    let mut config = census_config();
+    config.client_endpoint = Some(config.endpoint.clone());
+    config.endpoint = EndpointConfig::builder([7; 32])
+        .worker(0, 2)
+        .cid_layout(CidLayout::MvfstV2 {
+            host_id: V2_HOST,
+            prev_host_id: 0,
+            process: false,
+        })
+        .build()
+        .expect("an endpoint config");
+    config
+}
+
+#[test]
+fn census_bulk_send_under_the_version_2_layout_allocates_nothing() {
+    // The server routes each of the client's short headers to its connection on the way.
+    let window = bulk_census(connected(v2_census_config()), Side::Server, 2000, 2000);
+    assert!(window.acks > 0, "the server processes ACKs");
+    assert_eq!(
+        window.allocations, 0,
+        "bulk send under the version 2 layout"
+    );
+}
+
+/// Returns a short header of 100 bytes for the connection ID `dcid`.
+fn short_header(dcid: [u8; 8]) -> Vec<u8> {
+    let mut out = vec![0x41];
+    out.extend_from_slice(&dcid);
+    out.resize(100, 0x5a);
+    out
+}
+
+/// Returns a version 1 Handshake packet for the connection ID `dcid`, whose payload is not
+/// encrypted, since routing reads only the header.
+fn handshake(dcid: &[u8]) -> Vec<u8> {
+    let mut out = vec![
+        0xe0,
+        0,
+        0,
+        0,
+        1,
+        u8::try_from(dcid.len()).expect("a short ID"),
+    ];
+    out.extend_from_slice(dcid);
+    out.extend_from_slice(&[8, 2, 2, 2, 2, 2, 2, 2, 2]);
+    out.extend_from_slice(&(0x4000_u16 | 40).to_be_bytes());
+    out.resize(out.len() + 40, 0x33);
+    out
+}
+
+#[test]
+fn route_misses_that_drop_allocate_nothing_under_the_version_2_layout() {
+    let mut pair = connected(v2_census_config());
+    let now = pair.now;
+    let meta = RxMeta {
+        src: pair.client.addr,
+        dst_ip: Some(pair.server.addr.ip()),
+        ecn: Ecn::NotEct,
+        ttl: None,
+        stride: 0,
+        rx_time: RxTime::at(now),
+    };
+    let [_, h1, h2, h3] = V2_HOST.to_be_bytes();
+    let misses = [
+        (
+            "version bits 0",
+            short_header([0x05, h1, h2, h3, 0, 0, 1, 2]),
+        ),
+        (
+            "another worker",
+            short_header([0x85, h1, h2, h3, 1, 0, 1, 2]),
+        ),
+        (
+            "a version 1 Handshake",
+            handshake(&[0x45, 1, 2, 3, 4, 5, 6, 7]),
+        ),
+        (
+            "a Handshake of another host",
+            handshake(&[0x85, 9, 9, 9, 0, 0, 1, 2]),
+        ),
+        (
+            "a Handshake of the other process",
+            handshake(&[0x85, h1, h2, h3, 0, 0x80, 1, 2]),
+        ),
+        (
+            "an unknown Handshake",
+            handshake(&[0x85, h1, h2, h3, 0, 0, 1, 2]),
+        ),
+        ("a Handshake with a 3-byte ID", handshake(&[0x85, h1, h2])),
+    ];
+    for (case, datagram) in misses {
+        let before = ALLOCATIONS.with(Cell::get);
+        let route = pair.server.endpoint.route(now, &meta, &datagram);
+        let allocations = ALLOCATIONS.with(Cell::get) - before;
+        assert_eq!(allocations, 0, "{case}: {route:?}");
+        assert!(
+            matches!(route, Route::Drop(_) | Route::OtherWorker(_)),
+            "{case}: {route:?}"
+        );
+    }
 }
 
 /// The STREAM frames of a census read cycle.

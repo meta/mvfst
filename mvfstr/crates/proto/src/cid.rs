@@ -53,9 +53,9 @@ pub enum CidLayout {
         /// The host ID. IDs carry its low 24 bits: an endpoint truncates a wider one and counts
         /// it in [`Endpoint::host_id_truncations`](crate::Endpoint::host_id_truncations).
         host_id: u32,
-        /// The host ID before the last change, or 0 if it has not changed, as in mvfst. The
-        /// endpoint does not read it: the IDs it issues carry `host_id`, and route misses do not
-        /// check the host.
+        /// The host ID before the last change, or 0 if it has not changed, as in mvfst. The IDs
+        /// the endpoint issues carry `host_id`, but a route miss takes a version 2 ID of either
+        /// host, by its low 24 bits, as one of this host.
         prev_host_id: u32,
         /// The process bit, which differs between a server process and the one that takes over
         /// its sockets.
@@ -67,6 +67,15 @@ impl CidLayout {
     /// Returns whether the layout's host ID is wider than the 24 bits that a version 2 ID carries.
     pub(crate) fn has_wide_host_id(&self) -> bool {
         matches!(*self, Self::MvfstV2 { host_id, .. } if host_id > MAX_HOST_ID)
+    }
+
+    /// Returns the low 24 bits of the layout's previous host ID, which the IDs issued under it
+    /// carry, or 0 under [`CidLayout::Random`].
+    pub(crate) fn prev_host_id(&self) -> u32 {
+        match *self {
+            Self::MvfstV2 { prev_host_id, .. } => prev_host_id & MAX_HOST_ID,
+            Self::Random => 0,
+        }
     }
 }
 
@@ -232,6 +241,12 @@ impl CidGenerator {
             }
         }
         ConnectionId::new(id).expect("should fit: the config caps the length")
+    }
+
+    /// Returns the fields of every ID under [`CidLayout::MvfstV2`], or `None` under
+    /// [`CidLayout::Random`].
+    pub(crate) fn v2(&self) -> Option<MvfstV2Fields> {
+        self.v2
     }
 
     /// Returns the worker `cid` names, or `None` when one worker issues every ID or, under

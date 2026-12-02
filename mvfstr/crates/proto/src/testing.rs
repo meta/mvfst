@@ -840,9 +840,10 @@ impl Pair {
                 }
                 Route::Stateless(reply) => self.to_client.send(now, reply.datagram().to_vec()),
                 Route::Drop(reason) => peer.drops.push(reason),
-                Route::Existing(_) | Route::Accept(_) => {
-                    peer.drops.push(RxDropReason::UnknownConnection)
-                }
+                Route::Existing(_)
+                | Route::Accept(_)
+                | Route::OtherWorker(_)
+                | Route::Predecessor => peer.drops.push(RxDropReason::UnknownConnection),
             }
         }
         recv(peer, now, src, batch);

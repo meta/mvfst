@@ -353,16 +353,18 @@ pub struct StatsBlock {
     /// connections' drops, and the endpoint's malformed long headers (`PARSE_ERROR_LONG_HEADER`),
     /// unsupported versions (`INVALID_PACKET_VERSION`), Initials in datagrams under 1,200 bytes
     /// (`INVALID_PACKET_SIZE`, as mvfst drops them), datagrams the server socket's kernel cut short
-    /// (`INVALID_PACKET_SIZE`, which mvfst drops without counting) and datagrams from blocked
-    /// source ports (`INVALID_SRC_PORT`, counted once). [`PacketDrop::IntegrityLimit`] has no
-    /// mvfst reason and feeds `quic_mvfstr_integrity_limit_drop` instead.
+    /// (`INVALID_PACKET_SIZE`, which mvfst drops without counting), datagrams from blocked source
+    /// ports (`INVALID_SRC_PORT`, counted once) and long headers for unknown connection IDs too
+    /// short to be a server's (`INVALID_PACKET_CID`). [`PacketDrop::IntegrityLimit`] has no mvfst
+    /// reason and feeds `quic_mvfstr_integrity_limit_drop` instead.
     pub drops: [u64; PacketDrop::COUNT],
     /// Packets the connections buffered until they could open them, in their receive batches and
     /// in the datagram of each new connection (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`,
     /// as mvfst counts each 1-RTT packet it buffers for its keys).
     pub buffered_for_keys: u64,
-    /// Datagrams for unknown connections that no other worker took, stateless resets included
-    /// (`packet_drop_reason_CONNECTION_NOT_FOUND`).
+    /// Datagrams for unknown connections that no other worker took and that have no other reason,
+    /// and short headers for this worker and process whether or not their stateless reset was
+    /// built (`packet_drop_reason_CONNECTION_NOT_FOUND`).
     pub connection_not_found: u64,
     /// Initials that came to an endpoint that does not serve
     /// (`packet_drop_reason_WORKER_NOT_INITIALIZED`).
@@ -374,6 +376,15 @@ pub struct StatsBlock {
     /// It stays 0: mvfst's read path does not pass an empty datagram on, and the driver skips
     /// empty datagrams too.
     pub invalid_packet_initial_byte: u64,
+    /// Route misses for a connection ID that mvfst does not parse
+    /// (`packet_drop_reason_UNKNOWN_CID_VERSION`).
+    pub unknown_cid_version: u64,
+    /// Route misses for another host, whether or not their stateless reset was built
+    /// (`packet_drop_reason_ROUTING_ERROR_WRONG_HOST`).
+    pub wrong_host: u64,
+    /// Route misses for this worker in the other process, whether or not their stateless reset
+    /// was built (`packet_drop_reason_CANNOT_FORWARD_DATA`).
+    pub cannot_forward: u64,
     /// Client Initials by the version at the same index of [`INITIAL_VERSIONS`]
     /// (`received_client_initial_<VERSION>`).
     pub initials: [u64; INITIAL_VERSIONS.len()],
@@ -413,7 +424,7 @@ pub struct StatsBlock {
     pub health_checks: u64,
     /// Stateless replies the rate limit refused (`quic_mvfstr_stateless_reply_rate_limited`).
     pub replies_rate_limited: u64,
-    /// Short headers for connection IDs of another worker (`quic_mvfstr_forwarded_out`).
+    /// Datagrams whose connection ID names another worker (`quic_mvfstr_forwarded_out`).
     pub forwarded_out: u64,
     /// Client Initials the new connection gate turned away (`new_connection_attempts_rejected`).
     pub gate_refusals: u64,
@@ -893,6 +904,7 @@ impl Collector {
             unsupported_version,
             not_listening,
             other_worker,
+            not_found,
             version_negotiations,
             stateless_resets,
             refusals,
@@ -902,9 +914,10 @@ impl Collector {
             accept_packets,
             accept_drops,
             accept_buffered,
-            wrong_host: _,
-            unknown_cid_version: _,
-            cannot_forward: _,
+            wrong_host,
+            unknown_cid_version,
+            cannot_forward,
+            invalid_packet_cid,
             conns_rate_limited: _,
             new_tokens_received: _,
             token_decrypt_failures: _,
@@ -923,9 +936,12 @@ impl Collector {
         block.initials_unknown += u64::from(initials_unknown);
         block.initials_reserved += u64::from(initials_reserved);
         block.drops[PacketDrop::ParseErrorLongHeader.index()] += u64::from(malformed);
-        // mvfst counts CONNECTION_NOT_FOUND for each short header it answers with a reset.
         block.connection_not_found +=
-            u64::from(unknown_connection).saturating_sub(steered) + u64::from(stateless_resets);
+            u64::from(unknown_connection).saturating_sub(steered) + u64::from(not_found);
+        block.unknown_cid_version += u64::from(unknown_cid_version);
+        block.wrong_host += u64::from(wrong_host);
+        block.cannot_forward += u64::from(cannot_forward);
+        block.drops[PacketDrop::InvalidPacketCid.index()] += u64::from(invalid_packet_cid);
         block.drops[PacketDrop::InvalidPacketSize.index()] += u64::from(short_initial);
         block.drops[PacketDrop::InvalidPacketVersion.index()] += u64::from(unsupported_version);
         block.worker_not_initialized += u64::from(not_listening);
@@ -1666,6 +1682,30 @@ mod tests {
             ..EndpointCounters::default()
         });
         assert_eq!(take(&mut collector).connection_not_found, 1);
+    }
+
+    #[test]
+    fn route_miss_reasons_fold_apart_and_only_not_found_is_connection_not_found() {
+        let mut collector = Collector::default();
+        collector.steered_unknown();
+        collector.fold_endpoint(EndpointCounters {
+            unknown_connection: 3,
+            not_found: 4,
+            wrong_host: 5,
+            unknown_cid_version: 6,
+            cannot_forward: 7,
+            invalid_packet_cid: 8,
+            stateless_resets: 9,
+            ..EndpointCounters::default()
+        });
+        let c = take(&mut collector);
+        assert_eq!(
+            (c.wrong_host, c.unknown_cid_version, c.cannot_forward),
+            (5, 6, 7)
+        );
+        assert_eq!(c.drops[PacketDrop::InvalidPacketCid.index()], 8);
+        // Every reset counts, whatever its miss, but only a miss not found is CONNECTION_NOT_FOUND.
+        assert_eq!((c.connection_not_found, c.stateless_resets), (3 - 1 + 4, 9));
     }
 
     #[test]

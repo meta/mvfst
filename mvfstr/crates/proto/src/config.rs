@@ -183,8 +183,9 @@ impl EndpointConfigBuilder {
 
     /// Makes this endpoint worker `index` of `count` workers, at most 256, that share the address.
     /// With several, each ID it issues names the worker in its first byte, or in byte 4 under
-    /// [`CidLayout::MvfstV2`], and short-header packets that name another worker are dropped rather
-    /// than answered. Default: worker 0 of 1.
+    /// [`CidLayout::MvfstV2`], and packets that name another worker route to it as
+    /// [`Route::OtherWorker`](crate::Route::OtherWorker) rather than being answered. Default:
+    /// worker 0 of 1.
     pub fn worker(mut self, index: u16, count: u16) -> Self {
         self.config.worker_index = index;
         self.config.worker_count = count;
