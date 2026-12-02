@@ -316,6 +316,8 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     turn_handshakes: Cell<usize>,
     /// `poll_send` calls that returned `Ready` without pushing a byte or finishing.
     empty_ready_polls: Cell<u64>,
+    /// See [`EndpointStats::empty_app_visits`].
+    empty_app_visits: Cell<u64>,
     requeues: Cell<u64>,
     socket_stops: Cell<u64>,
     contained_panics: Cell<u64>,
@@ -774,6 +776,9 @@ pub struct EndpointStats {
     /// `poll_send` calls that returned `Ready` without pushing a byte or finishing, each treated
     /// as `Pending`.
     pub empty_ready_polls: u64,
+    /// Application visits to a connection that did not hand its session an event or readiness
+    /// edge, poll a producer, or run `poll_session` or `on_quiesce`.
+    pub empty_app_visits: u64,
     /// Transmit attempts that filled their batch and went back to the tail of the phase.
     pub requeues: u64,
     /// Transmit attempts a socket refused; each connection gets another attempt once the socket
@@ -1134,6 +1139,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             turn_polls: Cell::new(0),
             turn_handshakes: Cell::new(0),
             empty_ready_polls: Cell::new(0),
+            empty_app_visits: Cell::new(0),
             requeues: Cell::new(0),
             socket_stops: Cell::new(0),
             contained_panics: Cell::new(0),
@@ -1464,6 +1470,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         EndpointStats {
             turns: self.turns.get(),
             empty_ready_polls: self.empty_ready_polls.get(),
+            empty_app_visits: self.empty_app_visits.get(),
             requeues: self.requeues.get(),
             socket_stops: self.socket_stops.get(),
             contained_panics: self.contained_panics.get(),
@@ -2455,6 +2462,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             ..
         } = entry;
         let stats = &*self.stats;
+        let polls_before = self.turn_polls.get();
+        let mut handed = false;
         if deliver(
             conn,
             session,
@@ -2464,10 +2473,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             &mut dirty,
             stats,
             marks,
+            &mut handed,
         ) {
             return true;
         }
-        if mem::take(quiesce_due) {
+        let quiesced = mem::take(quiesce_due);
+        if quiesced {
             session.on_quiesce(&mut Conn::new(conn, now, wake, &mut dirty, marks));
             if deliver(
                 conn,
@@ -2478,11 +2489,13 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 &mut dirty,
                 stats,
                 marks,
+                &mut handed,
             ) {
                 return true;
             }
         }
-        if mem::take(app_due) {
+        let due = mem::take(app_due);
+        if due {
             let mut cx = Context::from_waker(app_waker);
             let _ =
                 session.poll_session(&mut cx, &mut Conn::new(conn, now, wake, &mut dirty, marks));
@@ -2495,6 +2508,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 &mut dirty,
                 stats,
                 marks,
+                &mut handed,
             ) {
                 return true;
             }
@@ -2649,6 +2663,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             &mut dirty,
             stats,
             marks,
+            &mut handed,
         ) {
             return true;
         }
@@ -2657,6 +2672,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         dirty |= conn.take_frames_due();
         if dirty {
             self.mark_dirty(key, entry);
+        }
+        if !(handed || quiesced || due) && self.turn_polls.get() == polls_before {
+            self.empty_app_visits.set(self.empty_app_visits.get() + 1);
         }
         self.stats
             .borrow_mut()
@@ -4407,7 +4425,8 @@ impl<A: QuicApplication, B: Backend> Drop for Core<A, B> {
 }
 
 /// Hands the session the connection's events and stream readiness edges until both run out or the
-/// session has received `Drained`, the last event; returns whether it has.
+/// session has received `Drained`, the last event; returns whether it has. Sets `handed` if it
+/// hands the session anything.
 #[expect(
     clippy::too_many_arguments,
     reason = "the parts of one connection's entry, borrowed apart from its session"
@@ -4421,6 +4440,7 @@ fn deliver<S: QuicSession>(
     dirty: &mut bool,
     stats: &RefCell<Collector>,
     marks: &mut ConnMarks,
+    handed: &mut bool,
 ) -> bool {
     loop {
         if let Some(event) = conn.poll_event() {
@@ -4442,6 +4462,7 @@ fn deliver<S: QuicSession>(
         } else {
             return false;
         }
+        *handed = true;
     }
 }
 

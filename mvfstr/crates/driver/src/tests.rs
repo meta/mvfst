@@ -10404,7 +10404,7 @@ struct DeadlineLab<S: QuicSession> {
     server: EndpointHandle<App<S>, MemBackend>,
     server_task: usize,
     /// The client driver, kept running.
-    _client: EndpointHandle<LabApp, MemBackend>,
+    client: EndpointHandle<LabApp, MemBackend>,
     /// The client connections' probes, in connect order.
     clients: Vec<Rc<Probe>>,
     lab: Lab,
@@ -10473,7 +10473,7 @@ impl<S: QuicSession + 'static> DeadlineLab<S> {
         Self {
             server,
             server_task,
-            _client: client,
+            client,
             clients,
             lab,
         }
@@ -10924,4 +10924,233 @@ fn a_probe_timeout_cancelled_in_a_poll_that_a_stop_ends_is_not_served_at_the_nex
          {first:?} {rest:?}"
     );
     assert_timers_are_own_deadlines(&core, "after the next turn");
+}
+
+/// What a [`Sending`] session does in its next `poll_session`.
+#[derive(Clone, Copy, Debug)]
+enum Outgoing {
+    /// [`ANSWER`] bytes and the FIN on a unidirectional stream of its own, pushed at once.
+    Object,
+    /// A PING.
+    Ping,
+    /// A unidirectional stream of its own, whose producer stages nothing when polled.
+    Producer,
+}
+
+/// What a [`Sending`] session shares with its test.
+#[derive(Default)]
+struct SendingState {
+    /// The connection's handle, once it is connected.
+    handle: RefCell<Option<ConnHandle>>,
+    /// What the session sends in its next `poll_session`.
+    next: Cell<Option<Outgoing>>,
+    /// The waker of the [`Outgoing::Producer`] stream, once it is open.
+    producer: RefCell<Option<Waker>>,
+    /// The session's `poll_send` calls.
+    polls: Cell<usize>,
+    /// `on_quiesce` has run.
+    quiesced: Cell<bool>,
+    /// The readiness edges the session was handed, in order.
+    edges: RefCell<Vec<StreamReady>>,
+}
+
+impl SendingState {
+    /// Wakes the session to send `what` in its next `poll_session`.
+    fn send(&self, what: Outgoing) {
+        self.next.set(Some(what));
+        self.handle
+            .borrow()
+            .as_ref()
+            .expect("the connection is connected")
+            .wake()
+            .expect("the connection is open");
+    }
+}
+
+/// A server session that reads what its peer sends and sends only what its test asks for.
+struct Sending(Rc<SendingState>);
+
+impl QuicSession for Sending {
+    fn on_event(&mut self, conn: &mut Conn<'_>, event: ConnEvent) {
+        if event == ConnEvent::Connected {
+            *self.0.handle.borrow_mut() = Some(conn.handle());
+        }
+    }
+
+    fn on_stream(&mut self, conn: &mut Conn<'_>, id: StreamId, ready: StreamReady) {
+        self.0.edges.borrow_mut().push(ready);
+        read_all(conn, id);
+    }
+
+    fn poll_send(&mut self, _: &mut Context<'_>, _: StreamId, _: &mut SendSink<'_>) -> Poll<()> {
+        self.0.polls.set(self.0.polls.get() + 1);
+        Poll::Pending
+    }
+
+    fn poll_session(&mut self, _: &mut Context<'_>, conn: &mut Conn<'_>) -> Poll<()> {
+        match self.0.next.take() {
+            Some(Outgoing::Object) => {
+                let id = conn.open_stream(Dir::Uni, ORDER).expect("a stream opens");
+                let mut queue = VecDeque::from([payload(ANSWER)]);
+                assert!(
+                    push_all(conn, id, &mut queue, true),
+                    "the stream takes it all"
+                );
+            }
+            Some(Outgoing::Ping) => conn.ping(),
+            Some(Outgoing::Producer) => {
+                let id = conn.open_stream(Dir::Uni, ORDER).expect("a stream opens");
+                *self.0.producer.borrow_mut() = Some(conn.stream_waker(id));
+            }
+            None => {}
+        }
+        Poll::Pending
+    }
+
+    fn on_quiesce(&mut self, _: &mut Conn<'_>) {
+        self.0.quiesced.set(true);
+    }
+}
+
+/// Starts a lab whose server session is a [`Sending`] one, and returns the lab and the
+/// session's state.
+fn sending_lab() -> (DeadlineLab<Sending>, Rc<SendingState>) {
+    let state = Rc::new(SendingState::default());
+    let shared = Rc::clone(&state);
+    let lab = DeadlineLab::start(1, lab_transport(false), move |_| {
+        Sending(Rc::clone(&shared))
+    });
+    (lab, state)
+}
+
+#[test]
+fn a_send_only_exchange_records_one_empty_app_visit() {
+    // The server session sends an object from `poll_session` and receives nothing, as a relay
+    // sends an object to a subscriber. The visit that sends it runs `poll_session`, and the
+    // attempt that sends it queues another visit, which has nothing to deliver, no producer to
+    // poll and no `poll_session` to run.
+    let (lab, state) = sending_lab();
+    let before = lab.server.stats();
+    state.send(Outgoing::Object);
+    // The clock stands still, so nothing reaches either side while the server runs.
+    lab.lab.settle();
+    let after = lab.server.stats();
+    assert_eq!(
+        after.sent_datagrams - before.sent_datagrams,
+        1,
+        "the object leaves in one datagram: {after:?}"
+    );
+    assert_eq!(
+        after.empty_app_visits - before.empty_app_visits,
+        1,
+        "only the visit the sending attempt queued is empty: {after:?}"
+    );
+}
+
+#[test]
+fn a_visit_that_delivers_an_event_records_no_empty_app_visit() {
+    // The server pings the client. The client's visit after it reads the PING delivers
+    // `PingReceived` and nothing else: its session has no producer and is not due, and a PING
+    // alone does not make the acknowledgment due at once, so no attempt sends and queues another
+    // visit.
+    let (lab, state) = sending_lab();
+    let before = lab.client.stats();
+    state.send(Outgoing::Ping);
+    lab.lab
+        .run_until(|| lab.client.stats().receive_passes > before.receive_passes);
+    let after = lab.client.stats();
+    assert_eq!(
+        (
+            after.receive_passes - before.receive_passes,
+            after.sent_datagrams - before.sent_datagrams
+        ),
+        (1, 0),
+        "(receive passes, datagrams): the client reads the PING in one pass and sends nothing: \
+         {after:?}"
+    );
+    assert_eq!(
+        after.empty_app_visits - before.empty_app_visits,
+        0,
+        "the visit that delivers the event is not empty: {after:?}"
+    );
+}
+
+#[test]
+fn a_visit_that_polls_a_producer_records_no_empty_app_visit() {
+    // The server session opens a stream whose producer stages nothing, and the test then fires
+    // the stream's waker. The visit that follows polls the producer and does nothing else: it has
+    // nothing to deliver, `poll_session` is not due, and the producer's `Pending` sends nothing.
+    let (lab, state) = sending_lab();
+    state.send(Outgoing::Producer);
+    lab.lab.settle();
+    let before = lab.server.stats();
+    let polls = state.polls.get();
+    state
+        .producer
+        .borrow()
+        .as_ref()
+        .expect("the stream is open")
+        .wake_by_ref();
+    lab.lab.settle();
+    let after = lab.server.stats();
+    assert_eq!(
+        (
+            state.polls.get() - polls,
+            after.sent_datagrams - before.sent_datagrams
+        ),
+        (1, 0),
+        "(polls, datagrams): the producer is polled once and the server sends nothing: {after:?}"
+    );
+    assert_eq!(
+        after.empty_app_visits - before.empty_app_visits,
+        0,
+        "the visit that polls the producer is not empty: {after:?}"
+    );
+}
+
+#[test]
+fn a_visit_that_runs_on_quiesce_does_not_record_an_empty_app_visit() {
+    // The server quiesces with a grace period that the test never reaches. The visit that the
+    // quiesce queues runs `on_quiesce` and does nothing else: it has nothing to deliver and no
+    // producer to poll, and `poll_session` is not due.
+    let (lab, state) = sending_lab();
+    let before = lab.server.stats();
+    lab.server.quiesce(Duration::from_secs(60));
+    lab.lab.settle();
+    let after = lab.server.stats();
+    assert!(state.quiesced.get(), "the session's `on_quiesce` runs");
+    assert_eq!(
+        after.empty_app_visits - before.empty_app_visits,
+        0,
+        "the visit that runs `on_quiesce` is not empty: {after:?}"
+    );
+}
+
+#[test]
+fn a_visit_that_hands_only_a_readiness_edge_does_not_record_an_empty_app_visit() {
+    // The server session sends an object, and the client's acknowledgment of all of it ends the
+    // stream. The server's visit after it reads the acknowledgment only hands the session the
+    // stream's `Closed` edge: it does not deliver an event, poll a producer or run `poll_session`.
+    let (lab, state) = sending_lab();
+    state.send(Outgoing::Object);
+    lab.lab.settle();
+    state.edges.take();
+    let before = lab.server.stats();
+    lab.lab
+        .run_until(|| lab.server.stats().receive_passes > before.receive_passes);
+    let after = lab.server.stats();
+    assert_eq!(
+        (
+            state.edges.take(),
+            after.sent_datagrams - before.sent_datagrams
+        ),
+        (vec![StreamReady::Closed], 0),
+        "(edges, datagrams): the session gets the stream's end and the server sends nothing: \
+         {after:?}"
+    );
+    assert_eq!(
+        after.empty_app_visits - before.empty_app_visits,
+        0,
+        "the visit that hands the edge is not empty: {after:?}"
+    );
 }
