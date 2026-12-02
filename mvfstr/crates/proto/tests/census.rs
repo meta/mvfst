@@ -14,7 +14,8 @@
 //! client after its session tickets arrive. Three more tests count the receive pages that
 //! connections allocate: later connections of the same endpoints after a full handshake, and a
 //! connection whose 0-RTT was rejected, during its handshake and after it. The endpoints' pools
-//! hold the pages that connections give back.
+//! hold the pages that connections give back. One more test bounds the bytes that a `Connection`
+//! takes inline, which the scenarios do not count.
 //!
 //! A global allocator counts the bytes that each thread has allocated and not freed, and each
 //! thread's allocations of exactly 16 KiB, the size of a receive page. The counts are the sizes
@@ -123,13 +124,13 @@ const IDLE_SERVER: usize = 2_882;
 /// The most heap that an idle client holds after a handshake without session tickets.
 const IDLE_CLIENT: usize = 6_348;
 /// The most heap that a server holds after one request and response.
-const REQUEST_SERVER: usize = 7_330;
+const REQUEST_SERVER: usize = 6_530;
 /// The most heap that a client holds after one request and response.
-const REQUEST_CLIENT: usize = 10_796;
+const REQUEST_CLIENT: usize = 10_156;
 /// The most heap that a server holds after an HTTP/3-shaped flight.
-const H3_SERVER: usize = 11_298;
+const H3_SERVER: usize = 10_338;
 /// The most heap that a client holds after an HTTP/3-shaped flight.
-const H3_CLIENT: usize = 14_764;
+const H3_CLIENT: usize = 14_284;
 /// The most heap that an idle client holds after its session tickets arrive.
 const TICKETS_CLIENT: usize = 6_508;
 /// The most heap that an idle server holds after a handshake with a production-size chain: no
@@ -138,6 +139,11 @@ const CHAIN_IDLE_SERVER: usize = IDLE_SERVER;
 /// The most heap that an idle client holds after a handshake with a production-size chain. The
 /// client keeps the server's certificates.
 const CHAIN_IDLE_CLIENT: usize = 13_829;
+/// The most bytes that a [`Connection`] takes inline, outside the heap that the scenarios count.
+/// The driver keeps each connection's entry inline in a slab of 64-slot chunks. If each entry were
+/// a heap box of its own, the allocator's size class for that box, such as jemalloc's, would decide
+/// the real cost.
+const CONNECTION_INLINE: usize = 7_360;
 
 /// Returns what ring adds to the heap of a connection on `side` when it is the only crypto
 /// backend: ring keeps its keys in Rust allocations, where aws-lc-rs keeps them in C.
@@ -495,12 +501,18 @@ fn the_allocator_counts_live_bytes_and_allocations_of_a_page() {
 }
 
 #[test]
+fn the_inline_size_of_a_connection_is_at_most_its_bound() {
+    let inline = size_of::<Connection>();
+    println!("census: a Connection takes {inline} bytes inline, bound {CONNECTION_INLINE}");
+    assert!(
+        inline <= CONNECTION_INLINE,
+        "a Connection takes {inline} bytes inline, above the bound of {CONNECTION_INLINE}"
+    );
+}
+
+#[test]
 fn census_of_an_idle_pair_after_a_handshake_without_tickets() {
     let mut pair = connected(config(false, self_signed()));
-    println!(
-        "census: a Connection takes {} bytes inline, which are not counted",
-        size_of::<Connection>()
-    );
     let scenario = "(a) idle after a handshake without tickets";
     for (side, bound) in [(Side::Server, IDLE_SERVER), (Side::Client, IDLE_CLIENT)] {
         check(scenario, side, held(&mut pair, side), bound);

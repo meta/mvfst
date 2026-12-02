@@ -84,6 +84,7 @@ use crate::TxLimits;
 use crate::TxReport;
 use crate::TxSeqRange;
 use crate::recovery::RecoveryConfig;
+use crate::recovery::SentFrame;
 use crate::recovery::Space;
 use crate::recovery::sent::SentFlags;
 use crate::recovery::sent::SentPackets;
@@ -3621,13 +3622,14 @@ fn ack_frames_leave_the_streams_as_acknowledging_each_frame_alone_does() {
 /// Returns the size of the connection and of the parts that it holds per packet number space, for
 /// the handshake and per queued event. These are the sizes of a test build, whose types carry
 /// test-only fields that a production build does not have.
-fn layout() -> [(&'static str, usize); 9] {
+fn layout() -> [(&'static str, usize); 10] {
     [
         ("Connection", size_of::<Connection>()),
         ("PacketSpace", size_of::<PacketSpace>()),
         ("AckSource", size_of::<AckSource>()),
         ("CryptoSource", size_of::<CryptoSource>()),
         ("SentPackets", size_of::<SentPackets>()),
+        ("Vec<SentFrame>", size_of::<Vec<SentFrame>>()),
         ("PeerParams", size_of::<PeerParams>()),
         ("Handshake", size_of::<Handshake>()),
         ("ConnEvent", size_of::<ConnEvent>()),
@@ -3640,7 +3642,7 @@ fn the_size_print_gives_the_connection_and_the_parts_it_holds() {
     let sizes = layout();
     println!("sizes in a test build, test-only fields included:");
     for (name, size) in sizes {
-        println!("{name:>13}: {size:>5} bytes");
+        println!("{name:>14}: {size:>5} bytes");
     }
     assert_eq!(
         sizes.map(|(name, _)| name),
@@ -3650,12 +3652,17 @@ fn the_size_print_gives_the_connection_and_the_parts_it_holds() {
             "AckSource",
             "CryptoSource",
             "SentPackets",
+            "Vec<SentFrame>",
             "PeerParams",
             "Handshake",
             "ConnEvent",
             "EndpointEvent"
         ]
     );
+    // The Initial and Handshake spaces keep these parts inline after their keys are discarded.
+    let [_, space, ack, crypto, sent, frames, ..] = sizes.map(|(_, size)| size);
+    let dead = 2 * (space + ack + crypto + sent + frames);
+    println!("the Initial and Handshake parts, dead after the handshake: {dead} bytes");
     // The connection holds the other parts inline, and its queues hold the events on the heap.
     let [
         (_, connection),
