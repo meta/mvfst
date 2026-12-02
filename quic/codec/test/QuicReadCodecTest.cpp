@@ -925,7 +925,7 @@ TEST_F(QuicReadCodecTest, parseEmptyStreamFrame) {
 }
 
 TEST_F(QuicReadCodecTest, parseEmptyDatagramFrame) {
-  auto buf = folly::IOBuf::copyBuffer("\x31");
+  auto buf = folly::IOBuf::copyBuffer(R"(1)");
   auto bufQueue = quic::BufQueue(std::move(buf));
   auto result = parseFrame(
       bufQueue,
