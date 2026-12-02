@@ -11,6 +11,9 @@
 //! Each slot has its own `RefCell` and chunks are reference counted, so the driver can lend one
 //! connection to its session while the session opens another connection, which reserves and
 //! fills a different slot, possibly in a new chunk.
+//!
+//! A slot holds its value boxed: chunks are never freed, since indices never move, so an endpoint
+//! keeps its first chunk for life, and a chunk of boxed slots is under 2 KB.
 
 use std::cell::RefCell;
 use std::cell::RefMut;
@@ -24,7 +27,7 @@ pub(crate) const CHUNK: usize = 64;
 /// One slot: its generation and its value, if occupied.
 pub(crate) struct Slot<T> {
     generation: u32,
-    value: Option<T>,
+    value: Option<Box<T>>,
 }
 
 impl<T> Slot<T> {
@@ -33,12 +36,12 @@ impl<T> Slot<T> {
         if self.generation != key.generation {
             return None;
         }
-        self.value.as_mut()
+        self.value.as_deref_mut()
     }
 
     /// Returns the value, if the slot is occupied.
     pub(crate) fn occupied(&mut self) -> Option<&mut T> {
-        self.value.as_mut()
+        self.value.as_deref_mut()
     }
 }
 
@@ -120,7 +123,7 @@ impl<T> Slab<T> {
             slot.value.is_none() && slot.generation == key.generation,
             "inserting into a slot that was not reserved"
         );
-        slot.value = Some(value);
+        slot.value = Some(Box::new(value));
         drop(slot);
         self.live += 1;
     }
@@ -143,7 +146,7 @@ impl<T> Slab<T> {
         drop(slot);
         self.free.push(key.index);
         self.live -= 1;
-        Some(value)
+        Some(*value)
     }
 
     /// Returns the slot at `index`, if the slab has grown that far.
@@ -230,5 +233,105 @@ mod tests {
             "a cancelled reservation is reused"
         );
         assert_eq!(slab.len(), 2 * CHUNK + 3);
+    }
+
+    #[test]
+    fn a_slot_stays_small_whatever_its_value_holds() {
+        // About the size of a connection's entry, which holds its connection and session.
+        type Large = [u8; 8_000];
+        let size = size_of::<RefCell<Slot<Large>>>();
+        assert!(
+            size <= 32,
+            "a slot of {size} B for a value of {} B: a chunk of {CHUNK} would be {} B",
+            size_of::<Large>(),
+            CHUNK * size
+        );
+    }
+
+    #[test]
+    fn slots_past_the_first_chunk_keep_their_keys_and_values_while_one_is_lent() {
+        let mut slab = Slab::new();
+        let name = |i: usize| format!("conn {i}");
+        let keys: Vec<ConnKey> = (0..3 * CHUNK)
+            .map(|i| {
+                let key = slab.reserve();
+                slab.insert(key, name(i));
+                key
+            })
+            .collect();
+        assert_eq!(
+            keys.iter()
+                .map(|key| (key.index as usize, key.generation))
+                .collect::<Vec<_>>(),
+            (0..3 * CHUNK).map(|i| (i, 0)).collect::<Vec<_>>(),
+            "slots are handed out in order, each at its first generation"
+        );
+
+        // The last slot of the first chunk is lent out while the slab empties and refills slots
+        // of the next two chunks, and starts a fourth.
+        let edge = keys[CHUNK - 1];
+        let lent_slot = slab.slot(edge.index).expect("the slab has grown that far");
+        let mut lent = lent_slot.borrow_mut();
+        lent.get(edge)
+            .expect("the lent slot holds its value")
+            .push_str(" lent");
+        assert!(
+            lent_slot.try_borrow_mut().is_none(),
+            "a lent slot cannot be borrowed again"
+        );
+        let emptied = [CHUNK, CHUNK + 1, 2 * CHUNK];
+        for i in emptied {
+            assert_eq!(
+                slab.remove(keys[i]),
+                Some(name(i)),
+                "remove returns the value"
+            );
+        }
+        let again: Vec<ConnKey> = emptied.iter().map(|_| slab.reserve()).collect();
+        assert_eq!(
+            again
+                .iter()
+                .map(|key| (key.index as usize, key.generation))
+                .collect::<Vec<_>>(),
+            [(2 * CHUNK, 1), (CHUNK + 1, 1), (CHUNK, 1)],
+            "freed indices are reused, last freed first, each at a new generation"
+        );
+        for (n, key) in again.iter().enumerate() {
+            slab.insert(*key, format!("again {n}"));
+        }
+        let grown = slab.reserve();
+        assert_eq!(grown.index as usize, 3 * CHUNK);
+        slab.insert(grown, "grown".to_owned());
+        assert_eq!((slab.end() as usize, slab.chunks.len()), (3 * CHUNK + 1, 4));
+        let edge_value = format!("{} lent", name(CHUNK - 1));
+        assert_eq!(
+            lent.get(edge).map(|value| value.as_str()),
+            Some(edge_value.as_str())
+        );
+        drop(lent);
+
+        for i in emptied {
+            assert_eq!(slab.remove(keys[i]), None, "an old key reaches nothing");
+        }
+        let across = slab
+            .slot(again[2].index)
+            .expect("the slab has grown that far");
+        assert_eq!(
+            across
+                .borrow_mut()
+                .get(again[2])
+                .map(|value| value.as_str()),
+            Some("again 2")
+        );
+        assert_eq!(slab.remove(again[2]), Some("again 2".to_owned()));
+        assert_eq!(slab.remove(grown), Some("grown".to_owned()));
+        assert_eq!(slab.remove(edge), Some(edge_value));
+        assert_eq!(slab.len(), 3 * CHUNK - 2);
+        assert_eq!(slab.key_at(edge.index), None, "an emptied slot has no key");
+        assert_eq!(
+            slab.key_at(keys[0].index),
+            Some(keys[0]),
+            "an occupied slot keeps its key"
+        );
     }
 }
