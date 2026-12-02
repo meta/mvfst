@@ -84,6 +84,70 @@ impl std::error::Error for ConfigError {
 /// The fewest random bytes a [`CidLayout::Random`] ID holds besides the byte that names the worker.
 const MIN_RANDOM_CID_BYTES: u8 = 6;
 
+/// The context [`ResetScheme::MvfstCompat`] appends to a connection ID before deriving its token,
+/// held inline so that copying it into each connection does not allocate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ResetContext {
+    len: u8,
+    bytes: [u8; ResetContext::MAX_LEN],
+}
+
+impl ResetContext {
+    /// The longest context: an IPv6 address written as mvfst's servers write their address for it,
+    /// eight groups of four hex digits separated by colons.
+    pub const MAX_LEN: usize = 39;
+
+    /// Returns the context of `bytes`. Fails with [`ConfigError::OutOfRange`] when they are longer
+    /// than [`MAX_LEN`](Self::MAX_LEN).
+    pub fn new(bytes: &[u8]) -> Result<Self, ConfigError> {
+        let mut context = Self {
+            len: 0,
+            bytes: [0; Self::MAX_LEN],
+        };
+        context
+            .bytes
+            .get_mut(..bytes.len())
+            .ok_or(ConfigError::OutOfRange {
+                field: "reset_context",
+            })?
+            .copy_from_slice(bytes);
+        context.len = u8::try_from(bytes.len()).expect("should fit: at most MAX_LEN");
+        Ok(context)
+    }
+
+    /// Returns the context's bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
+impl fmt::Debug for ResetContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ResetContext")
+            .field(&String::from_utf8_lossy(self.as_bytes()))
+            .finish()
+    }
+}
+
+/// How an endpoint derives the stateless reset token of each connection ID it issues from its
+/// reset secret. Either way, an endpoint that lost a connection's state derives the same token
+/// for the connection's IDs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResetScheme {
+    /// mvfstr's own derivation.
+    #[default]
+    Mvfstr,
+    /// mvfst's derivation: HKDF-Extract with the salt "Stateless reset" over the secret, then
+    /// HKDF-Expand to 16 bytes with the connection ID followed by `context` as the info, both
+    /// over SHA-256. An mvfst server passes the text of its address's IP, fully qualified, as the
+    /// context, so with the same secret and context, mvfst and mvfstr servers verify each
+    /// other's resets, as after one takes over the other's sockets.
+    MvfstCompat {
+        /// The bytes after the connection ID in the info.
+        context: ResetContext,
+    },
+}
+
 /// Settings shared by every connection of an endpoint.
 #[derive(Clone)]
 pub struct EndpointConfig {
@@ -94,7 +158,15 @@ pub struct EndpointConfig {
     build_horizon: Duration,
     health_check_token: Option<Bytes>,
     cid_layout: CidLayout,
+    reset_scheme: ResetScheme,
+    reply_burst: u32,
+    reply_refill: Duration,
 }
+
+/// The stateless replies an endpoint sends at once by default.
+pub(crate) const DEFAULT_REPLY_BURST: u32 = 64;
+/// How often an endpoint can send one more stateless reply by default.
+pub(crate) const DEFAULT_REPLY_REFILL: Duration = Duration::from_millis(1);
 
 impl EndpointConfig {
     /// Starts a builder. `reset_key` is the secret from which stateless reset tokens are derived
@@ -109,6 +181,9 @@ impl EndpointConfig {
                 build_horizon: Duration::ZERO,
                 health_check_token: None,
                 cid_layout: CidLayout::Random,
+                reset_scheme: ResetScheme::Mvfstr,
+                reply_burst: DEFAULT_REPLY_BURST,
+                reply_refill: DEFAULT_REPLY_REFILL,
             },
         }
     }
@@ -144,6 +219,17 @@ impl EndpointConfig {
         self.cid_layout
     }
 
+    /// Returns how this endpoint derives its stateless reset tokens.
+    pub fn reset_scheme(&self) -> ResetScheme {
+        self.reset_scheme
+    }
+
+    /// Returns how many stateless replies this endpoint sends at once, and how often it can send
+    /// one more.
+    pub fn reply_budget(&self) -> (u32, Duration) {
+        (self.reply_burst, self.reply_refill)
+    }
+
     /// Returns a builder that starts from these settings, for a config that changes only a few of
     /// them, such as one per worker.
     pub fn to_builder(&self) -> EndpointConfigBuilder {
@@ -162,6 +248,9 @@ impl fmt::Debug for EndpointConfig {
             .field("build_horizon", &self.build_horizon)
             .field("health_check_token", &self.health_check_token)
             .field("cid_layout", &self.cid_layout)
+            .field("reset_scheme", &self.reset_scheme)
+            .field("reply_burst", &self.reply_burst)
+            .field("reply_refill", &self.reply_refill)
             .finish_non_exhaustive()
     }
 }
@@ -217,6 +306,23 @@ impl EndpointConfigBuilder {
         self
     }
 
+    /// Sets how this endpoint derives the stateless reset tokens of the connection IDs it issues,
+    /// which it sends in NEW_CONNECTION_ID frames and its transport parameters and ends its
+    /// stateless resets with. Default [`ResetScheme::Mvfstr`].
+    pub fn reset_scheme(mut self, scheme: ResetScheme) -> Self {
+        self.config.reset_scheme = scheme;
+        self
+    }
+
+    /// Lets this endpoint send `burst` stateless replies at once, at least 1, and one more every
+    /// `refill`, which is not zero, up to `burst` again. Version Negotiation, refusals and
+    /// stateless resets share the budget. Default: 64 at once, and one more every millisecond.
+    pub fn reply_budget(mut self, burst: u32, refill: Duration) -> Self {
+        self.config.reply_burst = burst;
+        self.config.reply_refill = refill;
+        self
+    }
+
     /// Validates the settings.
     pub fn build(self) -> Result<Arc<EndpointConfig>, ConfigError> {
         if self.config.local_cid_len() > ConnectionId::MAX_LEN {
@@ -261,6 +367,11 @@ impl EndpointConfigBuilder {
         {
             return Err(ConfigError::OutOfRange {
                 field: "health_check_token",
+            });
+        }
+        if self.config.reply_burst == 0 || self.config.reply_refill.is_zero() {
+            return Err(ConfigError::OutOfRange {
+                field: "reply_budget",
             });
         }
         Ok(Arc::new(self.config))
@@ -2294,6 +2405,47 @@ mod tests {
             .health_check_token(&b"hi"[..])
             .build();
         assert!(two.is_ok());
+    }
+
+    #[test]
+    fn a_reset_context_holds_at_most_an_expanded_ipv6_address() {
+        let ipv6 = b"2401:db00:0000:0000:0000:0000:0000:0001";
+        assert_eq!(ipv6.len(), ResetContext::MAX_LEN);
+        for bytes in [&b""[..], b"10.1.2.3", ipv6] {
+            assert_eq!(ResetContext::new(bytes).unwrap().as_bytes(), bytes);
+        }
+        let longer = [b'1'; ResetContext::MAX_LEN + 1];
+        assert_eq!(
+            ResetContext::new(&longer).unwrap_err(),
+            out_of_range("reset_context")
+        );
+    }
+
+    #[test]
+    fn the_reply_budget_defaults_to_64_at_once_and_one_more_every_millisecond() {
+        let config = EndpointConfig::builder([0; 32]).build().unwrap();
+        assert_eq!(config.reply_budget(), (64, Duration::from_millis(1)));
+        let worker = config.to_builder().worker(1, 2).build().unwrap();
+        assert_eq!(worker.reply_budget(), (64, Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn a_reply_budget_lets_at_least_one_reply_go_and_refills() {
+        let config = EndpointConfig::builder([0; 32])
+            .reply_budget(1, Duration::from_nanos(1))
+            .build()
+            .unwrap();
+        assert_eq!(config.reply_budget(), (1, Duration::from_nanos(1)));
+        for (burst, refill) in [(0, Duration::from_millis(1)), (64, Duration::ZERO)] {
+            let config = EndpointConfig::builder([0; 32])
+                .reply_budget(burst, refill)
+                .build();
+            assert_eq!(
+                config.unwrap_err(),
+                out_of_range("reply_budget"),
+                "{burst} at once, one more every {refill:?}"
+            );
+        }
     }
 
     #[test]

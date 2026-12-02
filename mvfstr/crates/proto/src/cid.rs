@@ -13,6 +13,7 @@
 //! sends with or waits for, and the endpoint events that keep routing current.
 
 use mvfstr_crypto::hkdf_expand_label;
+use mvfstr_crypto::hkdf_expand_sha256;
 use mvfstr_crypto::hkdf_extract_sha256;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Frame;
@@ -24,6 +25,8 @@ use mvfstr_wire::VarInt;
 
 use crate::EndpointConfig;
 use crate::Random;
+use crate::ResetContext;
+use crate::ResetScheme;
 use crate::TransportConfig;
 use crate::connection::ConnError;
 use crate::endpoint::CID_ATTEMPTS;
@@ -170,9 +173,10 @@ const PROCESS_BIT: u8 = 0x80;
 
 /// A generator of one endpoint's connection IDs and their stateless reset tokens.
 ///
-/// A token is HKDF-Expand-Label of a key extracted once from the endpoint's reset secret, with the
-/// connection ID as context, as RFC 9000 suggests, so an endpoint that lost a connection's state
-/// can still compute the token of any ID it issued.
+/// A token is derived from a key extracted once from the endpoint's reset secret and from the
+/// connection ID, as RFC 9000 suggests, so an endpoint that lost a connection's state can still
+/// compute the token of any ID it issued. Under [`ResetScheme::Mvfstr`] it is HKDF-Expand-Label
+/// with the connection ID as context; under [`ResetScheme::MvfstCompat`], mvfst's derivation.
 #[derive(Clone)]
 pub(crate) struct CidGenerator {
     len: u8,
@@ -180,7 +184,11 @@ pub(crate) struct CidGenerator {
     worker_count: u16,
     /// The fields of every ID under [`CidLayout::MvfstV2`].
     v2: Option<MvfstV2Fields>,
+    /// mvfstr's key, from which every reset's unpredictable bytes are expanded, and the tokens
+    /// under [`ResetScheme::Mvfstr`].
     reset_prk: [u8; 32],
+    /// The key and context of the tokens under [`ResetScheme::MvfstCompat`].
+    mvfst: Option<([u8; 32], ResetContext)>,
 }
 
 impl CidGenerator {
@@ -197,12 +205,20 @@ impl CidGenerator {
                 process,
             }),
         };
+        let mvfst = match config.reset_scheme() {
+            ResetScheme::Mvfstr => None,
+            ResetScheme::MvfstCompat { context } => Some((
+                hkdf_extract_sha256(b"Stateless reset", config.reset_key()),
+                context,
+            )),
+        };
         Self {
             len: u8::try_from(config.local_cid_len()).unwrap_or(u8::MAX),
             worker_index,
             worker_count,
             v2,
             reset_prk: hkdf_extract_sha256(b"mvfstr stateless reset", config.reset_key()),
+            mvfst,
         }
     }
 
@@ -211,8 +227,11 @@ impl CidGenerator {
         #[cfg(test)]
         RESET_TOKENS.with(|tokens| tokens.set(tokens.get() + 1));
         let mut token = [0; ResetToken::LEN];
-        hkdf_expand_label(&self.reset_prk, b"mvfstr reset", cid, &mut token)
-            .expect("should fit: a 32-byte key, a short label and an ID of at most 20 bytes");
+        match &self.mvfst {
+            None => hkdf_expand_label(&self.reset_prk, b"mvfstr reset", cid, &mut token),
+            Some((prk, context)) => hkdf_expand_sha256(prk, &[cid, context.as_bytes()], &mut token),
+        }
+        .expect("should fit: a 32-byte key, an ID of at most 20 bytes and a 16-byte token");
         ResetToken(token)
     }
 
@@ -275,6 +294,14 @@ impl CidGenerator {
         let byte = u32::from(random) % choices * count + index;
         u8::try_from(byte).expect("should fit: the choices stop at 255")
     }
+}
+
+/// Returns the stateless reset token that an endpoint with `config` derives for `cid`: the token
+/// its connections send with `cid` in NEW_CONNECTION_ID frames or transport parameters, and that
+/// its stateless resets to `cid` end with. It derives the endpoint's key on each call, for checks
+/// rather than for every packet.
+pub fn reset_token(config: &EndpointConfig, cid: &ConnectionId) -> ResetToken {
+    CidGenerator::new(config).reset_token(cid)
 }
 
 /// A connection's own random source: HKDF-Expand-Label of a seed the endpoint's random source
@@ -1174,6 +1201,7 @@ mod tests {
     use std::hash::Hasher;
     use std::panic::AssertUnwindSafe;
     use std::panic::catch_unwind;
+    use std::sync::Arc;
 
     use super::*;
     use crate::sources::path::ALTERNATE;
@@ -2183,6 +2211,30 @@ mod tests {
             free,
             "the bits that vary: {:#018x}",
             set & clear
+        );
+    }
+
+    fn mvfst_compat(context: &[u8]) -> Arc<EndpointConfig> {
+        let context = ResetContext::new(context).unwrap();
+        EndpointConfig::builder([7; 32])
+            .reset_scheme(ResetScheme::MvfstCompat { context })
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn mvfst_compatible_tokens_depend_on_the_address_context() {
+        let id = cid(&[1; 8]);
+        let token = |context: &[u8]| reset_token(&mvfst_compat(context), &id);
+        assert_eq!(
+            token(b"10.1.2.3"),
+            token(b"10.1.2.3"),
+            "endpoints of one address give an ID one token"
+        );
+        assert_ne!(
+            token(b"10.1.2.3"),
+            token(b"10.1.2.4"),
+            "an endpoint of another address gives it another"
         );
     }
 

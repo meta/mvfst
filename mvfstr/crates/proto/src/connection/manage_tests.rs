@@ -69,6 +69,8 @@ use crate::PacketDrop;
 use crate::PathEvent;
 use crate::PathId;
 use crate::Random;
+use crate::ResetContext;
+use crate::ResetScheme;
 use crate::Route;
 use crate::RxMeta;
 use crate::RxTime;
@@ -239,6 +241,64 @@ fn both_sides_issue_connection_ids_up_to_the_peer_limit() {
             // a token; every other ID has its token.
             if seq > 0 || issued_by_server {
                 assert_eq!(token, Some(generator.reset_token(&cid)), "{seq}");
+            }
+        }
+    }
+}
+
+/// Returns the token that mvfst's StatelessResetGenerator derives for `cid` from `secret` and
+/// `context`.
+fn mvfst_token(secret: &[u8; 32], context: &[u8], cid: &[u8]) -> ResetToken {
+    let prk = mvfstr_crypto::hkdf_extract_sha256(b"Stateless reset", secret);
+    let mut token = [0; ResetToken::LEN];
+    mvfstr_crypto::hkdf_expand_sha256(&prk, &[cid, context], &mut token).unwrap();
+    ResetToken(token)
+}
+
+#[test]
+fn the_tokens_a_server_issues_end_its_resets_once_the_connection_is_gone() {
+    let compat = ResetScheme::MvfstCompat {
+        context: ResetContext::new(b"10.0.0.2").unwrap(),
+    };
+    for scheme in [ResetScheme::Mvfstr, compat] {
+        let mut config = Setup::default().transport(transport(4)).pair();
+        config.client_endpoint = Some(config.endpoint.clone());
+        config.endpoint = config
+            .endpoint
+            .to_builder()
+            .reset_scheme(scheme)
+            .build()
+            .unwrap();
+        let mut pair = settled_pair(config);
+        // The handshake's ID, with the token of the server's transport parameters, and those of
+        // its NEW_CONNECTION_ID frames.
+        let ids = pair.client.conn().sources.cids.peer.ids();
+        assert_eq!(ids.len(), 4, "{scheme:?}");
+        let now = pair.now;
+        let from = meta(pair.client.addr, now);
+        let server = &mut pair.server;
+        server.conn = None;
+        server
+            .endpoint
+            .handle_event(server.key, EndpointEvent::Drained);
+        for (seq, cid, token) in ids {
+            let token = token.expect("the server gives each of its IDs a token");
+            let route = server.endpoint.route(now, &from, &short_header(&cid));
+            let Route::Stateless(reset) = route else {
+                panic!("{scheme:?} {seq}: {route:?}");
+            };
+            let datagram = reset.datagram();
+            assert_eq!(
+                &datagram[datagram.len() - ResetToken::LEN..],
+                &token.0,
+                "{scheme:?} {seq}"
+            );
+            if let ResetScheme::MvfstCompat { context } = scheme {
+                assert_eq!(
+                    token,
+                    mvfst_token(&[7; 32], context.as_bytes(), &cid),
+                    "{seq}"
+                );
             }
         }
     }

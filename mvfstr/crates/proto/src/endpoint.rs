@@ -760,24 +760,37 @@ enum Miss {
 }
 
 /// A token bucket for stateless replies: RFC 9000 lets a server limit the Version Negotiation
-/// packets it sends, and stateless resets and refusals share the budget.
-#[derive(Clone, Copy, Debug, Default)]
+/// packets it sends, and stateless resets and refusals share the budget, which the endpoint's
+/// config sets.
+#[derive(Clone, Copy, Debug)]
 struct ReplyLimiter {
     tokens: u32,
     last: Option<Instant>,
+    /// The replies that may go out at once.
+    burst: u32,
+    /// How often one more may go out; the config refuses zero.
+    refill: Duration,
 }
 
 impl ReplyLimiter {
-    /// The replies that may go out at once.
-    const BURST: u32 = 64;
+    fn new(config: &EndpointConfig) -> Self {
+        let (burst, refill) = config.reply_budget();
+        Self {
+            tokens: 0,
+            last: None,
+            burst,
+            refill,
+        }
+    }
 
-    /// Takes a token, refilled at one per millisecond.
+    /// Takes a token, refilled at one per refill period.
     fn allow(&mut self, now: Instant) -> bool {
-        let refill = self.last.map_or(Self::BURST, |last| {
-            u32::try_from(now.saturating_duration_since(last).as_millis()).unwrap_or(u32::MAX)
+        let refill = self.last.map_or(self.burst, |last| {
+            let elapsed = now.saturating_duration_since(last).as_nanos();
+            u32::try_from(elapsed / self.refill.as_nanos()).unwrap_or(u32::MAX)
         });
         if refill > 0 {
-            self.tokens = self.tokens.saturating_add(refill).min(Self::BURST);
+            self.tokens = self.tokens.saturating_add(refill).min(self.burst);
             self.last = Some(now);
         }
         let Some(left) = self.tokens.checked_sub(1) else {
@@ -830,6 +843,7 @@ impl<P: Prioritizer> Endpoint<P> {
     ) -> Self {
         Self {
             cids: CidGenerator::new(&config),
+            limiter: ReplyLimiter::new(&config),
             host_id_truncations: u64::from(config.cid_layout().has_wide_host_id()),
             prev_host_id: config.cid_layout().prev_host_id(),
             config,
@@ -838,7 +852,6 @@ impl<P: Prioritizer> Endpoint<P> {
             by_key: HashMap::new(),
             peer_tokens: HashMap::new(),
             token_of: HashMap::new(),
-            limiter: ReplyLimiter::default(),
             release_horizon: Duration::ZERO,
             src_ports: None,
             shared_src_ports: Arc::default(),
@@ -1733,6 +1746,7 @@ mod tests {
     use crate::Initiator;
     use crate::RxTime;
     use crate::TxLimits;
+    use crate::config::DEFAULT_REPLY_BURST;
     use crate::recovery::test_epoch;
     use crate::streams::prioritizer::MirroredUrgency;
     use crate::testing::TestRng;
@@ -2886,7 +2900,7 @@ mod tests {
 
         let mut endpoint = server(&setup);
         let trigger = short_header([1; 8], 100);
-        for _ in 0..ReplyLimiter::BURST {
+        for _ in 0..DEFAULT_REPLY_BURST {
             reply(endpoint.route(now, &meta(now), &trigger));
         }
         assert!(matches!(
@@ -2899,6 +2913,40 @@ mod tests {
         ));
         let later = now + std::time::Duration::from_millis(1);
         reply(endpoint.route(later, &meta(later), &trigger));
+    }
+
+    #[test]
+    fn the_reply_budget_comes_from_the_config() {
+        let now = test_epoch();
+        let config = EndpointConfig::builder([7; 32])
+            .reply_budget(2, Duration::from_millis(10))
+            .build()
+            .unwrap();
+        let mut endpoint = Endpoint::new(config, Some(Setup::default().pair().server));
+        let trigger = short_header([1; 8], 100);
+        let limited = |endpoint: &mut Endpoint, now| {
+            matches!(
+                endpoint.route(now, &meta(now), &trigger),
+                Route::Drop(RxDropReason::RateLimited)
+            )
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                reply(endpoint.route(now, &meta(now), &trigger)).kind(),
+                StatelessKind::Reset
+            );
+        }
+        assert!(limited(&mut endpoint, now), "two at once");
+        let counters = endpoint.take_counters();
+        assert_eq!(
+            (counters.stateless_resets, counters.replies_rate_limited),
+            (2, 1)
+        );
+        let early = now + Duration::from_millis(9);
+        assert!(limited(&mut endpoint, early), "before the refill");
+        let later = now + Duration::from_millis(10);
+        reply(endpoint.route(later, &meta(later), &trigger));
+        assert!(limited(&mut endpoint, later), "one more per refill");
     }
 
     #[test]
@@ -3500,7 +3548,7 @@ mod tests {
             let incoming = incoming(endpoint.route(at, &meta(at), &trigger));
             endpoint.refuse_by_negotiation(at, incoming)
         };
-        for _ in 0..ReplyLimiter::BURST {
+        for _ in 0..DEFAULT_REPLY_BURST {
             assert!(refuse(&mut endpoint, now).is_some());
         }
         assert!(refuse(&mut endpoint, now).is_none(), "the burst is spent");
@@ -3521,7 +3569,7 @@ mod tests {
             let incoming = incoming(endpoint.route(at, &meta(at), &trigger));
             endpoint.shed_by_negotiation(at, incoming)
         };
-        for _ in 0..ReplyLimiter::BURST {
+        for _ in 0..DEFAULT_REPLY_BURST {
             assert!(shed(&mut endpoint, now).is_some());
         }
         assert!(shed(&mut endpoint, now).is_none(), "the burst is spent");
@@ -3670,7 +3718,7 @@ mod tests {
         let now = test_epoch();
         let (mut endpoint, asked) = gated(&Setup::default(), true);
         let trigger = initial(1200, 8);
-        let refusals = 2 * ReplyLimiter::BURST;
+        let refusals = 2 * DEFAULT_REPLY_BURST;
         for _ in 0..refusals {
             let refusal = reply(endpoint.route(now, &meta(now), &trigger));
             assert_eq!(negotiated(&refusal), [MVFST_INVALID]);
@@ -3951,7 +3999,7 @@ mod tests {
         let now = test_epoch();
         let mut endpoint = worker(2, 4);
         let trigger = short_header([6, 1, 2, 3, 4, 5, 6, 7], 100);
-        for _ in 0..ReplyLimiter::BURST {
+        for _ in 0..DEFAULT_REPLY_BURST {
             reply(endpoint.route(now, &meta(now), &trigger));
         }
         let expected = EndpointCounters {
@@ -4001,7 +4049,7 @@ mod tests {
                 ..reason
             };
             assert_eq!(counted(&mut endpoint, now, &trigger), built, "{case}");
-            for _ in 1..ReplyLimiter::BURST {
+            for _ in 1..DEFAULT_REPLY_BURST {
                 reply(endpoint.route(now, &meta(now), &trigger));
             }
             let refused = EndpointCounters {
@@ -4163,7 +4211,7 @@ mod tests {
         let (_, datagram) = client(&setup, now);
         let incomings: [Incoming; 3] =
             std::array::from_fn(|_| offer(&mut endpoint, now, &datagram));
-        for _ in 0..ReplyLimiter::BURST {
+        for _ in 0..DEFAULT_REPLY_BURST {
             reply(endpoint.route(now, &meta(now), &unknown_version(1200)));
         }
         endpoint.take_counters();
