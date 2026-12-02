@@ -28,7 +28,7 @@ use crate::turn::WaitingQueue;
 pub enum ChainError {
     /// The two drivers do not serve the same local address.
     OtherAddress,
-    /// The older driver has stopped.
+    /// A driver has stopped, the older one or this one.
     Stopped,
     /// The older driver is this one.
     Itself,
@@ -42,7 +42,7 @@ impl fmt::Display for ChainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::OtherAddress => "the drivers serve different addresses",
-            Self::Stopped => "the older driver has stopped",
+            Self::Stopped => "a driver has stopped",
             Self::Itself => "a driver cannot follow itself",
             Self::Linked => "the driver is linked already",
             Self::HasSuccessor => "the older driver has a successor already",
@@ -259,6 +259,21 @@ pub(crate) fn leave(member: &dyn ChainMember) {
     };
     member.set_hook(None);
     chain.leave(id);
+}
+
+/// Returns why `older` would refuse a newer driver behind it, as [`link`] checks it, without
+/// linking: it has stopped, or a newer driver follows it.
+pub(crate) fn accepts_successor(older: &dyn ChainMember) -> Result<(), ChainError> {
+    if older.stopped() {
+        return Err(ChainError::Stopped);
+    }
+    let membership = older
+        .linked()
+        .and_then(|linked| linked.membership.borrow().clone());
+    match membership {
+        Some((chain, id)) if chain.newest() != Some(id) => Err(ChainError::HasSuccessor),
+        _ => Ok(()),
+    }
 }
 
 /// Links `newer` behind `older`, as [`EndpointHandle::set_predecessor`](

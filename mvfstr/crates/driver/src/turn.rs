@@ -1363,6 +1363,37 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         self.slab.borrow().end()
     }
 
+    /// Returns whether the endpoint refuses `cid` as a new ID of the connection in the lowest live
+    /// slot, as it refuses an ID that it or its chain routes already; one it takes routes to that
+    /// connection from then on.
+    #[cfg(test)]
+    pub(crate) fn refuses_new_cid(&self, cid: mvfstr_proto::ConnectionId) -> bool {
+        let slab = self.slab.borrow();
+        let key = (0..slab.end())
+            .find_map(|index| slab.key_at(index))
+            .expect("a connection");
+        drop(slab);
+        let event = EndpointEvent::NewLocalCid {
+            seq: u64::MAX,
+            cid,
+            reset_token: mvfstr_proto::ResetToken([0; mvfstr_proto::ResetToken::LEN]),
+            draws: 1,
+        };
+        self.endpoint
+            .borrow_mut()
+            .handle_event(key, event)
+            .is_some()
+    }
+
+    /// Empties the record's marks and makes room for `marks` more, so that the turns that follow
+    /// record without growing the list.
+    #[cfg(test)]
+    pub(crate) fn reserve_marks(&self, marks: usize) {
+        let mut record = self.record.borrow_mut();
+        record.marks.clear();
+        record.marks.reserve(marks);
+    }
+
     /// Returns the connection IDs issued after each connection's first, in the order the endpoint
     /// routed them.
     #[cfg(test)]
@@ -1740,7 +1771,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     }
 
     /// Appends a snapshot of each live connection to `out`, in slot order. One lent to its
-    /// session, as when the call comes from a session callback, is left out.
+    /// session, as when the call comes from a session callback, is left out. Nothing is appended
+    /// for the whole driver when the slab or the endpoint is already borrowed.
     pub(crate) fn connection_stats(&self, out: &mut Vec<ConnectionSnapshot>) {
         let (Ok(slab), Ok(endpoint)) = (self.slab.try_borrow(), self.endpoint.try_borrow()) else {
             return;
@@ -1888,12 +1920,23 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// Requests a graceful shutdown with `grace` that closes what is left with `code`; a quiesce
     /// already running keeps its own.
     pub(crate) fn quiesce(&self, grace: Duration, code: CloseCode) {
+        self.request_quiesce(grace, code);
+        self.shared.wake_task();
+    }
+
+    /// Requests a graceful shutdown as [`quiesce`](Self::quiesce) does, and stops answering the
+    /// health check token at once: a turn that a check stopped after its intake resumes at a later
+    /// phase, whose receive comes before the intake that starts the quiesce.
+    fn request_quiesce(&self, grace: Duration, code: CloseCode) {
         let mut sched = self.sched.borrow_mut();
         if sched.quiesce.is_none() && sched.quiesce_request.is_none() {
             sched.quiesce_request = Some((grace, code));
         }
         drop(sched);
-        self.shared.wake_task();
+        // An endpoint that the caller holds stops at that intake.
+        if let Ok(mut endpoint) = self.endpoint.try_borrow_mut() {
+            endpoint.stop_health_checks();
+        }
     }
 
     /// Ends the driver at its next turn.
@@ -2121,7 +2164,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// any, and then before each chunk of forwarded datagrams it routes and before it takes up
     /// waiting Initials, except for the first of these after a take with a reading, which uses that
     /// reading; without a work budget, the forwarded datagrams of one take are one chunk, as a
-    /// received batch is.
+    /// received batch is. On a linked driver, a receive phase also reads it before each chunk of
+    /// the datagrams the other drivers of its chain handed it.
     fn clock(&self) -> Instant {
         #[cfg(test)]
         self.record.borrow_mut().clock_read();
@@ -2149,15 +2193,17 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// Returns whether the worker is shutting down.
     fn stopping(&self, cx: &mut Context<'_>) -> bool {
         let mut sched = self.sched.borrow_mut();
-        if let Some(quiescing) = sched.quiescing.as_mut()
-            && Pin::new(quiescing).poll(cx).is_ready()
-        {
+        let quiesced = sched
+            .quiescing
+            .as_mut()
+            .is_some_and(|quiescing| Pin::new(quiescing).poll(cx).is_ready());
+        if quiesced {
             sched.quiescing = None;
-            if sched.quiesce.is_none() && sched.quiesce_request.is_none() {
-                sched.quiesce_request = Some((WORKER_QUIESCE_GRACE, QUIESCE_CLOSE));
-            }
         }
         drop(sched);
+        if quiesced {
+            self.request_quiesce(WORKER_QUIESCE_GRACE, QUIESCE_CLOSE);
+        }
         self.worker.is_cancelled()
     }
 
@@ -2193,6 +2239,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     fn quiesce_steps(&self, now: Instant) {
         let request = self.sched.borrow_mut().quiesce_request.take();
         if let Some((grace, code)) = request {
+            // For a request made while the endpoint was borrowed, before this turn reads, as
+            // mvfst's worker reads no more once it shuts down.
+            self.endpoint.borrow_mut().stop_health_checks();
             // A grace too long for the clock, such as `Duration::MAX`, never forces a close.
             let close_at = now.checked_add(grace);
             self.sched.borrow_mut().quiesce = Some(Quiesce {
@@ -3623,7 +3672,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// Receives from the server socket until a batch fills fewer buffers than the backend has, or
     /// for [`Limits::server_rx_calls`] calls, collecting the stateless replies due. Where
     /// `poll_recv` finds the readiness the host last reported clear, a socket gone stale by the
-    /// probe's triggers, or one whose last probe filled every buffer, is read past it.
+    /// probe's triggers, or one whose last probe filled every buffer, is read past it. A linked
+    /// driver first routes what its chain inbox holds; once its reads are paused, it routes that,
+    /// the forwarded datagrams and the waiting Initials, and makes no call on the socket.
     fn receive_batches(
         &self,
         server: &Server<B>,

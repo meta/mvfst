@@ -438,7 +438,8 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
     }
 
     /// Appends a snapshot of each live connection to `out`, in the order of the driver's slots;
-    /// nothing once the driver has ended.
+    /// nothing once the driver has ended. It appends nothing for the whole driver when the call
+    /// comes while the driver's slab or endpoint is already borrowed.
     pub fn connection_stats(&self, out: &mut Vec<ConnectionSnapshot>) {
         if let Some(core) = self.core.upgrade() {
             core.connection_stats(out);
@@ -581,10 +582,10 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
         }
     }
 
-    /// Starts a graceful shutdown: stop accepting, call [`QuicApplication::quiesce`] and each
-    /// session's `on_quiesce`, wait up to `grace`, close the remaining connections with NO_ERROR,
-    /// and abort what is left at the forced deadline. A `grace` past the clock's range, such as
-    /// `Duration::MAX`, never forces a close.
+    /// Starts a graceful shutdown: stop accepting and answering the health check token, call
+    /// [`QuicApplication::quiesce`] and each session's `on_quiesce`, wait up to `grace`, close the
+    /// remaining connections with NO_ERROR, and abort what is left at the forced deadline. A
+    /// `grace` past the clock's range, such as `Duration::MAX`, never forces a close.
     pub fn quiesce(&self, grace: Duration) {
         self.quiesce_with(grace, QUIESCE_CLOSE);
     }
@@ -617,6 +618,15 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
             return Err(ChainError::Stopped);
         };
         chain::link(newer, older)
+    }
+
+    /// Returns why a driver could not link behind this one now, as
+    /// [`set_predecessor`](Self::set_predecessor) checks the older driver, without linking:
+    /// [`ChainError::Stopped`] once this driver has stopped, and [`ChainError::HasSuccessor`] while
+    /// a newer driver follows it.
+    pub fn accepts_successor(&self) -> Result<(), ChainError> {
+        let core = self.core.upgrade().ok_or(ChainError::Stopped)?;
+        chain::accepts_successor(&*core)
     }
 
     /// Takes this driver out of its chain, as mvfst's `unlinkFromChain` does: the drivers before

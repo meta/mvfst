@@ -1051,6 +1051,8 @@ fn time_turns_through_a_host_id_change_over_50k_idle_connections() {
         let ids = rig.server.host_ids();
         ids.iter().filter(|&&id| id == Some(NEW_HOST)).count()
     };
+    // The push records a mark per connection, which must not grow the list inside a timed turn.
+    core.reserve_marks(4 * CONNECTIONS);
     rig.server.set_host_id(NEW_HOST);
     // Each turn of the push: its time in ns and the connections it updated.
     let mut push: Vec<(u128, usize)> = Vec::new();

@@ -117,6 +117,8 @@ struct ServerPlan {
     transport: Option<fn() -> Arc<TransportConfig>>,
     /// The layout of the connection IDs that both drivers issue.
     cid_layout: CidLayout,
+    /// The health check token the server answers, if any.
+    health_check: Option<&'static [u8]>,
 }
 
 impl Default for ServerPlan {
@@ -139,6 +141,7 @@ impl Default for ServerPlan {
             waiting_initial_bytes: None,
             transport: None,
             cid_layout: CidLayout::Random,
+            health_check: None,
         }
     }
 }
@@ -184,17 +187,24 @@ impl Scene {
             waiting_initial_bytes,
             transport: accepted_transport,
             cid_layout,
+            health_check,
         } = plan;
-        let endpoint = if build_horizon.is_zero() && cid_layout == CidLayout::Random {
-            endpoint
-        } else {
-            endpoint
-                .to_builder()
-                .build_horizon(build_horizon)
-                .cid_layout(cid_layout)
+        let endpoint =
+            if build_horizon.is_zero() && cid_layout == CidLayout::Random && health_check.is_none()
+            {
+                endpoint
+            } else {
+                let builder = endpoint
+                    .to_builder()
+                    .build_horizon(build_horizon)
+                    .cid_layout(cid_layout);
+                match health_check {
+                    Some(token) => builder.health_check_token(token),
+                    None => builder,
+                }
                 .build()
                 .expect("an endpoint config")
-        };
+            };
         let mut app = LabApp::new(&lab.net, move |n, options| {
             options.transport = Some(match (accepted_transport, window) {
                 (Some(accepted), _) => accepted(),
@@ -2114,6 +2124,45 @@ fn an_application_phase_stop_leaves_the_unvisited_connections_at_the_head_of_its
 }
 
 #[test]
+fn a_turn_resumed_past_its_intake_after_a_quiesce_request_answers_no_health_check() {
+    let mut scene = Scene::new(ServerPlan {
+        budget: Some(WorkBudget::per_poll(SLICE)),
+        health_check: Some(b"health"),
+        ..ServerPlan::default()
+    });
+    scene.establish(4);
+    scene.lab.net.set_costs(Costs {
+        visit: us(600),
+        ..Costs::default()
+    });
+    for probe in scene.servers() {
+        probe.poke(1);
+    }
+    let first = scene.poll_server();
+    assert_eq!(stop(&first), Some(Phase::FirstApp), "{first:?}");
+    scene.lab.net.set_costs(Costs::default());
+    scene.server.quiesce(Duration::MAX);
+    scene.lab.net.inject(
+        SERVER,
+        Arrival {
+            src: nth_socket(50),
+            stride: 6,
+            data: b"health".to_vec(),
+        },
+    );
+    let resumed = scene.poll_server();
+    let at = |phase| resumed.iter().position(|mark| *mark == Mark::Phase(phase));
+    assert!(
+        at(Phase::Receive)
+            .is_some_and(|receive| at(Phase::Intake).is_none_or(|intake| receive < intake)),
+        "the poll reads before its next intake: {resumed:?}"
+    );
+    let mut delta = StatsDelta::default();
+    scene.server.take_stats(&mut delta);
+    assert_eq!(delta.counters.health_checks, 0);
+}
+
+#[test]
 fn a_turn_split_by_a_stop_counts_once_and_keeps_its_poll_cap_across_the_split() {
     let budget = WorkBudget::per_poll(SLICE);
     let mut scene = Scene::new(ServerPlan {
@@ -3324,6 +3373,30 @@ fn pushed(marks: &[Mark]) -> Vec<u32> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn a_host_id_change_that_leaves_the_ids_alone_starts_no_push_and_no_wake() {
+    // The host ID the connections hold, and a change under the byte-0 layout, whose IDs carry no
+    // host.
+    let same = host_id_scene(10, None);
+    let mut byte0 = Scene::new(ServerPlan::default());
+    byte0.connect_nowhere(10);
+    for (scene, host_id) in [(&same, HOST_A), (&byte0, HOST_B)] {
+        assert!(
+            !scene.lab.queued(scene.client_task),
+            "the client waits with nothing due"
+        );
+        let before = scene.client.tx_record().marks.len();
+        scene.client.set_host_id(host_id);
+        assert!(
+            !scene.lab.queued(scene.client_task),
+            "{host_id:#x} woke the client"
+        );
+        scene.lab.settle();
+        let marks = scene.client.tx_record().marks[before..].to_vec();
+        assert_eq!(pushed(&marks), Vec::<u32>::new(), "{host_id:#x}");
+    }
 }
 
 #[test]

@@ -316,6 +316,27 @@ fn a_driver_links_only_while_unlinked_and_only_behind_the_newest_driver_of_its_a
 }
 
 #[test]
+fn a_driver_refuses_a_successor_as_a_link_behind_it_would_without_linking() {
+    let rebind = Rebind::new();
+    let (a, b) = (rebind.serve(0), rebind.serve(0));
+    let (gone, aborted) = (rebind.serve(0), rebind.serve(0));
+    rebind.lab.settle();
+    gone.handle.abort();
+    rebind.lab.settle();
+    assert!(gone.handle.local_addr().is_none(), "the driver ended");
+    aborted.handle.abort();
+
+    assert_eq!(gone.handle.accepts_successor(), Err(ChainError::Stopped));
+    assert_eq!(aborted.handle.accepts_successor(), Err(ChainError::Stopped));
+    assert_eq!(a.handle.accepts_successor(), Ok(()));
+    assert_eq!(b.handle.set_predecessor(&a.handle), Ok(()));
+    assert_eq!(a.handle.accepts_successor(), Err(ChainError::HasSuccessor));
+    assert_eq!(b.handle.accepts_successor(), Ok(()));
+    b.handle.unlink();
+    assert_eq!(a.handle.accepts_successor(), Ok(()));
+}
+
+#[test]
 fn connection_ids_stay_unique_across_the_chain_under_forced_collisions_both_ways() {
     static RANDOM: Scripted = Scripted::new();
     const X: [u8; 8] = [0x11; 8];
@@ -732,7 +753,11 @@ fn a_linked_successor_asks_its_chain_before_a_wrong_host_reset() {
                 "A got the request"
             );
             assert!(!client.closed.get());
-            assert_eq!(stats.stateless_resets, 0, "{stats:?}");
+            assert_eq!(
+                (stats.stateless_resets, stats.wrong_host),
+                (0, 0),
+                "{stats:?}"
+            );
         } else {
             assert!(client.closed.get(), "B's reset closed A's connection");
             assert!(
@@ -845,6 +870,12 @@ fn a_chain_routes_past_a_middle_member_that_left_and_its_last_member_asks_no_one
             ids[0].contains(&cid(X)) && ids[1].contains(&cid(Z)),
             "C vets its handshake ID against A: {ids:?}"
         );
+        let a_core = a.handle.core().expect("A runs");
+        assert!(
+            a_core.refuses_new_cid(cid(Z)),
+            "A vets the IDs it issues against C"
+        );
+        drop(a_core);
         // Once A drops, C is alone, and its misses ask no one.
         a.handle.abort();
         rebind.lab.settle();

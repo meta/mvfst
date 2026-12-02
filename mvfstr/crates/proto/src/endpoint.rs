@@ -764,6 +764,8 @@ pub struct Endpoint<P: Prioritizer = MvfstOrder> {
     /// Whether the endpoint has ever had a chain: from then on, a route miss reads a version 2
     /// ID's worker before its host.
     linked: bool,
+    /// Whether the endpoint has stopped answering the health check token.
+    health_checks_off: bool,
     /// How many host IDs the endpoint truncated to 24 bits.
     host_id_truncations: u64,
     /// The host ID before the last change, 24 bits, whose version 2 IDs a route miss reads as
@@ -890,6 +892,7 @@ impl<P: Prioritizer> Endpoint<P> {
             gate: None,
             chain: None,
             linked: false,
+            health_checks_off: false,
             counters: EndpointCounters::default(),
             #[cfg(test)]
             counting_calls: 0,
@@ -1207,11 +1210,14 @@ impl<P: Prioritizer> Endpoint<P> {
         self.routes.get(&dcid).copied()
     }
 
-    /// Answers the health check token, a datagram that is not a QUIC packet, with "OK", and drops
-    /// anything else that does not parse. The answer is no longer than the token, so it does not
-    /// need a rate limit.
+    /// Answers the health check token, a datagram that is not a QUIC packet, with "OK" until
+    /// [`stop_health_checks`](Self::stop_health_checks), and drops anything else that does not
+    /// parse. The answer is no longer than the token, so it does not need a rate limit.
     fn health_check(&self, meta: &RxMeta, datagram: &[u8]) -> Route {
-        if self.server.is_none() || self.config.health_check_token() != Some(datagram) {
+        if self.server.is_none()
+            || self.health_checks_off
+            || self.config.health_check_token() != Some(datagram)
+        {
             return Route::Drop(RxDropReason::Malformed);
         }
         Route::Stateless(StatelessReply {
@@ -1381,6 +1387,12 @@ impl<P: Prioritizer> Endpoint<P> {
     /// connects to would be asked about too.
     pub fn set_new_connection_gate(&mut self, gate: Option<Box<dyn NewConnectionGate>>) {
         self.gate = gate;
+    }
+
+    /// Stops answering the health check token, which is then dropped as any other datagram that
+    /// does not parse is, so that a server that is going away goes quiet to its load balancers.
+    pub fn stop_health_checks(&mut self) {
+        self.health_checks_off = true;
     }
 
     /// Replaces what says whether a connection ID routes elsewhere; `None`, the default, says none
@@ -3789,6 +3801,18 @@ mod tests {
             endpoint.src_port_drops().get(),
             3,
             "one of each from port 1023"
+        );
+    }
+
+    #[test]
+    fn once_health_checks_stop_the_token_is_dropped_as_malformed() {
+        let now = test_epoch();
+        let mut endpoint = health_checked(b"health");
+        endpoint.stop_health_checks();
+        let route = endpoint.route(now, &meta(now), b"health");
+        assert!(
+            matches!(route, Route::Drop(RxDropReason::Malformed)),
+            "{route:?}"
         );
     }
 
