@@ -1373,6 +1373,12 @@ impl<P: Prioritizer> Connection<P> {
             tx_inconsistent: counts.tx_inconsistent,
             acks_received: counts.acks_received,
             handshake_sent_bytes: counts.handshake_sent_bytes,
+            pto_count: self.recovery.pto_count(),
+            total_ptos: self.recovery.total_ptos(),
+            pto_probe_packets: self.recovery.pto_probe_packets(),
+            pto_period: self.recovery.unbacked_pto_period(Space::Data),
+            lost_by_time: counts.lost_by_time,
+            lost_by_reorder: counts.lost_by_reorder,
         }
     }
 
@@ -2119,6 +2125,24 @@ pub struct ConnStats {
     /// Bytes sent in Initial and Handshake packets before the connection closed, mvfst's
     /// `numHandshakeBytesSent`.
     pub handshake_sent_bytes: u64,
+    /// Probe timeouts since an acknowledgment or a discarded space last reset the backoff, mvfst's
+    /// `ptoCount`.
+    pub pto_count: u32,
+    /// Probe timeouts over the connection's life, mvfst's `totalPTOCount`.
+    pub total_ptos: u64,
+    /// Ack-eliciting packets sent while their space had probes due, mvfst's
+    /// `timeoutBasedRtxCount`, which counts each probe packet written.
+    pub pto_probe_packets: u64,
+    /// The probe timeout period of the application data space without the backoff, as mvfst's
+    /// `calculatePTO`.
+    pub pto_period: Duration,
+    /// In-flight packets loss detection declared lost past the time threshold, over the
+    /// connection's life, mvfst's `totalPacketsMarkedLostByTimeout`.
+    pub lost_by_time: u64,
+    /// In-flight packets loss detection declared lost past the packet threshold, over the
+    /// connection's life, mvfst's `totalPacketsMarkedLostByReorderingThreshold`; a packet past both
+    /// thresholds counts here and in `lost_by_time`.
+    pub lost_by_reorder: u64,
 }
 
 /// Why [`Connection::replace_pending_cid`] replaced nothing: its sequence number names no local
@@ -2174,6 +2198,8 @@ struct StatsCounts {
     tx_inconsistent: u64,
     acks_received: u64,
     handshake_sent_bytes: u64,
+    lost_by_time: u64,
+    lost_by_reorder: u64,
 }
 
 impl StatsCounts {
@@ -2181,6 +2207,8 @@ impl StatsCounts {
     fn count_losses(&mut self, loss: &LossSummary) {
         self.lost_packets += u64::from(loss.lost_packets);
         self.retransmitted_packets += u64::from(loss.newly_lost);
+        self.lost_by_time += u64::from(loss.lost_by_time);
+        self.lost_by_reorder += u64::from(loss.lost_by_reorder);
     }
 
     /// Records an RTT sample `latest` from an ACK frame whose ACK Delay field reads `ack_delay`.

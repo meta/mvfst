@@ -258,6 +258,11 @@ pub struct LossRecovery {
     /// Send snapshots that ACK processing read for rate samples, for tests of its cost.
     #[cfg(test)]
     snapshot_copies: u64,
+    /// The PTO expirations over the connection's life.
+    total_ptos: u64,
+    /// The ack-eliciting packets sealed while their space had probes due, over the connection's
+    /// life.
+    pto_probe_packets: u64,
 }
 
 /// The connection's delivery state across the spaces, as the BBR draft defines it, with the
@@ -419,6 +424,8 @@ impl LossRecovery {
             keep_computed: 0,
             #[cfg(test)]
             snapshot_copies: 0,
+            total_ptos: 0,
+            pto_probe_packets: 0,
         })
     }
 
@@ -592,6 +599,7 @@ impl LossRecovery {
         }
         if flags.contains(SentFlags::ACK_ELICITING) {
             let due = &mut self.probes_due[space.index()];
+            self.pto_probe_packets += u64::from(*due != 0);
             *due = due.saturating_sub(1);
         }
         if flags.contains(SentFlags::IN_FLIGHT) {
@@ -807,11 +815,18 @@ impl LossRecovery {
 
     /// Returns the probe timeout period of `space` (RFC 9002).
     pub fn pto_period(&self, space: Space) -> Duration {
+        self.unbacked_pto_period(space)
+            .saturating_mul(1 << self.pto_count.min(Self::MAX_BACKOFF_SHIFT))
+    }
+
+    /// Returns the probe timeout period of `space` without the backoff of the PTO expirations
+    /// since the last reset, the period mvfst reports from `calculatePTO`.
+    pub fn unbacked_pto_period(&self, space: Space) -> Duration {
         let mut period = self.rtt.pto_base(self.config.granularity);
         if space == Space::Data {
             period += self.peer_max_ack_delay;
         }
-        period.saturating_mul(1 << self.pto_count.min(Self::MAX_BACKOFF_SHIFT))
+        period
     }
 
     /// Handles the loss detection timer at `now` (RFC 9002); a call before the timer expires
@@ -846,6 +861,7 @@ impl LossRecovery {
                 }
                 self.probes_due[space.index()] = self.config.pto_probes;
                 self.pto_count += 1;
+                self.total_ptos += 1;
                 TimeoutOutcome::Probe(space)
             }
         }
@@ -861,6 +877,17 @@ impl LossRecovery {
     /// sealed in the space counts as one.
     pub fn probes_due(&self, space: Space) -> u8 {
         self.probes_due[space.index()]
+    }
+
+    /// Returns the number of PTO expirations over the connection's life.
+    pub fn total_ptos(&self) -> u64 {
+        self.total_ptos
+    }
+
+    /// Returns the number of ack-eliciting packets sealed while their space had probes due, over
+    /// the connection's life: the probe packets, as mvfst counts each one it writes.
+    pub fn pto_probe_packets(&self) -> u64 {
+        self.pto_probe_packets
     }
 
     /// Forgets the records of `space` too old to matter: an acknowledgment of a lost packet sent

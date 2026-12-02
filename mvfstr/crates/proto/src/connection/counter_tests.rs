@@ -252,6 +252,62 @@ fn a_loss_past_both_thresholds_counts_under_both() {
     assert_eq!(losses(&pair.server.conn_mut().take_counters()), (3, 3, 1));
 }
 
+/// Returns the lifetime losses by time and by reordering in the stats of the server of `pair`,
+/// once its counters are taken.
+fn lifetime_losses(pair: &mut Pair) -> (u64, u64) {
+    let server = pair.server.conn_mut();
+    server.take_counters();
+    let stats = server.stats();
+    (stats.lost_by_time, stats.lost_by_reorder)
+}
+
+#[test]
+fn losses_count_in_the_stats_by_threshold_over_the_connections_life() {
+    let mut pair = settled();
+    let ms = Duration::from_millis(1);
+    // Past the time threshold alone: one below the packet acknowledged, and a second older.
+    let start = pair.now;
+    server_ping(&mut pair, start);
+    let later = start + Duration::from_secs(1);
+    let acked = server_ping(&mut pair, later);
+    ack_to_server(&mut pair, later + ms, 0, acked..=acked);
+    assert_eq!(lifetime_losses(&mut pair), (1, 0), "by time");
+
+    // Past the packet threshold alone: three below the newest packet acknowledged, all recent.
+    let recent = later + 2 * ms;
+    let first = server_ping(&mut pair, recent);
+    server_ping(&mut pair, recent);
+    server_ping(&mut pair, recent);
+    let last = server_ping(&mut pair, recent);
+    ack_to_server(&mut pair, recent + ms, 1, first + 1..=last);
+    assert_eq!(lifetime_losses(&mut pair), (1, 1), "by reordering");
+
+    // Past both: three below the newest packet acknowledged, and a second older.
+    let old = recent + 2 * ms;
+    let first = server_ping(&mut pair, old);
+    let newer = old + Duration::from_secs(1);
+    server_ping(&mut pair, newer);
+    server_ping(&mut pair, newer);
+    let last = server_ping(&mut pair, newer);
+    ack_to_server(&mut pair, newer + ms, 2, first + 1..=last);
+    assert_eq!(lifetime_losses(&mut pair), (2, 2), "by both");
+
+    // A loss the loss timer finds counts too.
+    let at = newer + 2 * ms;
+    server_ping(&mut pair, at);
+    let second = server_ping(&mut pair, at);
+    ack_to_server(&mut pair, at + ms, 3, second..=second);
+    assert_eq!(lifetime_losses(&mut pair), (2, 2), "not yet lost");
+    let server = pair.server.conn_mut();
+    let lost_at = server
+        .recovery
+        .space(Space::Data)
+        .loss_time()
+        .expect("should wait for the time threshold");
+    server.on_deadline(lost_at);
+    assert_eq!(lifetime_losses(&mut pair), (3, 2), "by the loss timer");
+}
+
 #[test]
 fn a_loss_the_timer_finds_counts_by_time_and_its_late_ack_as_spurious() {
     let mut pair = settled();
@@ -297,6 +353,52 @@ fn a_probe_timeout_counts_a_pto() {
         }
     }
     assert_eq!(ptos, 1);
+}
+
+#[test]
+fn a_probe_timeout_and_its_probe_packets_stay_in_the_stats_after_the_counters_are_taken() {
+    let mut pair = settled();
+    let now = pair.now;
+    server_ping(&mut pair, now);
+    let server = pair.server.conn_mut();
+    let period = server.recovery.pto_period(Space::Data);
+    let mut at = now;
+    for _ in 0..10 {
+        at = server
+            .next_deadline()
+            .expect("should wait for the probe timeout");
+        server.on_deadline(at);
+        if server.recovery.pto_count() > 0 {
+            break;
+        }
+    }
+    assert_eq!(server.recovery.pto_count(), 1);
+    let data = |server: &Connection| server.recovery.space(Space::Data).next_pn();
+    let before_probes = data(server);
+    let mut sink = VecSink::new(1500);
+    server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+    let probes = data(server) - before_probes;
+    assert_eq!(server.recovery.probes_due(Space::Data), 0);
+    assert_eq!(probes, 2, "the default pto_probes, each probe a PING");
+    // An ack-eliciting packet once no probe is due is not a probe.
+    server.sources.ping.queue();
+    server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+    assert_eq!(data(server), before_probes + probes + 1);
+    drop(sink.take());
+    server.take_counters();
+
+    let stats = server.stats();
+    assert_eq!(
+        (
+            stats.total_ptos,
+            stats.pto_count,
+            stats.pto_probe_packets,
+            stats.pto_period
+        ),
+        (1, 1, probes, period),
+        "the period reported is the one before the timeout, without the backoff"
+    );
+    assert_eq!(server.recovery.pto_period(Space::Data), period * 2);
 }
 
 #[test]
