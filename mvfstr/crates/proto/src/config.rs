@@ -528,6 +528,14 @@ impl TransportConfig {
         }
     }
 
+    /// Returns a builder that starts from these settings, for a config that changes only a few of
+    /// them.
+    pub fn to_builder(&self) -> TransportConfigBuilder {
+        TransportConfigBuilder {
+            config: self.clone(),
+        }
+    }
+
     /// Returns initial_max_data, the connection receive window we advertise.
     pub fn max_data(&self) -> u64 {
         self.max_data
@@ -734,7 +742,8 @@ impl TransportConfig {
     }
 }
 
-/// A builder for a [`TransportConfig`]. Every setting starts at its default.
+/// A builder for a [`TransportConfig`], which starts from the defaults
+/// ([`TransportConfig::builder`]) or from a config ([`TransportConfig::to_builder`]).
 #[derive(Clone, Debug)]
 pub struct TransportConfigBuilder {
     config: TransportConfig,
@@ -1728,6 +1737,30 @@ mod tests {
         assert!(config.streams_available_on_every_rise());
         assert!(config.reset_after_end());
         assert!(config.hold_at_write_keys());
+    }
+
+    #[test]
+    fn a_transport_builder_from_a_config_changes_only_what_it_sets() {
+        let config = TransportConfig::builder()
+            .initial_rtt(Duration::from_millis(50))
+            .idle_timeout(Some(Duration::from_secs(60)))
+            .congestion_control(CongestionControl::NewReno)
+            .max_ptos(Some(4))
+            .build()
+            .unwrap();
+        let changed = config.to_builder().max_streams_bidi(0).build().unwrap();
+        assert_eq!(changed.max_streams_bidi(), 0);
+        assert_eq!(
+            *changed,
+            *TransportConfig::builder()
+                .initial_rtt(Duration::from_millis(50))
+                .idle_timeout(Some(Duration::from_secs(60)))
+                .congestion_control(CongestionControl::NewReno)
+                .max_ptos(Some(4))
+                .max_streams_bidi(0)
+                .build()
+                .unwrap()
+        );
     }
 
     #[test]
