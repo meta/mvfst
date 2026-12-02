@@ -395,6 +395,9 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     issued: RefCell<Vec<mvfstr_proto::ConnectionId>>,
     #[cfg(test)]
     record: RefCell<TxRecord>,
+    /// Computations of a connection's deadline timer from its session's deadline and its own.
+    #[cfg(test)]
+    deadline_computations: Cell<u64>,
 }
 
 /// The server socket and what accepting needs.
@@ -642,9 +645,11 @@ struct Entry<S, B> {
     /// Where the connection's loss step stands.
     loss: LossStep,
     /// The connection's entry in the deadline timers: the earlier of its own deadline and its
-    /// session's.
+    /// session's, as of its last resync.
     deadline: Option<Instant>,
-    /// The session's deadline, from [`QuicSession::deadline`] after its last callback.
+    /// On [`Sched::resync`].
+    resync_due: bool,
+    /// The session's deadline, from [`QuicSession::deadline`] as of its last resync.
     session_deadline: Option<Instant>,
     /// The session deadline `poll_session` last ran for; the same deadline again is not re-armed.
     served_deadline: Option<Instant>,
@@ -689,6 +694,9 @@ struct Sched {
     /// Connections whose loss detection timer the intake found due, oldest first; their loss
     /// steps run once the receive phase has processed the datagrams already queued.
     held: Vec<ConnKey>,
+    /// Connections due a resync of their deadline timer, each listed once however often it
+    /// changed since the list was last flushed: before the intake reads the timers, and in `park`.
+    resync: Vec<ConnKey>,
     /// The server socket may hold more datagrams than the turn took.
     rx_more: bool,
     /// Initials for new connections that came after their turn's connection attempts ran out,
@@ -860,7 +868,7 @@ pub struct EndpointStats {
     /// on a new server connection's first datagram is not counted.
     pub recv_batch_calls: u64,
     /// Passes over a connection after one or more of those calls, which queue its application,
-    /// TLS and transmit work and resync its deadline.
+    /// TLS and transmit work and a resync of its deadline.
     pub receive_passes: u64,
     /// Moves of a connection's deadline timer.
     pub deadline_rearms: u64,
@@ -1102,6 +1110,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 app_first: Vec::new(),
                 rx: KeyQueue::default(),
                 held: Vec::new(),
+                resync: Vec::new(),
                 rx_more: false,
                 waiting: WaitingQueue::default(),
                 parked: VecDeque::new(),
@@ -1172,6 +1181,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             issued: RefCell::default(),
             #[cfg(test)]
             record: RefCell::default(),
+            #[cfg(test)]
+            deadline_computations: Cell::new(0),
         };
         // Without a server, each connect brings its own config, and the default provider's source
         // stands in for theirs.
@@ -1283,6 +1294,41 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 slot.get(key).map(|entry| entry.deadline)
             })
             .collect()
+    }
+
+    /// Returns every connection's slot index and deadline timer, in slot order.
+    #[cfg(test)]
+    pub(crate) fn slot_deadlines(&self) -> Vec<(u32, Option<Instant>)> {
+        let slab = self.slab.borrow();
+        (0..slab.end())
+            .filter_map(|index| {
+                let key = slab.key_at(index)?;
+                let slot = slab.slot(index)?;
+                let mut slot = slot.borrow_mut();
+                slot.get(key).map(|entry| (index, entry.deadline))
+            })
+            .collect()
+    }
+
+    /// Returns the keys of the deadline timers, each as its slot index and time, in slot order.
+    #[cfg(test)]
+    pub(crate) fn deadline_keys(&self) -> Vec<(u32, Instant)> {
+        let mut keys: Vec<(u32, Instant)> = self
+            .sched
+            .borrow()
+            .timers
+            .entries(Kind::Deadline)
+            .into_iter()
+            .map(|(at, index)| (index, at))
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Returns how many times a connection's deadline timer has been computed.
+    #[cfg(test)]
+    pub(crate) fn deadline_computations(&self) -> u64 {
+        self.deadline_computations.get()
     }
 
     /// Returns every connection's build horizon and the timers that hold its pacing wakes, in
@@ -2171,6 +2217,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 .ready
                 .extend(sched.fresh.drain(..).map(|key| (now, key)));
         }
+        self.flush_resyncs();
         // What the cap leaves waits in age order, a timer since it came due and a wake since the
         // intake took it, so timers that come due in every turn cannot starve the wakes, nor a
         // full ready queue the timers. Under a work budget, the transmit phases take the pacing
@@ -2286,12 +2333,15 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
         for &key in &held[served..] {
             self.with_entry(key, "deadline", |entry| {
-                entry.loss = if entry.conn.loss_deadline().is_some_and(|at| at <= turn) {
-                    LossStep::Late
+                if entry.conn.loss_deadline().is_some_and(|at| at <= turn) {
+                    // The deadline timer stays due until the next intake, through whatever else
+                    // the turn changes, so it moves now rather than at the next flush.
+                    entry.loss = LossStep::Late;
+                    self.resync(key, entry);
                 } else {
-                    LossStep::Free
-                };
-                self.resync(key, entry);
+                    entry.loss = LossStep::Free;
+                    self.queue_resync(key, entry);
+                }
             });
         }
         self.give_back(held);
@@ -2611,7 +2661,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         self.stats
             .borrow_mut()
             .visit(key.index, &mut entry.marks, &mut entry.conn);
-        self.resync(key, entry);
+        self.queue_resync(key, entry);
         false
     }
 
@@ -3941,11 +3991,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
     }
 
-    /// Applies the connection's endpoint events and resyncs its deadline. If the connection has
-    /// closed while the TLS host held state for it, that state is cancelled first, so the cancel
-    /// does not wait for the end of the closing period. For a connection still due a call, the TLS
-    /// phase makes the cancel, after a check as for every call there; for any other connection the
-    /// cancel is part of the unit that closed it.
+    /// Applies the connection's endpoint events and queues a resync of its deadline. If the
+    /// connection has closed while the TLS host held state for it, that state is cancelled first,
+    /// so the cancel does not wait for the end of the closing period. For a connection still due a
+    /// call, the TLS phase makes the cancel, after a check as for every call there; for any other
+    /// connection the cancel is part of the unit that closed it.
     fn after_transport(&self, key: ConnKey, entry: &mut Entry<A::Session, B>) {
         if entry.tls_hosted
             && !entry.tls_queued
@@ -3964,7 +4014,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         self.stats
             .borrow_mut()
             .sample(key.index, &mut entry.marks, &mut entry.conn);
-        self.resync(key, entry);
+        self.queue_resync(key, entry);
     }
 
     /// Hands the TLS host the inputs of the connections due a call and delivers the steps it
@@ -4114,6 +4164,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// Decides between another turn, waiting for a wake and finishing, and arms the host wake
     /// before waiting.
     fn park(&self, cx: &mut Context<'_>) -> Next {
+        self.flush_resyncs();
         let now = self.clock();
         if let Some(budget) = &self.budget {
             budget.observe(now);
@@ -4221,6 +4272,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             tls_started: false,
             loss: LossStep::Free,
             deadline: None,
+            resync_due: false,
             session_deadline: None,
             served_deadline: None,
             pacing: None,
@@ -4275,10 +4327,37 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
     }
 
+    /// Queues the connection for the next [`flush_resyncs`](Self::flush_resyncs).
+    fn queue_resync(&self, key: ConnKey, entry: &mut Entry<A::Session, B>) {
+        if !entry.resync_due {
+            entry.resync_due = true;
+            self.sched.borrow_mut().resync.push(key);
+        }
+    }
+
+    /// Resyncs the deadline timer of each connection queued since the last flush, once, from
+    /// its state after the last change. A connection freed since it was queued is passed over.
+    fn flush_resyncs(&self) {
+        if self.sched.borrow().resync.is_empty() {
+            return;
+        }
+        let queued = self.take_list(|sched| &mut sched.resync);
+        for &key in &queued {
+            self.with_entry(key, "deadline", |entry| {
+                entry.resync_due = false;
+                self.resync(key, entry);
+            });
+        }
+        self.give_back(queued);
+    }
+
     /// Moves the connection's deadline timer to the earlier of its own deadline and its
     /// session's. Its own leaves out the loss detection timer while its loss step is held, and
     /// does not move later while a stop has left the step to the next intake.
     fn resync(&self, key: ConnKey, entry: &mut Entry<A::Session, B>) {
+        #[cfg(test)]
+        self.deadline_computations
+            .set(self.deadline_computations.get() + 1);
         entry.session_deadline = entry
             .session
             .deadline()

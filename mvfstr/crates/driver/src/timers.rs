@@ -11,6 +11,8 @@
 //! shortly before they are due, then on the host's fine timer.
 
 use std::collections::BTreeSet;
+#[cfg(debug_assertions)]
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::task::Context;
@@ -146,6 +148,9 @@ pub(crate) struct Timers {
     deadlines: BTreeSet<(Instant, u32)>,
     pacing: BTreeSet<(Instant, u32)>,
     coarse: BTreeSet<(Instant, u32)>,
+    /// Each slot's entry of each kind, which debug builds check every move against.
+    #[cfg(debug_assertions)]
+    keys: [HashMap<u32, Instant>; 3],
 }
 
 impl Timers {
@@ -157,6 +162,8 @@ impl Timers {
         old: Option<Instant>,
         new: Option<Instant>,
     ) {
+        #[cfg(debug_assertions)]
+        self.check_move(kind, index, old, new);
         if old == new {
             return;
         }
@@ -169,6 +176,28 @@ impl Timers {
         }
     }
 
+    /// Checks that `old` is the entry the timers hold for slot `index` in `kind`, and records
+    /// `new` in its place.
+    #[cfg(debug_assertions)]
+    fn check_move(&mut self, kind: Kind, index: u32, old: Option<Instant>, new: Option<Instant>) {
+        let keys = &mut self.keys[kind as usize];
+        let held = match new {
+            Some(new) => keys.insert(index, new),
+            None => keys.remove(&index),
+        };
+        match old {
+            Some(old) => assert_eq!(
+                held,
+                Some(old),
+                "the timers do not hold slot {index}'s {kind:?} entry at {old:?}"
+            ),
+            None => assert_eq!(
+                held, None,
+                "the timers already hold a {kind:?} entry for slot {index}"
+            ),
+        }
+    }
+
     /// Returns the earliest entry of `kind`.
     pub(crate) fn next(&self, kind: Kind) -> Option<Instant> {
         let set = match kind {
@@ -177,6 +206,17 @@ impl Timers {
             Kind::Coarse => &self.coarse,
         };
         set.first().map(|&(at, _)| at)
+    }
+
+    /// Returns every entry of `kind`, each as its time and slot, in time order.
+    #[cfg(test)]
+    pub(crate) fn entries(&self, kind: Kind) -> Vec<(Instant, u32)> {
+        let set = match kind {
+            Kind::Deadline => &self.deadlines,
+            Kind::Pacing => &self.pacing,
+            Kind::Coarse => &self.coarse,
+        };
+        set.iter().copied().collect()
     }
 
     /// Removes the earliest entry of `kind` if it is due at `now`, and returns its slot.
@@ -192,6 +232,8 @@ impl Timers {
             return None;
         }
         set.pop_first();
+        #[cfg(debug_assertions)]
+        self.keys[kind as usize].remove(&index);
         Some((at, index))
     }
 
@@ -907,6 +949,49 @@ mod tests {
             timers.next(Kind::Deadline),
             Some(t),
             "deadlines are left alone"
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the timers do not hold")]
+    fn moving_a_slot_from_a_key_the_timers_do_not_hold_panics_in_a_debug_build() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut timers = Timers::default();
+        timers.set(Kind::Deadline, 1, None, Some(t + ms(10)));
+        // The caller's record of the slot's key is stale: the timers hold 10 ms, not 5 ms.
+        timers.set(Kind::Deadline, 1, Some(t + ms(5)), Some(t + ms(20)));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the timers already hold")]
+    fn a_second_key_for_one_slot_panics_in_a_debug_build() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut timers = Timers::default();
+        timers.set(Kind::Deadline, 1, None, Some(t + ms(10)));
+        // The caller lost its record of the key at 10 ms and inserts another for the same slot.
+        timers.set(Kind::Deadline, 1, None, Some(t + ms(20)));
+    }
+
+    #[test]
+    fn a_slot_whose_entry_came_due_takes_a_new_key() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut timers = Timers::default();
+        timers.set(Kind::Deadline, 1, None, Some(t + ms(10)));
+        timers.set(Kind::Coarse, 1, None, Some(t + ms(1)));
+        assert_eq!(timers.pop_due(Kind::Deadline, t + ms(10)), Some(1));
+        assert_eq!(timers.pop_due_pacing(t + ms(1)), Some(1));
+        // The popped entries are gone, so the slot's next keys come from none.
+        timers.set(Kind::Deadline, 1, None, Some(t + ms(20)));
+        timers.set(Kind::Coarse, 1, None, Some(t + ms(2)));
+        assert_eq!(
+            (timers.entries(Kind::Deadline), timers.entries(Kind::Coarse)),
+            (vec![(t + ms(20), 1)], vec![(t + ms(2), 1)]),
+            "one key per slot and kind"
         );
     }
 

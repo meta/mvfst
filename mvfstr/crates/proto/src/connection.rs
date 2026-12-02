@@ -1449,6 +1449,9 @@ impl<P: Prioritizer> Connection<P> {
     /// to the send size within the credit, and needs at least 1,200 bytes; a Handshake probe needs
     /// only a short packet.
     fn amplification_blocked(&self) -> bool {
+        if self.path.validated {
+            return false;
+        }
         let probe = if self
             .recovery
             .space(Space::Initial)

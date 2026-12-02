@@ -9,6 +9,7 @@
 //! scenario needs exact timing.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -107,6 +108,7 @@ use crate::QuicSession;
 use crate::Refusal;
 use crate::SendSink;
 use crate::Steering;
+use crate::UnitKind;
 use crate::WorkBudget;
 use crate::gated::Event;
 use crate::gated::Gated;
@@ -117,12 +119,16 @@ use crate::gated::Valve;
 use crate::gated::Valves;
 use crate::lab::Bulk as LabBulk;
 use crate::lab::Costs;
+use crate::lab::DELAY;
 use crate::lab::Lab;
 use crate::lab::LabApp;
 use crate::lab::MemBackend;
 use crate::lab::MemOptions;
+use crate::lab::Net;
+use crate::lab::Probe;
 use crate::lab::SERVER;
 use crate::lab::lab_configs;
+use crate::lab::nth_socket;
 use crate::lab::transport as lab_transport;
 use crate::steer::handoff_lifetime;
 use crate::test_support::ORDER;
@@ -130,9 +136,11 @@ use crate::test_support::configs;
 use crate::test_support::mmsg_options;
 use crate::test_support::reset_key;
 use crate::timers::Kind;
+use crate::turn::Core;
 use crate::turn::Limits;
 use crate::turn::Mark;
 use crate::turn::POLL_CHARGE;
+use crate::turn::Phase;
 use crate::turn::ReserveRecord;
 use crate::turn::TURN_STAGING;
 use crate::turn::TxRecord;
@@ -10378,4 +10386,542 @@ fn with_a_release_hold_each_connections_datagrams_reach_the_kernel_in_build_orde
         }
         last.insert(conn, tx.end);
     }
+}
+
+/// The bytes of each request a client of a [`DeadlineLab`] sends.
+const REQUEST: usize = 50;
+
+/// The default max_ack_delay, the longest a lab connection delays an acknowledgment.
+const LAB_MAX_ACK_DELAY: Duration = Duration::from_millis(25);
+
+/// The default timer granularity (RFC 9002).
+const TIMER_GRANULARITY: Duration = Duration::from_millis(1);
+
+/// A lab server driver whose sessions come from a closure, and a lab client driver with
+/// connections to it, each of whose [`LabBulk`] sessions sends [`REQUEST`] bytes and the FIN on
+/// each stream it opens.
+struct DeadlineLab<S: QuicSession> {
+    server: EndpointHandle<App<S>, MemBackend>,
+    server_task: usize,
+    /// The client driver, kept running.
+    _client: EndpointHandle<LabApp, MemBackend>,
+    /// The client connections' probes, in connect order.
+    clients: Vec<Rc<Probe>>,
+    lab: Lab,
+}
+
+impl<S: QuicSession + 'static> DeadlineLab<S> {
+    /// Starts both drivers and opens `conns` client connections with the lab's unpaced transport
+    /// settings, and runs until every handshake is confirmed and the lab is quiet. The server
+    /// gives its connections `transport`, and `accept` makes each of its sessions.
+    fn start(
+        conns: usize,
+        transport: Arc<TransportConfig>,
+        accept: impl FnMut(&Net) -> S + 'static,
+    ) -> Self {
+        Self::start_with(conns, transport, None, accept)
+    }
+
+    /// Starts the lab as [`start`](Self::start) does, with `budget` as the server's work budget.
+    fn start_with(
+        conns: usize,
+        transport: Arc<TransportConfig>,
+        budget: Option<WorkBudget>,
+        mut accept: impl FnMut(&Net) -> S + 'static,
+    ) -> Self {
+        let lab = Lab::new();
+        let (client_config, server_config, endpoint) = lab_configs();
+        let sockets = MemOptions {
+            net: Some(lab.net.clone()),
+            ..MemOptions::default()
+        };
+        let net = lab.net.clone();
+        let mut app = App::new(move |_| Ok(accept(&net)));
+        app.transport = Some(transport);
+        let socket = MemBackend::bind(SERVER, &sockets).expect("the lab binds");
+        let mut server = EndpointDriver::builder(Arc::clone(&endpoint), app);
+        if let Some(budget) = budget {
+            server = server.work_budget(budget);
+        }
+        let server = server
+            .serve(socket, server_config)
+            .backend_options(sockets.clone())
+            .host_timers(Lab::timers())
+            .spawn(lab.ctx())
+            .expect("the server starts");
+        let server_task = lab.last_spawned();
+        let client = EndpointDriver::builder(endpoint, LabApp::client(&lab.net))
+            .backend_options(sockets)
+            .host_timers(Lab::timers())
+            .spawn(lab.ctx())
+            .expect("the client starts");
+        let clients: Vec<Rc<Probe>> = (0..conns)
+            .map(|_| {
+                let (session, probe) = LabBulk::new(&lab.net, 0, Some(REQUEST));
+                let options = ConnOptions {
+                    transport: Some(lab_transport(false)),
+                };
+                let name = ServerName::try_from("localhost").expect("a name");
+                client
+                    .connect(SERVER, name, Arc::clone(&client_config), options, session)
+                    .expect("the client connects");
+                probe
+            })
+            .collect();
+        lab.run_until(|| clients.iter().all(|probe| probe.confirmed.get()));
+        lab.run_quiet(Duration::from_secs(1));
+        Self {
+            server,
+            server_task,
+            _client: client,
+            clients,
+            lab,
+        }
+    }
+
+    fn core(&self) -> Rc<Core<App<S>, MemBackend>> {
+        self.server.core().expect("the server runs")
+    }
+
+    /// Returns the deadline of the server's first connection, as the connection reports it.
+    fn own_deadline(&self) -> Option<Instant> {
+        self.core().read_conns(Connection::next_deadline)[0]
+    }
+
+    /// Runs the lab up to `until`, every arrival and wheel wake due by then included, and returns
+    /// the server's turns meanwhile and the times at which the server socket sent datagrams.
+    fn run_to(&self, until: Instant) -> (u64, Vec<Instant>) {
+        let turns = self.server.stats().turns;
+        self.lab.net.clear_events();
+        self.lab
+            .run_quiet(until.saturating_duration_since(self.lab.net.now()));
+        let sent = self
+            .lab
+            .net
+            .flushes()
+            .iter()
+            .filter(|flush| flush.addr == SERVER && flush.datagrams() > 0)
+            .map(|flush| flush.began)
+            .collect();
+        (self.server.stats().turns - turns, sent)
+    }
+
+    /// Runs the lab to a wheel tick past `due`, which the server's connection reports as its
+    /// deadline, and checks that the server serves it there and not before: the server runs no
+    /// turn before `due`, and runs from then on. Returns the times at which the server socket
+    /// sent datagrams in that tick.
+    fn serve(&self, due: Instant, what: &str) -> Vec<Instant> {
+        let tick = Lab::timers().wheel_tick();
+        let early = self.run_to(due - Duration::from_nanos(1));
+        assert_eq!(
+            early,
+            (0, vec![]),
+            "the server runs no turn and sends nothing before {what} is due at {due:?}"
+        );
+        let (turns, sent) = self.run_to(due + tick);
+        assert!(
+            turns > 0,
+            "the server serves {what}, due at {due:?}, within a wheel tick of it"
+        );
+        assert!(
+            sent.iter().all(|&at| at >= due && at <= due + tick),
+            "{what}: {sent:?}"
+        );
+        sent
+    }
+}
+
+/// Asserts that the deadline timers of `core` hold one key for each connection with a deadline
+/// timer, at that timer, and no other key.
+fn assert_keys_match_entries<A: QuicApplication>(core: &Core<A, MemBackend>, context: &str) {
+    let entries: Vec<(u32, Instant)> = core
+        .slot_deadlines()
+        .into_iter()
+        .filter_map(|(index, at)| Some((index, at?)))
+        .collect();
+    assert_eq!(
+        core.deadline_keys(),
+        entries,
+        "{context}: each key is a connection's deadline timer"
+    );
+}
+
+/// Asserts that each connection of `core`, whose session has no deadline, has its own deadline as
+/// its deadline timer, and that the timers' keys match.
+fn assert_timers_are_own_deadlines<A: QuicApplication>(core: &Core<A, MemBackend>, context: &str) {
+    assert_eq!(
+        core.deadlines(),
+        core.read_conns(Connection::next_deadline),
+        "{context}: each connection's deadline timer is its own deadline"
+    );
+    assert_keys_match_entries(core, context);
+}
+
+/// What an [`Answering`] session shares with its test.
+#[derive(Default)]
+struct AnsweringState {
+    /// Whether the session answers the requests that finish from now on.
+    answers: Cell<bool>,
+    /// The requests that have finished.
+    requests: Cell<usize>,
+    /// Whether the connection has closed.
+    closed: Cell<bool>,
+}
+
+/// A server session that reads its peer's streams and, while its state says so, answers each
+/// request, a stream its peer finishes, with [`ANSWER`] bytes and the FIN on a unidirectional
+/// stream of its own, pushed as it reads the request's end.
+struct Answering(Rc<AnsweringState>);
+
+impl QuicSession for Answering {
+    fn on_event(&mut self, _: &mut Conn<'_>, event: ConnEvent) {
+        if matches!(event, ConnEvent::Closed { .. }) {
+            self.0.closed.set(true);
+        }
+    }
+
+    fn on_stream(&mut self, conn: &mut Conn<'_>, id: StreamId, ready: StreamReady) {
+        read_all(conn, id);
+        if ready != StreamReady::Finished {
+            return;
+        }
+        self.0.requests.set(self.0.requests.get() + 1);
+        if !self.0.answers.get() {
+            return;
+        }
+        let reply = conn.open_stream(Dir::Uni, ORDER).expect("a stream opens");
+        let mut queue = VecDeque::from([payload(ANSWER)]);
+        assert!(
+            push_all(conn, reply, &mut queue, true),
+            "the stream takes it all"
+        );
+    }
+
+    fn poll_send(&mut self, _: &mut Context<'_>, _: StreamId, _: &mut SendSink<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+
+    fn poll_session(&mut self, _: &mut Context<'_>, _: &mut Conn<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+}
+
+#[test]
+fn a_request_answered_in_its_turn_computes_each_connections_deadline_once() {
+    // Two connections each send a request, the requests reach the server in one batch, and each
+    // server session answers its request as it reads it, so the turn that receives the requests
+    // sends both answers, each carrying the acknowledgment of its request.
+    let state = Rc::new(AnsweringState::default());
+    state.answers.set(true);
+    let shared = Rc::clone(&state);
+    let lab = DeadlineLab::start(2, lab_transport(false), move |_| {
+        Answering(Rc::clone(&shared))
+    });
+    lab.lab.net.hold(SERVER);
+    for client in &lab.clients {
+        client.open_streams(1);
+    }
+    lab.lab.settle_except(Some(lab.server_task));
+    let requests = lab.lab.net.take_held();
+    assert_eq!(requests.len(), 2, "each request takes one datagram");
+    lab.lab.advance(DELAY);
+    let core = lab.core();
+    let (computations, before, keys) = (
+        core.deadline_computations(),
+        lab.server.stats(),
+        core.deadlines(),
+    );
+    for request in requests {
+        lab.lab.net.inject(SERVER, request);
+    }
+    let marks = lab.server.tx_record().marks.len();
+    assert!(
+        lab.lab.poll(lab.server_task),
+        "the requests wake the server"
+    );
+    let marks = lab.server.tx_record().marks[marks..].to_vec();
+    let after = lab.server.stats();
+    // An attempt that sends queues its connection for an application phase, so the answers
+    // sent in the second transmit phase bring a turn that visits each connection again.
+    let turns = marks.iter().filter(|&&mark| mark == Mark::Turn).count();
+    let first_turn = marks
+        .iter()
+        .skip_while(|&&mark| mark != Mark::Turn)
+        .skip(1)
+        .take_while(|&&mark| mark != Mark::Turn);
+    assert_eq!(
+        (
+            state.requests.get(),
+            first_turn
+                .filter(|mark| matches!(mark, Mark::Attempt(_)))
+                .count(),
+            after.sent_datagrams - before.sent_datagrams
+        ),
+        (2, 2, 2),
+        "the turn that receives both requests sends both answers: {marks:?}"
+    );
+    let now = lab.lab.net.now();
+    assert!(
+        core.deadlines()
+            .iter()
+            .zip(&keys)
+            .all(|(&key, &was)| key != was && key.is_some_and(|at| at > now + LAB_MAX_ACK_DELAY)),
+        "each connection's deadline timer moves from {keys:?} past any ACK timer, since each \
+         answer carried its acknowledgment: {:?}",
+        core.deadlines()
+    );
+    assert_eq!(
+        (
+            core.deadline_computations() - computations,
+            after.deadline_rearms - before.deadline_rearms
+        ),
+        (2 * turns as u64, 2),
+        "(computations, moves): each of the poll's {turns} turns computes the deadline timer of \
+         each connection it touches once, and the round moves each timer at most once: {marks:?}"
+    );
+    assert_timers_are_own_deadlines(&core, "after the turn");
+}
+
+/// Returns the lab's unpaced transport settings with a max_ack_delay long enough that a peer's
+/// probe timeout comes long after the other timers the tests serve.
+fn slow_ack_transport() -> Arc<TransportConfig> {
+    TransportConfig::builder()
+        .initial_window(1_000)
+        .initial_rtt(Duration::from_millis(1))
+        .max_data(1 << 30)
+        .max_stream_data_uni(1 << 26)
+        .max_streams_uni(1 << 20)
+        .ack_policy(AckPolicy {
+            max_ack_delay: Duration::from_millis(200),
+            ..AckPolicy::default()
+        })
+        .build()
+        .expect("a transport config")
+}
+
+#[test]
+fn the_ack_timer_probe_timeout_and_idle_timeout_are_served_in_their_wheel_tick_and_not_before() {
+    // The server's max_ack_delay keeps the client's probe timeouts 200 ms out, so only the
+    // server's own timers run it while the client waits.
+    let state = Rc::new(AnsweringState::default());
+    let shared = Rc::clone(&state);
+    let lab = DeadlineLab::start(1, slow_ack_transport(), move |_| {
+        Answering(Rc::clone(&shared))
+    });
+    let client = &lab.clients[0];
+    let core = lab.core();
+
+    // A request the server session does not answer, which the server acknowledges when its ACK
+    // timer comes due.
+    client.open_streams(1);
+    lab.lab.run_until(|| state.requests.get() == 1);
+    let now = lab.lab.net.now();
+    let ack_due = lab.own_deadline().expect("the request arms the ACK timer");
+    assert!(
+        ack_due <= now + LAB_MAX_ACK_DELAY,
+        "the server's next deadline is its ACK timer: {ack_due:?} at {now:?}"
+    );
+    assert_timers_are_own_deadlines(&core, "after the unanswered request");
+    let sent = lab.serve(ack_due, "the ACK timer");
+    assert_eq!(sent.len(), 1, "the acknowledgment leaves at the serve");
+
+    // A request the server session answers in the turn that reads it. The answer is lost, so the
+    // server's next deadline is the answer's probe timeout.
+    state.answers.set(true);
+    lab.lab.net.hold(nth_socket(0));
+    client.open_streams(1);
+    lab.lab.run_until(|| state.requests.get() == 2);
+    let (now, stats) = (lab.lab.net.now(), lab.server.conn_stats()[0]);
+    assert_eq!(lab.lab.net.held(), 1, "the answer leaves as it is read");
+    let pto =
+        now + stats.smoothed_rtt + (4 * stats.rtt_var).max(TIMER_GRANULARITY) + LAB_MAX_ACK_DELAY;
+    assert_eq!(
+        lab.own_deadline(),
+        Some(pto),
+        "the server's next deadline is its answer's probe timeout"
+    );
+    assert_timers_are_own_deadlines(&core, "after the answer");
+    let sent = lab.serve(pto, "the probe timeout");
+    assert!(!sent.is_empty(), "the probe timeout sends a probe");
+    for arrival in lab.lab.net.take_held() {
+        lab.lab.net.inject(nth_socket(0), arrival);
+    }
+    lab.lab.run_quiet(Duration::from_secs(1));
+
+    // With everything acknowledged, the server's next deadline is its idle timeout.
+    let now = lab.lab.net.now();
+    let idle = lab.own_deadline().expect("the idle timer is armed");
+    assert!(
+        idle >= now + Duration::from_secs(20),
+        "the server's next deadline is its idle timeout: {idle:?} at {now:?}"
+    );
+    assert_timers_are_own_deadlines(&core, "once everything is acknowledged");
+    lab.serve(idle, "the idle timeout");
+    assert!(
+        state.closed.get(),
+        "the idle timeout closes the server's connection"
+    );
+    assert_keys_match_entries(&core, "after the idle timeout");
+}
+
+/// What a [`Reacting`] session does when its peer's stream bytes arrive.
+#[derive(Clone, Copy, Debug)]
+enum Reaction {
+    Abort,
+    Panic,
+}
+
+/// A server session that, when its peer's stream bytes first arrive, gives itself a deadline a
+/// second later and then aborts its connection or panics.
+struct Reacting {
+    reaction: Reaction,
+    deadline: Option<Instant>,
+}
+
+impl QuicSession for Reacting {
+    fn on_event(&mut self, _: &mut Conn<'_>, _: ConnEvent) {}
+
+    fn on_stream(&mut self, conn: &mut Conn<'_>, _: StreamId, _: StreamReady) {
+        if self.deadline.is_some() {
+            return;
+        }
+        self.deadline = Some(conn.now() + Duration::from_secs(1));
+        match self.reaction {
+            Reaction::Abort => conn.abort(),
+            Reaction::Panic => panic!("a session bug on receipt"),
+        }
+    }
+
+    fn poll_send(&mut self, _: &mut Context<'_>, _: StreamId, _: &mut SendSink<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+
+    fn poll_session(&mut self, _: &mut Context<'_>, _: &mut Conn<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+}
+
+#[test]
+fn a_connection_freed_or_abandoned_in_the_turn_that_receives_leaves_no_deadline_timer() {
+    // The receive phase moves the connection's deadline, and the application phase of the same
+    // turn frees the connection after its session aborts it, or abandons it after its session
+    // panics.
+    for reaction in [Reaction::Abort, Reaction::Panic] {
+        let lab = DeadlineLab::start(1, lab_transport(false), move |_| Reacting {
+            reaction,
+            deadline: None,
+        });
+        let core = lab.core();
+        assert_eq!(
+            core.deadline_keys().len(),
+            1,
+            "{reaction:?}: the connection has a deadline timer"
+        );
+        let panics = lab.server.stats().contained_panics;
+        lab.clients[0].open_streams(1);
+        lab.lab.run_until(|| lab.server.conn_stats().is_empty());
+        assert_eq!(
+            (
+                core.deadline_keys(),
+                lab.server.stats().contained_panics - panics
+            ),
+            (vec![], u64::from(matches!(reaction, Reaction::Panic))),
+            "{reaction:?}: the connection's slot leaves no key in the deadline timers"
+        );
+        assert_keys_match_entries(&core, &format!("{reaction:?}"));
+    }
+}
+
+#[test]
+fn a_probe_timeout_cancelled_in_a_poll_that_a_stop_ends_is_not_served_at_the_next_intake() {
+    // The server's answer is in flight, so its next deadline is the answer's probe timeout. The
+    // client's acknowledgment reaches the server in a poll that a stop ends after its receive
+    // phase, and the server next runs after the probe timeout would have come due: the intake
+    // reads the deadline the acknowledgment left and serves nothing.
+    const SLICE: Duration = Duration::from_millis(1);
+    let state = Rc::new(AnsweringState::default());
+    state.answers.set(true);
+    let shared = Rc::clone(&state);
+    let lab = DeadlineLab::start_with(
+        1,
+        lab_transport(false),
+        Some(WorkBudget::per_poll(SLICE)),
+        move |_| Answering(Rc::clone(&shared)),
+    );
+    let core = lab.core();
+    lab.lab.net.hold(nth_socket(0));
+    lab.clients[0].open_streams(1);
+    lab.lab.run_until(|| state.requests.get() == 1);
+    let answer = lab.lab.net.take_held();
+    assert_eq!(answer.len(), 1, "the answer leaves as it is read");
+    let pto = lab
+        .own_deadline()
+        .expect("the answer arms the probe timeout");
+    assert_timers_are_own_deadlines(&core, "after the answer");
+
+    lab.lab.net.hold(SERVER);
+    for arrival in answer {
+        lab.lab.net.inject(nth_socket(0), arrival);
+    }
+    lab.lab.settle_except(Some(lab.server_task));
+    lab.lab.advance(DELAY);
+    lab.lab.settle_except(Some(lab.server_task));
+    let ack = lab.lab.net.take_held();
+    assert_eq!(ack.len(), 1, "the client acknowledges the answer");
+
+    // The receive phase takes the acknowledgment, which spends the slice, so the poll stops
+    // before the driver waits.
+    lab.lab.net.set_costs(Costs {
+        chunk: SLICE * 2,
+        ..Costs::default()
+    });
+    for arrival in ack {
+        lab.lab.net.inject(SERVER, arrival);
+    }
+    let marks = lab.server.tx_record().marks.len();
+    assert!(
+        lab.lab.poll(lab.server_task),
+        "the acknowledgment wakes the server"
+    );
+    let first = lab.server.tx_record().marks[marks..].to_vec();
+    assert!(
+        first.contains(&Mark::Phase(Phase::Receive))
+            && first.iter().any(|mark| matches!(mark, Mark::Stop(_))),
+        "the poll stops after its receive phase: {first:?}"
+    );
+    let own = lab.own_deadline().expect("the idle timer is armed");
+    assert!(
+        own > pto,
+        "the acknowledgment cancels the probe timeout: {own:?}, {pto:?}"
+    );
+
+    lab.lab.net.set_costs(Costs::default());
+    lab.lab
+        .advance((pto + DELAY).saturating_duration_since(lab.lab.net.now()));
+    let (marks, sent) = (
+        lab.server.tx_record().marks.len(),
+        lab.server.stats().sent_datagrams,
+    );
+    while lab.lab.poll(lab.server_task) {}
+    let rest = lab.server.tx_record().marks[marks..].to_vec();
+    assert!(
+        rest.contains(&Mark::Turn),
+        "the server runs a turn: {rest:?}"
+    );
+    assert_eq!(
+        (
+            rest.iter()
+                .filter(|&&mark| mark == Mark::Unit(UnitKind::IntakeServe))
+                .count(),
+            lab.server.stats().sent_datagrams - sent,
+        ),
+        (0, 0),
+        "(serves, datagrams): the intake serves no deadline, and the server sends no probe: \
+         {first:?} {rest:?}"
+    );
+    assert_timers_are_own_deadlines(&core, "after the next turn");
 }
