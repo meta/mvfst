@@ -466,10 +466,9 @@ class ServerHandshake::ActionMoveVisitor {
     auto fe = err.error.get_exception<fizz::FizzException>();
 
     if (fe && fe->getAlert()) {
-      auto alertNum =
-          static_cast<std::underlying_type<TransportErrorCode>::type>(
-              fe->getAlert().value());
-      alertNum += static_cast<std::underlying_type<TransportErrorCode>::type>(
+      auto alertNum = static_cast<std::underlying_type_t<TransportErrorCode>>(
+          fe->getAlert().value());
+      alertNum += static_cast<std::underlying_type_t<TransportErrorCode>>(
           TransportErrorCode::CRYPTO_ERROR);
       server_.onError(
           std::make_pair(
