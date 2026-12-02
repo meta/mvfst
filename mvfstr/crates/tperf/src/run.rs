@@ -25,6 +25,7 @@ use mvfstr_driver::EndpointDriverBuilder;
 use mvfstr_driver::EndpointHandle;
 use mvfstr_driver::HostTimers;
 use mvfstr_driver::QuicApplication;
+use mvfstr_driver::Steering;
 use mvfstr_driver::WorkBudget;
 use mvfstr_io::Backend;
 use mvfstr_io::HostBackend;
@@ -486,10 +487,11 @@ fn serve<B: TperfBackend>(
     options: MmsgOptions,
     segments: u16,
 ) -> Result<(SocketAddr, TxCaps), String> {
+    // Opened here as the driver would open it, and given to it, as a forward-only group needs.
+    let options = B::options(options);
+    let backend = B::bind(addr, &options).map_err(|error| error.to_string())?;
     spawn_server::<B>(OnWorker(worker), endpoint, settings, segments, |builder| {
-        builder
-            .bind_server(addr, server)
-            .backend_options(B::options(options))
+        builder.serve(backend, server).backend_options(options)
     })
 }
 
@@ -508,11 +510,17 @@ fn spawn_server<B: Backend>(
     let budget = settings.work_budget;
     let hold = settings.release_hold;
     let (rx_calls, rx_probe) = (settings.server_rx_calls, settings.rx_probe);
+    let forward_group = settings.forward_group;
     let app = ServerApp::new(settings, Rc::clone(&driver));
+    // tperf's one worker, the endpoint config's default.
     let mut builder = socket(EndpointDriver::<_, B>::builder(endpoint, app))
+        .worker(0, 1)
         .max_segments(segments)
         .server_receive_calls(rx_calls)
         .receive_probe(rx_probe);
+    if let Some(workers) = forward_group {
+        builder = builder.steering(Steering::forward_only(workers));
+    }
     if let Some(slice) = budget {
         builder = builder.work_budget(WorkBudget::per_poll(slice));
     }
@@ -765,6 +773,7 @@ mod tests {
     use mvfstr_proto::StreamReady;
 
     use super::*;
+    use crate::flags::CidFormat;
     use crate::flags::QuicVersion;
     use crate::flags::TlsBackend;
     use crate::object::HEADER_LEN;
@@ -950,6 +959,33 @@ mod tests {
                 stats.sent_packets > 0 && stats.recv_packets > 0,
                 "{host_loop:?}: {stats:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_server_with_a_forward_only_group_of_its_one_worker_serves_on_either_loop() {
+        for host_loop in [HostLoop::Tokio, HostLoop::Manual] {
+            for forward_group in [1, 0] {
+                let case = format!("{host_loop:?}, --forward_group={forward_group}");
+                let server = start_server(&Flags {
+                    cid_format: CidFormat::V2,
+                    forward_group,
+                    host_loop,
+                    ..loopback(Mode::Server, 0)
+                })
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+                let output = client_output(
+                    &server,
+                    Flags {
+                        duration_secs: 1,
+                        host_loop,
+                        ..loopback(Mode::Client, 0)
+                    },
+                );
+                let parsed = report::parse(&output)
+                    .unwrap_or_else(|| panic!("{case}: no result lines in {output:?}"));
+                assert!(parsed.bytes > 0, "{case}: {output}");
+            }
         }
     }
 

@@ -110,6 +110,9 @@ pub(crate) struct Settings {
     pub(crate) server_rx_calls: NonZeroU16,
     /// The driver's probe of its socket, from `--rx_probe_datagrams` and `--rx_probe_us`.
     pub(crate) rx_probe: Option<RxProbe>,
+    /// The workers of the driver's forward-only group, from `--forward_group`; `None` for no
+    /// group.
+    pub(crate) forward_group: Option<u16>,
     /// The rustls config of each connection's TLS host under `--tls_backend=external`.
     host_tls: Option<Arc<rustls::ServerConfig>>,
     /// What the server has done, for its summary line.
@@ -143,6 +146,7 @@ impl Settings {
             // Parsing rejects 0.
             server_rx_calls: NonZeroU16::new(flags.server_rx_calls).unwrap_or(NonZeroU16::MIN),
             rx_probe: flags.rx_probe(),
+            forward_group: (flags.forward_group > 0).then_some(flags.forward_group),
             host_tls,
             counters: Arc::default(),
             object_rate: flags.object_rate,

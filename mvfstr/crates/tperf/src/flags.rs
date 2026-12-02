@@ -110,6 +110,9 @@ pub struct Flags {
     pub(crate) work_budget_us: u32,
     /// The layout of the connection IDs this side issues.
     pub(crate) cid_format: CidFormat,
+    /// The workers of the server's forward-only group, which must be the server's worker count;
+    /// 0 builds no group.
+    pub(crate) forward_group: u16,
     pub(crate) tls_backend: TlsBackend,
     /// The connections a client opens to the server.
     pub(crate) num_conns: u32,
@@ -179,6 +182,7 @@ impl Default for Flags {
             host_loop: HostLoop::Tokio,
             work_budget_us: 0,
             cid_format: CidFormat::Random,
+            forward_group: 0,
             tls_backend: TlsBackend::Inline,
             num_conns: 1,
             object_rate: 0,
@@ -231,9 +235,9 @@ impl Flags {
             }
         }
         // Only the server opens and ends streams, as in mvfst tperf, and only it takes
-        // `--tls_backend`, and a release hold, since the client never builds ahead. The client
-        // takes `--num_streams`, `--object_rate` and `--object_size` too, with the server's
-        // values, to read what it receives and label its summary line.
+        // `--tls_backend`, a forward-only group, and a release hold, since the client never builds
+        // ahead. The client takes `--num_streams`, `--object_rate` and `--object_size` too, with
+        // the server's values, to read what it receives and label its summary line.
         if flags.mode == Mode::Client {
             if flags.bytes_per_stream != 0 {
                 return Err(FlagError::ServerOnly("bytes_per_stream"));
@@ -247,8 +251,15 @@ impl Flags {
             if flags.release_hold.is_some() {
                 return Err(FlagError::ServerOnly("release_hold_us"));
             }
+            if flags.forward_group != 0 {
+                return Err(FlagError::ServerOnly("forward_group"));
+            }
         } else if flags.num_conns != 1 {
             return Err(FlagError::ClientOnly("num_conns"));
+        }
+        // The server runs one worker.
+        if flags.forward_group > 1 {
+            return Err(FlagError::ForwardGroupNotWorkerCount(flags.forward_group));
         }
         if flags.congestion == CongestionControl::Bbr3 && !flags.pacing {
             return Err(FlagError::Bbr3NeedsPacing);
@@ -366,6 +377,7 @@ impl Flags {
                     _ => return Err(bad()),
                 }
             }
+            "forward_group" => self.forward_group = value.parse().map_err(|_| bad())?,
             "tls_backend" => {
                 self.tls_backend = match value {
                     "inline" => TlsBackend::Inline,
@@ -431,7 +443,7 @@ const BOOL_FLAGS: [&str; 10] = [
 ];
 
 /// The flags that take a value, which gflags also takes from the next argument.
-const VALUE_FLAGS: [&str; 30] = [
+const VALUE_FLAGS: [&str; 31] = [
     "mode",
     "host",
     "port",
@@ -451,6 +463,7 @@ const VALUE_FLAGS: [&str; 30] = [
     "host_loop",
     "work_budget_us",
     "cid_format",
+    "forward_group",
     "tls_backend",
     "num_conns",
     "object_rate",
@@ -517,6 +530,8 @@ pub enum FlagError {
         /// The minimum burst.
         min_burst: u16,
     },
+    /// `--forward_group` is neither 0 nor the server's worker count, 1.
+    ForwardGroupNotWorkerCount(u16),
     /// The value does not parse or is out of the flag's range.
     BadValue {
         /// The flag's name.
@@ -560,6 +575,10 @@ impl fmt::Display for FlagError {
                 f,
                 "with --pacing, --writes_per_loop={writes_per_loop} caps each pacing burst below \
                  the minimum burst of {min_burst}"
+            ),
+            Self::ForwardGroupNotWorkerCount(workers) => write!(
+                f,
+                "--forward_group={workers} must be 0 or the server's worker count, which is 1"
             ),
             Self::BadValue { flag, value } => {
                 write!(f, "illegal value '{value}' specified for flag '{flag}'")
@@ -625,6 +644,7 @@ mod tests {
             host_loop: HostLoop::Tokio,
             work_budget_us: 0,
             cid_format: CidFormat::Random,
+            forward_group: 0,
             tls_backend: TlsBackend::Inline,
             num_conns: 1,
             object_rate: 0,
@@ -697,6 +717,7 @@ mod tests {
                 host_loop: HostLoop::Tokio,
                 work_budget_us: 0,
                 cid_format: CidFormat::Random,
+                forward_group: 0,
                 tls_backend: TlsBackend::Inline,
                 num_conns: 1,
                 object_rate: 0,
@@ -1165,6 +1186,28 @@ mod tests {
                 flag: "cid_format".to_owned(),
                 value: "v3".to_owned(),
             })
+        );
+    }
+
+    #[test]
+    fn forward_group_takes_the_servers_one_worker_or_none() {
+        assert_eq!(Flags::default().forward_group, 0);
+        assert_eq!(
+            parse(&["--forward_group=1"]).map(|flags| flags.forward_group),
+            Ok(1)
+        );
+        assert_eq!(
+            parse(&["--forward_group", "0"]).map(|flags| flags.forward_group),
+            Ok(0)
+        );
+        assert_eq!(
+            parse(&["--forward_group=2"]),
+            Err(FlagError::ForwardGroupNotWorkerCount(2)),
+            "the server runs one worker"
+        );
+        assert_eq!(
+            parse(&["--mode=client", "--forward_group=1"]),
+            Err(FlagError::ServerOnly("forward_group"))
         );
     }
 

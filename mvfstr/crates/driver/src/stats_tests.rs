@@ -787,7 +787,7 @@ fn an_unknown_short_or_long_header_counts_connection_not_found_once() {
 }
 
 #[test]
-fn a_short_header_for_another_worker_without_a_group_is_dropped_and_counted_forwarded_out() {
+fn a_short_header_for_another_worker_without_a_group_is_dropped_and_counted_forward_dropped() {
     let host_id = 0x12_3456;
     let [_, h1, h2, h3] = u32::to_be_bytes(host_id);
     let v2 = CidLayout::MvfstV2 {
@@ -819,11 +819,12 @@ fn a_short_header_for_another_worker_without_a_group_is_dropped_and_counted_forw
         assert_eq!(
             (
                 c.forwarded_out,
+                c.forward_dropped,
                 c.connection_not_found,
                 c.stateless_resets,
                 c.packets_sent
             ),
-            (1, 0, 0, 0),
+            (0, 1, 0, 0, 0),
             "{cid_layout:?}"
         );
     }

@@ -5,9 +5,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Worker steering for a server address that several workers share.
+//! Worker steering and forwarding for a server address that several workers share. A group works
+//! in one of two modes.
 //!
-//! The kernel's reuseport program
+//! A steering group ([`Steering::new`]) spreads new connections over the workers. The kernel's
+//! reuseport program
 //! ([`steer_by_connection_id`](mvfstr_io::socket::steer_by_connection_id)) delivers each
 //! datagram to the worker its destination connection ID names. A client's first Initial carries
 //! an ID the client picked at random, so the worker that receives it picks the connection's
@@ -17,7 +19,18 @@
 //! server's ID as its destination once a packet from the server arrives, as RFC 9000 requires,
 //! so from its second flight on the kernel delivers every packet to the target. The worker that
 //! received the first datagram remembers where it sent the client's ID and sends later datagrams
-//! carrying it, such as a retransmitted Initial, to the same worker.
+//! carrying it, such as a retransmitted Initial, to the same worker. A datagram whose connection ID
+//! names another worker is dropped.
+//!
+//! A forward-only group ([`Steering::forward_only`]) steers no new connection: the kernel, or a
+//! program of the operator's, places each client's first Initial, and the worker that receives it
+//! accepts it. Without a program that reads the worker a connection ID names, a client whose
+//! address changes can reach a worker that does not hold its connection. That worker copies such
+//! a datagram into the inbox of the worker its connection ID names and wakes it only if the inbox
+//! was empty. The target routes what it takes at the start of its receive phase, outside the
+//! turn's connection attempts, and drops a datagram that names yet another worker rather than
+//! forwarding it again. A full inbox drops the datagram, and no worker answers it with a stateless
+//! reset.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -72,8 +85,9 @@ pub(crate) fn handoff_lifetime(transport: &TransportConfig) -> Option<Duration> 
 }
 
 /// The state that the drivers of every worker serving one address share to spread new connections
-/// over the workers. Built once per address with [`Steering::new`] and given to each worker's
-/// driver with [`EndpointDriverBuilder::steering`](crate::EndpointDriverBuilder::steering).
+/// over the workers, or only to forward datagrams between them. Built once per address with
+/// [`Steering::new`] or [`Steering::forward_only`] and given to each worker's driver with
+/// [`EndpointDriverBuilder::steering`](crate::EndpointDriverBuilder::steering).
 pub struct Steering {
     /// Counts the new connections: the `n`th goes to worker `n % workers`.
     next: Padded<AtomicUsize>,
@@ -84,6 +98,12 @@ pub struct Steering {
     /// accepted, since an application may accept a connection with settings of its own. It only
     /// grows.
     lifetime: AtomicU64,
+    /// Whether the group only forwards datagrams for another worker's connections, and steers no
+    /// new connection.
+    forward_only: bool,
+    /// The hand-offs that woke their target.
+    #[cfg(test)]
+    woke: AtomicU64,
 }
 
 /// A value that one worker reads every turn and others write, in cache lines of its own: two
@@ -117,11 +137,35 @@ struct Inbox {
 impl Steering {
     /// Creates a group for `workers` workers.
     pub fn new(workers: u16) -> Arc<Self> {
+        Self::build(workers, false)
+    }
+
+    /// Creates a group for `workers` workers that forwards datagrams between them and steers no
+    /// new connection.
+    pub fn forward_only(workers: u16) -> Arc<Self> {
+        Self::build(workers, true)
+    }
+
+    fn build(workers: u16, forward_only: bool) -> Arc<Self> {
         Arc::new(Self {
             next: Padded::default(),
             inboxes: (0..workers).map(|_| Padded::default()).collect(),
             lifetime: AtomicU64::new(0),
+            forward_only,
+            #[cfg(test)]
+            woke: AtomicU64::new(0),
         })
+    }
+
+    /// Returns the hand-offs so far that woke their target.
+    #[cfg(test)]
+    pub(crate) fn woke(&self) -> u64 {
+        self.woke.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether the group was built with [`forward_only`](Self::forward_only).
+    pub(crate) fn forwards(&self) -> bool {
+        self.forward_only
     }
 
     /// Returns the number of workers in the group.
@@ -199,6 +243,8 @@ impl Steering {
         slot.filled.store(true, Ordering::Release);
         drop(inbox);
         if let Some(task) = wake {
+            #[cfg(test)]
+            self.woke.fetch_add(1, Ordering::Relaxed);
             task.wake_task();
         }
         Ok(())
@@ -252,6 +298,9 @@ impl Member {
     /// connection ID went to, or else to the worker the group's counter picks, unless that is this
     /// worker or its driver does not run.
     pub(crate) fn steer_new(&self, now: Instant, meta: &RxMeta, datagram: &[u8]) -> Steer {
+        if self.group.forward_only {
+            return Steer::Keep;
+        }
         let cid = long_header_dcid(datagram);
         let lifetime = self.group.lifetime();
         let known = cid.and_then(|cid| self.handoffs.borrow_mut().target(now, lifetime, &cid));
@@ -280,6 +329,9 @@ impl Member {
     /// Hands a long-header datagram for an unknown connection, such as 0-RTT, to the worker its
     /// destination connection ID went to, if it went to another worker.
     pub(crate) fn steer_known(&self, now: Instant, meta: &RxMeta, datagram: &[u8]) -> Steer {
+        if self.group.forward_only {
+            return Steer::Keep;
+        }
         let lifetime = self.group.lifetime();
         let target = long_header_dcid(datagram)
             .and_then(|cid| self.handoffs.borrow_mut().target(now, lifetime, &cid))
@@ -295,6 +347,7 @@ impl Member {
             meta: *meta,
             datagram: datagram.to_vec(),
             entered: meta.rx_time.instant(),
+            forwarded: false,
         };
         match self.group.hand_off(target, waiting) {
             Ok(()) => Steer::HandedOff,
@@ -303,11 +356,35 @@ impl Member {
         }
     }
 
+    /// Returns whether the group forwards datagrams for another worker's connections.
+    pub(crate) fn forwards(&self) -> bool {
+        self.group.forward_only
+    }
+
+    /// Hands a datagram for a connection of worker `target` to that worker's driver, marked as
+    /// forwarded so that it is never forwarded again, and wakes the driver if its inbox was empty.
+    /// Returns whether the target has it: not if it is this worker, its driver does not run, or
+    /// the datagram does not fit its inbox.
+    pub(crate) fn forward(&self, target: u16, meta: &RxMeta, datagram: &[u8]) -> bool {
+        if target == self.index {
+            return false;
+        }
+        let waiting = Waiting {
+            meta: *meta,
+            datagram: datagram.to_vec(),
+            entered: meta.rx_time.instant(),
+            forwarded: true,
+        };
+        self.group.hand_off(target, waiting).is_ok()
+    }
+
     /// Notes that this worker accepted a connection with the transport settings `transport`,
     /// which its application may have chosen over the server's, so that every member remembers
     /// the IDs it handed off for as long as such a connection can wait for its client.
     pub(crate) fn accepted(&self, transport: &TransportConfig) {
-        self.group.outlast(handoff_lifetime(transport));
+        if !self.group.forward_only {
+            self.group.outlast(handoff_lifetime(transport));
+        }
     }
 
     /// Passes each datagram other workers handed to this one to `f`, oldest first.
@@ -843,5 +920,37 @@ mod tests {
         one.take(|_| {});
         zero.hand_off(1, &meta(), &initial(4));
         assert_eq!(wakes.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_forward_only_group_steers_no_new_connection_and_remembers_no_id() {
+        let group = Steering::forward_only(2);
+        let (zero, one) = (
+            group.join(0, task(), Some(LIFETIME), ROOM),
+            group.join(1, task(), Some(LIFETIME), ROOM),
+        );
+        let lifetime = group.lifetime();
+        for byte in 2..6 {
+            assert_eq!(
+                zero.steer_new(Instant::now(), &meta(), &initial(byte)),
+                Steer::Keep,
+                "the Initial with ID {byte} stays where the kernel delivered it"
+            );
+            assert_eq!(
+                one.steer_known(Instant::now(), &meta(), &long_header(byte, 100)),
+                Steer::Keep
+            );
+        }
+        let idle = TransportConfig::builder()
+            .idle_timeout(Some(LIFETIME * 10))
+            .build()
+            .unwrap();
+        zero.accepted(&idle);
+        assert_eq!(group.next.0.load(Ordering::Relaxed), 0, "no turn was taken");
+        assert!(zero.handoffs.borrow().targets.is_empty());
+        assert_eq!(group.lifetime(), lifetime, "an accept leaves the lifetime");
+        let mut taken = 0;
+        one.take(|_| taken += 1);
+        assert_eq!(taken, 0, "nothing was handed over");
     }
 }

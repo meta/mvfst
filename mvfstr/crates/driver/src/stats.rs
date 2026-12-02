@@ -424,8 +424,14 @@ pub struct StatsBlock {
     pub health_checks: u64,
     /// Stateless replies the rate limit refused (`quic_mvfstr_stateless_reply_rate_limited`).
     pub replies_rate_limited: u64,
-    /// Datagrams whose connection ID names another worker (`quic_mvfstr_forwarded_out`).
+    /// Datagrams for another worker's connection handed to that worker's driver
+    /// (`quic_mvfstr_forwarded_out`).
     pub forwarded_out: u64,
+    /// Datagrams other workers' drivers forwarded to this one (`quic_mvfstr_forwarded_in`).
+    pub forwarded_in: u64,
+    /// Datagrams for another worker's connection dropped instead of forwarded
+    /// (`quic_mvfstr_forward_dropped`).
+    pub forward_dropped: u64,
     /// Client Initials the new connection gate turned away (`new_connection_attempts_rejected`).
     pub gate_refusals: u64,
     /// Connection attempts the application or a quiesce refused, ignored or shed
@@ -586,6 +592,8 @@ pub(crate) struct Collector {
     seen_tx: TxCounters,
     seen_src_port_drops: u64,
     seen_dropped_initials: u64,
+    /// The driver's forwarding counts as of the last fold: handed out, taken, dropped.
+    seen_forwarding: [u64; 3],
 }
 
 impl Collector {
@@ -903,7 +911,8 @@ impl Collector {
             short_initial,
             unsupported_version,
             not_listening,
-            other_worker,
+            // The driver counts what became of each: forwarded or dropped.
+            other_worker: _,
             not_found,
             version_negotiations,
             stateless_resets,
@@ -945,7 +954,6 @@ impl Collector {
         block.drops[PacketDrop::InvalidPacketSize.index()] += u64::from(short_initial);
         block.drops[PacketDrop::InvalidPacketVersion.index()] += u64::from(unsupported_version);
         block.worker_not_initialized += u64::from(not_listening);
-        block.forwarded_out += u64::from(other_worker);
         block.version_negotiations += u64::from(version_negotiations);
         block.stateless_resets += u64::from(stateless_resets);
         block.refusals += u64::from(refusals);
@@ -991,6 +999,18 @@ impl Collector {
         self.seen_tx = tx;
         self.seen_src_port_drops = src_port_drops;
         self.seen_dropped_initials = dropped_initials;
+    }
+
+    /// Adds what the driver's cumulative forwarding counts gained since the last call: the
+    /// datagrams handed to other workers, those taken from them, and those dropped instead of
+    /// forwarded.
+    pub(crate) fn fold_forwarding(&mut self, out: u64, taken: u64, dropped: u64) {
+        let [seen_out, seen_taken, seen_dropped] = self.seen_forwarding;
+        let block = &mut self.block;
+        block.forwarded_out += out.saturating_sub(seen_out);
+        block.forwarded_in += taken.saturating_sub(seen_taken);
+        block.forward_dropped += dropped.saturating_sub(seen_dropped);
+        self.seen_forwarding = [out, taken, dropped];
     }
 
     /// Hands the counts since the last take and the side array's samples to `delta`, and starts
@@ -1636,7 +1656,12 @@ mod tests {
         assert_eq!(c.drops[PacketDrop::ParseErrorLongHeader.index()], 4);
         assert_eq!(c.drops[PacketDrop::InvalidPacketSize.index()], 5);
         assert_eq!(c.drops[PacketDrop::InvalidPacketVersion.index()], 6);
-        assert_eq!((c.worker_not_initialized, c.forwarded_out), (7, 8));
+        assert_eq!(c.worker_not_initialized, 7);
+        assert_eq!(
+            (c.forwarded_out, c.forward_dropped),
+            (0, 0),
+            "the driver counts what became of a datagram for another worker"
+        );
         assert_eq!(
             (c.version_negotiations, c.refusals, c.health_checks),
             (9, 10, 11)

@@ -33,6 +33,8 @@ mod budget_tests;
 mod conn;
 mod endpoint;
 #[cfg(test)]
+mod forward_tests;
+#[cfg(test)]
 mod gated;
 #[cfg(test)]
 mod hold_tests;

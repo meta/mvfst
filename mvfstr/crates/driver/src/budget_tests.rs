@@ -29,10 +29,13 @@ use mvfstr_proto::ClientConfig;
 use mvfstr_proto::ConnKey;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::Dir;
+use mvfstr_proto::Ecn;
 use mvfstr_proto::EndpointConfig;
 use mvfstr_proto::PacketDrop;
 use mvfstr_proto::PathId;
 use mvfstr_proto::Release;
+use mvfstr_proto::RxMeta;
+use mvfstr_proto::RxTime;
 use mvfstr_proto::SegmentSink;
 use mvfstr_proto::ServerConfig;
 use mvfstr_proto::SrcPortBlocklist;
@@ -73,6 +76,7 @@ use crate::turn::Mark;
 use crate::turn::Phase;
 use crate::turn::TxRecord;
 use crate::wake::BIT_WAKES;
+use crate::wake::Shared;
 
 type Handle = EndpointHandle<LabApp, MemBackend>;
 
@@ -1519,6 +1523,94 @@ fn a_kept_attempt_is_accepted_ahead_of_steered_initials_and_within_the_turns_cap
         accepts_per_turn(&marks),
         [[nth_socket(0)], [nth_socket(2)]],
         "the kept attempt first, then the steered one in a turn of its own: {marks:?}"
+    );
+}
+
+/// Returns a short header for an unknown connection ID whose first byte names worker 1 of 2.
+fn for_worker_1() -> Arrival {
+    let mut data = vec![0x40, 1, 2, 3, 4, 5, 6, 7, 8];
+    data.resize(21, 0xee);
+    Arrival {
+        src: SocketAddr::from(([127, 0, 0, 1], 9)),
+        stride: 21,
+        data,
+    }
+}
+
+#[test]
+fn forwarded_datagrams_are_routed_in_units_of_64_and_a_stop_leaves_the_rest_for_a_later_turn() {
+    const CHUNK: usize = 64;
+    const LATER: usize = 10;
+    const REST: usize = 36;
+    let group = Steering::forward_only(2);
+    let budget = WorkBudget::new(SLICE);
+    let mut scene = Scene::new(ServerPlan {
+        budget: Some(budget.clone()),
+        steering: Some((Arc::clone(&group), 0)),
+        ..ServerPlan::default()
+    });
+    scene.lab.refill_each_iteration(&budget);
+    // Worker 1 has no driver; the test forwards from its place in the group.
+    let other = group.join(1, Arc::new(Shared::default()), None, 1 << 20);
+    let client = scene.connect(0, Some(400_000));
+    scene.settle_connected();
+    scene.lab.net.hold(SERVER);
+    client.open_streams(1);
+    scene.lab.settle_except(Some(scene.server_task));
+    let held = scene.lab.net.take_held();
+    assert!(
+        held.len() >= CHUNK + LATER,
+        "the client sent {} datagrams",
+        held.len()
+    );
+    let forward = |arrivals: &[Arrival]| {
+        for arrival in arrivals {
+            let meta = RxMeta {
+                src: arrival.src,
+                dst_ip: None,
+                ecn: Ecn::NotEct,
+                ttl: None,
+                stride: u16::try_from(arrival.data.len()).expect("a datagram"),
+                rx_time: RxTime::at(scene.lab.net.now()),
+            };
+            assert!(other.forward(0, &meta, &arrival.data), "the inbox takes it");
+        }
+    };
+    let counts = |before: &EndpointStats| {
+        let stats = scene.server.stats();
+        (
+            stats.forwarded_in - before.forwarded_in,
+            stats.recv_batch_calls - before.recv_batch_calls,
+            stats.forward_dropped - before.forward_dropped,
+        )
+    };
+    let before = scene.server.stats();
+    // The first chunk is datagrams for the connection, and the rest name worker 1, so routing
+    // them leaves this worker no other work.
+    forward(&held[..CHUNK]);
+    forward(&vec![for_worker_1(); REST]);
+    budget.set_hold(true);
+    budget.grant();
+    let first = scene.poll_server();
+    assert_eq!(stop(&first), Some(Phase::Receive), "{first:?}");
+    assert_eq!(
+        counts(&before),
+        ((CHUNK + REST) as u64, CHUNK as u64, 0),
+        "the poll takes every datagram, and its one unit routes the first 64: {first:?}"
+    );
+    // More come while the rest waits; the receive phase that routes the rest takes them too.
+    forward(&held[CHUNK..CHUNK + LATER]);
+    budget.set_hold(false);
+    budget.refill();
+    let rest = polls_while_woken(&scene);
+    assert_eq!(
+        counts(&before),
+        (
+            (CHUNK + REST + LATER) as u64,
+            (CHUNK + LATER) as u64,
+            REST as u64
+        ),
+        "{rest:?}"
     );
 }
 

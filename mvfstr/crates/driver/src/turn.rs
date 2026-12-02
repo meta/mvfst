@@ -325,6 +325,9 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     waiting_peaks: Cell<WaitingPeaks>,
     steered_out: Cell<u64>,
     steered_in: Cell<u64>,
+    forwarded_out: Cell<u64>,
+    forwarded_in: Cell<u64>,
+    forward_dropped: Cell<u64>,
     sent_packets: Cell<u64>,
     sent_datagrams: Cell<u64>,
     phase_pacing_wakes: Cell<u64>,
@@ -532,6 +535,8 @@ pub(crate) struct Waiting {
     /// When the datagram entered the waiting queue, which its wait counts from. In a steering
     /// inbox it is the receive time, until the worker the datagram was handed to takes it.
     pub(crate) entered: Instant,
+    /// Whether another worker forwarded it, as a datagram for a connection of this worker.
+    pub(crate) forwarded: bool,
 }
 
 /// The least bytes a [`WaitingQueue`] charges a datagram: 1,200, the smallest datagram that may
@@ -704,6 +709,9 @@ struct Sched {
     /// Initials for new connections that came after their turn's connection attempts ran out,
     /// oldest first.
     waiting: WaitingQueue,
+    /// Datagrams that other workers of a forward-only group forwarded, taken from the inbox and
+    /// not yet routed, oldest first; a stop leaves the rest here for a later receive phase.
+    forwarded: VecDeque<Waiting>,
     /// Connections whose attempt the server socket refused, waiting for it to take runs again,
     /// oldest first.
     parked: VecDeque<ConnKey>,
@@ -808,6 +816,15 @@ pub struct EndpointStats {
     pub steered_out: u64,
     /// Datagrams other workers' drivers handed to this one.
     pub steered_in: u64,
+    /// Datagrams for another worker's connection handed to that worker's driver.
+    pub forwarded_out: u64,
+    /// Datagrams other workers' drivers forwarded to this one.
+    pub forwarded_in: u64,
+    /// Datagrams for another worker's connection that were dropped instead of forwarded: the
+    /// driver has no forward-only group, the target is this worker, the target's inbox was full or
+    /// its driver did not run, or the datagram had been forwarded once already or had waited here
+    /// among the Initials, which this worker does not forward.
+    pub forward_dropped: u64,
     /// Packets the connections sent: the sum of their `ConnStats::sent_packets`.
     pub sent_packets: u64,
     /// UDP datagrams the connections sent, each segment of a GSO send counted.
@@ -1129,6 +1146,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 resync: Vec::new(),
                 rx_more: false,
                 waiting: WaitingQueue::default(),
+                forwarded: VecDeque::new(),
                 parked: VecDeque::new(),
                 server_blocked: false,
                 reports: Vec::new(),
@@ -1159,6 +1177,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             waiting_peaks: Cell::default(),
             steered_out: Cell::new(0),
             steered_in: Cell::new(0),
+            forwarded_out: Cell::new(0),
+            forwarded_in: Cell::new(0),
+            forward_dropped: Cell::new(0),
             sent_packets: Cell::new(0),
             sent_datagrams: Cell::new(0),
             phase_pacing_wakes: Cell::new(0),
@@ -1501,6 +1522,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             waiting_longest: peaks.longest,
             steered_out: self.steered_out.get(),
             steered_in: self.steered_in.get(),
+            forwarded_out: self.forwarded_out.get(),
+            forwarded_in: self.forwarded_in.get(),
+            forward_dropped: self.forward_dropped.get(),
             sent_packets: self.sent_packets.get(),
             sent_datagrams: self.sent_datagrams.get(),
             phase_pacing_wakes: self.phase_pacing_wakes.get(),
@@ -1611,6 +1635,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             self.tx_counters.get(),
             self.src_port_drops.get(),
             self.dropped_initials.get(),
+        );
+        stats.fold_forwarding(
+            self.forwarded_out.get(),
+            self.forwarded_in.get(),
+            self.forward_dropped.get(),
         );
     }
 
@@ -1974,6 +2003,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// an attempt makes; while the server socket holds runs, for that check before an unpaced
     /// attempt on a socket without kernel release or on its own; and at its end if an EAGAIN
     /// stopped its flushes with runs held.
+    /// A receive phase also reads it as it takes datagrams from its steering inbox, if there are
+    /// any, and then before each chunk of forwarded datagrams it routes and before it takes up
+    /// waiting Initials, except for the first of these after a take with a reading, which uses that
+    /// reading; without a work budget, the forwarded datagrams of one take are one chunk, as a
+    /// received batch is.
     fn clock(&self) -> Instant {
         #[cfg(test)]
         self.record.borrow_mut().clock_read();
@@ -3486,7 +3520,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         if self.stopped.get() {
             return;
         }
-        self.serve_waiting(server, replies);
+        let reading = self.serve_forwarded(replies);
+        if self.stopped.get() {
+            return;
+        }
+        self.serve_waiting(server, reading, replies);
         if self.stopped.get() {
             return;
         }
@@ -3623,25 +3661,113 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         replies.extend(self.accept(server, now, incoming));
     }
 
-    /// Takes the Initials kept from earlier turns, oldest first, while this turn's connection
-    /// attempts last. Each is routed again: one may now belong to a connection an earlier one
-    /// created, as the second datagram of a client's first flight does. A stop before an accept
-    /// keeps the attempt for the next receive phase.
-    fn serve_waiting(&self, server: &Server<B>, replies: &mut Vec<StatelessReply>) {
-        let mut taken_at = None;
-        if let Some(steering) = &self.steering {
-            steering.take(|mut waiting| {
-                self.steered_in.set(self.steered_in.get() + 1);
-                // Its wait here starts as this worker takes it, not as another worker handed it
-                // over.
-                waiting.entered = *taken_at.get_or_insert_with(|| self.clock());
-                self.queue_waiting(waiting);
-            });
+    /// Routes the forwarded datagrams a stop left, then takes the datagrams other workers handed
+    /// to this one. The Initials steered here join the waiting queue. Those forwarded, for this
+    /// worker's connections, are routed at once, oldest first, outside the turn's connection
+    /// attempts. Under a work budget each chunk of up to [`BUDGET_BATCH`] forwarded datagrams is
+    /// a unit of work, and a stop leaves the rest for a later receive phase. Returns the clock
+    /// reading taken for the inbox if no unit of work came after it.
+    fn serve_forwarded(&self, replies: &mut Vec<StatelessReply>) -> Option<Instant> {
+        let steering = self.steering.as_ref()?;
+        let chunk = match self.budget {
+            Some(_) => BUDGET_BATCH,
+            None => usize::MAX,
+        };
+        let mut reading = None;
+        let mut taken = false;
+        loop {
+            if self.sched.borrow().forwarded.is_empty() {
+                if mem::replace(&mut taken, true) {
+                    return reading;
+                }
+                steering.take(|mut waiting| {
+                    let now = *reading.get_or_insert_with(|| self.clock());
+                    if waiting.forwarded {
+                        self.forwarded_in.set(self.forwarded_in.get() + 1);
+                        self.sched.borrow_mut().forwarded.push_back(waiting);
+                    } else {
+                        self.steered_in.set(self.steered_in.get() + 1);
+                        // Its wait here starts as this worker takes it, not as another worker
+                        // handed it over.
+                        waiting.entered = now;
+                        self.queue_waiting(waiting);
+                    }
+                });
+                continue;
+            }
+            let now = reading.take().unwrap_or_else(|| self.clock());
+            if !self.gate(UnitKind::ReceiveChunk, Some(now)) {
+                return None;
+            }
+            for _ in 0..chunk {
+                let Some(waiting) = self.sched.borrow_mut().forwarded.pop_front() else {
+                    break;
+                };
+                self.route_forwarded(now, waiting, replies);
+            }
         }
+    }
+
+    /// Routes a datagram another worker forwarded, at `now`. One for another connection of this
+    /// worker is delivered to it, and an Initial waits for a turn's connection attempt as any
+    /// other does; one for a third worker is dropped, never forwarded again.
+    fn route_forwarded(
+        &self,
+        now: Instant,
+        mut waiting: Waiting,
+        replies: &mut Vec<StatelessReply>,
+    ) {
+        // Routed again, so that a client Initial is not counted twice.
+        let route = self
+            .endpoint
+            .borrow_mut()
+            .route_again(now, &waiting.meta, &waiting.datagram);
+        match route {
+            Route::Existing(key) => self.deliver_waiting(key, now, &mut waiting),
+            Route::Accept(_) => {
+                waiting.entered = now;
+                waiting.forwarded = false;
+                self.queue_waiting(waiting);
+            }
+            Route::Stateless(reply) => replies.push(reply),
+            Route::Drop(_) => {}
+            Route::OtherWorker(_) => self.forward_dropped.set(self.forward_dropped.get() + 1),
+            // Dropped until a driver links its endpoint to a predecessor.
+            Route::Predecessor => {
+                debug_assert!(false, "no endpoint is linked to a predecessor");
+            }
+        }
+    }
+
+    /// Delivers to the connection at `key`, at `now`, a datagram that waited.
+    fn deliver_waiting(&self, key: ConnKey, now: Instant, waiting: &mut Waiting) {
+        self.with_entry(key, "receive", |entry| {
+            let datagram = RxDatagram {
+                meta: &waiting.meta,
+                data: &mut waiting.datagram,
+            };
+            let summary = entry.conn.recv_batch(now, &mut [datagram]);
+            self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
+            self.stats.borrow_mut().summary(&summary);
+            self.after_receive(key, entry, summary.tls_due);
+        });
+    }
+
+    /// Takes the Initials kept from earlier turns, oldest first, while this turn's connection
+    /// attempts last, at `reading` if the receive phase took one since its last unit of work. Each
+    /// is routed again: one may now belong to a connection an earlier one created, as the second
+    /// datagram of a client's first flight does. A stop before an accept keeps the attempt for the
+    /// next receive phase.
+    fn serve_waiting(
+        &self,
+        server: &Server<B>,
+        reading: Option<Instant>,
+        replies: &mut Vec<StatelessReply>,
+    ) {
         if self.sched.borrow().waiting.is_empty() {
             return;
         }
-        let now = taken_at.unwrap_or_else(|| self.clock());
+        let now = reading.unwrap_or_else(|| self.clock());
         let mut reading = Some(now);
         while self.turn_handshakes.get() < self.limits.handshakes {
             let Some(mut waiting) = self.sched.borrow_mut().waiting.pop_front() else {
@@ -3665,18 +3791,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     .borrow_mut()
                     .route_again(now, &waiting.meta, &waiting.datagram);
             match route {
-                Route::Existing(key) => {
-                    self.with_entry(key, "receive", |entry| {
-                        let datagram = RxDatagram {
-                            meta: &waiting.meta,
-                            data: &mut waiting.datagram,
-                        };
-                        let summary = entry.conn.recv_batch(now, &mut [datagram]);
-                        self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
-                        self.stats.borrow_mut().summary(&summary);
-                        self.after_receive(key, entry, summary.tls_due);
-                    });
-                }
+                Route::Existing(key) => self.deliver_waiting(key, now, &mut waiting),
                 Route::Accept(incoming) => {
                     if !self.gate(UnitKind::Accept, None) {
                         self.sched.borrow_mut().kept_accept = Some(incoming);
@@ -3687,8 +3802,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 }
                 Route::Stateless(reply) => replies.push(reply),
                 Route::Drop(_) => {}
-                // Dropped, as the endpoint counted it, until the workers forward to each other.
-                Route::OtherWorker(_) => {}
+                // This worker forwards only what its socket receives.
+                Route::OtherWorker(_) => self.forward_dropped.set(self.forward_dropped.get() + 1),
                 // Dropped until a driver links its endpoint to a predecessor.
                 Route::Predecessor => {
                     debug_assert!(false, "no endpoint is linked to a predecessor");
@@ -3710,6 +3825,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             meta: *meta,
             datagram: datagram.to_vec(),
             entered: now,
+            forwarded: false,
         });
     }
 
@@ -3796,8 +3912,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                         }
                     }
                     Route::Drop(_) => {}
-                    // Dropped, as the endpoint counted it, until the workers forward to each other.
-                    Route::OtherWorker(_) => {}
+                    Route::OtherWorker(worker) => self.forward(worker, meta, datagram),
                     // Dropped until a driver links its endpoint to a predecessor.
                     Route::Predecessor => {
                         debug_assert!(false, "no endpoint is linked to a predecessor");
@@ -3836,6 +3951,22 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             walked,
         });
         (at, incoming, more)
+    }
+
+    /// Hands a datagram for a connection of worker `target` to that worker, if the driver's group
+    /// forwards, or else drops it; it never answers one with a reset.
+    #[cold]
+    #[inline(never)]
+    fn forward(&self, target: u16, meta: &RxMeta, datagram: &[u8]) {
+        let handed = self.steering.as_ref().is_some_and(|steering| {
+            steering.forwards() && steering.forward(target, meta, datagram)
+        });
+        let count = if handed {
+            &self.forwarded_out
+        } else {
+            &self.forward_dropped
+        };
+        count.set(count.get() + 1);
     }
 
     /// Hands a datagram to the worker steering picks for it: a datagram of a new connection
@@ -5162,6 +5293,7 @@ mod tests {
             meta,
             datagram: vec![0; len],
             entered: meta.rx_time.instant(),
+            forwarded: false,
         };
         let mut queue = WaitingQueue::default();
         queue.push_back(waiting(20));

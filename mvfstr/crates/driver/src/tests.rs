@@ -49,6 +49,7 @@ use mvfstr_io::TimerFd;
 use mvfstr_io::TxCaps;
 use mvfstr_proto::AckPolicy;
 use mvfstr_proto::AppCode;
+use mvfstr_proto::CidLayout;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::CloseReason;
 use mvfstr_proto::ConfigError;
@@ -82,6 +83,7 @@ use mvfstr_proto::testing::VecSink;
 use roxygen_runtime::managed::RuntimeConfig;
 use roxygen_runtime::managed::RuntimeOwner;
 use roxygen_runtime::tokio_host::ManagedWorker;
+use roxygen_runtime::worker::WorkerHandle;
 use rustls::NamedGroup;
 use rustls::client::ClientSessionStore;
 use rustls::client::Resumption;
@@ -100,6 +102,7 @@ use crate::DatagramSink;
 use crate::DriverConnectError;
 use crate::DriverError;
 use crate::EndpointDriver;
+use crate::EndpointDriverBuilder;
 use crate::EndpointHandle;
 use crate::FineTimer;
 use crate::HostTimers;
@@ -107,6 +110,7 @@ use crate::QuicApplication;
 use crate::QuicSession;
 use crate::Refusal;
 use crate::SendSink;
+use crate::StatsDelta;
 use crate::Steering;
 use crate::UnitKind;
 use crate::WorkBudget;
@@ -6847,8 +6851,15 @@ struct RelayShared {
     /// The delay line, while datagrams take time to pass.
     line: Mutex<Option<mpsc::Sender<Hop>>>,
     /// The number of datagrams from the server after which the client's next datagram leaves from a
-    /// new outside socket.
+    /// new outside socket, and after which it moves again while `again` says so.
     rebind_after: Option<usize>,
+    /// Asked, `rebind_after` datagrams from the server after each move, whether to move the client
+    /// once more; without it the relay moves the client once.
+    again: Mutex<Option<Box<dyn FnMut() -> bool + Send>>>,
+    /// The datagrams from the server at which the next move is due; `usize::MAX` once no more is.
+    next_move: AtomicUsize,
+    /// The moves made.
+    moves: AtomicUsize,
     /// Datagrams passed from the server to the client.
     passed_down: AtomicUsize,
     /// Where the relay sends the new outside address when it rebinds the client.
@@ -6890,6 +6901,24 @@ impl Relay {
         Self::new(server, Duration::ZERO, Some(datagrams), None)
     }
 
+    /// Creates a relay that moves the client as [`rebinding`](Self::rebinding) does, and moves it
+    /// again each further `datagrams` datagrams from the server for as long as `again` returns
+    /// true, asked before each further move.
+    fn rebinding_while(
+        server: SocketAddr,
+        datagrams: usize,
+        again: impl FnMut() -> bool + Send + 'static,
+    ) -> Self {
+        let relay = Self::rebinding(server, datagrams);
+        *relay_lock(&relay.shared.again) = Some(Box::new(again));
+        relay
+    }
+
+    /// Returns the moves the relay has made.
+    fn moves(&self) -> usize {
+        self.shared.moves.load(Ordering::SeqCst)
+    }
+
     fn new(
         server: SocketAddr,
         delay: Duration,
@@ -6910,6 +6939,9 @@ impl Relay {
             delay,
             line: Mutex::new((!delay.is_zero()).then_some(line)),
             rebind_after,
+            again: Mutex::new(None),
+            next_move: AtomicUsize::new(rebind_after.unwrap_or(usize::MAX)),
+            moves: AtomicUsize::new(0),
             passed_down: AtomicUsize::new(0),
             rebound: Mutex::new(Some(rebound_tx)),
             ttls,
@@ -6997,15 +7029,8 @@ impl RelayShared {
                 continue;
             };
             *relay_lock(&self.client) = Some(from);
-            if self
-                .rebind_after
-                .is_some_and(|after| self.passed_down.load(Ordering::SeqCst) >= after)
-                && let Some(rebound) = relay_lock(&self.rebound).take()
-            {
-                let socket = Arc::new(relay_socket());
-                let _ = rebound.send(socket.local_addr().expect("a bound socket"));
-                *relay_lock(&self.outside) = Arc::clone(&socket);
-                self.spawn_down(socket);
+            if self.passed_down.load(Ordering::SeqCst) >= self.next_move.load(Ordering::SeqCst) {
+                self.move_client();
             }
             let outside = Arc::clone(&relay_lock(&self.outside));
             if let Some((first_ttl, later_ttl)) = self.ttls
@@ -7017,6 +7042,32 @@ impl RelayShared {
             }
             self.pass(&buf[..len], &outside, self.server);
         }
+    }
+
+    /// Moves the client to a new outside port, if this is its first move or `again` asks for
+    /// another, and sets when the next move is due.
+    fn move_client(self: &Arc<Self>) {
+        let moves = self.moves.load(Ordering::SeqCst);
+        let another = moves == 0
+            || relay_lock(&self.again)
+                .as_mut()
+                .is_some_and(|again| again());
+        let after = self.rebind_after.filter(|_| another);
+        let Some(after) = after else {
+            self.next_move.store(usize::MAX, Ordering::SeqCst);
+            return;
+        };
+        let socket = Arc::new(relay_socket());
+        if let Some(rebound) = &*relay_lock(&self.rebound) {
+            let _ = rebound.send(socket.local_addr().expect("a bound socket"));
+        }
+        *relay_lock(&self.outside) = Arc::clone(&socket);
+        self.spawn_down(socket);
+        self.moves.store(moves + 1, Ordering::SeqCst);
+        self.next_move.store(
+            self.passed_down.load(Ordering::SeqCst) + after,
+            Ordering::SeqCst,
+        );
     }
 
     /// Sends `data` from `via` to `to`, after the link's delay.
@@ -7444,9 +7495,9 @@ fn an_aborted_driver_drops_its_sessions_without_closing_and_finishes() {
     harness.shutdown();
 }
 
-/// Server drivers on workers of their own that share one loopback address and steer new
-/// connections as one group: their sockets bound in worker order, so that index `i` of the
-/// SO_REUSEPORT group is worker `i`, with the kernel's steering program attached.
+/// Server drivers on workers of their own that share one loopback address as one group: their
+/// sockets bound in worker order, so that index `i` of the SO_REUSEPORT group is worker `i`,
+/// with the kernel's steering program attached unless the test leaves it off.
 struct Steered {
     workers: Vec<ManagedWorker>,
     addr: SocketAddr,
@@ -7461,6 +7512,26 @@ impl Steered {
         count: u16,
         make: impl Fn(u16) -> App<S> + Clone + Send + 'static,
     ) -> Self {
+        Self::start_with(
+            harness,
+            Steering::new(count),
+            harness.endpoint.clone(),
+            true,
+            make,
+        )
+    }
+
+    /// Starts the workers of `group` as [`start`](Self::start) does, with the endpoint config
+    /// `endpoint`, and with the steering program only if `program` holds: without it the kernel
+    /// picks each datagram's socket by a hash of its addresses.
+    fn start_with<S: QuicSession>(
+        harness: &Harness,
+        group: Arc<Steering>,
+        endpoint: Arc<EndpointConfig>,
+        program: bool,
+        make: impl Fn(u16) -> App<S> + Clone + Send + 'static,
+    ) -> Self {
+        let count = group.workers();
         // The workers' sockets share one address, so they keep the default SO_REUSEPORT.
         let options = MmsgOptions::default();
         let open = |addr| mvfstr_io::socket::open(addr, None, &options.socket).expect("a socket");
@@ -7472,16 +7543,17 @@ impl Steered {
             .expect("an IP address");
         let mut sockets = vec![first];
         sockets.extend((1..count).map(|_| open(addr)));
-        mvfstr_io::socket::steer_by_connection_id(&sockets[0], count)
-            .expect("the steering program attaches");
-        let group = Steering::new(count);
+        if program {
+            mvfstr_io::socket::steer_by_connection_id(&sockets[0], count)
+                .expect("the steering program attaches");
+        }
         let (tx, rx) = mpsc::channel();
         let workers = sockets
             .into_iter()
             .zip(0..count)
             .map(|(socket, index)| {
                 let worker = ManagedWorker::new(64).expect("a server worker");
-                let (endpoint, config) = (harness.endpoint.clone(), harness.server_config.clone());
+                let (endpoint, config) = (endpoint.clone(), harness.server_config.clone());
                 let (limits, options, group) =
                     (harness.limits, options.clone(), Arc::clone(&group));
                 let (make, tx) = (make.clone(), tx.clone());
@@ -8012,6 +8084,349 @@ fn a_steered_driver_that_is_not_a_server_worker_of_its_group_does_not_start() {
         "which drivers were refused"
     );
     harness.shutdown();
+}
+
+/// The host ID of the version 2 connection IDs that forwarding workers issue in these tests.
+const HOST_ID: u32 = 0x12_3456;
+
+/// Returns `endpoint` with mvfst's version 2 connection IDs, which name the worker that issued
+/// them.
+fn with_v2_ids(endpoint: &EndpointConfig) -> Arc<EndpointConfig> {
+    endpoint
+        .to_builder()
+        .cid_layout(CidLayout::MvfstV2 {
+            host_id: HOST_ID,
+            prev_host_id: 0,
+            process: false,
+        })
+        .build()
+        .expect("an endpoint config")
+}
+
+#[test]
+fn under_version_2_ids_a_group_may_forward_but_not_steer_new_connections() {
+    let harness = Harness::new();
+    let (byte_0, v2) = (harness.endpoint.clone(), with_v2_ids(&harness.endpoint));
+    let config = harness.server_config.clone();
+    let (tx, rx) = mpsc::channel();
+    harness
+        .server
+        .handle()
+        .submit(move |worker| {
+            let server = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            let given = || MmsgBackend::bind(server, &mmsg_options()).expect("a socket");
+            let started = |builder: EndpointDriverBuilder<App<Recorder>, MmsgBackend>| match builder
+                .spawn(worker)
+            {
+                Ok(_) => true,
+                Err(DriverError::Config(ConfigError::OutOfRange { field: "steering" })) => false,
+                Err(error) => panic!("the driver failed otherwise: {error}"),
+            };
+            let builder = |endpoint: &Arc<EndpointConfig>| {
+                EndpointDriver::<_, MmsgBackend>::builder(
+                    Arc::clone(endpoint),
+                    App::<Recorder>::client(),
+                )
+            };
+            let worker_of = |endpoint: &Arc<EndpointConfig>, group: Arc<Steering>| {
+                started(
+                    builder(endpoint)
+                        .serve(given(), config.clone())
+                        .worker(0, 2)
+                        .steering(group),
+                )
+            };
+            let _ = tx.send([
+                worker_of(&byte_0, Steering::new(2)),
+                worker_of(&byte_0, Steering::forward_only(2)),
+                worker_of(&v2, Steering::new(2)),
+                worker_of(&v2, Steering::forward_only(2)),
+                // A forward-only group still needs a socket given in worker order, and its
+                // worker count.
+                started(
+                    builder(&v2)
+                        .bind_server(server, config.clone())
+                        .worker(0, 2)
+                        .steering(Steering::forward_only(2)),
+                ),
+                started(
+                    builder(&v2)
+                        .serve(given(), config.clone())
+                        .worker(0, 2)
+                        .steering(Steering::forward_only(3)),
+                ),
+            ]);
+        })
+        .expect("the server worker takes commands");
+    assert_eq!(
+        rx.recv_timeout(WAIT).expect("the worker answers"),
+        [true, true, false, true, false, false],
+        "which drivers started: byte 0 IDs with a steering and a forward-only group, version 2 \
+         IDs with each, then two forward-only workers without a given socket or the group's count"
+    );
+    harness.shutdown();
+}
+
+/// Returns the counters of the driver for sessions of type `S` on the worker `handle` commands.
+fn stats_through<S: QuicSession>(handle: &WorkerHandle) -> crate::EndpointStats {
+    let (tx, rx) = mpsc::channel();
+    handle
+        .submit(move |_| {
+            let _ = tx.send(with_handle::<S, _>(|handle| handle.stats()));
+        })
+        .expect("the worker takes commands");
+    rx.recv_timeout(WAIT).expect("the worker answers")
+}
+
+/// The most moves of a client's port that a test makes while it waits for one that puts the
+/// client on the worker that does not own its connection, which the kernel's hash does half the
+/// time.
+const MOVES: usize = 64;
+
+#[test]
+fn an_echo_completes_after_its_clients_new_port_reaches_the_worker_without_its_connection() {
+    // About 3,500 datagrams each way. The client moves after 50 datagrams from the server, and
+    // again after each further 50, until a datagram from its new port has reached the worker that
+    // does not own its connection; then it moves once more.
+    const LEN: usize = 4_000_000;
+    let harness = Harness::new();
+    let (tx, rx) = mpsc::channel();
+    let servers = Steered::start_with(
+        &harness,
+        Steering::forward_only(2),
+        with_v2_ids(&harness.endpoint),
+        false,
+        {
+            let tx = tx.clone();
+            move |index| {
+                let tx = tx.clone();
+                App::new(move |info| {
+                    let _ = tx.send(Report::AcceptedOn(index, info.remote));
+                    Ok(PathEcho(Echo::new(tx.clone())))
+                })
+            }
+        },
+    );
+    let handles: Vec<WorkerHandle> = servers.workers.iter().map(ManagedWorker::handle).collect();
+    let (mut asked, mut since_hand_off) = (0, None);
+    let relay = Relay::rebinding_while(servers.addr, 50, move || {
+        asked += 1;
+        let handed_off = since_hand_off.is_some()
+            || handles
+                .iter()
+                .any(|handle| stats_through::<PathEcho>(handle).forwarded_out > 0);
+        if !handed_off {
+            return asked < MOVES;
+        }
+        let moves = since_hand_off.get_or_insert(0);
+        *moves += 1;
+        *moves == 1
+    });
+    let _conn = harness.connect(relay.addr, move || PushClient::new(1, payload(LEN), tx));
+    let deadline = Instant::now() + WAIT;
+    let mut owner = None;
+    let echoed = loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Report::AcceptedOn(index, _)) => owner = Some(usize::from(index)),
+            Ok(Report::Echoed(_, whole)) => break Some(whole),
+            Ok(_) => {}
+            Err(_) => break None,
+        }
+    };
+    let stats = [servers.stats::<PathEcho>(0), servers.stats::<PathEcho>(1)];
+    assert_eq!(
+        echoed,
+        Some(true),
+        "the echo completes whole after {} moves: {stats:?}",
+        relay.moves()
+    );
+    let owner = owner.expect("a worker accepted the connection");
+    let other = 1 - owner;
+    assert!(
+        stats[other].forwarded_out > 0,
+        "none of {} moves put the client on the worker without its connection: {stats:?}",
+        relay.moves()
+    );
+    assert!(stats[owner].forwarded_in > 0, "{stats:?}");
+    eprintln!(
+        "{} forwarded over the run: {} waking hand-offs; server_rx_batches {} on the receiving \
+         worker and {} on the owner; sendmmsg_calls {} and {}",
+        stats[other].forwarded_out,
+        servers.group.woke(),
+        stats[other].server_rx_batches,
+        stats[owner].server_rx_batches,
+        stats[other].sendmmsg_calls,
+        stats[owner].sendmmsg_calls,
+    );
+    harness.shutdown();
+    servers.shutdown();
+}
+
+/// Returns the stateless resets that the driver for sessions of type `S` on `worker` sent since
+/// its stats were last taken.
+fn resets_on<S: QuicSession>(worker: &ManagedWorker) -> u64 {
+    let (tx, rx) = mpsc::channel();
+    worker
+        .handle()
+        .submit(move |_| {
+            let mut delta = StatsDelta::default();
+            with_handle::<S, _>(|handle| handle.take_stats(&mut delta));
+            let _ = tx.send(delta.counters.stateless_resets);
+        })
+        .expect("the worker takes commands");
+    rx.recv_timeout(WAIT).expect("the worker answers")
+}
+
+#[test]
+fn a_steering_group_under_byte_0_ids_drops_a_datagram_for_another_worker_without_forwarding_it() {
+    const LEN: usize = 4_000_000;
+    let harness = Harness::new();
+    let (tx, _rx) = mpsc::channel();
+    let servers = Steered::start_with(
+        &harness,
+        Steering::new(2),
+        harness.endpoint.clone(),
+        false,
+        {
+            let tx = tx.clone();
+            move |_| {
+                let tx = tx.clone();
+                App::new(move |_| Ok(PathEcho(Echo::new(tx.clone()))))
+            }
+        },
+    );
+    let handles: Vec<WorkerHandle> = servers.workers.iter().map(ManagedWorker::handle).collect();
+    let dropped = move || {
+        handles
+            .iter()
+            .any(|handle| stats_through::<PathEcho>(handle).forward_dropped > 0)
+    };
+    // Without the steering program, a datagram reaches the worker that does not own its
+    // connection once the kernel's hash of the client's port, or the group's steering of its
+    // Initial, puts it there.
+    let mut asked = 0;
+    let relay = Relay::rebinding_while(servers.addr, 50, {
+        let dropped = dropped.clone();
+        move || {
+            asked += 1;
+            !dropped() && asked < MOVES
+        }
+    });
+    let _conn = harness.connect(relay.addr, move || PushClient::new(1, payload(LEN), tx));
+    let deadline = Instant::now() + WAIT;
+    while !dropped() {
+        assert!(
+            Instant::now() < deadline,
+            "none of {} moves put the client on the worker without its connection",
+            relay.moves()
+        );
+    }
+    // A worker counts a hand-off in the turn that routes its datagram, and a worker takes in only
+    // what was handed off, so these reads, after the turn that dropped one, would show forwarding.
+    let stats = [servers.stats::<PathEcho>(0), servers.stats::<PathEcho>(1)];
+    assert_eq!(
+        stats.map(|stats| (stats.forwarded_out, stats.forwarded_in)),
+        [(0, 0); 2],
+        "neither worker forwards: {stats:?}"
+    );
+    assert_eq!(
+        servers
+            .workers
+            .iter()
+            .map(resets_on::<PathEcho>)
+            .collect::<Vec<_>>(),
+        [0, 0],
+        "neither worker resets"
+    );
+    harness.shutdown();
+    servers.shutdown();
+}
+
+/// Returns a short header of 21 bytes whose version 2 connection ID, of the forwarding workers'
+/// host, names worker `worker` and routes to no connection: too short for a stateless reset.
+fn short_header_naming(worker: u8) -> Vec<u8> {
+    let [_, h1, h2, h3] = HOST_ID.to_be_bytes();
+    let mut datagram = vec![0x40, 0x85, h1, h2, h3, worker, 0, 7, 8];
+    datagram.resize(21, 0xee);
+    datagram
+}
+
+#[test]
+fn a_burst_forwarded_between_two_workers_on_one_address_is_recorded_against_their_sockets() {
+    const BURST: u64 = 64;
+    let harness = Harness::new();
+    let (tx, _rx) = mpsc::channel();
+    let servers = Steered::start_with(
+        &harness,
+        Steering::forward_only(2),
+        with_v2_ids(&harness.endpoint),
+        false,
+        move |index| steered_app(index, tx.clone()),
+    );
+    let both = || [servers.stats::<Recorder>(0), servers.stats::<Recorder>(1)];
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a socket");
+    // The kernel's hash of the peer's address picks the worker that receives what it sends. A
+    // short header whose version 0 ID names no worker, so that neither forwards it, shows which.
+    let before = both();
+    let mut probe = short_header_naming(0);
+    probe[1] = 0x05;
+    peer.send_to(&probe, servers.addr)
+        .expect("the datagram goes out");
+    let deadline = Instant::now() + WAIT;
+    let receiver = loop {
+        let now = both();
+        if let Some(index) =
+            (0..2).find(|&i| now[i].server_rx_datagrams > before[i].server_rx_datagrams)
+        {
+            break index;
+        }
+        assert!(Instant::now() < deadline, "no worker received the probe");
+    };
+    let target = 1 - receiver;
+
+    let before = both();
+    let woke = servers.group.woke();
+    let datagram = short_header_naming(u8::try_from(target).expect("a worker index"));
+    for _ in 0..BURST {
+        peer.send_to(&datagram, servers.addr)
+            .expect("the datagram goes out");
+    }
+    let deadline = Instant::now() + WAIT;
+    let after = loop {
+        let after = both();
+        if after[target].forwarded_in - before[target].forwarded_in >= BURST {
+            break after;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker {target} took {} of the burst: {after:?}",
+            after[target].forwarded_in - before[target].forwarded_in
+        );
+    };
+    let wakes = servers.group.woke() - woke;
+    let delta = |index: usize, count: fn(&crate::EndpointStats) -> u64| {
+        count(&after[index]) - count(&before[index])
+    };
+    eprintln!(
+        "a burst of {BURST} forwarded through sockets: {wakes} waking hand-offs; \
+         server_rx_batches {} on the receiving worker and {} on the target; sendmmsg_calls {} \
+         and {}",
+        delta(receiver, |stats| stats.server_rx_batches),
+        delta(target, |stats| stats.server_rx_batches),
+        delta(receiver, |stats| stats.sendmmsg_calls),
+        delta(target, |stats| stats.sendmmsg_calls),
+    );
+    assert_eq!(
+        (
+            delta(receiver, |stats| stats.forwarded_out),
+            delta(receiver, |stats| stats.forward_dropped),
+            delta(target, |stats| stats.forwarded_in)
+        ),
+        (BURST, 0, BURST),
+        "worker {receiver} hands the whole burst to worker {target}"
+    );
+    harness.shutdown();
+    servers.shutdown();
 }
 
 /// A server session that echoes as [`Echo`] does and reports, once its connection has drained,

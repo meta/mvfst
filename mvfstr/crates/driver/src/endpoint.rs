@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use mvfstr_io::Backend;
 use mvfstr_io::TxCaps;
+use mvfstr_proto::CidLayout;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::ConfigError;
 use mvfstr_proto::ConnOptions;
@@ -141,23 +142,34 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
     }
 
     /// Makes the driver worker `index` of `count` workers whose drivers bind the same server
-    /// address. Every connection ID its endpoint issues then names that worker, and a packet that
-    /// names another worker is dropped rather than answered with a stateless reset. Without this
-    /// call the endpoint config is used as given.
+    /// address. Every connection ID its endpoint issues then names that worker, and the driver
+    /// never answers a packet that names another worker with a stateless reset: it forwards the
+    /// packet to that worker in a forward-only [`steering`](Self::steering) group, and drops it
+    /// otherwise. The worker a forwarded packet names routes it as one its own socket received, so
+    /// it may reset one for a connection it does not have. Without this call the endpoint config
+    /// is used as given.
     pub fn worker(mut self, index: u16, count: u16) -> Self {
         self.worker = Some((index, count));
         self
     }
 
-    /// Spreads new connections over the workers of `group`, whose drivers serve the same address:
-    /// the driver that receives a client's first Initial hands it to the next worker in turn,
-    /// which accepts it and issues connection IDs that name it. The kernel must deliver every
-    /// later datagram to the worker its connection ID names, so the server socket must be the one
-    /// this worker bound `index`-th, `index` as given to [`worker`](Self::worker), into a
-    /// SO_REUSEPORT group that carries
-    /// [`steer_by_connection_id`](mvfstr_io::socket::steer_by_connection_id).
-    /// [`spawn`](Self::spawn) fails with [`DriverError::Config`] unless that socket was given with
-    /// [`serve`](Self::serve) and [`worker`](Self::worker) set the group's worker count.
+    /// Makes the driver a member of `group`, whose drivers serve the same address.
+    ///
+    /// A group from [`Steering::new`] spreads new connections over its workers: the driver that
+    /// receives a client's first Initial hands it to the next worker in turn, which accepts it and
+    /// issues connection IDs that name it. The kernel must deliver every later datagram to the
+    /// worker its connection ID names, so the server socket must be the one this worker bound
+    /// `index`-th, `index` as given to [`worker`](Self::worker), into a SO_REUSEPORT group that
+    /// carries [`steer_by_connection_id`](mvfstr_io::socket::steer_by_connection_id). That program
+    /// reads the worker from a connection ID's first byte, so such a group takes no endpoint
+    /// config with [`CidLayout::MvfstV2`] IDs.
+    ///
+    /// A group from [`Steering::forward_only`] steers no new connection. A datagram for a
+    /// connection of another worker goes to that worker, whose driver routes it.
+    ///
+    /// [`spawn`](Self::spawn) fails with [`DriverError::Config`] unless the server socket was
+    /// given with [`serve`](Self::serve), [`worker`](Self::worker) set the group's worker count,
+    /// and the group may serve the endpoint config's connection IDs.
     pub fn steering(mut self, group: Arc<Steering>) -> Self {
         self.steering = Some(group);
         self
@@ -258,11 +270,14 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
     /// server config's, or else the default crypto provider's), so that a crypto library's
     /// one-time seeding runs at start rather than in a turn.
     pub fn spawn(self, worker: &WorkerContext) -> Result<EndpointHandle<A, B>, DriverError> {
+        // The steering program reads a connection ID's worker from its first byte, which does not
+        // hold the worker of a version 2 ID, so under those a group may only forward.
+        let v2 = matches!(self.config.cid_layout(), CidLayout::MvfstV2 { .. });
         let steering = match self.steering {
             None => None,
             Some(group) => match (self.worker, &self.server) {
                 (Some((index, count)), Some((ServerSocket::Given(_), _)))
-                    if count == group.workers() =>
+                    if count == group.workers() && (group.forwards() || !v2) =>
                 {
                     Some((group, index))
                 }
