@@ -6,7 +6,8 @@
  */
 
 //! The packets a connection keeps until their keys arrive (RFC 9001), in buffers that the
-//! connections of one endpoint, and so of one driver, recycle through a shared pool.
+//! connections of one endpoint, or of the endpoints given the same
+//! [`EndpointPools`](crate::EndpointPools), recycle through a shared pool.
 
 use std::collections::VecDeque;
 use std::mem;
@@ -35,7 +36,8 @@ pub(super) struct Buffered {
     pub(super) data: Vec<u8>,
 }
 
-/// Spare packet buffers and packet queues, shared by the connections of one endpoint.
+/// Spare packet buffers and packet queues, shared by the connections of one endpoint, or of the
+/// endpoints given the same [`EndpointPools`](crate::EndpointPools).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DatagramPool(Arc<Mutex<Spares>>);
 
@@ -46,6 +48,11 @@ struct Spares {
 }
 
 impl DatagramPool {
+    /// Returns whether `self` and `other` are handles on the same pool.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     fn spares(&self) -> MutexGuard<'_, Spares> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -137,6 +144,12 @@ impl BufferedPackets {
     /// [`recycle`](Self::recycle), then the queue with [`recycle_queue`](Self::recycle_queue).
     pub(super) fn take(&mut self) -> VecDeque<Buffered> {
         mem::take(&mut self.queue)
+    }
+
+    /// Returns the pool its buffers come from.
+    #[cfg(test)]
+    pub(super) fn pool(&self) -> &DatagramPool {
+        &self.pool
     }
 
     pub(super) fn recycle(&self, buffer: Vec<u8>) {

@@ -32,6 +32,7 @@ use mvfstr_proto::ConnOptions;
 use mvfstr_proto::ConnectError;
 use mvfstr_proto::Endpoint;
 use mvfstr_proto::EndpointConfig;
+use mvfstr_proto::EndpointPools;
 use mvfstr_proto::NewConnectionGate;
 use mvfstr_proto::ServerConfig;
 use mvfstr_proto::SrcPortBlocklist;
@@ -88,6 +89,7 @@ impl<A: QuicApplication, B: Backend> EndpointDriver<A, B> {
             host_timers: None,
             budget: None,
             tls_host: None,
+            pools: None,
         }
     }
 }
@@ -118,6 +120,7 @@ pub struct EndpointDriverBuilder<A: QuicApplication, B: Backend> {
     host_timers: Option<HostTimers>,
     budget: Option<WorkBudget>,
     tls_host: Option<Box<dyn TlsHost>>,
+    pools: Option<EndpointPools>,
 }
 
 impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
@@ -261,6 +264,14 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
         self
     }
 
+    /// Has the connections of the driver's endpoint recycle their buffers through `pools`, which
+    /// the endpoints of other drivers on the same thread may share, instead of pools of its own.
+    /// Default: pools of its own.
+    pub fn pools(mut self, pools: EndpointPools) -> Self {
+        self.pools = Some(pools);
+        self
+    }
+
     /// Sets the socket settings of every backend the driver opens. Default `B::Options::default()`.
     pub fn backend_options(mut self, options: B::Options) -> Self {
         self.backend_options = options;
@@ -305,6 +316,9 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
         // Set first: each accepted connection fixes its build horizon from the release horizon.
         if let Some(server) = &server {
             endpoint.set_release_horizon(server.caps().release.horizon());
+        }
+        if let Some(pools) = self.pools {
+            endpoint.set_pools(pools);
         }
         let core = Rc::new(
             Core::new(
@@ -428,6 +442,12 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
         if let Some(core) = self.core.upgrade() {
             core.set_host_id(host_id);
         }
+    }
+
+    /// Returns the pools the connections of the driver's endpoint recycle their buffers through,
+    /// while the driver runs.
+    pub fn pools(&self) -> Option<EndpointPools> {
+        self.core.upgrade().map(|core| core.pools())
     }
 
     /// Returns the driver's counters, or their last values once the driver has finished.
@@ -764,6 +784,9 @@ mod tests {
     use crate::QuicSession;
     use crate::Refusal;
     use crate::SendSink;
+    use crate::lab::Lab;
+    use crate::lab::MemBackend;
+    use crate::lab::MemOptions;
 
     #[test]
     fn connect_errors_keep_their_cause() {
@@ -937,6 +960,42 @@ mod tests {
             (limits.server_rx_calls, limits.rx_probe),
             (calls(7), None),
             "the probe leaves the bound alone"
+        );
+    }
+
+    #[test]
+    fn a_driver_given_pools_hands_them_to_its_endpoint_and_one_given_none_has_its_own() {
+        let lab = Lab::new();
+        let options = MemOptions {
+            net: Some(lab.net.clone()),
+            ..MemOptions::default()
+        };
+        let spawn = |pools: Option<&EndpointPools>| {
+            let builder = EndpointDriver::<NoApp, MemBackend>::builder(
+                EndpointConfig::builder([7; 32]).build().unwrap(),
+                NoApp,
+            )
+            .backend_options(options.clone())
+            .host_timers(Lab::timers());
+            match pools {
+                Some(pools) => builder.pools(pools.clone()),
+                None => builder,
+            }
+            .spawn(lab.ctx())
+            .expect("the driver starts")
+        };
+        let shared = EndpointPools::new();
+        let [first, second] = [(); 2].map(|()| spawn(Some(&shared)));
+        let own = spawn(None);
+        for (which, driver) in [("first", &first), ("second", &second)] {
+            assert!(
+                EndpointPools::ptr_eq(&driver.pools().expect("it runs"), &shared),
+                "the {which} driver's endpoint recycles through the pools it was given"
+            );
+        }
+        assert!(
+            !EndpointPools::ptr_eq(&own.pools().expect("it runs"), &shared),
+            "a driver given no pools has its own"
         );
     }
 

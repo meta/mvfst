@@ -53,6 +53,7 @@ use mvfstr_proto::ConnStats;
 use mvfstr_proto::Connection;
 use mvfstr_proto::Endpoint;
 use mvfstr_proto::EndpointEvent;
+use mvfstr_proto::EndpointPools;
 use mvfstr_proto::Incoming;
 use mvfstr_proto::InlineSealer;
 use mvfstr_proto::Inputs;
@@ -1813,6 +1814,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 stats: conn.stats(),
             });
         }
+    }
+
+    /// Returns the pools the endpoint's connections recycle their buffers through.
+    pub(crate) fn pools(&self) -> EndpointPools {
+        self.endpoint.borrow().pools().clone()
     }
 
     /// Returns where the counters are kept once the driver has ended.

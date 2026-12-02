@@ -1444,6 +1444,12 @@ impl<P: Prioritizer> Connection<P> {
         self.pacer.set_rate(rate);
     }
 
+    /// Returns the pool of the buffers for the packets it keeps until their keys arrive.
+    #[cfg(test)]
+    pub(crate) fn datagram_pool(&self) -> &DatagramPool {
+        self.buffered.pool()
+    }
+
     /// Returns the peer's connection ID in use on the current path, for a test where it has one.
     #[cfg(test)]
     fn remote_cid(&self) -> ConnectionId {

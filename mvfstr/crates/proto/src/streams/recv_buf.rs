@@ -45,7 +45,8 @@ pub const PAGE_SIZE: usize = 16 * 1024;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 
-/// The most free pages a pool keeps, which the connections of an endpoint share.
+/// The most free pages a pool keeps, which the connections of an endpoint, or of the endpoints given
+/// the same [`EndpointPools`](crate::EndpointPools), share.
 const POOL_PAGES: usize = 64;
 
 /// The most new bytes that [`RecvBuffer::insert`] copies to a buffer of their own, instead of a
@@ -72,7 +73,8 @@ const KEPT_SLOTS: usize = 4;
 const KEPT_SEGMENTS: usize = 1024;
 
 /// Free receive pages, shared by the STREAM and CRYPTO receive buffers of every connection of an
-/// endpoint. Buffers give pages back as they release them and take pages from here before
+/// endpoint, or of the endpoints given the same [`EndpointPools`](crate::EndpointPools). Buffers
+/// give pages back as they release them and take pages from here before
 /// allocating; a page is pooled only after every slice of it has been dropped, and the pool keeps
 /// at most 64 (1 MiB). A clone is a handle on the same pages, whose lock is taken only to take or
 /// give back a page.
@@ -111,6 +113,11 @@ impl PagePool {
     /// Returns the memory held in free pages, in bytes.
     pub fn memory(&self) -> usize {
         self.state().pages.len() * PAGE_SIZE
+    }
+
+    /// Returns whether `self` and `other` are handles on the same pages.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Returns how many times the pool's lock has been taken to take or give back a page.

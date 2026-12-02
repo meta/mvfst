@@ -777,10 +777,8 @@ pub struct Endpoint<P: Prioritizer = MvfstOrder> {
     /// check that the 1-RTT hit path does not make any.
     #[cfg(test)]
     counting_calls: u32,
-    /// Spare buffers for the packets its connections keep until their keys arrive.
-    pool: DatagramPool,
-    /// Free pages for the data its connections receive.
-    pages: PagePool,
+    /// What its connections recycle their buffers through.
+    pools: EndpointPools,
     _plug: PhantomData<fn() -> P>,
 }
 
@@ -791,6 +789,29 @@ enum Miss {
     OtherWorker(u16),
     /// It names no worker that holds it, for this reason.
     Unrouted(RxDropReason),
+}
+
+/// What the connections of an endpoint recycle their buffers through: spare buffers for the
+/// packets they keep until their keys arrive, and free pages for the data they receive. A clone is
+/// a handle on the same pools. Endpoints given clones with [`Endpoint::set_pools`] share them, and
+/// the pools' caps then bound those endpoints together rather than each: at most 1,024 spare
+/// buffers of up to 1,500 bytes, 64 spare packet queues and 64 free pages of 16 KiB.
+#[derive(Clone, Debug, Default)]
+pub struct EndpointPools {
+    datagrams: DatagramPool,
+    pages: PagePool,
+}
+
+impl EndpointPools {
+    /// Creates empty pools.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns whether `a` and `b` are handles on the same pools.
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        a.datagrams.same(&b.datagrams) && a.pages.same(&b.pages)
+    }
 }
 
 /// A token bucket for stateless replies: RFC 9000 lets a server limit the Version Negotiation
@@ -896,8 +917,7 @@ impl<P: Prioritizer> Endpoint<P> {
             counters: EndpointCounters::default(),
             #[cfg(test)]
             counting_calls: 0,
-            pool: DatagramPool::default(),
-            pages: PagePool::new(),
+            pools: EndpointPools::new(),
             _plug: PhantomData,
         }
     }
@@ -1404,6 +1424,19 @@ impl<P: Prioritizer> Endpoint<P> {
         self.chain = chain;
     }
 
+    /// Makes the connections the endpoint creates afterwards recycle their buffers through
+    /// `pools`, which other endpoints may share, instead of the pools the endpoint made for itself.
+    /// The pools lock to take and give back a buffer, so endpoints that share them should run on
+    /// one thread to keep the locks uncontended. Set them once, before any connection.
+    pub fn set_pools(&mut self, pools: EndpointPools) {
+        self.pools = pools;
+    }
+
+    /// Returns the pools the connections the endpoint creates recycle their buffers through.
+    pub fn pools(&self) -> &EndpointPools {
+        &self.pools
+    }
+
     /// Returns a handle whose [`SrcPortDrops::get`] reads the count of datagrams dropped for their
     /// source port.
     pub fn src_port_drops(&self) -> SrcPortDrops {
@@ -1512,8 +1545,8 @@ impl<P: Prioritizer> Endpoint<P> {
             rng_seed,
             horizon: self.config.build_horizon().min(self.release_horizon),
             src_ports: Some(Arc::clone(&self.shared_src_ports)),
-            pool: self.pool.clone(),
-            pages: self.pages.clone(),
+            pool: self.pools.datagrams.clone(),
+            pages: self.pools.pages.clone(),
         };
         let mut conn = Connection::server(setup, tls, without_alpn.cloned())
             .map_err(|e| AcceptError::Tls(rustls_error(e)))?;
@@ -1582,8 +1615,8 @@ impl<P: Prioritizer> Endpoint<P> {
             // The client's socket is not the endpoint's, so its release support is unknown.
             horizon: Duration::ZERO,
             src_ports: None,
-            pool: self.pool.clone(),
-            pages: self.pages.clone(),
+            pool: self.pools.datagrams.clone(),
+            pages: self.pools.pages.clone(),
         };
         let conn = Connection::client(setup, config.tls(), server_name)
             .map_err(|e| ConnectError::Tls(rustls_error(e)))?;
@@ -1810,7 +1843,7 @@ impl<P: Prioritizer> Endpoint<P> {
     /// Returns the free pages of its connections, for tests.
     #[cfg(test)]
     pub(crate) fn pages(&self) -> &PagePool {
-        &self.pages
+        &self.pools.pages
     }
 }
 
@@ -1875,6 +1908,7 @@ mod tests {
     use crate::config::DEFAULT_REPLY_BURST;
     use crate::recovery::test_epoch;
     use crate::streams::prioritizer::MirroredUrgency;
+    use crate::streams::recv_buf::PAGE_SIZE;
     use crate::testing::Pair;
     use crate::testing::TestRng;
     use crate::testing::VecSink;
@@ -2029,6 +2063,74 @@ mod tests {
             )
             .unwrap();
         assert_eq!((conn.side(), accepted.side()), (Side::Client, Side::Server));
+    }
+
+    #[test]
+    fn endpoint_pools_are_the_same_as_their_clones_and_no_others() {
+        let pools = EndpointPools::new();
+        assert!(
+            EndpointPools::ptr_eq(&pools, &pools.clone()),
+            "a clone is a handle on the same pools"
+        );
+        assert!(
+            !EndpointPools::ptr_eq(&pools, &EndpointPools::new()),
+            "new pools are other pools"
+        );
+    }
+
+    /// Returns a pair from the default setup whose server endpoint recycles through `pools`, if
+    /// given, once both sides are confirmed and have gone quiet.
+    fn quiet_pair(pools: Option<&EndpointPools>) -> Pair {
+        let epoch = test_epoch();
+        let mut pair = Pair::new(epoch, unix_now(), Setup::default().pair());
+        if let Some(pools) = pools {
+            pair.server.endpoint.set_pools(pools.clone());
+        }
+        assert!(pair.handshake(epoch + Duration::from_secs(5)));
+        let quiet = pair.now + Duration::from_millis(200);
+        pair.run(quiet);
+        pair
+    }
+
+    #[test]
+    fn endpoints_given_the_same_pools_recycle_each_others_buffers() {
+        let shared = EndpointPools::new();
+        let pages = |pool: &PagePool| (pool.pages_allocated(), pool.memory());
+        // A server's handshake allocates one CRYPTO page, which it gives back once confirmed.
+        let first = quiet_pair(Some(&shared));
+        assert_eq!(
+            pages(&shared.pages),
+            (1, PAGE_SIZE),
+            "the first server's CRYPTO page went back to the shared pages"
+        );
+        let second = quiet_pair(Some(&shared));
+        assert_eq!(
+            pages(&shared.pages),
+            (1, PAGE_SIZE),
+            "the second server took the page the first gave back, and gave it back in turn"
+        );
+        for (which, pair) in [("first", &first), ("second", &second)] {
+            assert!(
+                pair.server.conn().datagram_pool().same(&shared.datagrams),
+                "the {which} server's connection keeps packets in the shared datagram pool"
+            );
+        }
+
+        let own = quiet_pair(None);
+        assert_eq!(
+            pages(own.server.endpoint.pages()),
+            (1, PAGE_SIZE),
+            "a server given no pools allocated its page in its own"
+        );
+        assert_eq!(
+            pages(&shared.pages),
+            (1, PAGE_SIZE),
+            "and left the shared pages alone"
+        );
+        assert!(
+            !own.server.conn().datagram_pool().same(&shared.datagrams),
+            "a server given no pools keeps packets in a datagram pool of its own"
+        );
     }
 
     #[test]
