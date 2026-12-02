@@ -62,7 +62,7 @@ folly::IPAddress QuicSocketAddress::getIPAddress() const noexcept {
   if (result.hasValue()) {
     return result.value();
   }
-  return folly::IPAddress();
+  return {};
 }
 
 bool QuicSocketAddress::isInitialized() const noexcept {
