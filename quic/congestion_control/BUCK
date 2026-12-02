@@ -1,6 +1,22 @@
+load("@fbsource//tools/build_defs:fb_native_wrapper.bzl", "fb_native")
 load("@fbsource//xplat/quic:defs.bzl", "mvfst_cpp_library")
 
 oncall("traffic_protocols")
+
+fb_native.constraint(
+    name = "mobile-congestion-controllers",
+    default = "all",
+    values = ["all", "cubic-only"],
+    visibility = ["PUBLIC"],
+)
+
+fb_native.config_setting(
+    name = "cubic-only-android",
+    constraint_values = [
+        "ovr_config//os/constraints:android",
+        ":mobile-congestion-controllers[cubic-only]",
+    ],
+)
 
 mvfst_cpp_library(
     name = "bandwidth",
@@ -57,7 +73,12 @@ mvfst_cpp_library(
     headers = [
         "CongestionControllerFactory.h",
     ],
+    preprocessor_flags = select({
+        ":cubic-only-android": ["-DMVFST_CUBIC_ONLY"],
+        "DEFAULT": [],
+    }),
     deps = select({
+        ":cubic-only-android": [":cubic"],
         "DEFAULT": [
             ":bbr",
             ":bbr2",

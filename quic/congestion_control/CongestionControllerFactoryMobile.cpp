@@ -8,8 +8,10 @@
 #include <quic/common/MvfstLogging.h>
 #include <quic/congestion_control/CongestionControllerFactory.h>
 
+#ifndef MVFST_CUBIC_ONLY
 #include <quic/congestion_control/Copa.h>
 #include <quic/congestion_control/QuicCuback.h>
+#endif
 #include <quic/congestion_control/QuicCubic.h>
 
 #include <memory>
@@ -24,16 +26,17 @@ DefaultCongestionControllerFactory::makeCongestionController(
     case CongestionControlType::Cubic:
       congestionController = std::make_unique<Cubic>(conn);
       break;
+#ifndef MVFST_CUBIC_ONLY
     case CongestionControlType::Copa:
       congestionController = std::make_unique<Copa>(conn);
       break;
     case CongestionControlType::Cuback:
       congestionController = std::make_unique<Cuback>(conn);
       break;
+#endif
     case CongestionControlType::None:
       break;
     default:
-      // Mobile builds only support Cubic, Copa and Cuback
       MVLOG_ERROR << "Unsupported congestion controller for mobile: "
                   << congestionControlTypeToString(type)
                   << ". Falling back to Cubic.";
