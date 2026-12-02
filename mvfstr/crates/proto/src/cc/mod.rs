@@ -471,10 +471,13 @@ impl Cc {
             return NonZeroU64::new(c.pacing_rate()).unwrap_or(NonZeroU64::MIN);
         }
         let w = self.window();
-        let (num, den) = w.pacing_gain;
-        let rtt_us = smoothed_rtt.as_micros().max(1);
-        let rate = u128::from(w.cwnd) * u128::from(num) * 1_000_000 / (u128::from(den) * rtt_us);
-        NonZeroU64::new(u64::try_from(rate).unwrap_or(u64::MAX)).unwrap_or(NonZeroU64::MIN)
+        let (num, den) = (u64::from(w.pacing_gain.0), u64::from(w.pacing_gain.1));
+        let in_u64 = || {
+            let rtt_us = u64::try_from(smoothed_rtt.as_micros()).ok()?.max(1);
+            Some(w.cwnd.checked_mul(num)?.checked_mul(1_000_000)? / den.checked_mul(rtt_us)?)
+        };
+        let rate = in_u64().unwrap_or_else(|| pacing_rate_wide(w, smoothed_rtt));
+        NonZeroU64::new(rate).unwrap_or(NonZeroU64::MIN)
     }
 
     /// Returns whether the pacer should pace yet. BBR3 sends its initial window unpaced, as
@@ -522,6 +525,16 @@ impl Cc {
             Self::Recording(c) => &c.inner.window,
         }
     }
+}
+
+/// [`Cc::pacing_rate`] of NewReno and CUBIC in u128, for values past 64 bits.
+#[cold]
+#[inline(never)]
+fn pacing_rate_wide(w: &Window, smoothed_rtt: Duration) -> u64 {
+    let (num, den) = w.pacing_gain;
+    let rtt_us = smoothed_rtt.as_micros().max(1);
+    let rate = u128::from(w.cwnd) * u128::from(num) * 1_000_000 / (u128::from(den) * rtt_us);
+    u64::try_from(rate).unwrap_or(u64::MAX)
 }
 
 /// The state both algorithms share: the window, its bounds and the recovery period.
@@ -860,5 +873,94 @@ mod tests {
         assert_eq!(cc.pacing_rate(Duration::from_millis(100)).get(), 150_000);
         // A zero RTT is treated as one microsecond rather than dividing by zero.
         assert_eq!(cc.pacing_rate(Duration::ZERO).get(), 15_000_000_000);
+    }
+
+    /// Returns the pacing rate in u128 arithmetic throughout: the reference that
+    /// `Cc::pacing_rate` must match for every window, gain and RTT.
+    fn pacing_rate_in_u128(cwnd: u64, (num, den): (u32, u32), smoothed_rtt: Duration) -> u64 {
+        let rtt_us = smoothed_rtt.as_micros().max(1);
+        let rate = u128::from(cwnd) * u128::from(num) * 1_000_000 / (u128::from(den) * rtt_us);
+        u64::try_from(rate).unwrap_or(u64::MAX).max(1)
+    }
+
+    /// Returns the window of a NewReno or CUBIC controller.
+    fn window_mut(cc: &mut Cc) -> &mut Window {
+        match cc {
+            Cc::NewReno(c) => &mut c.window,
+            Cc::Cubic(c) => &mut c.window,
+            _ => panic!("not NewReno or CUBIC: {cc:?}"),
+        }
+    }
+
+    /// Returns, for each factor k, the largest value whose product with k fits in 64 bits and the
+    /// smallest whose product does not.
+    fn around(factors: &[u64]) -> Vec<u64> {
+        factors
+            .iter()
+            .flat_map(|k| [u64::MAX / k, (u64::MAX / k).saturating_add(1)])
+            .collect()
+    }
+
+    #[test]
+    fn the_pacing_rate_is_as_in_u128_arithmetic_at_the_edges_of_64_bits() {
+        let gains = [
+            (1, 1),
+            (5, 4),
+            (2, 3),
+            (u32::MAX, 1),
+            (1, u32::MAX),
+            (u32::MAX, u32::MAX),
+        ];
+        // RTTs under 1 µs count as 1 µs; the longest go past 2^64 µs.
+        let rtts = [
+            Duration::ZERO,
+            Duration::from_nanos(999),
+            Duration::from_micros(1),
+            Duration::from_millis(100),
+            Duration::from_micros(u64::MAX),
+            Duration::from_micros(u64::MAX) + Duration::from_micros(1),
+            Duration::from_secs(u64::MAX),
+            Duration::MAX,
+        ];
+        for kind in [CongestionControl::NewReno, CongestionControl::Cubic] {
+            let mut cc = Cc::new(kind, &CcConfig::default(), 1200).unwrap();
+            for gain in gains {
+                // Windows whose product with 10^6 and the gain's numerator, and RTTs whose
+                // product in µs with its denominator, fall either side of 2^64.
+                let (num, den) = (u64::from(gain.0), u64::from(gain.1));
+                let mut windows = vec![0, 1, 12_000, u64::MAX - 1, u64::MAX];
+                windows.extend(around(&[1_000_000, num * 1_000_000]));
+                let mut srtts = rtts.to_vec();
+                srtts.extend(around(&[den]).into_iter().map(Duration::from_micros));
+                for &cwnd in &windows {
+                    for &rtt in &srtts {
+                        let w = window_mut(&mut cc);
+                        (w.cwnd, w.pacing_gain) = (cwnd, gain);
+                        assert_eq!(
+                            cc.pacing_rate(rtt).get(),
+                            pacing_rate_in_u128(cwnd, gain, rtt),
+                            "{kind:?}: {cwnd} B, gain {gain:?}, {rtt:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut rng = crate::testing::TestRng::new(0x9ac1);
+        let mut wide = || rng.next_u64() >> (rng.next_u64() % 64);
+        let mut cc = Cc::new(CongestionControl::Cubic, &CcConfig::default(), 1200).unwrap();
+        for _ in 0..20_000 {
+            let (cwnd, rtt) = (wide(), Duration::from_nanos(wide()));
+            let gain = (
+                u32::try_from(wide() % (1 << 32)).unwrap().max(1),
+                u32::try_from(wide() % (1 << 32)).unwrap().max(1),
+            );
+            let w = window_mut(&mut cc);
+            (w.cwnd, w.pacing_gain) = (cwnd, gain);
+            assert_eq!(
+                cc.pacing_rate(rtt).get(),
+                pacing_rate_in_u128(cwnd, gain, rtt),
+                "{cwnd} B, gain {gain:?}, {rtt:?}"
+            );
+        }
     }
 }

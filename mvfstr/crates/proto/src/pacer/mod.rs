@@ -28,6 +28,8 @@
 //! lateness is forfeited, and after idle at most the credit and one run leave at once. mvfst
 //! instead scales a late wake's batch by its lateness.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
@@ -66,6 +68,13 @@ pub struct Pacer {
     last_paced: Option<Instant>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Recomputations of N, T and the burst credit on this thread, for tests of their cost; kept
+    /// outside `Pacer` because tests compare its `Debug` output.
+    static RESCHEDULES: Cell<u64> = const { Cell::new(0) };
+}
+
 impl Pacer {
     /// Creates a pacer for datagrams of up to `max_datagram_size` bytes, sending at `rate` bytes
     /// per second in runs sized by `bursts`.
@@ -82,24 +91,35 @@ impl Pacer {
             last_release: None,
             last_paced: None,
         };
-        pacer.set_rate(rate);
+        pacer.reschedule();
         pacer
     }
 
     /// Sets the rate in bytes per second, usually the congestion controller's pacing rate.
     pub fn set_rate(&mut self, rate: NonZeroU64) {
+        // Runs and the credit depend only on the rate, the datagram size and the bursts.
+        if rate == self.rate {
+            return;
+        }
         self.rate = rate;
-        (self.burst, self.run_time, self.capped) = schedule(rate.get(), self.mss, self.bursts);
-        // A run may start while the clock is at most one run ahead, or what the maximum burst
-        // leaves of one, so that one release takes at most two runs or the maximum burst.
-        let credit = self.burst.min(self.bursts.max - self.burst);
-        self.credit = self.duration_of(u64::from(credit) * self.mss);
+        self.reschedule();
     }
 
     /// Sets the path's maximum datagram size; runs and the burst credit follow it.
     pub fn set_max_datagram_size(&mut self, max_datagram_size: u16) {
         self.mss = u64::from(max_datagram_size);
-        self.set_rate(self.rate);
+        self.reschedule();
+    }
+
+    /// Computes N, T and the burst credit from the rate, the datagram size and the bursts.
+    fn reschedule(&mut self) {
+        #[cfg(test)]
+        RESCHEDULES.with(|n| n.set(n.get() + 1));
+        (self.burst, self.run_time, self.capped) = schedule(self.rate.get(), self.mss, self.bursts);
+        // A run may start while the clock is at most one run ahead, or what the maximum burst
+        // leaves of one, so that one release takes at most two runs or the maximum burst.
+        let credit = self.burst.min(self.bursts.max - self.burst);
+        self.credit = self.duration_of(u64::from(credit) * self.mss);
     }
 
     /// Returns N, the datagrams of a full run.
@@ -165,22 +185,38 @@ impl Pacer {
     /// datagrams per T, so that a full run takes exactly T, or the rate itself when the maximum
     /// burst lowered N.
     fn duration_of(&self, bytes: u64) -> Duration {
+        let in_u64 = || {
+            if self.capped {
+                return Some(bytes.checked_mul(NANOS)?.div_ceil(self.rate.get()));
+            }
+            // N and D fit in 16 bits each.
+            let run_bytes = u64::from(self.burst) * self.mss;
+            let run_nanos = u64::try_from(self.run_time.as_nanos()).ok()?;
+            Some(bytes.checked_mul(run_nanos)?.div_ceil(run_bytes.max(1)))
+        };
+        Duration::from_nanos(in_u64().unwrap_or_else(|| self.duration_of_wide(bytes)))
+    }
+
+    /// [`Pacer::duration_of`] in nanoseconds, computed in u128 for products past 64 bits.
+    #[cold]
+    #[inline(never)]
+    fn duration_of_wide(&self, bytes: u64) -> u64 {
         let bytes = u128::from(bytes);
         let nanos = if self.capped {
-            (bytes * NANOS).div_ceil(u128::from(self.rate.get()))
+            (bytes * u128::from(NANOS)).div_ceil(u128::from(self.rate.get()))
         } else {
             let run_bytes = u128::from(self.burst) * u128::from(self.mss);
             (bytes * self.run_time.as_nanos()).div_ceil(run_bytes.max(1))
         };
-        Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+        u64::try_from(nanos).unwrap_or(u64::MAX)
     }
 }
 
-const NANOS: u128 = 1_000_000_000;
-const MICROS: u128 = 1_000_000;
+const NANOS: u64 = 1_000_000_000;
+const MICROS: u64 = 1_000_000;
 
 /// The shortest interval that runs are sized from, in full-size datagrams' time at the rate.
-const PACER_WINDOW: u128 = 64;
+const PACER_WINDOW: u64 = 64;
 
 /// Returns N, T and whether the maximum burst lowered N, at `rate` bytes per second for datagrams
 /// of `mss` bytes, in integer steps: the interval
@@ -189,17 +225,43 @@ const PACER_WINDOW: u128 = 64;
 /// T = floor(I × N / P) microseconds. The products saturate: a tick long enough to overflow them
 /// holds more datagrams than any maximum burst, so N is the maximum either way.
 fn schedule(rate: u64, mss: u64, bursts: Bursts) -> (u16, Duration, bool) {
+    let in_u64 = || {
+        let mss = mss.max(1);
+        let tick = u64::try_from(bursts.granularity.as_micros()).ok()?.max(1);
+        let window = (PACER_WINDOW * MICROS).checked_mul(mss)?;
+        let interval = window.div_ceil(rate).max(tick);
+        let packets = (rate.checked_mul(interval)? / (MICROS * mss)).max(1);
+        let wanted = packets.checked_mul(tick)?.div_ceil(interval);
+        let burst = wanted.clamp(u64::from(bursts.min), u64::from(bursts.max));
+        let capped = wanted > burst;
+        let nanos = if capped {
+            // mvfst does not cap its bursts, so its spacing does not apply here: N × D / T would
+            // drift from the rate, or T reach 0. Such runs leave at the rate itself.
+            let run_bytes = burst.checked_mul(mss)?;
+            run_bytes.checked_mul(NANOS)?.div_ceil(rate).max(1)
+        } else {
+            (interval.checked_mul(burst)? / packets).checked_mul(1000)?
+        };
+        let run_time = Duration::from_nanos(nanos);
+        Some((u16::try_from(burst).ok()?, run_time, capped))
+    };
+    in_u64().unwrap_or_else(|| schedule_wide(rate, mss, bursts))
+}
+
+/// [`schedule`] in u128, for values past 64 bits.
+#[cold]
+#[inline(never)]
+fn schedule_wide(rate: u64, mss: u64, bursts: Bursts) -> (u16, Duration, bool) {
     let (rate, mss) = (u128::from(rate), u128::from(mss.max(1)));
     let tick = bursts.granularity.as_micros().max(1);
-    let interval = (PACER_WINDOW * mss * MICROS).div_ceil(rate).max(tick);
-    let packets = (rate.saturating_mul(interval) / (MICROS * mss)).max(1);
+    let window = u128::from(PACER_WINDOW * MICROS) * mss;
+    let interval = window.div_ceil(rate).max(tick);
+    let packets = (rate.saturating_mul(interval) / (u128::from(MICROS) * mss)).max(1);
     let wanted = packets.saturating_mul(tick).div_ceil(interval);
     let burst = wanted.clamp(u128::from(bursts.min), u128::from(bursts.max));
     let capped = wanted > burst;
     let nanos = if capped {
-        // mvfst does not cap its bursts, so its spacing does not apply here: N × D / T would
-        // drift from the rate, or T reach 0. Such runs leave at the rate itself.
-        (burst * mss * NANOS).div_ceil(rate).max(1)
+        (burst * mss * u128::from(NANOS)).div_ceil(rate).max(1)
     } else {
         interval * burst / packets * 1000
     };
@@ -529,5 +591,244 @@ mod tests {
         assert_eq!(p.on_unpaced(t0), t0 + 2 * MS);
         assert_eq!(p.next_release(t0), t0 + 3 * MS);
         assert_eq!(p.on_unpaced(t0 + 10 * MS), t0 + 10 * MS);
+    }
+
+    /// Returns how many times pacers on this thread have computed their runs since `from`.
+    fn reschedules_since(from: u64) -> u64 {
+        RESCHEDULES.with(Cell::get) - from
+    }
+
+    #[test]
+    fn setting_the_same_rate_does_not_reschedule() {
+        // Building a pacer computes its runs once.
+        let start = reschedules_since(0);
+        let mut p = Pacer::new(1452, tperf(), mbit(1000));
+        assert_eq!(reschedules_since(start), 1);
+        let runs = (p.burst(), p.run_time(), p.capped, p.credit);
+        p.set_rate(mbit(1000));
+        assert_eq!(
+            reschedules_since(start),
+            1,
+            "the same rate computed the runs again"
+        );
+        assert_eq!((p.burst(), p.run_time(), p.capped, p.credit), runs);
+        // A new rate computes them again, and so does a new datagram size at the same rate.
+        p.set_rate(mbit(100));
+        assert_eq!(
+            (reschedules_since(start), p.burst(), p.run_time()),
+            (2, 5, 580 * US)
+        );
+        p.set_max_datagram_size(1200);
+        assert_eq!(
+            (reschedules_since(start), p.burst(), p.run_time()),
+            (3, 5, 480 * US)
+        );
+    }
+
+    /// Returns N, T and whether the maximum burst lowered N, in u128 arithmetic throughout: the
+    /// reference that `schedule` must match for every input.
+    fn schedule_in_u128(rate: u64, mss: u64, bursts: Bursts) -> (u16, Duration, bool) {
+        let (rate, mss) = (u128::from(rate), u128::from(mss.max(1)));
+        let tick = bursts.granularity.as_micros().max(1);
+        let interval = (64 * mss * 1_000_000).div_ceil(rate).max(tick);
+        let packets = (rate.saturating_mul(interval) / (1_000_000 * mss)).max(1);
+        let wanted = packets.saturating_mul(tick).div_ceil(interval);
+        let burst = wanted.clamp(u128::from(bursts.min), u128::from(bursts.max));
+        let capped = wanted > burst;
+        let nanos = if capped {
+            (burst * mss * 1_000_000_000).div_ceil(rate).max(1)
+        } else {
+            interval * burst / packets * 1000
+        };
+        (
+            u16::try_from(burst).unwrap_or(u16::MAX),
+            Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX)),
+            capped,
+        )
+    }
+
+    /// Returns how long `bytes` take at `p`'s rate, in u128 arithmetic throughout: the reference
+    /// that `Pacer::duration_of` must match for every input.
+    fn duration_in_u128(p: &Pacer, bytes: u64) -> Duration {
+        let bytes = u128::from(bytes);
+        let nanos = if p.capped {
+            (bytes * 1_000_000_000).div_ceil(u128::from(p.rate.get()))
+        } else {
+            let run_bytes = u128::from(p.burst()) * u128::from(p.mss);
+            (bytes * p.run_time().as_nanos()).div_ceil(run_bytes.max(1))
+        };
+        Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    }
+
+    /// Returns, for each factor k, the largest value whose product with k fits in 64 bits and the
+    /// smallest whose product does not.
+    fn around(factors: &[u64]) -> Vec<u64> {
+        factors
+            .iter()
+            .flat_map(|k| [u64::MAX / k, (u64::MAX / k).saturating_add(1)])
+            .collect()
+    }
+
+    /// Returns a seeded value whose width is spread over 1 to 64 bits, so that products of two
+    /// land on both sides of 2^64.
+    fn wide(rng: &mut crate::testing::TestRng) -> u64 {
+        rng.next_u64() >> (rng.next_u64() % 64)
+    }
+
+    /// Returns seeded burst limits: a minimum of 1 to 64 and a maximum from it to `u16::MAX`.
+    fn limits(rng: &mut crate::testing::TestRng) -> (u16, u16) {
+        let min = u16::try_from(rng.next_u64() % 64 + 1).unwrap();
+        let more = u16::try_from(wide(rng) % 65_536).unwrap();
+        (min, min.saturating_add(more))
+    }
+
+    /// Burst limits at their extremes and mvfst's.
+    const LIMITS: [(u16, u16); 5] = [
+        (1, 1),
+        (5, 44),
+        (1, u16::MAX),
+        (5, u16::MAX),
+        (u16::MAX, u16::MAX),
+    ];
+
+    #[test]
+    fn runs_are_sized_as_in_u128_arithmetic_at_the_edges_of_64_bits() {
+        // Ticks of 0 and 1 µs, the products' 2^64 µs boundary, and the longest durations.
+        let ticks = [
+            Duration::ZERO,
+            NS,
+            US,
+            200 * US,
+            MS,
+            Duration::from_secs(1),
+            Duration::from_micros(u64::MAX),
+            Duration::from_micros(u64::MAX) + US,
+            Duration::from_secs(u64::MAX),
+            Duration::MAX,
+        ];
+        // Rates whose product with a tick in µs, and sizes whose product with 10^6, 64 × 10^6 or
+        // 10^9 per datagram of a run, fall either side of 2^64.
+        let mut rates = vec![
+            1,
+            2,
+            1200,
+            750_000,
+            12_500_000,
+            125_000_000,
+            1_000_000_000,
+            2_000_000_000,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        rates.extend(around(&[2, 200, 1000, 1_000_000, 64_000_000]));
+        let mut sizes = vec![0, 1, 2, 1200, 1452, 65_535, u64::MAX];
+        sizes.extend(around(&[
+            1_000_000,
+            64_000_000,
+            1_000_000_000,
+            44_000_000_000,
+            65_535_000_000_000,
+        ]));
+        for granularity in ticks {
+            for (min, max) in LIMITS {
+                let bursts = Bursts {
+                    granularity,
+                    min,
+                    max,
+                };
+                for &rate in &rates {
+                    for &mss in &sizes {
+                        assert_eq!(
+                            schedule(rate, mss, bursts),
+                            schedule_in_u128(rate, mss, bursts),
+                            "{rate} B/s, {mss} B, {bursts:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut rng = crate::testing::TestRng::new(0x5ced_11e5);
+        for _ in 0..20_000 {
+            let (min, max) = limits(&mut rng);
+            let bursts = Bursts {
+                granularity: Duration::from_micros(wide(&mut rng)),
+                min,
+                max,
+            };
+            let (rate, mss) = (wide(&mut rng).max(1), wide(&mut rng));
+            assert_eq!(
+                schedule(rate, mss, bursts),
+                schedule_in_u128(rate, mss, bursts),
+                "{rate} B/s, {mss} B, {bursts:?}"
+            );
+        }
+    }
+
+    /// Checks the burst credit and the durations of `bytes` and of byte counts at the edges of
+    /// `p`'s products against u128 arithmetic.
+    fn check_durations(p: &Pacer, bytes: impl IntoIterator<Item = u64>) {
+        let credit = u64::from(p.burst().min(p.bursts.max - p.burst())) * p.mss;
+        assert_eq!(p.credit, duration_in_u128(p, credit), "credit: {p:?}");
+        let run_nanos = u64::try_from(p.run_time().as_nanos()).unwrap().max(1);
+        let run_bytes = u64::from(p.burst()) * p.mss;
+        let edges = [0, 1, p.mss, run_bytes, u64::MAX / 2, u64::MAX];
+        let products = around(&[1_000_000_000, run_nanos]);
+        for bytes in edges.into_iter().chain(products).chain(bytes) {
+            assert_eq!(
+                p.duration_of(bytes),
+                duration_in_u128(p, bytes),
+                "{bytes} B: {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_durations_are_as_in_u128_arithmetic_at_the_edges_of_64_bits() {
+        // Runs the maximum lowered and runs it did not, and a size of 0, whose run of 0 bytes
+        // divides by 1.
+        let ticks = [
+            Duration::ZERO,
+            200 * US,
+            MS,
+            Duration::from_secs(u64::MAX),
+            Duration::MAX,
+        ];
+        let rates = [
+            1,
+            1200,
+            750_000,
+            125_000_000,
+            2_000_000_000,
+            u64::MAX / 1000,
+            u64::MAX,
+        ];
+        for granularity in ticks {
+            for (min, max) in LIMITS {
+                let bursts = Bursts {
+                    granularity,
+                    min,
+                    max,
+                };
+                for rate in rates {
+                    for mss in [0, 1, 1200, 1452, u16::MAX] {
+                        let p = Pacer::new(mss, bursts, NonZeroU64::new(rate).unwrap());
+                        check_durations(&p, []);
+                    }
+                }
+            }
+        }
+        let mut rng = crate::testing::TestRng::new(0xd0_7a7e);
+        for _ in 0..5_000 {
+            let (min, max) = limits(&mut rng);
+            let bursts = Bursts {
+                granularity: Duration::from_micros(wide(&mut rng)),
+                min,
+                max,
+            };
+            let mss = u16::try_from(rng.next_u64() % 65_536).unwrap();
+            let rate = NonZeroU64::new(wide(&mut rng).max(1)).unwrap();
+            let p = Pacer::new(mss, bursts, rate);
+            check_durations(&p, [wide(&mut rng), wide(&mut rng), wide(&mut rng)]);
+        }
     }
 }

@@ -327,17 +327,17 @@ impl Delivery {
         let ack_time = if snapshot.from_send { now } else { adjusted };
         let ack_elapsed = ack_time.saturating_duration_since(snapshot.delivered_time);
         let interval = send_elapsed.max(ack_elapsed);
-        let interval =
-            Duration::from_micros(u64::try_from(interval.as_micros()).unwrap_or(u64::MAX));
+        let micros = u64::try_from(interval.as_micros()).unwrap_or(u64::MAX);
         // Samples shorter than min_rtt are kept, and a zero interval has a rate of 0.
-        let rate = (u128::from(delivered) * 1_000_000)
-            .checked_div(interval.as_micros())
-            .unwrap_or(0);
+        let delivery_rate = match delivered.checked_mul(1_000_000) {
+            Some(scaled) => scaled.checked_div(micros).unwrap_or(0),
+            None => delivery_rate_wide(delivered, micros),
+        };
         RateSample {
             prior_delivered: snapshot.delivered,
             delivered,
-            interval,
-            delivery_rate: u64::try_from(rate).unwrap_or(u64::MAX),
+            interval: Duration::from_micros(micros),
+            delivery_rate,
             is_app_limited: snapshot.app_limited
                 || self
                     .app_limited_mark
@@ -347,6 +347,17 @@ impl Delivery {
             total_sent: snapshot.total_sent,
         }
     }
+}
+
+/// [`Delivery::sample`]'s delivery rate in u128, for byte counts whose product with 10^6 is past
+/// 64 bits.
+#[cold]
+#[inline(never)]
+fn delivery_rate_wide(delivered: u64, micros: u64) -> u64 {
+    let rate = (u128::from(delivered) * 1_000_000)
+        .checked_div(u128::from(micros))
+        .unwrap_or(0);
+    u64::try_from(rate).unwrap_or(u64::MAX)
 }
 
 impl LossRecovery {

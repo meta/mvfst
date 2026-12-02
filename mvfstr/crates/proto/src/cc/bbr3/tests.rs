@@ -997,3 +997,96 @@ fn an_event_with_neither_a_newly_acknowledged_packet_nor_a_loss_only_resolves_th
         before.replace("pending: 2", "pending: 1")
     );
 }
+
+/// Returns `a * b / c`, saturating, in u128 arithmetic throughout: the reference that `mul_div`
+/// must match for every input.
+fn mul_div_in_u128(a: u64, b: u64, c: u64) -> u64 {
+    u64::try_from(u128::from(a) * u128::from(b) / u128::from(c.max(1))).unwrap_or(u64::MAX)
+}
+
+#[test]
+fn mul_div_is_as_in_u128_arithmetic_at_the_edges_of_64_bits() {
+    // 65,535 × 281,479,271,743,489 is 2^64 - 1 and 2^32 × 2^32 is 2^64. The other factors are
+    // the controller's gains, 10^9, and the values either side of u64::MAX over them.
+    let factors = [
+        0,
+        1,
+        2,
+        3,
+        50,
+        90,
+        100,
+        277,
+        1_000_000_000,
+        65_535,
+        281_479_271_743_489,
+        1 << 32,
+        (1 << 32) + 1,
+        u64::MAX / 1_000_000_000,
+        u64::MAX / 1_000_000_000 + 1,
+        u64::MAX / 277,
+        u64::MAX / 277 + 1,
+        u64::MAX / 2,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    // A divisor of 0 divides by 1.
+    let divisors = [
+        0,
+        1,
+        2,
+        3,
+        100,
+        1_000_000_000,
+        1 << 32,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for a in factors {
+        for b in factors {
+            for c in divisors {
+                assert_eq!(
+                    mul_div(a, b, c),
+                    mul_div_in_u128(a, b, c),
+                    "{a} × {b} / {c}"
+                );
+            }
+        }
+    }
+    let mut rng = crate::testing::TestRng::new(0x3d1f);
+    let mut wide = || rng.next_u64() >> (rng.next_u64() % 64);
+    for _ in 0..20_000 {
+        let (a, b, c) = (wide(), wide(), wide());
+        assert_eq!(
+            mul_div(a, b, c),
+            mul_div_in_u128(a, b, c),
+            "{a} × {b} / {c}"
+        );
+    }
+    // The bandwidth-delay product and the rate of bytes per RTT, out to the longest RTTs.
+    let rtts = [
+        Duration::ZERO,
+        Duration::from_nanos(1),
+        MS,
+        Duration::from_secs(1),
+        Duration::from_nanos(u64::MAX),
+        Duration::from_nanos(u64::MAX) + Duration::from_nanos(1),
+        Duration::MAX,
+    ];
+    for rtt in rtts {
+        // RTTs reach `mul_div` in nanoseconds, saturating at 64 bits.
+        let nanos = u64::try_from(rtt.as_nanos()).unwrap_or(u64::MAX);
+        for x in factors {
+            assert_eq!(
+                bdp(x, rtt),
+                mul_div_in_u128(x, nanos, 1_000_000_000),
+                "bdp({x}, {rtt:?})"
+            );
+            assert_eq!(
+                rate_of(x, rtt),
+                mul_div_in_u128(x, 1_000_000_000, nanos),
+                "rate_of({x}, {rtt:?})"
+            );
+        }
+    }
+}

@@ -481,3 +481,79 @@ fn acks_and_loss_timeouts_never_grow_the_lost_sample_buffer() {
     assert_eq!(r.lost_samples().len(), 2);
     assert_eq!(r.lost_samples.capacity(), capacity);
 }
+
+/// Returns the delivery rate in u128 arithmetic throughout: the reference that
+/// `Delivery::sample` must match for every byte count and interval.
+fn delivery_rate_in_u128(delivered: u64, interval: Duration) -> u64 {
+    let rate = (u128::from(delivered) * 1_000_000)
+        .checked_div(interval.as_micros())
+        .unwrap_or(0);
+    u64::try_from(rate).unwrap_or(u64::MAX)
+}
+
+#[test]
+fn delivery_rates_are_as_in_u128_arithmetic_at_the_edges_of_64_bits() {
+    let t0 = crate::recovery::test_epoch();
+    let mut delivery = Delivery::new(t0);
+    // The interval starts at t0 with nothing delivered, so an ACK `elapsed` later samples all the
+    // delivered bytes over `elapsed` in whole microseconds.
+    let snapshot = SendSnapshot {
+        delivered: 0,
+        first_send_time: t0,
+        delivered_time: t0,
+        from_send: true,
+        app_limited: false,
+        tx_in_flight: 0,
+        lost: 0,
+        total_sent: 0,
+    };
+    let mut check = |delivered: u64, elapsed: Duration| {
+        delivery.delivered = delivered;
+        let now = t0
+            .checked_add(elapsed)
+            .expect("a test interval fits the clock");
+        let sample = delivery.sample(t0, &snapshot, now, now);
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let interval = Duration::from_micros(micros);
+        assert_eq!(
+            (sample.interval, sample.delivery_rate),
+            (interval, delivery_rate_in_u128(delivered, interval)),
+            "{delivered} B over {elapsed:?}"
+        );
+    };
+    // Byte counts whose product with 10^6 falls either side of 2^64, and intervals of 0, of 0 in
+    // whole microseconds, and at and past 2^64 µs.
+    let counts = [
+        0,
+        1,
+        1200,
+        u64::MAX / 1_000_000,
+        u64::MAX / 1_000_000 + 1,
+        u64::MAX / 2,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let intervals = [
+        Duration::ZERO,
+        Duration::from_nanos(999),
+        Duration::from_micros(1),
+        Duration::from_micros(2),
+        Duration::from_micros(3),
+        100 * MS,
+        Duration::from_secs(1),
+        Duration::from_micros(u64::MAX),
+        Duration::from_micros(u64::MAX) + Duration::from_micros(1),
+        Duration::from_secs(1_000_000_000_000_000),
+    ];
+    for delivered in counts {
+        for elapsed in intervals {
+            check(delivered, elapsed);
+        }
+    }
+    let mut rng = crate::testing::TestRng::new(0xde11);
+    for _ in 0..20_000 {
+        let delivered = rng.next_u64() >> (rng.next_u64() % 64);
+        let micros = rng.next_u64() >> (rng.next_u64() % 64);
+        check(delivered, Duration::from_micros(micros));
+    }
+}

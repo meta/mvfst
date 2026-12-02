@@ -79,6 +79,16 @@ fn gain(bytes: u64, hundredths: u64) -> u64 {
 
 /// Returns `a * b / c` without overflow, saturating.
 fn mul_div(a: u64, b: u64, c: u64) -> u64 {
+    match a.checked_mul(b) {
+        Some(product) => product / c.max(1),
+        None => mul_div_wide(a, b, c),
+    }
+}
+
+/// [`mul_div`] in u128, for products past 64 bits.
+#[cold]
+#[inline(never)]
+fn mul_div_wide(a: u64, b: u64, c: u64) -> u64 {
     u64::try_from(u128::from(a) * u128::from(b) / u128::from(c.max(1))).unwrap_or(u64::MAX)
 }
 
