@@ -1630,6 +1630,8 @@ TYPED_TEST(QuicTypedTransportAfterStartTest, TotalAppLimitedTime) {
   // ACK outstanding packets so that we can switch out the congestion control
   this->ackAllOutstandingPackets();
   EXPECT_THAT(this->getConn().outstandings.packets, IsEmpty());
+  // Packet number skipping would make write intervals non-contiguous.
+  this->getNonConstConn().transportSettings.skipOneInNPacketSequenceNumber = 0;
 
   // prevent packets from being marked as lost for at least 100ms, regardless
   // of the RTT measured by the test
