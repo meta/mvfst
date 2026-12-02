@@ -2472,7 +2472,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         let mut datagrams_capped = false;
         if *datagrams_ready {
             let waker = datagram_waker.get_or_insert_with(|| wake.waker(wake::DATAGRAM));
-            let limit = if conn.pull_ready().next().is_some() {
+            let limit = if conn.has_pull_producer() {
                 self.limits.turn_staging / 2
             } else {
                 self.limits.turn_staging
@@ -2511,14 +2511,24 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         // streams, and poll the new ones, each at most once per application phase. The steps end
         // when every listed stream has been polled, the connection has done its turn's work, or the
         // turn's polls run out. `ids` holds the streams polled so far, then the step's new ones.
-        // The listing's allowance for the step's first new stream holds until that stream is
-        // polled, so its sink starts with it.
+        // A listing stops after the streams polled so far and as many more as the step can still
+        // poll: the turn's polls left, or its work left in `POLL_CHARGE`s rounded up if that is
+        // fewer, since each poll counts at least that much. So it holds every stream that a full
+        // listing would have the step poll. The listing's allowance for the step's first new
+        // stream holds until that stream is polled, so its sink starts with it.
         ids.clear();
         let waiting = loop {
             let polled = ids.len();
+            let polls = self.limits.polls.saturating_sub(self.turn_polls.get());
+            let work = self.limits.turn_staging.saturating_sub(*pull_work);
+            let pollable =
+                polls.min(usize::try_from(work.div_ceil(POLL_CHARGE)).unwrap_or(usize::MAX));
+            if pollable == 0 {
+                break conn.has_pull_producer();
+            }
             let mut listed = false;
             let mut first = None;
-            for (id, allowance) in conn.pull_ready() {
+            for (id, allowance) in conn.pull_ready_limited(polled + pollable) {
                 listed = true;
                 if !ids[..polled].contains(&id) {
                     first.get_or_insert(allowance);
@@ -2563,7 +2573,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 }
             }
             if capped {
-                break conn.pull_ready().next().is_some();
+                break conn.has_pull_producer();
             }
         };
         *self.pull_ids.borrow_mut() = ids;
@@ -4763,12 +4773,24 @@ fn take_chunk<'a>(
 
 #[cfg(test)]
 mod tests {
+    use mvfstr_proto::Dir;
     use mvfstr_proto::Ecn;
     use mvfstr_proto::RxTime;
+    use mvfstr_proto::SendOrder;
+    use mvfstr_proto::TransportConfig;
 
     use super::*;
+    use crate::EndpointDriver;
+    use crate::EndpointHandle;
     use crate::lab::Bulk;
+    use crate::lab::Lab;
+    use crate::lab::LabApp;
     use crate::lab::MemBackend;
+    use crate::lab::MemOptions;
+    use crate::lab::SERVER;
+    use crate::lab::lab_configs;
+    use crate::lab::transport;
+    use crate::test_support::ORDER;
 
     /// The bytes an [`Entry`] holds besides its connection and its session, in a build without
     /// debug assertions. Both of those are inline, and the test subtracts their sizes.
@@ -4990,5 +5012,297 @@ mod tests {
         assert!(queue.is_empty());
         assert!(queue.fits(1, 1200));
         assert!(!queue.fits(1, 1199));
+    }
+
+    /// The streams of a [`Pulling`] session.
+    const PULL_STREAMS: usize = 1024;
+
+    /// The bytes each poll of a [`Pulling`] session stages.
+    const PULL_POLL: usize = 1_000;
+
+    /// A session that, once connected, opens [`PULL_STREAMS`] incremental unidirectional streams
+    /// and wakes their producers. Each poll stages [`PULL_POLL`] bytes, or less where the
+    /// allowance or what is left of the session's `left` bytes is less, and leaves the producer
+    /// ready, so every stream stays pull-ready until the session has staged them all. It counts
+    /// its polls.
+    struct Pulling {
+        left: u64,
+        polls: Rc<Cell<u64>>,
+    }
+
+    impl QuicSession for Pulling {
+        fn on_event(&mut self, conn: &mut Conn<'_>, event: ConnEvent) {
+            if event != ConnEvent::Connected {
+                return;
+            }
+            let order = SendOrder {
+                incremental: true,
+                ..ORDER
+            };
+            for _ in 0..PULL_STREAMS {
+                let id = conn.open_stream(Dir::Uni, order).expect("a stream opens");
+                conn.stream_waker(id).wake();
+            }
+        }
+
+        fn on_stream(&mut self, _: &mut Conn<'_>, _: StreamId, _: StreamReady) {}
+
+        fn poll_send(
+            &mut self,
+            _: &mut Context<'_>,
+            _: StreamId,
+            sink: &mut SendSink<'_>,
+        ) -> Poll<()> {
+            static ZEROS: [u8; PULL_POLL] = [0; PULL_POLL];
+            self.polls.set(self.polls.get() + 1);
+            let left = usize::try_from(self.left).unwrap_or(usize::MAX);
+            let push = sink.allowance().min(PULL_POLL).min(left);
+            if push == 0 {
+                return Poll::Pending;
+            }
+            sink.push(Bytes::from_static(&ZEROS[..push]))
+                .expect("within the allowance");
+            self.left -= push as u64;
+            Poll::Ready(())
+        }
+
+        fn poll_session(&mut self, _: &mut Context<'_>, _: &mut Conn<'_>) -> Poll<()> {
+            Poll::Pending
+        }
+    }
+
+    /// An application that accepts every attempt with a [`Pulling`] session of `total` bytes
+    /// under `transport`.
+    struct PullApp {
+        transport: Arc<TransportConfig>,
+        total: u64,
+        polls: Rc<Cell<u64>>,
+    }
+
+    impl QuicApplication for PullApp {
+        type Session = Pulling;
+
+        fn accept(&mut self, _: &ConnInfo, options: &mut ConnOptions) -> Result<Pulling, Refusal> {
+            options.transport = Some(Arc::clone(&self.transport));
+            Ok(Pulling {
+                left: self.total,
+                polls: Rc::clone(&self.polls),
+            })
+        }
+    }
+
+    /// A microbenchmark of a server's pull steps over many pull-ready streams: the server's
+    /// session keeps [`PULL_STREAMS`] incremental streams pull-ready, each poll staging
+    /// [`PULL_POLL`] bytes, until it has staged `MVFSTR_PULL_LOOP_BYTES` bytes (4 MiB by default)
+    /// and the client has received them. The server's congestion window is held at 20,000
+    /// datagrams, so totals up to about 20 MiB go out without waiting for an acknowledgment, each
+    /// stream's part of the staging budget stays above its low-water mark, and every turn makes
+    /// as many polls as the turn's staging allows. The test prints the server's polls and the
+    /// packets the client received; the cost of one is the difference between two runs of
+    /// different totals divided by the difference of their counts.
+    #[test]
+    #[ignore = "a microbenchmark, run alone under an instruction counter"]
+    fn pull_steps_over_1024_incremental_streams() {
+        let total = std::env::var("MVFSTR_PULL_LOOP_BYTES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(4u64 << 20);
+        let lab = Lab::new();
+        let (client_config, server_config, endpoint) = lab_configs();
+        let polls = Rc::new(Cell::new(0));
+        let app = PullApp {
+            transport: TransportConfig::builder()
+                .initial_window(20_000)
+                .max_window(20_000)
+                .initial_rtt(Duration::from_millis(1))
+                .max_data(1 << 30)
+                .pacing(false)
+                .build()
+                .expect("a transport config"),
+            total,
+            polls: Rc::clone(&polls),
+        };
+        let options = MemOptions {
+            net: Some(lab.net.clone()),
+            ..MemOptions::default()
+        };
+        let _server = EndpointDriver::builder(Arc::clone(&endpoint), app)
+            .serve(
+                MemBackend::bind(SERVER, &options).expect("the lab binds"),
+                server_config,
+            )
+            .backend_options(options)
+            .host_timers(Lab::timers())
+            .spawn(lab.ctx())
+            .expect("the server starts");
+        let client: EndpointHandle<LabApp, MemBackend> =
+            EndpointDriver::builder(endpoint, LabApp::client(&lab.net))
+                .backend_options(MemOptions {
+                    net: Some(lab.net.clone()),
+                    ..MemOptions::default()
+                })
+                .host_timers(Lab::timers())
+                .spawn(lab.ctx())
+                .expect("the client starts");
+        let (session, probe) = Bulk::new(&lab.net, 0, Some(0));
+        client
+            .connect(
+                SERVER,
+                ServerName::try_from("localhost").expect("a name"),
+                client_config,
+                ConnOptions {
+                    transport: Some(transport(false)),
+                },
+                session,
+            )
+            .expect("the client connects");
+        lab.run_until(|| probe.received.get() >= total);
+        assert_eq!(probe.received.get(), total);
+        println!(
+            "polls={} recv_packets={}",
+            polls.get(),
+            probe.stats.get().recv_packets
+        );
+    }
+
+    /// A server session that, once connected, opens 8 incremental unidirectional streams and
+    /// wakes their producers. Each poll stages 1,000 bytes and records the server's turn, until
+    /// the session has staged `left` bytes.
+    struct TurnPolls {
+        left: u64,
+        server: Rc<RefCell<Option<EndpointHandle<TurnPollsApp, MemBackend>>>>,
+        turns: Rc<RefCell<Vec<u64>>>,
+    }
+
+    impl QuicSession for TurnPolls {
+        fn on_event(&mut self, conn: &mut Conn<'_>, event: ConnEvent) {
+            if event != ConnEvent::Connected {
+                return;
+            }
+            let order = SendOrder {
+                incremental: true,
+                ..ORDER
+            };
+            for _ in 0..8 {
+                let id = conn.open_stream(Dir::Uni, order).expect("a stream opens");
+                conn.stream_waker(id).wake();
+            }
+        }
+
+        fn on_stream(&mut self, _: &mut Conn<'_>, _: StreamId, _: StreamReady) {}
+
+        fn poll_send(
+            &mut self,
+            _: &mut Context<'_>,
+            _: StreamId,
+            sink: &mut SendSink<'_>,
+        ) -> Poll<()> {
+            static ZEROS: [u8; 1_000] = [0; 1_000];
+            let left = usize::try_from(self.left).unwrap_or(usize::MAX);
+            let push = sink.allowance().min(ZEROS.len()).min(left);
+            if push == 0 {
+                return Poll::Pending;
+            }
+            let server = self.server.borrow();
+            let turn = server.as_ref().expect("the server runs").stats().turns;
+            self.turns.borrow_mut().push(turn);
+            sink.push(Bytes::from_static(&ZEROS[..push]))
+                .expect("within the allowance");
+            self.left -= push as u64;
+            Poll::Ready(())
+        }
+
+        fn poll_session(&mut self, _: &mut Context<'_>, _: &mut Conn<'_>) -> Poll<()> {
+            Poll::Pending
+        }
+    }
+
+    /// An application that accepts every attempt with a [`TurnPolls`] session of `total` bytes.
+    struct TurnPollsApp {
+        total: u64,
+        server: Rc<RefCell<Option<EndpointHandle<TurnPollsApp, MemBackend>>>>,
+        turns: Rc<RefCell<Vec<u64>>>,
+    }
+
+    impl QuicApplication for TurnPollsApp {
+        type Session = TurnPolls;
+
+        fn accept(&mut self, _: &ConnInfo, _: &mut ConnOptions) -> Result<TurnPolls, Refusal> {
+            Ok(TurnPolls {
+                left: self.total,
+                server: Rc::clone(&self.server),
+                turns: Rc::clone(&self.turns),
+            })
+        }
+    }
+
+    #[test]
+    fn a_turn_polls_as_many_streams_as_its_work_has_room_for() {
+        // The turn's work is two polls at `POLL_CHARGE` and 500 bytes, so a third poll starts
+        // with 500 bytes of it left: each turn polls three streams, though its work does not fit
+        // three whole charges.
+        const TOTAL: u64 = 30_000;
+        let lab = Lab::new();
+        let (client_config, server_config, endpoint) = lab_configs();
+        let server_handle = Rc::new(RefCell::new(None));
+        let turns = Rc::new(RefCell::new(Vec::new()));
+        let app = TurnPollsApp {
+            total: TOTAL,
+            server: Rc::clone(&server_handle),
+            turns: Rc::clone(&turns),
+        };
+        let options = MemOptions {
+            net: Some(lab.net.clone()),
+            ..MemOptions::default()
+        };
+        let server = EndpointDriver::builder(Arc::clone(&endpoint), app)
+            .serve(
+                MemBackend::bind(SERVER, &options).expect("the lab binds"),
+                server_config,
+            )
+            .backend_options(options)
+            .host_timers(Lab::timers())
+            .limits(Limits {
+                turn_staging: 2 * POLL_CHARGE + 500,
+                ..Limits::default()
+            })
+            .spawn(lab.ctx())
+            .expect("the server starts");
+        *server_handle.borrow_mut() = Some(server);
+        let client: EndpointHandle<LabApp, MemBackend> =
+            EndpointDriver::builder(endpoint, LabApp::client(&lab.net))
+                .backend_options(MemOptions {
+                    net: Some(lab.net.clone()),
+                    ..MemOptions::default()
+                })
+                .host_timers(Lab::timers())
+                .spawn(lab.ctx())
+                .expect("the client starts");
+        let (session, probe) = Bulk::new(&lab.net, 0, Some(0));
+        client
+            .connect(
+                SERVER,
+                ServerName::try_from("localhost").expect("a name"),
+                client_config,
+                ConnOptions {
+                    transport: Some(transport(false)),
+                },
+                session,
+            )
+            .expect("the client connects");
+        lab.run_until(|| probe.received.get() >= TOTAL);
+        let turns = turns.borrow();
+        let mut per_turn: Vec<usize> = Vec::new();
+        for (index, turn) in turns.iter().enumerate() {
+            if index > 0 && turns[index - 1] == *turn {
+                *per_turn.last_mut().expect("a turn with a poll") += 1;
+            } else {
+                per_turn.push(1);
+            }
+        }
+        assert_eq!(
+            per_turn, [3; 10],
+            "polls in each turn with polls, 1,000 bytes each"
+        );
     }
 }

@@ -20,6 +20,8 @@
 //! its demand; the split reads both from the stream, and the plug records them once another
 //! stream joins the bucket.
 
+use std::ops::ControlFlow;
+
 use mvfstr_wire::StreamId;
 
 use super::prioritizer::Peer;
@@ -279,7 +281,12 @@ impl Prioritizer for FairShare {
     /// most what reaches the bucket, but when one peer holds more than its share, the others may
     /// together take more than reaches it. Once `left` runs out, the rest of a sequential bucket
     /// and the buckets after it are left out.
-    fn split(&mut self, left: u64, streams: &impl Peers, mut f: impl FnMut(u32, Peer, u64, u64)) {
+    fn split(
+        &mut self,
+        left: u64,
+        streams: &impl Peers,
+        mut f: impl FnMut(u32, Peer, u64, u64) -> ControlFlow<()>,
+    ) {
         self.settle();
         let shares = &self.shares;
         let mut left = left;
@@ -305,7 +312,9 @@ impl Prioritizer for FairShare {
                     (figures.room.min(left), left)
                 };
                 left = left.saturating_sub(allowance);
-                f(slot, stream, allowance, share);
+                if f(slot, stream, allowance, share).is_break() {
+                    return;
+                }
             }
         }
     }

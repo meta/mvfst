@@ -48,6 +48,8 @@
 //!
 //! A closed stream whose `Closed` edge has been delivered is reaped by the same reindex.
 
+use std::ops::ControlFlow;
+
 use mvfstr_wire::Dir;
 use mvfstr_wire::Side;
 use mvfstr_wire::StreamId;
@@ -454,8 +456,21 @@ fn peer<D: StreamData>(id: StreamId, stream: &Stream<D>, member: u8) -> Peer {
     }
 }
 
-/// The streams as the prioritizer reads them.
-struct View<'a, D>(&'a StreamTable<Entry<D>>);
+/// The streams as the prioritizer reads them, and read-only beside a split's calls.
+pub(crate) struct View<'a, D>(&'a StreamTable<Entry<D>>);
+
+impl<'a, D> View<'a, D> {
+    /// Returns the stream in slab slot `slot`, read-only.
+    pub(crate) fn get_slot(&self, slot: u32) -> Option<StreamRef<'a, D>> {
+        let (_, id, entry) = self.0.map().get_slot(slot)?;
+        Some(StreamRef {
+            stream: &entry.stream,
+            member: entry.member,
+            slot,
+            id,
+        })
+    }
+}
 
 impl<D: StreamData> Peers for View<'_, D> {
     fn peer(&self, slot: u32) -> Option<Peer> {
@@ -649,13 +664,7 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
 
     /// Returns the stream in slab slot `slot`, read-only.
     pub(crate) fn get_slot(&self, slot: u32) -> Option<StreamRef<'_, D>> {
-        let (_, id, entry) = self.table.map().get_slot(slot)?;
-        Some(StreamRef {
-            stream: &entry.stream,
-            member: entry.member,
-            slot,
-            id,
-        })
+        View(&self.table).get_slot(slot)
     }
 
     /// Returns `id`'s stream, or `None` if `id` never opened or was reaped.
@@ -815,10 +824,33 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         self.plug.allowance(asker, left, &View(&self.table))
     }
 
+    /// Splits as [`split_with`](Self::split_with) does, without passing the streams.
+    #[cfg(test)]
+    pub(crate) fn split(
+        &mut self,
+        left: u64,
+        mut f: impl FnMut(u32, Peer, u64, u64) -> ControlFlow<()>,
+    ) {
+        self.split_with(left, |_, slot, peer, allowance, share| {
+            f(slot, peer, allowance, share)
+        });
+    }
+
     /// Splits `left` free bytes of the staging budget among the streams on the demand list in wire
-    /// order (see [`Prioritizer::split`]).
-    pub(crate) fn split(&mut self, left: u64, f: impl FnMut(u32, Peer, u64, u64)) {
-        self.plug.split(left, &View(&self.table), f);
+    /// order (see [`Prioritizer::split`]), and passes `f` the streams as well, so that it can read
+    /// what a [`Peer`] leaves out.
+    pub(crate) fn split_with(
+        &mut self,
+        left: u64,
+        mut f: impl FnMut(&View<'_, D>, u32, Peer, u64, u64) -> ControlFlow<()>,
+    ) {
+        let view = View(&self.table);
+        self.plug
+            .split(left, &view, |slot, peer, allowance, share| {
+                #[cfg(test)]
+                census::count(|c| c.split_visits += 1);
+                f(&view, slot, peer, allowance, share)
+            });
     }
 
     /// Returns the limit for peer streams in direction `dir` that the next MAX_STREAMS carries.
@@ -1504,6 +1536,8 @@ pub(crate) mod census {
         pub(crate) reshares: u64,
         /// Rankings of the streams with demand.
         pub(crate) ranks: u64,
+        /// Streams that splits of the staging budget reached: one per call of a split's callback.
+        pub(crate) split_visits: u64,
         /// Streams that scheduler walks reached: one per stream a cursor steps onto.
         pub(crate) scheduler_visits: u64,
         /// Moves of a peer to a new place in its bucket of the shares, by a reshare or a commit,
@@ -1540,6 +1574,7 @@ pub(crate) mod census {
                 reindexes: 0,
                 reshares: 0,
                 ranks: 0,
+                split_visits: 0,
                 scheduler_visits: 0,
                 share_rekeys: 0,
                 rooms_ops: 0,
@@ -2862,7 +2897,8 @@ mod tests {
         );
         let mut calls = Vec::new();
         s.split(1 << 40, |slot, _, allowance, _| {
-            calls.push((slot, allowance))
+            calls.push((slot, allowance));
+            ControlFlow::Continue(())
         });
         let want: Vec<(u32, u64)> = wire
             .iter()
@@ -2899,7 +2935,10 @@ mod tests {
     fn split_counting_compares(s: &mut Streams<Response>) -> (Vec<u32>, u64) {
         census::reset();
         let mut calls = Vec::new();
-        s.split(1 << 40, |slot, _, _, _| calls.push(slot));
+        s.split(1 << 40, |slot, _, _, _| {
+            calls.push(slot);
+            ControlFlow::Continue(())
+        });
         (calls, census::read().split_compares)
     }
 
@@ -3161,7 +3200,8 @@ mod tests {
             let (peers, sources, at) = (self.peers, &self.sources, &self.at);
             let mut calls = Vec::new();
             s.split(left, |slot, peer, allowance, share| {
-                calls.push((slot, peer.id, allowance, share))
+                calls.push((slot, peer.id, allowance, share));
+                ControlFlow::Continue(())
             });
             let want: Vec<(u32, StreamId, u64, u64)> = peers
                 .iter()
@@ -3349,7 +3389,10 @@ mod tests {
         s.assert_indexed();
         let split_and_wire = |s: &mut Streams<Response>| {
             let mut calls = Vec::new();
-            s.split(1 << 40, |slot, _, _, _| calls.push(slot));
+            s.split(1 << 40, |slot, _, _, _| {
+                calls.push(slot);
+                ControlFlow::Continue(())
+            });
             (calls, s.prioritizer().iter().collect::<Vec<_>>())
         };
         let wire = vec![p1.0, p3.0, p4.0, p0.0, p2.0];
@@ -3531,7 +3574,12 @@ mod tests {
             self.plug.allowance(asker, left, streams)
         }
 
-        fn split(&mut self, left: u64, streams: &impl Peers, f: impl FnMut(u32, Peer, u64, u64)) {
+        fn split(
+            &mut self,
+            left: u64,
+            streams: &impl Peers,
+            f: impl FnMut(u32, Peer, u64, u64) -> ControlFlow<()>,
+        ) {
             self.plug.split(left, streams, f);
         }
 

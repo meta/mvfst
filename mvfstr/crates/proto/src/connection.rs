@@ -1007,12 +1007,28 @@ impl<P: Prioritizer> Connection<P> {
     /// allowance. A stream with room is listed from [`StreamMut::wake_producer`] until
     /// [`StreamMut::park_producer`].
     pub fn pull_ready(&mut self) -> PullReady<'_, P> {
+        self.pull_ready_limited(usize::MAX)
+    }
+
+    /// Returns the first `want` streams that [`pull_ready`](Self::pull_ready) lists, in its order
+    /// and with its allowances. The streams after them are not visited.
+    pub fn pull_ready_limited(&mut self, want: usize) -> PullReady<'_, P> {
         let budget = self.staging_budget();
-        self.sources.streams.collect_pull_ready(budget);
+        self.sources
+            .streams
+            .collect_pull_ready_limited(budget, want);
         PullReady {
             conn: self,
             index: 0,
         }
+    }
+
+    /// Returns whether [`pull_ready`](Self::pull_ready) lists a stream. Only the streams up to the
+    /// first one it lists are visited, and the ranking is skipped while the staged bytes take the
+    /// whole staging budget.
+    pub fn has_pull_producer(&mut self) -> bool {
+        let budget = self.staging_budget();
+        self.sources.streams.has_pull_producer(budget)
     }
 
     /// Sends a PING in a 1-RTT packet, or a 0-RTT one before the 1-RTT keys: an application

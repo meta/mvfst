@@ -45,6 +45,8 @@
 //! streams join in key order and do not have room left once the next one joins, as HTTP/3 responses
 //! staged whole do, does not build the treap.
 
+use std::ops::ControlFlow;
+
 use mvfstr_wire::StreamId;
 
 use super::prioritizer::Peer;
@@ -400,6 +402,15 @@ const SPENT: Head = Head {
 #[derive(Default)]
 struct Compares(#[cfg(test)] u64);
 
+#[cfg(test)]
+impl Drop for Compares {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            super::guard::census::count(|c| c.split_compares += self.0);
+        }
+    }
+}
+
 impl Compares {
     /// Returns whether `a` comes below `b`.
     fn below(&mut self, a: (u128, u64), b: (u128, u64)) -> bool {
@@ -422,19 +433,19 @@ impl Compares {
 }
 
 /// Calls `f` with the sequential peer in `slot`, if it has a stream, taking its room from `left`,
-/// and returns what is left.
+/// and returns what is left, or breaks where `f` breaks.
 fn take_room(
     slot: u32,
     stream: Option<Peer>,
     left: u64,
-    f: &mut impl FnMut(u32, Peer, u64, u64),
-) -> u64 {
+    f: &mut impl FnMut(u32, Peer, u64, u64) -> ControlFlow<()>,
+) -> ControlFlow<(), u64> {
     let Some(stream) = stream else {
-        return left;
+        return ControlFlow::Continue(left);
     };
     let allowance = stream.figures.room.min(left);
-    f(slot, stream, allowance, left);
-    left - allowance
+    f(slot, stream, allowance, left)?;
+    ControlFlow::Continue(left - allowance)
 }
 
 impl MvfstOrder {
@@ -953,18 +964,18 @@ impl MvfstOrder {
     }
 
     /// Calls `f` with each sequential peer of `bucket` that `left` free bytes reach, in wire
-    /// order, each taking its room from what is left, and returns what is left. The treap of rooms,
-    /// the idle list and the free peer each hold some of the peers in key order. The walk takes
-    /// each of these sources in turn up to the lowest head of the others, so it compares keys only
-    /// where two sources meet, and it walks a source whose remaining keys all come before the
-    /// others' heads without comparing them.
+    /// order, each taking its room from what is left, and returns what is left, or breaks where
+    /// `f` breaks. The treap of rooms, the idle list and the free peer each hold some of the peers
+    /// in key order. The walk takes each of these sources in turn up to the lowest head of the
+    /// others, so it compares keys only where two sources meet, and it walks a source whose
+    /// remaining keys all come before the others' heads without comparing them.
     fn split_sequential(
         &self,
         bucket: u32,
         mut left: u64,
         streams: &impl Peers,
-        f: &mut impl FnMut(u32, Peer, u64, u64),
-    ) -> u64 {
+        f: &mut impl FnMut(u32, Peer, u64, u64) -> ControlFlow<()>,
+    ) -> ControlFlow<(), u64> {
         let root = self.group(bucket, SEQUENTIAL).first;
         let tree = self.rooms.leftmost(root);
         let treap = if tree == NIL {
@@ -1026,7 +1037,7 @@ impl MvfstOrder {
                 } else {
                     streams.peer(cur.slot)
                 };
-                left = take_room(cur.slot, stream, left, f);
+                left = take_room(cur.slot, stream, left, f)?;
                 if left == 0 {
                     break;
                 }
@@ -1058,18 +1069,18 @@ impl MvfstOrder {
                 match cur.place {
                     TREAP => {
                         while slot != NIL && left > 0 {
-                            left = take_room(slot, streams.peer(slot), left, f);
+                            left = take_room(slot, streams.peer(slot), left, f)?;
                             slot = self.rooms.successor(slot);
                         }
                     }
                     IDLE => loop {
-                        left = take_room(slot, streams.peer(slot), left, f);
+                        left = take_room(slot, streams.peer(slot), left, f)?;
                         if slot == idle_last || left == 0 {
                             break;
                         }
                         slot = self.nodes[slot as usize].links[PEERS].next;
                     },
-                    _ => left = take_room(slot, free_stream, left, f),
+                    _ => left = take_room(slot, free_stream, left, f)?,
                 }
                 cur = SPENT;
             }
@@ -1079,11 +1090,7 @@ impl MvfstOrder {
             let (next, after) = compares.lower_first(cur, third);
             (cur, bound, third) = (bound, next, after);
         }
-        #[cfg(test)]
-        if compares.0 != 0 {
-            super::guard::census::count(|c| c.split_compares += compares.0);
-        }
-        left
+        ControlFlow::Continue(left)
     }
 
     /// Returns the head after `head` in its source of a sequential split whose idle list ends at
@@ -1107,13 +1114,18 @@ impl MvfstOrder {
 
     /// Calls `f` with each incremental peer of `bucket` in wire order: those in the rotation in
     /// its order, then the others, which do not have bytes to send, in the order they joined.
-    fn incremental_peers(&self, bucket: u32, mut f: impl FnMut(u32)) {
+    /// Breaks where `f` breaks.
+    fn incremental_peers(
+        &self,
+        bucket: u32,
+        mut f: impl FnMut(u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         let head = self.buckets[bucket as usize].head;
         let mut at = head;
         while at != NIL {
             let node = &self.nodes[at as usize];
             if node.group == bucket && node.kind == INCREMENTAL {
-                f(at);
+                f(at)?;
             }
             at = node.links[ROTATION].next;
             if at == head {
@@ -1125,13 +1137,14 @@ impl MvfstOrder {
         while at != NIL {
             let node = &self.nodes[at as usize];
             if node.bucket != bucket || !node.incremental {
-                f(at);
+                f(at)?;
             }
             at = node.links[PEERS].next;
             if at == first {
                 break;
             }
         }
+        ControlFlow::Continue(())
     }
 }
 
@@ -1374,24 +1387,36 @@ impl Prioritizer for MvfstOrder {
     /// out, the rest are left out. Its incremental peers are each entitled to an equal part of
     /// what reaches them and what they hold, which is their share, and take their rooms up to that;
     /// the streams after them get what reaches them less the sum of their rooms.
-    fn split(&mut self, left: u64, streams: &impl Peers, mut f: impl FnMut(u32, Peer, u64, u64)) {
+    fn split(
+        &mut self,
+        left: u64,
+        streams: &impl Peers,
+        mut f: impl FnMut(u32, Peer, u64, u64) -> ControlFlow<()>,
+    ) {
         let mut left = left;
         for (bucket, kind, group) in self.groups() {
             if left == 0 {
                 break;
             }
             if kind == SEQUENTIAL {
-                left = self.split_sequential(bucket, left, streams, &mut f);
+                match self.split_sequential(bucket, left, streams, &mut f) {
+                    ControlFlow::Continue(rest) => left = rest,
+                    ControlFlow::Break(()) => return,
+                }
                 continue;
             }
             let held = self.held(bucket, kind, streams);
             let entitled = entitlement(left, held.staged, u64::from(group.peers));
-            self.incremental_peers(bucket, |slot| {
-                if let Some(stream) = streams.peer(slot) {
-                    let allowance = incremental_allowance(holding(stream.figures), entitled, left);
-                    f(slot, stream, allowance, entitled);
-                }
+            let flow = self.incremental_peers(bucket, |slot| {
+                let Some(stream) = streams.peer(slot) else {
+                    return ControlFlow::Continue(());
+                };
+                let allowance = incremental_allowance(holding(stream.figures), entitled, left);
+                f(slot, stream, allowance, entitled)
             });
+            if flow.is_break() {
+                return;
+            }
             left -= held.room.min(left);
         }
     }

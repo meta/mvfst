@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::ops::ControlFlow;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -37,6 +38,7 @@ use super::guard::Owed;
 use super::guard::StreamData;
 use super::guard::StreamGuard;
 use super::guard::Streams;
+use super::guard::View;
 use super::map::Half;
 use super::prioritizer::Figures;
 use super::prioritizer::MvfstOrder;
@@ -391,8 +393,9 @@ pub(crate) struct StreamState<P: Prioritizer = MvfstOrder> {
     ranges: usize,
     /// What `readable` shows for a stream without received bytes.
     empty: BufQueue,
-    /// The streams of the last [`rank`](Self::rank) in wire order; after
-    /// [`collect_pull_ready`](Self::collect_pull_ready), the pull-ready ones with an allowance.
+    /// The streams the last [`rank`](Self::rank) kept, in wire order; after
+    /// [`collect_pull_ready_limited`](Self::collect_pull_ready_limited), the pull-ready ones with
+    /// an allowance.
     ranked: Vec<Ranked>,
     /// The final sizes of the latest reaped streams that had a receive half, oldest first.
     reaped_sizes: VecDeque<(StreamId, u64)>,
@@ -779,29 +782,23 @@ impl<P: Prioritizer> StreamState<P> {
     /// Marks `Writable` on every stream whose push sender was refused bytes and whose allowance
     /// is back at its low-water mark (see [`rank`](Self::rank)) when the connection stages at
     /// most `budget` bytes, whether or not it is pull-ready: a refused sender has demand, so it
-    /// is ranked.
+    /// is ranked. The ranking stops once it has found every refused sender it wakes.
     pub(crate) fn wake_writable(&mut self, budget: u64) {
         self.rewake = false;
         if self.push_blocked == 0 || self.staged >= budget {
             return;
         }
-        self.rank(budget);
+        // Read without a guard: the reindex on a guard's drop changes nothing for a stream that
+        // was not refused.
+        self.rank(budget, self.push_blocked as usize, |streams, ranked| {
+            ranked.allowance > 0
+                && streams
+                    .get_slot(ranked.slot)
+                    .and_then(|stream| stream.data().send.as_ref())
+                    .is_some_and(|send| send.push_blocked)
+        });
         for index in 0..self.ranked.len() {
-            let ranked = self.ranked[index];
-            if ranked.allowance == 0 {
-                continue;
-            }
-            // Read before guarding: the reindex on a guard's drop changes nothing for a stream
-            // that was not refused.
-            let refused = self
-                .streams
-                .get_slot(ranked.slot)
-                .and_then(|stream| stream.data().send.as_ref())
-                .is_some_and(|send| send.push_blocked);
-            if !refused {
-                continue;
-            }
-            let Some(mut stream) = self.streams.by_slot(ranked.slot) else {
+            let Some(mut stream) = self.streams.by_slot(self.ranked[index].slot) else {
                 continue;
             };
             if let Some(send) = stream.data_mut().send.as_mut() {
@@ -809,9 +806,6 @@ impl<P: Prioritizer> StreamState<P> {
             }
             stream.mark(Edge::Writable);
             self.push_blocked -= 1;
-            if self.push_blocked == 0 {
-                break;
-            }
         }
         self.ranked.clear();
     }
@@ -832,38 +826,75 @@ impl<P: Prioritizer> StreamState<P> {
         self.streams.first(List::PullReady).is_some()
     }
 
-    /// Collects the pull-ready streams in the prioritizer's order, which is the wire order for the
-    /// streams it schedules, with their allowances when the connection stages at most `budget`
-    /// bytes, for [`pulled`](Self::pulled).
+    /// Collects every pull-ready stream with an allowance (see
+    /// [`collect_pull_ready_limited`](Self::collect_pull_ready_limited)).
+    #[cfg(test)]
     pub(crate) fn collect_pull_ready(&mut self, budget: u64) {
-        if !self.has_pull_ready() {
+        self.collect_pull_ready_limited(budget, usize::MAX);
+    }
+
+    /// Collects the first `want` pull-ready streams in the prioritizer's order, which is the wire
+    /// order for the streams it schedules, with their allowances when the connection stages at
+    /// most `budget` bytes, for [`pulled`](Self::pulled). Its ranking stops once it has them.
+    pub(crate) fn collect_pull_ready_limited(&mut self, budget: u64, want: usize) {
+        // Every allowance is at most what the budget has left, so all are zero once the staged
+        // bytes reach the budget.
+        if want == 0 || self.staged >= budget || !self.has_pull_ready() {
             self.ranked.clear();
             return;
         }
-        self.rank(budget);
-        self.ranked.retain(|r| r.pull && r.allowance > 0);
+        self.rank(budget, want, |_, ranked| {
+            ranked.pull && ranked.allowance > 0
+        });
+    }
+
+    /// Returns whether a pull-ready stream has an allowance when the connection stages at most
+    /// `budget` bytes. Its ranking stops at the first.
+    pub(crate) fn has_pull_producer(&mut self, budget: u64) -> bool {
+        self.collect_pull_ready_limited(budget, 1);
+        let found = !self.ranked.is_empty();
+        self.ranked.clear();
+        found
     }
 
     /// Ranks the streams with demand in wire order with their allowances when the connection
-    /// stages at most `budget` bytes, as the prioritizer splits what the budget has left. An
+    /// stages at most `budget` bytes, as the prioritizer splits what the budget has left, and
+    /// keeps those that `keep` accepts, stopping the split once it has kept `want` of them. An
     /// allowance below the stream's low-water mark, 16 KiB capped by its share and by its stream
     /// credit, is zero. The streams the split leaves out are not ranked, so their allowances are
     /// zero.
-    fn rank(&mut self, budget: u64) {
+    fn rank(
+        &mut self,
+        budget: u64,
+        want: usize,
+        mut keep: impl FnMut(&View<'_, StreamParts>, &Ranked) -> bool,
+    ) {
         #[cfg(test)]
         super::guard::census::count(|c| c.ranks += 1);
         let mut ranked = std::mem::take(&mut self.ranked);
         ranked.clear();
         let left = budget.saturating_sub(self.staged);
-        self.streams.split(left, |slot, stream, allowance, share| {
-            let reached = reaches_low_water(allowance, share, stream.figures.credit);
-            ranked.push(Ranked {
-                id: stream.id,
-                slot,
-                pull: stream.pull,
-                allowance: if reached { allowance } else { 0 },
+        self.streams
+            .split_with(left, |streams, slot, stream, allowance, share| {
+                let reached = reaches_low_water(allowance, share, stream.figures.credit);
+                let candidate = Ranked {
+                    id: stream.id,
+                    slot,
+                    pull: stream.pull,
+                    allowance: if reached { allowance } else { 0 },
+                };
+                if !keep(streams, &candidate) {
+                    return ControlFlow::Continue(());
+                }
+                if ranked.len() < want {
+                    ranked.push(candidate);
+                }
+                if ranked.len() >= want {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
             });
-        });
         self.ranked = ranked;
     }
 
@@ -1950,6 +1981,153 @@ mod tests {
         s.collect_pull_ready(1 << 20);
         assert_eq!(s.pulled(0).map(|(pulled, _)| pulled), Some(id));
         assert_eq!(census::read().ranks, 2, "one ranking per collection");
+    }
+
+    /// A staging budget that gives each of 1,024 incremental peers 32 KiB, so a peer that has
+    /// staged a poll of 1,000 bytes keeps an allowance above its low-water mark.
+    const PULL_BUDGET: u64 = 1024 * 32 * 1024;
+
+    /// Returns a server's streams with 1,024 incremental unidirectional streams in one bucket,
+    /// each with room and its producer woken, in the order they opened.
+    fn pull_ready_streams() -> (StreamState, Vec<StreamId>) {
+        let mut s = state();
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 30),
+            initial_max_stream_data_uni: VarInt::from_u32(1 << 20),
+            initial_max_streams_uni: VarInt::from_u32(1024),
+            ..TransportParameters::default()
+        })
+        .unwrap();
+        let order = SendOrder {
+            incremental: true,
+            ..PEER_ORDER
+        };
+        let ids = (0..1024)
+            .map(|_| {
+                let id = s.open(Dir::Uni, order).unwrap();
+                s.streams.stream(id).unwrap().set_producer_pending(false);
+                id
+            })
+            .collect();
+        (s, ids)
+    }
+
+    /// Returns the collected pull-ready streams and their allowances.
+    fn pulled_all(s: &StreamState) -> Vec<(StreamId, u64)> {
+        (0..).map_while(|index| s.pulled(index)).collect()
+    }
+
+    #[test]
+    fn a_limited_listing_stops_once_it_has_the_streams_a_turn_can_poll() {
+        // Three listings, each after the polls before it and with 8 polls left, are limited to
+        // the streams already polled and 8 more. Each poll stages 1,000 bytes and leaves its
+        // producer ready, so a polled stream keeps its place among the listed ones.
+        let (mut s, _) = pull_ready_streams();
+        let mut polled: Vec<StreamId> = Vec::new();
+        for listing in 0..3 {
+            s.collect_pull_ready(PULL_BUDGET);
+            let full = pulled_all(&s);
+            let want = polled.len() + 8;
+            census::reset();
+            s.collect_pull_ready_limited(PULL_BUDGET, want);
+            let visits = census::read().split_visits;
+            let listed = pulled_all(&s);
+            assert!(
+                visits <= polled.len() as u64 + 9,
+                "listing {listing}, after {} polls with 8 left, visits {visits} streams",
+                polled.len()
+            );
+            assert_eq!(
+                listed,
+                full[..want.min(full.len())],
+                "listing {listing}: the first {want} streams of the full listing"
+            );
+            for &(id, _) in &listed {
+                if !polled.contains(&id) {
+                    let bytes = Bytes::from_static(&[0; 1_000]);
+                    s.stage(id, false, |buf| buf.push(bytes)).unwrap();
+                    polled.push(id);
+                }
+            }
+        }
+        assert_eq!(polled.len(), 24, "8 streams polled after each listing");
+        s.streams.assert_indexed();
+    }
+
+    #[test]
+    fn a_ranking_limited_to_zero_streams_keeps_an_empty_list() {
+        let (mut s, _) = pull_ready_streams();
+        s.rank(PULL_BUDGET, 0, |_, ranked| {
+            ranked.pull && ranked.allowance > 0
+        });
+        assert_eq!(pulled_all(&s), [], "a ranking limited to zero streams");
+    }
+
+    #[test]
+    fn the_check_for_a_pull_producer_visits_one_stream() {
+        let (mut s, _) = pull_ready_streams();
+        census::reset();
+        let found = s.has_pull_producer(PULL_BUDGET);
+        let counted = census::read();
+        assert_eq!(
+            (found, counted.ranks, counted.split_visits),
+            (true, 1, 1),
+            "a pull producer, found by one ranking that stops at the first stream"
+        );
+    }
+
+    #[test]
+    fn the_check_for_a_pull_producer_does_not_rank_once_the_budget_is_staged() {
+        let (mut s, ids) = pull_ready_streams();
+        let bytes = Bytes::from_static(&[0; 1_000]);
+        s.stage(ids[0], false, |buf| buf.push(bytes)).unwrap();
+        census::reset();
+        let found = s.has_pull_producer(s.staged);
+        let counted = census::read();
+        assert_eq!(
+            (found, counted.ranks, counted.split_visits),
+            (false, 0, 0),
+            "every allowance is zero once the staged bytes reach the budget"
+        );
+    }
+
+    #[test]
+    fn a_wake_stops_its_split_once_it_has_woken_every_refused_sender() {
+        // A push sender at a more urgent order than the other 1,023 streams was refused bytes
+        // for want of stream credit, which then arrives. Each of the others has staged its 100
+        // bytes of credit, so every stream has demand and the split reaches all of them.
+        const BUDGET: u64 = 1 << 20;
+        let mut s = state();
+        s.on_peer_params(&TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 30),
+            initial_max_stream_data_uni: VarInt::from_u32(100),
+            initial_max_streams_uni: VarInt::from_u32(1024),
+            ..TransportParameters::default()
+        })
+        .unwrap();
+        let urgent = SendOrder {
+            urgency: 2,
+            ..PEER_ORDER
+        };
+        let refused = s.open(Dir::Uni, urgent).unwrap();
+        s.stage(refused, true, |_| Ok(())).unwrap();
+        s.on_max_stream_data(refused, 1 << 16).unwrap();
+        for _ in 1..1024 {
+            let id = s.open(Dir::Uni, PEER_ORDER).unwrap();
+            let bytes = Bytes::from_static(&[0; 100]);
+            s.stage(id, false, |buf| buf.push(bytes)).unwrap();
+        }
+        assert_eq!(s.push_blocked, 1);
+        census::reset();
+        s.wake_writable(BUDGET);
+        let visits = census::read().split_visits;
+        assert_eq!(
+            (visits, s.push_blocked),
+            (1, 0),
+            "the wake's split reaches the refused sender first and stops there, once it is woken"
+        );
+        assert_eq!(s.next_edge(), Some((refused, StreamReady::Writable)));
+        s.streams.assert_indexed();
     }
 
     /// An edge, and the reindexes, reshares and edges taken without a guard that its delivery

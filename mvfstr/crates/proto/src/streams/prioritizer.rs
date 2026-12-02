@@ -18,6 +18,7 @@
 //! and reads them through [`Peers`].
 
 use std::fmt;
+use std::ops::ControlFlow;
 
 use mvfstr_wire::StreamId;
 
@@ -103,8 +104,14 @@ pub trait Prioritizer: Sized {
     /// `left`. A sequential bucket's allowances add up to at most what reaches it; an incremental
     /// bucket's may add up to more, but only by what its peers hold beyond an equal part of what
     /// reaches it and what they hold, so the split stays within the staging budget. Once `left`
-    /// runs out, the streams after it may be left out.
-    fn split(&mut self, left: u64, streams: &impl Peers, f: impl FnMut(u32, Peer, u64, u64));
+    /// runs out, the streams after it may be left out. The split stops at the first call of `f`
+    /// that returns [`ControlFlow::Break`], after the calls the full split makes up to that one.
+    fn split(
+        &mut self,
+        left: u64,
+        streams: &impl Peers,
+        f: impl FnMut(u32, Peer, u64, u64) -> ControlFlow<()>,
+    );
 
     /// Returns what the plug keeps about the stream in `slot`, for the empty-attempt digest of
     /// debug builds.
@@ -269,10 +276,15 @@ impl<P: Prioritizer> Prioritizer for MirroredUrgency<P> {
             .allowance(mirror_peer(asker), left, &Mirrored(streams))
     }
 
-    fn split(&mut self, left: u64, streams: &impl Peers, mut f: impl FnMut(u32, Peer, u64, u64)) {
+    fn split(
+        &mut self,
+        left: u64,
+        streams: &impl Peers,
+        mut f: impl FnMut(u32, Peer, u64, u64) -> ControlFlow<()>,
+    ) {
         self.0
             .split(left, &Mirrored(streams), |slot, peer, allowance, share| {
-                f(slot, mirror_peer(peer), allowance, share);
+                f(slot, mirror_peer(peer), allowance, share)
             });
     }
 

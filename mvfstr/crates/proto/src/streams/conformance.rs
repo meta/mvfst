@@ -16,6 +16,8 @@
 //! - The split of the staging budget hands out more than the budget has left only by the bytes
 //!   that peers of an incremental bucket hold beyond an equal part, and streams that stage their
 //!   allowances do not take the connection past its budget.
+//! - A split whose callback breaks stops there: its calls are those of the full split up to the
+//!   one that broke, and the next split is the full split again.
 //! - The split and every allowance equal a reference computed from the open streams alone: each
 //!   sequential stream takes its room in turn by order and stream ID, each incremental one up to
 //!   an equal part of what reaches its bucket and what its peers hold.
@@ -30,6 +32,7 @@
 //! turn within as many packets as its bucket has streams.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -387,6 +390,22 @@ impl<P: Prioritizer> Harness<P> {
         let mut calls = Vec::new();
         self.streams.split(left, |slot, peer, allowance, share| {
             calls.push((slot, peer, allowance, share));
+            ControlFlow::Continue(())
+        });
+        calls
+    }
+
+    /// Returns the calls of the split of `left` free bytes whose callback breaks at its call
+    /// `stop`, counted from 0, and at every call after it.
+    fn split_until(&mut self, left: u64, stop: usize) -> Vec<Split> {
+        let mut calls = Vec::new();
+        self.streams.split(left, |slot, peer, allowance, share| {
+            calls.push((slot, peer, allowance, share));
+            if calls.len() > stop {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
         });
         calls
     }
@@ -854,6 +873,61 @@ fn the_split_stays_within_the_staging_budget<P: Prioritizer>() {
     }
     assert!(
         seen.handed >= 8000 && seen.shared >= 3000 && seen.held_over >= 800 && seen.tight >= 5000,
+        "too little reached: {seen:?}"
+    );
+}
+
+/// What [`a_split_that_breaks_stops_and_yields_the_start_of_the_full_split`] reached: breaks
+/// that cut a split short, by what the full split had after the call that broke.
+#[derive(Debug, Default)]
+struct BreakSeen {
+    /// More peers of the same incremental bucket.
+    incremental: usize,
+    /// More peers of the same sequential bucket.
+    sequential: usize,
+    /// A later bucket.
+    later: usize,
+}
+
+fn a_split_that_breaks_stops_and_yields_the_start_of_the_full_split<P: Prioritizer>() {
+    let mut seen = BreakSeen::default();
+    for seed in 61..=64 {
+        let mut h = Harness::<P>::new(seed);
+        for step in 0..300 {
+            let op = h.step();
+            let rooms = h.rooms();
+            for left in LEFTS.into_iter().chain([rooms / 2]) {
+                let at = format!("seed {seed} step {step} {op}, {left} left");
+                let full = h.split(left);
+                for stop in 0..full.len() {
+                    let calls = h.split_until(left, stop);
+                    assert_eq!(
+                        calls,
+                        full[..=stop],
+                        "{at}: a split that breaks at its call {stop} of {}",
+                        full.len()
+                    );
+                    let key = bucket(full[stop].1.order);
+                    if let Some(next) = full.get(stop + 1) {
+                        if bucket(next.1.order) != key {
+                            seen.later += 1;
+                        } else if key.2 {
+                            seen.incremental += 1;
+                        } else {
+                            seen.sequential += 1;
+                        }
+                    }
+                }
+                assert_eq!(
+                    h.split(left),
+                    full,
+                    "{at}: the full split after splits that broke"
+                );
+            }
+        }
+    }
+    assert!(
+        seen.incremental >= 1000 && seen.sequential >= 1200 && seen.later >= 5000,
         "too little reached: {seen:?}"
     );
 }
@@ -1755,6 +1829,7 @@ on_every_plug!(
     a_commit_after_a_leave_does_not_bring_the_stream_back,
     a_commit_for_a_reaped_stream_does_not_change_the_order_or_the_split,
     the_split_stays_within_the_staging_budget,
+    a_split_that_breaks_stops_and_yields_the_start_of_the_full_split,
     the_split_and_allowances_match_a_reference,
     staging_by_allowance_does_not_take_the_connection_past_its_budget,
     a_full_reindex_after_a_list_edge_changes_nothing,
