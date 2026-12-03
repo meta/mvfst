@@ -37,6 +37,7 @@ if(MVFST_USE_HABERDASHERY)
     mvfst_fizz_handshake
     mvfst_fizz_handshake_fizz_bridge
     mvfst_fizz_handshake_haberdashery_aead
+    mvfst_test_utils
   )
 endif()
 

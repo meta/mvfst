@@ -48,6 +48,7 @@ mvfst_fbcode_only(
     network_access = network_access_utils.none(),
     deps = [
         "fbsource//third-party/fmt:fmt",
+        "fbsource//xplat/fizz/crypto/aead/test:mocks",
         "fbsource//xplat/fizz/protocol:types",
         "fbsource//xplat/folly/portability:gtest",
         "fbsource//xplat/quic/fizz/handshake:fizz_bridge",

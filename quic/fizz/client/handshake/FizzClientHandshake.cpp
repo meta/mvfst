@@ -15,6 +15,9 @@
 #include <quic/fizz/client/handshake/FizzClientQuicHandshakeContext.h>
 #include <quic/fizz/client/handshake/QuicPskCache.h>
 #include <quic/fizz/handshake/FizzBridge.h>
+#if defined(MVFST_USE_HABERDASHERY)
+#include <quic/fizz/handshake/HaberdasheryAead.h>
+#endif
 #include <quic/fizz/handshake/FizzRetryIntegrityTagGenerator.h>
 
 #include <fizz/client/EarlyDataRejectionPolicy.h>
@@ -255,9 +258,11 @@ quic::Expected<std::unique_ptr<Aead>, QuicError> FizzClientHandshake::buildAead(
             kQuicKeyLabel,
             kQuicIVLabel),
         fizzErr);
-    auto aead = FizzAead::wrap(std::move(derivedAead));
-
-    return aead;
+#if defined(MVFST_USE_HABERDASHERY)
+    return HaberdasheryAead::wrap(std::move(derivedAead));
+#else
+    return FizzAead::wrap(std::move(derivedAead));
+#endif
   } catch (const std::exception& ex) {
     return quic::make_unexpected(
         QuicError(TransportErrorCode::INTERNAL_ERROR, ex.what()));

@@ -1,3 +1,4 @@
+load("@fbsource//tools/build_defs:available_platforms.bzl", "select_fbcode_available")
 load("@fbsource//xplat/quic:defs.bzl", "mvfst_cpp_library")
 
 oncall("traffic_protocols")
@@ -13,6 +14,22 @@ mvfst_cpp_library(
         "FizzClientHandshake.h",
         "FizzClientQuicHandshakeContext.h",
     ],
+    fbcode_only_deps = select({
+        "DEFAULT": [],
+        "ovr_config//runtime/constraints:fbcode": select({
+            "DEFAULT": select_fbcode_available(  # @fb-only
+                select({  # @fb-only
+                    "DEFAULT": [],  # @fb-only
+                    "ovr_config//os:linux-arm64": ["fbsource//xplat/quic/fizz/handshake:haberdashery_aead"],  # @fb-only
+                    "ovr_config//os:linux-x86_64": ["fbsource//xplat/quic/fizz/handshake:haberdashery_aead"],  # @fb-only
+                }),  # @fb-only
+                [],  # @fb-only
+            ),  # @fb-only
+            "fbcode//quic:use_alt_crypto-enabled": [],  # @fb-only
+            "ovr_config//build_mode:arvr_mode[enabled]": [],  # @fb-only
+            "ovr_config//runtime/constraints:android-host-test": [],  # @fb-only
+        }),  # @fb-only
+    }),
     deps = [
         "fbsource//xplat/fizz/client:early_data_rejection",
         "fbsource//xplat/fizz/protocol:exporter",

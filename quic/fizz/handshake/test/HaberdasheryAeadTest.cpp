@@ -7,6 +7,7 @@
 
 #include <quic/fizz/handshake/HaberdasheryAead.h>
 
+#include <fizz/crypto/aead/test/Mocks.h>
 #include <fizz/protocol/Types.h>
 #include <fmt/format.h>
 #include <folly/portability/GTest.h>
@@ -171,6 +172,17 @@ TEST_F(HaberdasheryAeadTest, WrapWithRejectsUnknownName) {
 TEST(HaberdasheryAeadFallbackTest, Aes256GcmUsesFizz) {
   const auto aead = HaberdasheryAead::wrap(
       makeFizzAead(fizz::CipherSuite::TLS_AES_256_GCM_SHA384, 32));
+
+  EXPECT_NE(dynamic_cast<FizzAead*>(aead.get()), nullptr);
+}
+
+TEST(HaberdasheryAeadFallbackTest, KeylessCipherUsesFizzWithoutItsKey) {
+  auto keyless = std::make_unique<testing::NiceMock<fizz::test::MockAead>>();
+  ON_CALL(*keyless, keyLength()).WillByDefault(testing::Return(0));
+  ON_CALL(*keyless, ivLength()).WillByDefault(testing::Return(0));
+  EXPECT_CALL(*keyless, getKey()).Times(0);
+
+  const auto aead = HaberdasheryAead::wrap(std::move(keyless));
 
   EXPECT_NE(dynamic_cast<FizzAead*>(aead.get()), nullptr);
 }

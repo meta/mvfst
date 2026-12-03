@@ -158,6 +158,11 @@ const Implementation* findAes128GcmImplementation() {
 std::unique_ptr<Aead> makeAes128Gcm(
     const Implementation& implementation,
     const fizz::Aead& fizzAead) {
+  // Keyless ciphers, such as test doubles, cannot return a key.
+  if (fizzAead.keyLength() != ContiguousAead::kKeyLength ||
+      fizzAead.ivLength() != ContiguousAead::kNonceLength) {
+    return nullptr;
+  }
   auto key = fizzAead.getKey();
   if (!key || !ContiguousAead::isAes128GcmKey(*key)) {
     return nullptr;

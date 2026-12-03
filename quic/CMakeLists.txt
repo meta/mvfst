@@ -148,7 +148,7 @@ add_subdirectory(fizz)
 # AES-128-GCM packet protection from haberdashery's assembly. The target is
 # left out of the generated fizz/handshake/CMakeLists.txt because the
 # dependency is optional. MVFST_USE_HABERDASHERY switches QUIC_DEFAULT_AEAD in
-# mvfst-config.h for the two targets that use it.
+# mvfst-config.h and the client's AEAD for the handshake targets.
 if(MVFST_USE_HABERDASHERY)
   mvfst_add_library(mvfst_fizz_handshake_haberdashery_aead
     SRCS
@@ -161,7 +161,8 @@ if(MVFST_USE_HABERDASHERY)
       fizz::fizz
       haberdashery::haberdashery
   )
-  foreach(_target mvfst_fizz_handshake mvfst_fizz_server_handshake)
+  foreach(_target mvfst_fizz_handshake mvfst_fizz_server_handshake
+      mvfst_fizz_client_handshake)
     target_compile_definitions(${_target}_obj PRIVATE MVFST_USE_HABERDASHERY)
     # Shared builds link every granular target through the monolithic library.
     if(NOT BUILD_SHARED_LIBS)
