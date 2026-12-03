@@ -46,10 +46,12 @@ use crate::ChainError;
 use crate::CloseCode;
 use crate::ConnHandle;
 use crate::HostTimers;
+use crate::NewConnLimits;
 use crate::QuicApplication;
 use crate::RxProbe;
 use crate::StatsDelta;
 use crate::Steering;
+use crate::UnfinishedHandshakes;
 use crate::WorkBudget;
 use crate::chain;
 use crate::stats::Collector;
@@ -441,6 +443,25 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
     pub fn set_new_connection_gate(&self, gate: Option<Box<dyn NewConnectionGate>>) {
         if let Some(core) = self.core.upgrade() {
             core.set_new_connection_gate(gate);
+        }
+    }
+
+    /// Replaces the limits on new connections past which the driver answers an Initial without a
+    /// valid retry token with a Retry, when its endpoint has a token secret; the next connection
+    /// attempt is decided with them. The rate limiter keeps its counts unless the window changes.
+    /// Does nothing once the driver has stopped.
+    pub fn set_new_conn_limits(&self, limits: NewConnLimits) {
+        if let Some(core) = self.core.upgrade() {
+            core.set_new_conn_limits(limits);
+        }
+    }
+
+    /// Replaces the host's count of unfinished handshakes, which the driver reads for each
+    /// connection attempt it decides while it has an unfinished-handshake limit; without one the
+    /// count is 0. Does nothing once the driver has stopped.
+    pub fn set_unfinished_handshakes(&self, unfinished: Option<Box<dyn UnfinishedHandshakes>>) {
+        if let Some(core) = self.core.upgrade() {
+            core.set_unfinished_handshakes(unfinished);
         }
     }
 

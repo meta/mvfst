@@ -13,6 +13,8 @@ use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -21,19 +23,24 @@ use std::time::Instant;
 use bytes::Bytes;
 use mvfstr_io::Backend;
 use mvfstr_proto::AppCode;
+use mvfstr_proto::CID_ATTEMPTS;
 use mvfstr_proto::CidLayout;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::CongestionControl;
 use mvfstr_proto::ConnEvent;
 use mvfstr_proto::ConnOptions;
+use mvfstr_proto::ConnectionId;
 use mvfstr_proto::Dir;
 use mvfstr_proto::KeepAlive;
+use mvfstr_proto::MvfstV2Fields;
 use mvfstr_proto::PacketDrop;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::TransportErrorCode;
 use mvfstr_proto::Version;
+use rustls::crypto::GetRandomFailed;
+use rustls::crypto::SecureRandom;
 use rustls::pki_types::ServerName;
 
 use crate::CloseCode;
@@ -43,6 +50,7 @@ use crate::ConnInfo;
 use crate::ConnectionSnapshot;
 use crate::EndpointDriver;
 use crate::EndpointHandle;
+use crate::NewConnLimits;
 use crate::QuicApplication;
 use crate::QuicSession;
 use crate::Refusal;
@@ -50,6 +58,7 @@ use crate::SendSink;
 use crate::StatsBlock;
 use crate::StatsDelta;
 use crate::Steering;
+use crate::UnfinishedHandshakes;
 use crate::lab::Arrival;
 use crate::lab::Bulk;
 use crate::lab::Costs;
@@ -65,6 +74,7 @@ use crate::lab::SERVER;
 use crate::lab::lab_configs;
 use crate::lab::nth_socket;
 use crate::test_support::ORDER;
+use crate::test_support::configs_drawing_from;
 use crate::turn::Limits;
 
 type Handle = EndpointHandle<Watch, MemBackend>;
@@ -168,6 +178,8 @@ struct Plan {
     health_check: Option<&'static [u8]>,
     /// The server's retry token secret, if any.
     retry_secret: Option<[u8; 32]>,
+    /// The random source of the server's crypto provider, if not the default provider's.
+    server_random: Option<&'static dyn SecureRandom>,
 }
 
 impl Default for Plan {
@@ -184,6 +196,7 @@ impl Default for Plan {
             cid_layout: CidLayout::Random,
             health_check: None,
             retry_secret: None,
+            server_random: None,
         }
     }
 }
@@ -234,7 +247,6 @@ struct Rig {
 impl Rig {
     fn new(plan: Plan) -> Self {
         let lab = Lab::new();
-        let (client_config, server_config, endpoint) = lab_configs();
         let accepted: Rc<RefCell<Vec<(Rc<Probe>, Rc<Script>)>>> = Rc::default();
         let Plan {
             transport,
@@ -248,7 +260,12 @@ impl Rig {
             cid_layout,
             health_check,
             retry_secret,
+            server_random,
         } = plan;
+        let (client_config, server_config, endpoint) = match server_random {
+            Some(random) => configs_drawing_from(random),
+            None => lab_configs(),
+        };
         let endpoint = match health_check {
             Some(token) => endpoint
                 .to_builder()
@@ -493,7 +510,15 @@ fn unknown_initial() -> Vec<u8> {
 /// Returns a version 1 Initial for a connection ID the server does not know, carrying `token` and
 /// padded to 1,200 bytes. Its payload does not open, so no connection comes of it.
 fn initial_with_token(token: &[u8]) -> Vec<u8> {
-    let mut initial = unknown_initial();
+    initial_to(&ConnectionId::new(&[0x11; 8]).expect("an ID"), token)
+}
+
+/// Returns a version 1 Initial to `dcid` as [`initial_with_token`] does.
+fn initial_to(dcid: &ConnectionId, token: &[u8]) -> Vec<u8> {
+    let mut initial = vec![0xc0, 0, 0, 0, 1, 8];
+    initial.extend_from_slice(dcid);
+    initial.push(8);
+    initial.extend_from_slice(&[0x22; 8]);
     let len = u8::try_from(token.len()).expect("a short token");
     assert!(len < 64, "a one-byte varint");
     initial.push(len);
@@ -1207,6 +1232,272 @@ fn a_token_a_server_with_a_secret_cannot_open_counts_a_decrypt_failure_and_reach
         );
         assert_eq!(rig.attempts.get(), 1);
     }
+}
+
+/// The retry token secret of the servers that send Retries.
+const SECRET: [u8; 32] = [0x42; 32];
+
+/// A server with [`SECRET`] and `limits`.
+fn retrying(limits: NewConnLimits, plan: Plan) -> Rig {
+    let rig = Rig::new(Plan {
+        retry_secret: Some(SECRET),
+        ..plan
+    });
+    rig.server.set_new_conn_limits(limits);
+    rig
+}
+
+/// Hands the server `datagram` from lab socket 50, as [`inject_all`] does, and returns what the
+/// server sent back, each checked to be a Retry.
+fn retries_for(rig: &Rig, datagram: Vec<u8>) -> Vec<Vec<u8>> {
+    rig.lab.net.hold(nth_socket(50));
+    inject_all(rig, [datagram]);
+    let replies: Vec<Vec<u8>> = rig
+        .lab
+        .net
+        .take_held()
+        .into_iter()
+        .map(|arrival| arrival.data)
+        .collect();
+    for reply in &replies {
+        assert_eq!(reply[0] & 0xf0, 0xf0, "a Retry: {:02x?}", &reply[..8]);
+    }
+    replies
+}
+
+/// A host's count of unfinished handshakes that stays at its value.
+struct Unfinished(u64);
+
+impl UnfinishedHandshakes for Unfinished {
+    fn count(&self) -> u64 {
+        self.0
+    }
+}
+
+#[test]
+fn a_rate_limited_initial_gets_a_retry_and_the_retried_initial_completes_the_handshake() {
+    let rig = retrying(
+        NewConnLimits {
+            rate: Some(0),
+            ..NewConnLimits::default()
+        },
+        Plan::default(),
+    );
+    // The client's first flight, held so that its Initials can be counted: a ClientHello with a
+    // post-quantum key share takes more than one.
+    rig.lab.net.hold(SERVER);
+    let (client, _) = rig.connect(config(Settings::default()), 0, Some(0));
+    rig.lab.settle();
+    let first_flight = rig.lab.net.take_held();
+    assert!(!first_flight.is_empty());
+    for arrival in &first_flight {
+        rig.lab.net.inject(SERVER, arrival.clone());
+    }
+    // The client checks the Retry's tag, and the server's original and retry source IDs in its
+    // transport parameters, before it calls the connection established.
+    let accepted = Rc::clone(&rig.accepted);
+    rig.lab.run_until(|| {
+        client.connected.get()
+            && accepted
+                .borrow()
+                .first()
+                .is_some_and(|(server, _)| server.connected.get())
+    });
+    let counters = rig.take_server().counters;
+    assert_eq!(
+        counters.conns_rate_limited,
+        first_flight.len() as u64,
+        "a Retry for each Initial without a token, and none for those that carry the Retry's"
+    );
+    assert_eq!(counters.new_tokens_received, 0);
+    assert_eq!(
+        rig.attempts.get(),
+        1,
+        "only the retried Initial is accepted"
+    );
+}
+
+#[test]
+fn an_initial_while_the_hosts_unfinished_handshakes_are_at_their_limit_gets_a_retry() {
+    for (limit, count, retried) in [(Some(5), 5, true), (Some(5), 4, false), (None, 5, false)] {
+        let case = format!("limit {limit:?}, count {count}");
+        let rig = retrying(
+            NewConnLimits {
+                unfinished: limit,
+                ..NewConnLimits::default()
+            },
+            Plan::default(),
+        );
+        rig.server
+            .set_unfinished_handshakes(Some(Box::new(Unfinished(count))));
+        let retries = retries_for(&rig, initial_with_token(&[]));
+        let counters = rig.take_server().counters;
+        assert_eq!(retries.len(), usize::from(retried), "{case}");
+        assert_eq!(counters.conns_rate_limited, u64::from(retried), "{case}");
+        assert_eq!(rig.attempts.get(), usize::from(!retried), "{case}");
+        if retried {
+            assert_eq!(
+                (counters.packets_sent, counters.bytes_sent),
+                (1, retries[0].len() as u64),
+                "{case}: the Retry counts as a packet sent"
+            );
+        }
+    }
+}
+
+#[test]
+fn each_driver_limits_its_own_initials_at_the_full_rate_and_takes_a_new_limit_at_once() {
+    let limits = NewConnLimits {
+        rate: Some(1),
+        ..NewConnLimits::default()
+    };
+    let workers = [0, 1].map(|_| retrying(limits, Plan::default()));
+    let [a, b] = &workers;
+    assert!(retries_for(a, initial_with_token(&[])).is_empty());
+    assert!(retries_for(b, initial_with_token(&[])).is_empty());
+    assert_eq!(
+        retries_for(a, initial_with_token(&[])).len(),
+        1,
+        "the second Initial to the first driver within the second"
+    );
+    a.server.set_new_conn_limits(NewConnLimits::default());
+    assert!(
+        retries_for(a, initial_with_token(&[])).is_empty(),
+        "no rate limit from the next Initial on"
+    );
+    b.server.set_new_conn_limits(NewConnLimits {
+        rate: Some(0),
+        ..limits
+    });
+    assert_eq!(
+        retries_for(b, initial_with_token(&[])).len(),
+        1,
+        "a limit of 0 from the next Initial on"
+    );
+    assert_eq!((a.attempts.get(), b.attempts.get()), (2, 1));
+    assert_eq!(
+        workers.map(|rig| rig.take_server().counters.conns_rate_limited),
+        [1, 1]
+    );
+}
+
+#[test]
+fn an_initial_with_an_invalid_token_to_an_id_of_this_host_is_dropped() {
+    let id = |host_id| {
+        MvfstV2Fields {
+            host_id,
+            worker: 0,
+            process: false,
+        }
+        .encode([0x5a; 8])
+    };
+    let junk = [0x6b; 60];
+    for (dcid, token, dropped) in [
+        (id(0x1234), &junk[..], true),
+        (id(0x4321), &junk[..], false),
+        (id(0x1234), &[][..], false),
+    ] {
+        let case = format!("{dcid:?}, a {}-byte token", token.len());
+        let rig = retrying(
+            NewConnLimits::default(),
+            Plan {
+                cid_layout: CidLayout::MvfstV2 {
+                    host_id: 0x1234,
+                    prev_host_id: 0,
+                    process: false,
+                },
+                ..Plan::default()
+            },
+        );
+        assert!(
+            retries_for(&rig, initial_to(&dcid, token)).is_empty(),
+            "{case}"
+        );
+        let counters = rig.take_server().counters;
+        assert_eq!(rig.attempts.get(), usize::from(!dropped), "{case}");
+        assert_eq!(counters.invalid_retry_tokens, u64::from(dropped), "{case}");
+        assert_eq!(
+            counters.token_decrypt_failures,
+            u64::from(!token.is_empty()),
+            "{case}"
+        );
+    }
+}
+
+/// A random source that answers its next 8-byte draws, as many as [`collide`](Self::collide) asks
+/// for, with the Destination Connection ID of [`initial_with_token`]'s Initials, and every other
+/// draw from the default provider's source.
+#[derive(Debug)]
+struct Colliding(AtomicUsize);
+
+impl Colliding {
+    fn collide(&self, draws: usize) {
+        self.0.store(draws, Ordering::SeqCst);
+    }
+}
+
+impl SecureRandom for Colliding {
+    fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
+        if buf.len() == 8
+            && self
+                .0
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            buf.fill(0x11);
+            return Ok(());
+        }
+        mvfstr_crypto::default_provider().secure_random.fill(buf)
+    }
+}
+
+#[test]
+fn an_initial_for_which_no_retry_id_is_free_goes_on_without_a_retry() {
+    static RANDOM: Colliding = Colliding(AtomicUsize::new(0));
+    let rig = retrying(
+        NewConnLimits {
+            rate: Some(0),
+            ..NewConnLimits::default()
+        },
+        Plan {
+            server_random: Some(&RANDOM),
+            ..Plan::default()
+        },
+    );
+    // Every ID the Retry draws is the Initial's own; the connection's draws are fresh.
+    RANDOM.collide(CID_ATTEMPTS);
+    assert!(retries_for(&rig, initial_with_token(&[])).is_empty());
+    let counters = rig.take_server().counters;
+    assert_eq!(
+        rig.attempts.get(),
+        1,
+        "the application decides on the Initial"
+    );
+    assert_eq!(counters.conns_rate_limited, 0);
+    assert_eq!(counters.cid_exhausted, 1, "the Retry's ID, not found");
+}
+
+#[test]
+fn without_a_secret_no_limit_sends_a_retry() {
+    let rig = Rig::new(Plan::default());
+    rig.server.set_new_conn_limits(NewConnLimits {
+        rate: Some(0),
+        unfinished: Some(0),
+        ..NewConnLimits::default()
+    });
+    for token in [&[][..], &[0x5a; 60][..]] {
+        assert!(retries_for(&rig, initial_with_token(token)).is_empty());
+    }
+    let counters = rig.take_server().counters;
+    assert_eq!(
+        (
+            counters.conns_rate_limited,
+            counters.new_tokens_received,
+            counters.token_decrypt_failures
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(rig.attempts.get(), 2);
 }
 
 #[test]

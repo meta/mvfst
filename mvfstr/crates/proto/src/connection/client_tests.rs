@@ -238,7 +238,7 @@ fn retry_packet(
 ) -> Vec<u8> {
     let mut out = vec![0; 256];
     let len = encode_retry(&mut out, 0, conn.version, &conn.local_cid, &scid, token).unwrap();
-    let tag = retry_integrity_tag(&odcid, &out[..len]);
+    let tag = retry_integrity_tag(conn.version, &odcid, &out[..len]);
     out[len..len + tag.len()].copy_from_slice(&tag);
     out.truncate(len + tag.len());
     out

@@ -9,7 +9,8 @@
 //!
 //! An [`Endpoint`] maps destination connection IDs to [`ConnKey`]s, recognizes Initials that
 //! start new connections, creates connections, and produces stateless replies (Version
-//! Negotiation, stateless reset, refusals). It does not own the connections: the driver keeps
+//! Negotiation, stateless reset, refusals, and the Retry its driver asks for when a limit on new
+//! connections fires). It does not own the connections: the driver keeps
 //! them in a slab indexed by [`ConnKey`], and connections report routing changes as
 //! [`EndpointEvent`]s instead of calling the endpoint.
 //!
@@ -28,8 +29,7 @@
 //! classifies it: an ID mvfst does not parse is dropped, one of another worker routes to that
 //! worker, and one of another host, of this worker in the other process, or of this worker and
 //! process gets a stateless reset. Long headers never get a reset. A client's Initial or 0-RTT
-//! packet for a version 2 ID of this host and another worker routes to that worker. The endpoint
-//! does not send Retry.
+//! packet for a version 2 ID of this host and another worker routes to that worker.
 //!
 //! An endpoint linked by a [`CidChain`] to the other endpoints of a server rebound in process asks
 //! the chain before it resets or drops a miss, and before it accepts an Initial, and routes the
@@ -54,10 +54,12 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use mvfstr_crypto::InlineSealer;
+use mvfstr_crypto::RETRY_TAG_LEN;
 use mvfstr_crypto::SealJob;
 use mvfstr_crypto::Sealer;
 use mvfstr_crypto::SlotId;
 use mvfstr_crypto::TAG_LEN;
+use mvfstr_crypto::TOKEN_SALT_LEN;
 use mvfstr_tls::TlsError;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Frame;
@@ -71,6 +73,7 @@ use mvfstr_wire::Side;
 use mvfstr_wire::TransportErrorCode;
 use mvfstr_wire::VarInt;
 use mvfstr_wire::Version;
+use mvfstr_wire::encode_retry;
 use mvfstr_wire::encode_version_negotiation;
 use rustls::pki_types::ServerName;
 use rustls::pki_types::UnixTime;
@@ -341,14 +344,17 @@ pub struct EndpointCounters {
     pub cannot_forward: u32,
     /// Datagrams dropped as [`RxDropReason::InvalidPacketCid`] (`INVALID_PACKET_CID`).
     pub invalid_packet_cid: u32,
-    /// Connections that a limit on new connections answered with a Retry or a refusal
-    /// (`conns_rate_limited`). Not counted.
+    /// Initials that a limit on new connections answered with a Retry ([`Endpoint::retry`],
+    /// `conns_rate_limited`).
     pub conns_rate_limited: u32,
     /// Valid NEW_TOKEN tokens that [`Endpoint::check_token`] found (`new_token_received`).
     pub new_tokens_received: u32,
     /// Tokens that [`Endpoint::check_token`] found valid as neither a retry token nor a NEW_TOKEN
     /// token (`token_decrypt_failure`).
     pub token_decrypt_failures: u32,
+    /// Initials dropped for such a token sent to a connection ID of this host
+    /// ([`Endpoint::drops_invalid_retry`], `INVALID_RETRY_TOKEN`).
+    pub invalid_retry_tokens: u32,
     /// 0-RTT datagrams a server endpoint kept for a connection ID it did not know yet, but not
     /// those it dropped past the ID's limit ([`Endpoint::buffer_early`], `zero_rtt_buffered`).
     pub zero_rtt_buffered: u32,
@@ -362,8 +368,8 @@ pub struct EndpointCounters {
     /// Connection IDs that a connection issued and the endpoint refused to route, because another
     /// connection or another member of its chain routes them (`quic_mvfstr_cid_collisions`).
     pub cid_collisions: u32,
-    /// Sequence numbers of local connection IDs that were not issued
-    /// (`quic_mvfstr_cid_exhausted`).
+    /// Sequence numbers of local connection IDs that were not issued, and Retries that were not
+    /// sent, because no fresh ID was found (`quic_mvfstr_cid_exhausted`).
     pub cid_exhausted: u32,
     /// The connection IDs routed to the endpoint's connections, by how many IDs were drawn for
     /// each, at index draws less one: the handshake's and those sent in NEW_CONNECTION_ID
@@ -446,6 +452,7 @@ impl EndpointCounters {
             StatelessKind::Reset => &mut self.stateless_resets,
             StatelessKind::Refusal => &mut self.refusals,
             StatelessKind::HealthCheck => &mut self.health_checks,
+            StatelessKind::Retry => &mut self.conns_rate_limited,
         };
         bump(counter);
     }
@@ -586,6 +593,8 @@ pub struct Incoming {
     address_validated: bool,
     /// The Unix time of the token check, from which the connection dates the token it issues.
     unix_now: Option<Duration>,
+    /// The Destination Connection ID of the client's first Initial, from a valid retry token.
+    retry_original: Option<ConnectionId>,
 }
 
 impl Incoming {
@@ -642,6 +651,8 @@ pub enum StatelessKind {
     Refusal,
     /// "OK", the answer to the endpoint's health check token.
     HealthCheck,
+    /// A Retry, answering an Initial that a limit on new connections stopped (RFC 9000).
+    Retry,
 }
 
 /// What [`Endpoint::check_token`] found in an Initial's token.
@@ -1252,6 +1263,7 @@ impl<P: Prioritizer> Endpoint<P> {
                     token: start..start + token.len(),
                     address_validated: false,
                     unix_now: None,
+                    retry_original: None,
                 })
             }
             Header::UnsupportedVersion(h) => {
@@ -1713,19 +1725,88 @@ impl<P: Prioritizer> Endpoint<P> {
         incoming.unix_now = Some(unix_now);
         let (token, client) = (incoming.token(), incoming.meta.src.ip());
         // mvfst opens it as a retry token first, and as a NEW_TOKEN token whatever that gave.
-        let retry = tokens
-            .open_retry_token(token, &incoming.dcid, client, unix_now)
-            .is_some();
-        if tokens.opens_new_token(token, client, unix_now) {
+        let retry = tokens.open_retry_token(token, &incoming.dcid, client, unix_now);
+        let retry_valid = retry.is_some();
+        let new_token = tokens.opens_new_token(token, client, unix_now);
+        incoming.retry_original = retry;
+        if new_token {
             bump(&mut self.counters.new_tokens_received);
             incoming.address_validated = true;
             return TokenCheck::NewToken;
         }
-        if retry {
+        if retry_valid {
             return TokenCheck::Retry;
         }
         bump(&mut self.counters.token_decrypt_failures);
         TokenCheck::Invalid
+    }
+
+    /// Answers `incoming` with a Retry, as mvfst's server does when a limit on new connections
+    /// stops an Initial without a valid retry token: from a fresh connection ID of this worker,
+    /// with a retry token bound to that ID and the client's IP at the Unix time `unix_now`, which
+    /// carries the Initial's Destination Connection ID, and tagged with the key of the Initial's
+    /// version. Counted as rate limited, and not subject to the stateless reply rate limit, as
+    /// mvfst sends every Retry. Returns `None` when it cannot build one: without a token secret,
+    /// or when no fresh connection ID is found, which counts as an ID not found, and then the
+    /// caller goes on with the Initial as if no limit had fired.
+    pub fn retry<R: Random>(
+        &mut self,
+        rng: &mut R,
+        unix_now: Duration,
+        incoming: &Incoming,
+    ) -> Option<StatelessReply> {
+        let tokens = self.config.token_cipher()?;
+        let Some((scid, _)) = self.fresh_cid(rng, Some(incoming.dcid)) else {
+            bump(&mut self.counters.cid_exhausted);
+            return None;
+        };
+        let mut salt = [0; TOKEN_SALT_LEN];
+        rng.fill(&mut salt);
+        let mut token = Vec::new();
+        tokens.seal_retry_token(
+            &salt,
+            &incoming.dcid,
+            &scid,
+            incoming.meta.src.ip(),
+            unix_now,
+            &mut token,
+        );
+        let mut out = vec![0; 7 + incoming.scid.len() + scid.len() + token.len() + RETRY_TAG_LEN];
+        // mvfst writes the four unused bits as 0.
+        let len =
+            encode_retry(&mut out, 0, incoming.version, &incoming.scid, &scid, &token).ok()?;
+        let tag = mvfstr_crypto::retry_integrity_tag(incoming.version, &incoming.dcid, &out[..len]);
+        out[len..len + RETRY_TAG_LEN].copy_from_slice(&tag);
+        out.truncate(len + RETRY_TAG_LEN);
+        self.counters.count_reply(StatelessKind::Retry);
+        Some(StatelessReply {
+            dst: incoming.meta.src,
+            src_ip: incoming.meta.dst_ip,
+            kind: StatelessKind::Retry,
+            datagram: Bytes::from(out),
+        })
+    }
+
+    /// Returns whether to drop `incoming`, whose token [`check_token`](Self::check_token) found
+    /// valid as neither kind, as mvfst drops one as `INVALID_RETRY_TOKEN`: on a version whose
+    /// transport parameters carry the connection IDs clients check, sent to a version 2 connection
+    /// ID of this host, which only a Retry of this host could have given the client. Counts the
+    /// drop.
+    pub fn drops_invalid_retry(&mut self, incoming: &Incoming) -> bool {
+        // mvfst's hasConnIdTransportParams.
+        let carries_ids = matches!(
+            incoming.version,
+            Version::V1 | Version::QUIC_V1_ALIAS | Version::QUIC_V1_ALIAS2
+        );
+        let ours = carries_ids
+            && matches!(
+                (parse_v2(&incoming.dcid), self.cids.v2()),
+                (Some(MvfstCid::V2(fields)), Some(own)) if fields.host_id == own.host_id
+            );
+        if ours {
+            bump(&mut self.counters.invalid_retry_tokens);
+        }
+        ours
     }
 
     /// Creates and routes the server connection for an Initial, to be stored by the driver under
@@ -1771,6 +1852,7 @@ impl<P: Prioritizer> Endpoint<P> {
             pool: self.pools.datagrams.clone(),
             pages: self.pools.pages.clone(),
             address_validated: incoming.address_validated,
+            retry_original: incoming.retry_original,
             tokens: self.config.token_cipher().map(|cipher| {
                 let unix_now = incoming
                     .unix_now
@@ -1872,6 +1954,7 @@ impl<P: Prioritizer> Endpoint<P> {
             pool: self.pools.datagrams.clone(),
             pages: self.pools.pages.clone(),
             address_validated: false,
+            retry_original: None,
             tokens: None,
         };
         let conn = Connection::client(setup, config.tls(), server_name)

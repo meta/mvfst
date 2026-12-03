@@ -61,7 +61,6 @@ mvfstr is under active development, and its APIs will change before 1.0.
   in its session store, not on stateless tickets, and not on a connection that
   advertises max_datagram_frame_size.
 - A client does not keep the tokens that a server sends in NEW_TOKEN frames.
-- A server does not send Retry packets, and a client discards them.
 - Path MTU discovery is not supported. A connection sends datagrams of a
   configured size, 1,200 bytes by default, or, if configured to, the peer's
   max_udp_payload_size up to a configured cap once the peer's transport

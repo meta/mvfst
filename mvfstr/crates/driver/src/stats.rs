@@ -457,6 +457,11 @@ pub struct StatsBlock {
     /// Tokens in client Initials valid as neither a retry token nor a NEW_TOKEN token
     /// (`token_decrypt_failure`).
     pub token_decrypt_failures: u64,
+    /// Initials that a limit on new connections answered with a Retry (`onConnectionRateLimited`).
+    pub conns_rate_limited: u64,
+    /// Initials dropped for a token valid as neither kind sent to a connection ID of this host
+    /// (`INVALID_RETRY_TOKEN`).
+    pub invalid_retry_tokens: u64,
     /// Connection attempts the application or a quiesce refused, ignored or shed
     /// (`new_connection_attempts_rejected`).
     pub accept_refusals: u64,
@@ -485,8 +490,8 @@ pub struct StatsBlock {
     /// New connection IDs the endpoint refused to route, because another connection or another
     /// driver of its chain routes them (`quic_mvfstr_cid_collisions`).
     pub cid_collisions: u64,
-    /// Sequence numbers of local connection IDs that were not issued
-    /// (`quic_mvfstr_cid_exhausted`).
+    /// Sequence numbers of local connection IDs that were not issued, and Retries that were not
+    /// sent, because no fresh ID was found (`quic_mvfstr_cid_exhausted`).
     pub cid_exhausted: u64,
     /// The connections' own counters.
     pub conn: ConnTotals,
@@ -971,9 +976,10 @@ impl Collector {
             unknown_cid_version,
             cannot_forward,
             invalid_packet_cid,
-            conns_rate_limited: _,
+            conns_rate_limited,
             new_tokens_received,
             token_decrypt_failures,
+            invalid_retry_tokens,
             zero_rtt_buffered,
             zero_rtt_buffered_pruned,
             routed_to_linked_worker: _,
@@ -1006,6 +1012,8 @@ impl Collector {
         block.gate_refusals += u64::from(gate_refusals);
         block.new_tokens_received += u64::from(new_tokens_received);
         block.token_decrypt_failures += u64::from(token_decrypt_failures);
+        block.conns_rate_limited += u64::from(conns_rate_limited);
+        block.invalid_retry_tokens += u64::from(invalid_retry_tokens);
         block.packets_processed += u64::from(accept_packets);
         add_drops(&mut block.drops, accept_drops);
         block.buffered_for_keys += u64::from(accept_buffered);
@@ -1868,10 +1876,20 @@ mod tests {
         collector.fold_endpoint(EndpointCounters {
             new_tokens_received: 2,
             token_decrypt_failures: 3,
+            conns_rate_limited: 4,
+            invalid_retry_tokens: 5,
             ..EndpointCounters::default()
         });
         let c = take(&mut collector);
-        assert_eq!((c.new_tokens_received, c.token_decrypt_failures), (2, 3));
+        assert_eq!(
+            (
+                c.new_tokens_received,
+                c.token_decrypt_failures,
+                c.conns_rate_limited,
+                c.invalid_retry_tokens
+            ),
+            (2, 3, 4, 5)
+        );
     }
 
     #[test]

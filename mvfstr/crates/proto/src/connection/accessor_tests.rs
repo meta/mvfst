@@ -107,6 +107,7 @@ fn start_sending(
         pool: DatagramPool::default(),
         pages: PagePool::new(),
         address_validated: false,
+        retry_original: None,
         tokens: None,
     };
     let raw = params(own.local_cid);

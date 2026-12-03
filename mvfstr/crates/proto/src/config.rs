@@ -93,6 +93,10 @@ impl std::error::Error for ConfigError {
 /// The fewest random bytes a [`CidLayout::Random`] ID holds besides the byte that names the worker.
 const MIN_RANDOM_CID_BYTES: u8 = 6;
 
+/// The shortest Destination Connection ID of a client Initial that an endpoint accepts, the 8 bytes
+/// RFC 9000 requires in a client's first Initial.
+const MIN_INITIAL_DCID_LEN: u8 = 8;
+
 /// The context [`ResetScheme::MvfstCompat`] appends to a connection ID before deriving its token,
 /// held inline so that copying it into each connection does not allocate.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -344,8 +348,10 @@ impl EndpointConfigBuilder {
     /// `retryTokenSecret`. With it, the endpoint opens the token of each client Initial its driver
     /// asks about ([`Endpoint::check_token`](crate::Endpoint::check_token)), and its connections
     /// send a NEW_TOKEN frame once their handshake is done; a valid NEW_TOKEN token validates the
-    /// client's address. Tokens cross with mvfst servers that share the secret. By default there is
-    /// no secret, and the endpoint neither opens nor issues tokens.
+    /// client's address. Tokens cross with mvfst servers that share the secret. It needs connection
+    /// IDs of at least 8 bytes, as an endpoint drops a client's Initial to a shorter ID, and the
+    /// Initial that follows a Retry goes to the Retry's source ID. By default there is no secret,
+    /// and the endpoint neither opens nor issues tokens.
     pub fn retry_token_secret(mut self, secret: [u8; 32]) -> Self {
         self.config.tokens = Some(Arc::new(TokenCipher::new(&secret)));
         self
@@ -385,6 +391,13 @@ impl EndpointConfigBuilder {
         if local_cid_len > 0 && random_bytes < MIN_RANDOM_CID_BYTES {
             return Err(ConfigError::OutOfRange {
                 field: "local_cid_len",
+            });
+        }
+        // A client that follows a Retry sends its next Initial to the Retry's source ID, one of
+        // this endpoint's, and an Initial to an ID shorter than 8 bytes is dropped.
+        if self.config.tokens.is_some() && local_cid_len < MIN_INITIAL_DCID_LEN {
+            return Err(ConfigError::OutOfRange {
+                field: "retry_token_secret",
             });
         }
         if self
@@ -2475,6 +2488,38 @@ mod tests {
         for len in [21, 255, 256, usize::MAX] {
             let config = EndpointConfig::builder([0; 32]).local_cid_len(len).build();
             assert_eq!(config.unwrap_err(), out_of_range("local_cid_len"), "{len}");
+        }
+    }
+
+    #[test]
+    fn a_retry_token_secret_needs_ids_of_at_least_eight_bytes() {
+        // A client that follows a Retry sends its next Initial to the Retry's source ID, and an
+        // endpoint drops an Initial to an ID shorter than 8 bytes.
+        let build = |len, count, secret: bool| {
+            let mut builder = EndpointConfig::builder([0; 32])
+                .local_cid_len(len)
+                .worker(0, count);
+            if secret {
+                builder = builder.retry_token_secret([1; 32]);
+            }
+            builder.build()
+        };
+        for (len, count) in [(0, 1), (6, 1), (7, 1), (7, 2)] {
+            assert_eq!(
+                build(len, count, true).unwrap_err(),
+                out_of_range("retry_token_secret"),
+                "{len} bytes, {count} workers"
+            );
+            assert!(
+                build(len, count, false).is_ok(),
+                "{len} bytes, {count} workers, no secret"
+            );
+        }
+        for (len, count) in [(8, 1), (8, 2), (20, 256)] {
+            assert!(
+                build(len, count, true).is_ok(),
+                "{len} bytes, {count} workers"
+            );
         }
     }
 

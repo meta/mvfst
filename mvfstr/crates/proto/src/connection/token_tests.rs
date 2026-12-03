@@ -23,7 +23,10 @@ use mvfstr_tls::app_token::Validator;
 use mvfstr_tls::app_token::Verdict;
 use mvfstr_tls::testing::RustlsHost;
 use mvfstr_wire::ConnectionId;
+use mvfstr_wire::Header;
 use mvfstr_wire::Side;
+use mvfstr_wire::TransportParameters;
+use mvfstr_wire::VarInt;
 use mvfstr_wire::Version;
 use rustls::pki_types::ServerName;
 
@@ -43,6 +46,7 @@ use super::tests::start;
 use super::tests::total_len;
 use super::tls_tests::Rewriting;
 use crate::AmplificationCredit;
+use crate::CidLayout;
 use crate::ClientTls;
 use crate::ConnEvent;
 use crate::ConnKey;
@@ -51,13 +55,17 @@ use crate::Ecn;
 use crate::Endpoint;
 use crate::EndpointConfig;
 use crate::EndpointCounters;
+use crate::Incoming;
 use crate::InlineSealer;
 use crate::Inputs;
+use crate::MvfstV2Fields;
 use crate::NEW_TOKEN_LIFETIME;
+use crate::Random;
 use crate::Route;
 use crate::RxMeta;
 use crate::RxTime;
 use crate::ServerTls;
+use crate::StatelessKind;
 use crate::Stop;
 use crate::TlsConnId;
 use crate::TlsHost;
@@ -156,8 +164,12 @@ struct Checked {
 /// endpoint with config `endpoint`, after the token check that the driver makes at its accept
 /// point.
 fn accepted_with(setup: &Setup, endpoint: Arc<EndpointConfig>, sent: Sent) -> Checked {
+    accepted_on(setup.pair(), endpoint, sent)
+}
+
+/// As [`accepted_with`], for the pair `config` sets up.
+fn accepted_on(config: PairConfig, endpoint: Arc<EndpointConfig>, sent: Sent) -> Checked {
     let now = test_epoch();
-    let config = setup.pair();
     let mut rng = TestRng::new(1);
     let mut cx = Inputs {
         now,
@@ -704,5 +716,269 @@ fn a_new_token_leaves_the_source_token_match_to_the_ticket() {
                 "{policy:?}"
             );
         }
+    }
+}
+
+/// The parameters transport mvfstr's External server hands its host: those it sends.
+fn server_params(server: &super::Connection) -> TransportParameters {
+    let raw = server
+        .tls
+        .local_transport_params()
+        .expect("an External session holds them until it finishes");
+    TransportParameters::decode(raw, &[VarInt::from_u32(0x20)]).expect("they decode")
+}
+
+#[test]
+fn after_a_retry_the_server_names_the_retry_and_original_ids_where_its_version_carries_them() {
+    let original = ConnectionId::new(&[9; 8]).unwrap();
+    for (version, carried) in [
+        (Version::V1, true),
+        (Version::QUIC_V1_ALIAS, true),
+        (Version::QUIC_V1_ALIAS2, true),
+        (Version::MVFST, false),
+    ] {
+        // The layout mvfstr's servers in proxygen use, which leaves the IDs out on MVFST.
+        let setup = Setup {
+            client_versions: vec![version],
+            server_versions: with_v1(version),
+            server_transport: TransportConfig::builder()
+                .params_layout(crate::ParamsLayout::MvfstServer)
+                .build()
+                .unwrap(),
+            ..Setup::default()
+        };
+        let (_, client_tls) = setup.rustls();
+        for sent in [Sent::RetryToken, Sent::Nothing] {
+            let config =
+                setup.pair_with(ServerTls::External, ClientTls::Rustls(client_tls.clone()));
+            let checked = accepted_on(config, with_secret(), sent);
+            let server = &checked.accepted.server;
+            // The Initial keys and the routes come from the retried Initial's ID.
+            let retried = server.original_dcid;
+            let params = server_params(server);
+            let (expected_original, expected_retry) = match (sent, carried) {
+                (Sent::RetryToken, true) => (Some(original), Some(retried)),
+                (Sent::Nothing, true) => (Some(retried), None),
+                _ => (None, None),
+            };
+            assert_eq!(
+                (
+                    params.original_destination_connection_id,
+                    params.retry_source_connection_id
+                ),
+                (expected_original, expected_retry),
+                "{version:?} {sent:?}"
+            );
+        }
+    }
+}
+
+/// Returns version 1 and `version`, once each.
+fn with_v1(version: Version) -> Vec<Version> {
+    if version == Version::V1 {
+        vec![version]
+    } else {
+        vec![Version::V1, version]
+    }
+}
+
+/// Returns a version `version` client Initial to `dcid` from `scid`, carrying `token` and padded
+/// to 1,200 bytes, whose payload does not open.
+fn raw_initial(
+    version: Version,
+    dcid: &ConnectionId,
+    scid: &ConnectionId,
+    token: &[u8],
+) -> Vec<u8> {
+    let mut datagram = vec![0xc0];
+    datagram.extend_from_slice(&version.0.to_be_bytes());
+    for cid in [dcid, scid] {
+        datagram.push(u8::try_from(cid.len()).expect("a short ID"));
+        datagram.extend_from_slice(cid);
+    }
+    let len = u16::try_from(token.len()).expect("a short token");
+    if len < 64 {
+        datagram.push(len as u8);
+    } else {
+        datagram.extend_from_slice(&(0x4000 | len).to_be_bytes());
+    }
+    datagram.extend_from_slice(token);
+    let rest = u16::try_from(1200 - datagram.len() - 2).expect("a two-byte length");
+    datagram.extend_from_slice(&(0x4000 | rest).to_be_bytes());
+    datagram.resize(1200, 0);
+    datagram
+}
+
+/// Routes `datagram`, a client's first Initial, at `endpoint`.
+fn route_initial(endpoint: &mut Endpoint, datagram: &[u8]) -> Incoming {
+    let meta = RxMeta {
+        src: client_addr(),
+        dst_ip: None,
+        ecn: Ecn::NotEct,
+        ttl: None,
+        stride: 0,
+        rx_time: RxTime::at(test_epoch()),
+    };
+    match endpoint.route(test_epoch(), &meta, datagram) {
+        Route::Accept(incoming) => incoming,
+        _ => panic!("the endpoint does not take the Initial"),
+    }
+}
+
+/// A server endpoint for `versions` with the tests' secret, whose connection IDs carry host 0x1234
+/// in mvfst's version 2 layout.
+fn v2_server(versions: Vec<Version>, secret: bool) -> Endpoint {
+    let setup = Setup {
+        server_versions: versions,
+        ..Setup::default()
+    };
+    let mut builder = EndpointConfig::builder([7; 32])
+        .cid_layout(CidLayout::MvfstV2 {
+            host_id: 0x1234,
+            prev_host_id: 0,
+            process: false,
+        })
+        .reply_budget(1, Duration::from_secs(3600));
+    if secret {
+        builder = builder.retry_token_secret(SECRET);
+    }
+    Endpoint::new(builder.build().unwrap(), Some(setup.pair().server))
+}
+
+#[test]
+fn a_retry_comes_from_a_fresh_id_with_a_token_for_the_initials_id_tagged_for_its_version() {
+    let (dcid, scid) = (
+        ConnectionId::new(&[0x31; 8]).unwrap(),
+        ConnectionId::new(&[0x32; 8]).unwrap(),
+    );
+    for version in [Version::V1, Version::MVFST, Version::QUIC_V1_ALIAS] {
+        let mut endpoint = v2_server(with_v1(version), true);
+        let mut rng = TestRng::new(3);
+        // The stateless reply budget of one does not hold Retries back.
+        for _ in 0..2 {
+            let incoming = route_initial(&mut endpoint, &raw_initial(version, &dcid, &scid, &[]));
+            let reply = endpoint
+                .retry(&mut rng, unix_time(), &incoming)
+                .unwrap_or_else(|| panic!("{version:?}: no Retry"));
+            assert_eq!(reply.kind(), StatelessKind::Retry);
+            assert_eq!(reply.dst(), client_addr());
+            let datagram = reply.datagram();
+            assert_eq!(datagram[0] & 0x0f, 0, "mvfst writes the unused bits as 0");
+            let Ok(Header::Retry(retry)) = Header::parse(datagram, 8) else {
+                panic!("{version:?}: not a Retry");
+            };
+            assert_eq!((retry.version(), retry.dcid()), (version, &scid[..]));
+            let retry_scid = ConnectionId::new(retry.scid()).unwrap();
+            assert_ne!(retry_scid, dcid);
+            assert!(!endpoint.holds(&retry_scid), "no route for the Retry's ID");
+            assert!(matches!(
+                crate::parse_v2(&retry_scid),
+                Some(crate::MvfstCid::V2(MvfstV2Fields {
+                    host_id: 0x1234,
+                    ..
+                }))
+            ));
+            assert_eq!(
+                tokens().open_retry_token(
+                    retry.token(),
+                    &retry_scid,
+                    client_addr().ip(),
+                    unix_time()
+                ),
+                Some(dcid),
+                "{version:?}"
+            );
+            assert!(
+                mvfstr_crypto::verify_retry_integrity(version, &dcid, datagram),
+                "{version:?}"
+            );
+        }
+        assert_eq!(
+            endpoint.take_counters().conns_rate_limited,
+            2,
+            "{version:?}"
+        );
+    }
+    let mut endpoint = v2_server(vec![Version::V1], false);
+    let incoming = route_initial(&mut endpoint, &raw_initial(Version::V1, &dcid, &scid, &[]));
+    assert!(
+        endpoint
+            .retry(&mut TestRng::new(3), unix_time(), &incoming)
+            .is_none()
+    );
+}
+
+/// A random source that draws the same bytes every time.
+struct Same(u8);
+
+impl Random for Same {
+    fn fill(&mut self, dest: &mut [u8]) {
+        dest.fill(self.0);
+    }
+}
+
+#[test]
+fn a_retry_that_finds_no_fresh_id_is_not_sent_and_counts_the_id_not_found() {
+    // Every ID the endpoint draws is the Initial's own Destination Connection ID.
+    let dcid = MvfstV2Fields {
+        host_id: 0x1234,
+        worker: 0,
+        process: false,
+    }
+    .encode([0x5a; 8]);
+    let scid = ConnectionId::new(&[0x32; 8]).unwrap();
+    let mut endpoint = v2_server(vec![Version::V1], true);
+    let incoming = route_initial(&mut endpoint, &raw_initial(Version::V1, &dcid, &scid, &[]));
+    assert!(
+        endpoint
+            .retry(&mut Same(0x5a), unix_time(), &incoming)
+            .is_none()
+    );
+    let counters = endpoint.take_counters();
+    assert_eq!(
+        (counters.cid_exhausted, counters.conns_rate_limited),
+        (1, 0),
+        "the Retry's ID, not found, and no Retry"
+    );
+}
+
+#[test]
+fn an_invalid_token_to_an_id_of_this_host_is_dropped_on_the_versions_that_carry_ids() {
+    let ours = MvfstV2Fields {
+        host_id: 0x1234,
+        worker: 0,
+        process: false,
+    }
+    .encode([0x5a; 8]);
+    let theirs = MvfstV2Fields {
+        host_id: 0x4321,
+        worker: 0,
+        process: false,
+    }
+    .encode([0x5a; 8]);
+    let scid = ConnectionId::new(&[0x32; 8]).unwrap();
+    let junk = [0x6b; 60];
+    for (version, dcid, token, dropped) in [
+        (Version::V1, ours, &junk[..], true),
+        (Version::QUIC_V1_ALIAS, ours, &junk[..], true),
+        (Version::QUIC_V1_ALIAS2, ours, &junk[..], true),
+        (Version::MVFST, ours, &junk[..], false),
+        (Version::V1, theirs, &junk[..], false),
+        (Version::V1, ours, &[][..], false),
+    ] {
+        let mut endpoint = v2_server(with_v1(version), true);
+        let mut incoming = route_initial(&mut endpoint, &raw_initial(version, &dcid, &scid, token));
+        let check = endpoint.check_token(&mut incoming, unix_time);
+        let invalid = check == TokenCheck::Invalid;
+        assert_eq!(
+            invalid && endpoint.drops_invalid_retry(&incoming),
+            dropped,
+            "{version:?} {dcid:?} {check:?}"
+        );
+        assert_eq!(
+            endpoint.take_counters().invalid_retry_tokens,
+            u32::from(dropped),
+            "{version:?}"
+        );
     }
 }

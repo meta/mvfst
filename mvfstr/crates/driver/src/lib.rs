@@ -43,6 +43,7 @@ mod gated;
 mod hold_tests;
 #[cfg(test)]
 mod lab;
+mod limits;
 #[cfg(test)]
 mod loss_tests;
 #[cfg(test)]
@@ -87,6 +88,9 @@ pub use endpoint::DriverError;
 pub use endpoint::EndpointDriver;
 pub use endpoint::EndpointDriverBuilder;
 pub use endpoint::EndpointHandle;
+pub use limits::NewConnLimits;
+pub use limits::SlidingWindowLimiter;
+pub use limits::UnfinishedHandshakes;
 pub use roxygen_runtime::worker::SubmitError;
 pub use stats::CloseCode;
 pub use stats::CodeCounts;

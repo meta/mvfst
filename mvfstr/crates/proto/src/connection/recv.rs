@@ -311,8 +311,6 @@ impl<P: Prioritizer> Connection<P> {
         let Ok(scid) = ConnectionId::new(retry.scid()) else {
             return false;
         };
-        // Every version's tag is checked with the version 1 key. mvfst's server tags other
-        // versions, MVFST included, with the draft-29 key, so its Retry on MVFST is ignored here.
         let follows = self.state == State::Open
             && self.retry.is_none()
             && self.stats.recv_packets == 0
@@ -321,7 +319,7 @@ impl<P: Prioritizer> Connection<P> {
             && retry.dcid() == &self.local_cid[..]
             && scid != self.original_dcid
             && !retry.token().is_empty()
-            && mvfstr_crypto::verify_retry_integrity(&self.original_dcid, packet);
+            && mvfstr_crypto::verify_retry_integrity(self.version, &self.original_dcid, packet);
         if !follows {
             return false;
         }

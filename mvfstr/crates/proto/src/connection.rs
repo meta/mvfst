@@ -379,6 +379,9 @@ pub(crate) struct ConnSetup {
     pub(crate) pages: PagePool,
     /// Whether a valid NEW_TOKEN token validated the client's address.
     pub(crate) address_validated: bool,
+    /// For a server, the Destination Connection ID of the client's first Initial when the client
+    /// followed a Retry, from the retry token.
+    pub(crate) retry_original: Option<ConnectionId>,
     /// The endpoint's token cipher and the Unix time at `now`, with which a server connection
     /// issues a NEW_TOKEN token once its handshake is done.
     /// When the client's Initial carried no token, no clock was read for it, and the time is the
@@ -576,10 +579,10 @@ impl<P: Prioritizer> Connection<P> {
             setup.horizon,
             params::LocalIds {
                 initial_scid: setup.local_cid,
-                original_dcid: Some(setup.original_dcid),
+                original_dcid: Some(setup.retry_original.unwrap_or(setup.original_dcid)),
                 // With zero-length IDs every connection would share one token.
                 reset_token: (!setup.local_cid.is_empty()).then_some(token),
-                retry_scid: None,
+                retry_scid: setup.retry_original.map(|_| setup.original_dcid),
             },
         );
         let params = params::encode_server_params(&setup.transport, setup.version, params);

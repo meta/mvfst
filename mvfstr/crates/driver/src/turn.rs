@@ -82,6 +82,7 @@ use mvfstr_proto::StreamReady;
 use mvfstr_proto::TlsConnId;
 use mvfstr_proto::TlsHost;
 use mvfstr_proto::TlsPoll;
+use mvfstr_proto::TokenCheck;
 use mvfstr_proto::TransportErrorCode;
 use mvfstr_proto::TxClass;
 use mvfstr_proto::TxLimits;
@@ -103,18 +104,21 @@ use crate::ConnHandle;
 use crate::ConnInfo;
 use crate::DatagramSink;
 use crate::DriverConnectError;
+use crate::NewConnLimits;
 use crate::PollOutcome;
 use crate::QuicApplication;
 use crate::QuicSession;
 use crate::Refusal;
 use crate::SendSink;
 use crate::Steering;
+use crate::UnfinishedHandshakes;
 use crate::UnitKind;
 use crate::WorkBudget;
 use crate::budget::FlushCost;
 use crate::chain;
 use crate::chain::ChainMember;
 use crate::chain::Linked;
+use crate::limits::RetryPolicy;
 use crate::slab::Slab;
 use crate::stats::CloseCode;
 use crate::stats::Collector;
@@ -372,6 +376,8 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     /// The endpoint's count of datagrams dropped for their source port, read without borrowing
     /// the endpoint, because a certificate resolver running inside it may read the counters.
     src_port_drops: SrcPortDrops,
+    /// What decides whether an Initial without a valid retry token gets a Retry.
+    retry_policy: RefCell<RetryPolicy>,
     /// The counters as the driver ends, for its handles to read afterwards.
     last: Rc<Cell<EndpointStats>>,
     /// The QUIC stats, which the driver's handles take, also after it ends.
@@ -1283,6 +1289,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             woke_from_park: Cell::new(true),
             last_reading: Cell::new(None),
             src_port_drops,
+            retry_policy: RefCell::default(),
             last: Rc::default(),
             stats: Rc::default(),
             wheel_tick,
@@ -1826,6 +1833,20 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// Replaces what decides whether the endpoint turns a new connection away.
     pub(crate) fn set_new_connection_gate(&self, gate: Option<Box<dyn NewConnectionGate>>) {
         self.endpoint.borrow_mut().set_new_connection_gate(gate);
+    }
+
+    /// Replaces the limits on new connections past which the driver sends Retries.
+    pub(crate) fn set_new_conn_limits(&self, limits: NewConnLimits) {
+        self.retry_policy.borrow_mut().set_limits(limits);
+    }
+
+    /// Replaces the host's count of unfinished handshakes, which the unfinished-handshake limit
+    /// reads.
+    pub(crate) fn set_unfinished_handshakes(
+        &self,
+        unfinished: Option<Box<dyn UnfinishedHandshakes>>,
+    ) {
+        self.retry_policy.borrow_mut().set_unfinished(unfinished);
     }
 
     /// Changes the host ID that the endpoint's connection IDs carry, as [`Endpoint::set_host_id`]
@@ -4361,9 +4382,27 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             );
         }
         // Opened before the application admits the handshake, as mvfst opens it.
-        self.endpoint
+        let check = self
+            .endpoint
             .borrow_mut()
             .check_token(&mut incoming, unix_time);
+        if !matches!(check, TokenCheck::NoSecret | TokenCheck::Retry)
+            && self.retry_policy.borrow_mut().limited(now)
+        {
+            let mut rng = SecureRng(server.config.tls().secure_random());
+            let retry = self
+                .endpoint
+                .borrow_mut()
+                .retry(&mut rng, unix_time(), &incoming);
+            // Without a fresh ID for the Retry, the Initial goes on as if no limit had fired.
+            if retry.is_some() {
+                return retry;
+            }
+        }
+        if check == TokenCheck::Invalid && self.endpoint.borrow_mut().drops_invalid_retry(&incoming)
+        {
+            return None;
+        }
         // Reserved before the application decides, so that it knows the connection's TLS host ID.
         let key = self.slab.borrow_mut().reserve();
         let info = ConnInfo {
