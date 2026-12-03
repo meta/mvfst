@@ -1802,6 +1802,165 @@ fn a_long_header_handed_to_the_worker_that_took_its_connection_is_not_connection
     assert_eq!(take(&other).counters.connection_not_found, 0);
 }
 
+/// Hands the server each of `datagrams` from one lab socket, then settles the lab.
+fn inject_all(rig: &Rig, datagrams: impl IntoIterator<Item = Vec<u8>>) {
+    for data in datagrams {
+        rig.lab.net.inject(
+            SERVER,
+            Arrival {
+                src: nth_socket(50),
+                stride: data.len() as u16,
+                data,
+            },
+        );
+    }
+    rig.lab.settle();
+}
+
+#[test]
+fn a_0rtt_datagram_the_endpoint_buffers_or_drops_past_its_ids_limit_is_not_connection_not_found() {
+    let rig = Rig::new(Plan::default());
+    let early = zero_rtt_like(&unknown_initial());
+    let mut handshake = early.clone();
+    handshake[0] = 0xe0;
+    // The endpoint buffers 20 datagrams for an ID and drops a 21st.
+    inject_all(
+        &rig,
+        std::iter::repeat_n(early, 21).chain(std::iter::once(handshake)),
+    );
+    assert_eq!(
+        rig.take_server().counters.connection_not_found,
+        1,
+        "only the Handshake packet"
+    );
+}
+
+/// Returns a 0-RTT packet for an unknown connection ID that starts with `id`.
+fn unknown_zero_rtt(id: u8) -> Vec<u8> {
+    let mut datagram = zero_rtt_like(&unknown_initial());
+    // A long header's destination connection ID starts at offset 6.
+    datagram[6] = id;
+    datagram
+}
+
+#[test]
+fn an_evicted_connection_id_counts_one_prune_and_a_replayed_one_none() {
+    let rig = Rig::new(Plan::default());
+    rig.lab.net.hold(SERVER);
+    rig.connect(config(Settings::default()), 0, Some(0));
+    rig.lab.settle();
+    let initial = rig.lab.net.take_held().remove(0);
+    let data = zero_rtt_like(&initial.data);
+    let early = Arrival {
+        src: initial.src,
+        stride: data.len() as u16,
+        data,
+    };
+    // A client's 0-RTT, then its Initial, which replays it.
+    for arrival in [early, initial] {
+        rig.lab.net.inject(SERVER, arrival);
+    }
+    rig.lab.settle();
+    // Five datagrams for an ID, then one for each of 20 more IDs, the last of which evicts it.
+    inject_all(
+        &rig,
+        std::iter::repeat_n(unknown_zero_rtt(0x11), 5)
+            .chain((0..20).map(|n| unknown_zero_rtt(0x40 + n))),
+    );
+    let counters = rig.take_server().counters;
+    assert_eq!(
+        (
+            counters.zero_rtt_buffered,
+            counters.zero_rtt_buffered_pruned
+        ),
+        (26, 1),
+        "each datagram kept, and the evicted ID once"
+    );
+}
+
+/// Starts a rig whose server is worker 0 of a steering group of two, refusing attempts as
+/// `refuse` says, and worker 1 on a second address. Returns them with that address and the
+/// datagram of a client's first Initial, which neither worker has received.
+fn steered_pair(refuse: fn(usize) -> Option<Refusal>) -> (Rig, Handle, SocketAddr, Vec<u8>) {
+    let group = Steering::new(2);
+    let rig = Rig::new(Plan {
+        steering: Some(Arc::clone(&group)),
+        refuse,
+        ..Plan::default()
+    });
+    let other_addr = SocketAddr::from(([127, 0, 0, 1], 444));
+    let other = rig.spawn_worker(&group, 1, other_addr);
+    rig.lab.net.hold(other_addr);
+    rig.connect_to(other_addr, config(Settings::default()), 0, Some(0));
+    rig.lab.settle();
+    let initial = rig.lab.net.take_held().remove(0).data;
+    (rig, other, other_addr, initial)
+}
+
+/// Hands `addr` each of `datagrams` from one lab socket, settling the lab after each.
+fn inject_each(rig: &Rig, addr: SocketAddr, datagrams: impl IntoIterator<Item = Vec<u8>>) {
+    for data in datagrams {
+        rig.lab.net.inject(
+            addr,
+            Arrival {
+                src: nth_socket(50),
+                stride: data.len() as u16,
+                data,
+            },
+        );
+        rig.lab.settle();
+    }
+}
+
+#[test]
+fn a_0rtt_datagram_handed_to_the_worker_its_id_went_to_is_buffered_and_replayed_there() {
+    // Worker 0 ignores its first attempt, so it has no connection for the ID it was handed.
+    let (rig, other, other_addr, initial) = steered_pair(|n| (n == 0).then_some(Refusal::Ignore));
+    // The group's first new connection goes to worker 0, so worker 1 hands it the Initial and
+    // records worker 0 for its ID. The 0-RTT packet follows it there, and so does the Initial
+    // when it comes again.
+    inject_each(
+        &rig,
+        other_addr,
+        [initial.clone(), zero_rtt_like(&initial), initial],
+    );
+    assert_eq!(other.stats().steered_out, 3);
+    assert_eq!(
+        rig.attempts.get(),
+        2,
+        "worker 0 is asked about both Initials"
+    );
+    let (zero, one) = (rig.take_server().counters, take(&other).counters);
+    assert_eq!(
+        (zero.zero_rtt_buffered, one.zero_rtt_buffered),
+        (1, 0),
+        "worker 0 buffers the 0-RTT datagram"
+    );
+    assert_eq!(
+        zero.drops[PacketDrop::DecryptionError0Rtt.index()],
+        1,
+        "and replays it into the connection it accepts"
+    );
+}
+
+#[test]
+fn the_worker_that_buffered_a_clients_0rtt_keeps_its_initial() {
+    let (rig, other, other_addr, initial) = steered_pair(|_| None);
+    // The group's first new connection would go to worker 0, but worker 1 buffered its 0-RTT.
+    inject_each(&rig, other_addr, [zero_rtt_like(&initial), initial]);
+    assert_eq!(rig.attempts.get(), 0, "worker 0 is not asked");
+    assert_eq!(other.stats().steered_out, 0);
+    let counters = take(&other).counters;
+    assert_eq!(
+        (
+            counters.zero_rtt_buffered,
+            counters.drops[PacketDrop::DecryptionError0Rtt.index()]
+        ),
+        (1, 1),
+        "worker 1 buffers the 0-RTT datagram and replays it into the connection it accepts"
+    );
+}
+
 #[test]
 fn every_packet_a_client_sent_is_processed_or_dropped_by_the_server() {
     let rig = Rig::new(Plan::default());

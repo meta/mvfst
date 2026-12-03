@@ -10,6 +10,9 @@
 //! packets with frames a client must not send come from the injector,
 //! [`seal_zero_rtt`].
 
+use std::net::IpAddr;
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -45,6 +48,7 @@ use crate::EndpointCounters;
 use crate::Inputs;
 use crate::PacketDrop;
 use crate::Route;
+use crate::RxDropReason;
 use crate::RxMeta;
 use crate::ServerConfig;
 use crate::ServerTls;
@@ -701,4 +705,78 @@ fn accepted_and_rejected_early_data_are_counted_once() {
         (0, 1),
         "the host refused the app token"
     );
+}
+
+/// A STREAM frame with a length and the FIN that carries a request on stream 0.
+const EARLY_REQUEST: [u8; 13] = *b"\x0b\x00\x0aGET /early";
+
+/// Offers `datagram` from `src` to the server's endpoint as a driver does once the endpoint's route
+/// drops it for an unknown connection, and returns whether the endpoint took it.
+fn offer_early(pair: &mut Pair, src: SocketAddr, datagram: &[u8]) -> bool {
+    let now = pair.now;
+    let meta = RxMeta {
+        src,
+        dst_ip: None,
+        ecn: crate::Ecn::NotEct,
+        ttl: None,
+        stride: 0,
+        rx_time: crate::RxTime::at(now),
+    };
+    let endpoint = &mut pair.server.endpoint;
+    assert!(matches!(
+        endpoint.route(now, &meta, datagram),
+        Route::Drop(RxDropReason::UnknownConnection)
+    ));
+    endpoint.buffer_early(&meta, datagram)
+}
+
+#[test]
+fn a_0rtt_datagram_ahead_of_its_initial_is_buffered_and_read_once_the_initial_arrives() {
+    let id = StreamId::new(Side::Client, Dir::Bi, 0).unwrap();
+    for backend in BACKENDS {
+        let (epoch, mut pair) = Resumable::new(backend, &Setup::default()).start();
+        let early = seal_zero_rtt(pair.client.conn(), 0, &EARLY_REQUEST);
+        let taken = offer_early(&mut pair, client_addr(), &early);
+        assert!(until_accepted(&mut pair, epoch), "{backend:?}");
+        assert_eq!(
+            read(pair.server.conn_mut(), id),
+            (b"GET /early".to_vec(), true),
+            "{backend:?}: the request is read without the client sending it again"
+        );
+        assert!(taken, "{backend:?}");
+        assert_eq!(zero_rtt_sent(&pair), 0, "{backend:?}");
+        let (_, endpoint, dropped) = server_counts(&mut pair, PacketDrop::DecryptionError0Rtt);
+        assert_eq!((endpoint.zero_rtt_buffered, dropped), (1, 0), "{backend:?}");
+        assert_eq!(pair.server.endpoint.early_datagrams(), 0, "{backend:?}");
+    }
+}
+
+#[test]
+fn a_buffered_0rtt_datagram_from_another_address_than_the_initials_is_dropped() {
+    let id = StreamId::new(Side::Client, Dir::Bi, 0).unwrap();
+    let other_id = StreamId::new(Side::Client, Dir::Bi, 1).unwrap();
+    // STREAM with a length and the FIN, on stream 4.
+    let other = [&[0x0b, 0x04, 0x05][..], b"other"].concat();
+    let elsewhere = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 50_000);
+    for backend in BACKENDS {
+        let (epoch, mut pair) = Resumable::new(backend, &Setup::default()).start();
+        let first = seal_zero_rtt(pair.client.conn(), 0, &EARLY_REQUEST);
+        let moved = seal_zero_rtt(pair.client.conn(), 1, &other);
+        assert!(offer_early(&mut pair, client_addr(), &first), "{backend:?}");
+        assert!(offer_early(&mut pair, elsewhere, &moved), "{backend:?}");
+        assert!(until_accepted(&mut pair, epoch), "{backend:?}");
+        let (_, endpoint, _) = server_counts(&mut pair, PacketDrop::PeerAddressChange);
+        assert_eq!(
+            endpoint.accept_drops[PacketDrop::PeerAddressChange.index()],
+            1,
+            "{backend:?}"
+        );
+        let server = pair.server.conn_mut();
+        assert_eq!(
+            read(server, id),
+            (b"GET /early".to_vec(), true),
+            "{backend:?}"
+        );
+        assert_eq!(read(server, other_id), (Vec::new(), false), "{backend:?}");
+    }
 }

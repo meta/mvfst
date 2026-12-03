@@ -20,6 +20,7 @@ use mvfstr_io::Backend;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::DatagramSize;
+use mvfstr_proto::PacketDrop;
 use mvfstr_proto::TransportConfig;
 use rustls::pki_types::ServerName;
 
@@ -28,6 +29,7 @@ use crate::EndpointDriverBuilder;
 use crate::EndpointHandle;
 use crate::EndpointStats;
 use crate::Refusal;
+use crate::StatsDelta;
 use crate::lab::Arrival;
 use crate::lab::Bulk;
 use crate::lab::Lab;
@@ -39,6 +41,7 @@ use crate::lab::lab_configs;
 use crate::lab::nth_socket;
 use crate::lab::transport;
 use crate::test_support::client_config_offering;
+use crate::tests::zero_rtt_like;
 use crate::turn::Limits;
 use crate::turn::Mark;
 
@@ -583,5 +586,36 @@ fn a_reset_once_the_driver_has_ended_zeroes_the_waiting_peaks_of_its_last_counte
             ..ended
         },
         "only the waiting peaks change"
+    );
+}
+
+#[test]
+fn a_0rtt_datagram_behind_an_initial_kept_for_a_later_turn_is_replayed_once_it_is_accepted() {
+    let burst = Burst::new(|server| server.limits(handshakes(1)));
+    let one = Arc::clone(&burst.client_config);
+    let flights = burst.first_flights(&[Arc::clone(&one), one]);
+    assert!(
+        flights.iter().all(|flight| flight.len() == 1),
+        "each first flight is one datagram"
+    );
+    let kept = flights[1][0].clone();
+    let data = zero_rtt_like(&kept.data);
+    let early = Arrival {
+        src: kept.src,
+        stride: u16::try_from(data.len()).expect("a short datagram"),
+        data,
+    };
+    let attempts = burst.serve([flights[0][0].clone(), kept, early]);
+    assert_eq!(
+        attempts,
+        in_turns(&[(1, 0..1), (2, 1..2)]),
+        "the second Initial waits for the second turn, behind it its 0-RTT"
+    );
+    let mut delta = StatsDelta::default();
+    burst.server.take_stats(&mut delta);
+    assert_eq!(
+        delta.counters.drops[PacketDrop::DecryptionError0Rtt.index()],
+        1,
+        "the second connection, whose server takes no early data, is fed the 0-RTT datagram"
     );
 }

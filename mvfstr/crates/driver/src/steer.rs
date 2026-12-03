@@ -342,6 +342,17 @@ impl Member {
         }
     }
 
+    /// Records this worker for the destination connection ID of `datagram`, a long header that
+    /// it keeps for a connection it does not have yet, such as 0-RTT that came before its
+    /// Initial, so that [`steer_new`](Self::steer_new) keeps that Initial here.
+    pub(crate) fn keep(&self, now: Instant, datagram: &[u8]) {
+        if let Some(cid) = long_header_dcid(datagram) {
+            self.handoffs
+                .borrow_mut()
+                .insert(now, self.group.lifetime(), cid, self.index);
+        }
+    }
+
     fn hand_off(&self, target: u16, meta: &RxMeta, datagram: &[u8]) -> Steer {
         let waiting = Waiting {
             meta: *meta,

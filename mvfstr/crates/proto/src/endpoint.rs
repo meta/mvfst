@@ -19,7 +19,9 @@
 //! connection and a reset would end it. The driver does not forward datagrams between workers, so
 //! it drops them. With the driver's steering, the kernel delivers each packet to the worker its ID
 //! names, and the driver hands a new connection's first Initial, whose ID the client picked, to the
-//! worker it chooses.
+//! worker it chooses. A server endpoint keeps 0-RTT datagrams for connection IDs it does not know
+//! yet, which the driver offers it once it has decided that a datagram is this worker's, and feeds
+//! them to the connection an Initial for the ID creates.
 //!
 //! Under [`CidLayout::MvfstV2`](crate::CidLayout::MvfstV2), a miss of a short header, or of a long
 //! header other than Initial and 0-RTT, is classified by the ID's fields as an mvfst server
@@ -27,7 +29,7 @@
 //! worker, and one of another host, of this worker in the other process, or of this worker and
 //! process gets a stateless reset. Long headers never get a reset. A client's Initial or 0-RTT
 //! packet for a version 2 ID of this host and another worker routes to that worker. The endpoint
-//! does not buffer 0-RTT packets or send Retry.
+//! does not send Retry.
 //!
 //! An endpoint linked by a [`CidChain`] to the other endpoints of a server rebound in process asks
 //! the chain before it resets or drops a miss, and before it accepts an Initial, and routes the
@@ -314,13 +316,14 @@ pub struct EndpointCounters {
     /// Client Initials the new connection gate turned away (`new_connection_attempts_rejected`).
     pub gate_refusals: u32,
     /// Packets processed in the datagram that [`accept`](Endpoint::accept) hands its new
-    /// connection, which a [`RecvSummary`] does not report (`packet_processed`).
+    /// connection and in the 0-RTT datagrams it kept for the connection's ID, which a
+    /// [`RecvSummary`] does not report (`packet_processed`).
     pub accept_packets: u32,
-    /// Packets discarded in that datagram, by reason, at
+    /// Packets discarded in those datagrams, by reason, at
     /// [`PacketDrop::index`](crate::PacketDrop::index), also when the accept fails
     /// (`packet_drop_reason_*`).
     pub accept_drops: [u32; PacketDrop::COUNT],
-    /// Packets buffered in that datagram until they can be opened
+    /// Packets buffered in those datagrams until they can be opened
     /// (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`), but 0-RTT packets, which the
     /// connection's [`ConnCounters::buffered_zero_rtt`](crate::ConnCounters::buffered_zero_rtt)
     /// counts.
@@ -344,11 +347,11 @@ pub struct EndpointCounters {
     pub new_tokens_received: u32,
     /// Tokens that did not decrypt (`token_decrypt_failure`). Not counted.
     pub token_decrypt_failures: u32,
-    /// 0-RTT packets buffered before their connection (`zero_rtt_buffered`). Not counted, as the
-    /// endpoint does not buffer 0-RTT packets.
+    /// 0-RTT datagrams a server endpoint kept for a connection ID it did not know yet, but not
+    /// those it dropped past the ID's limit ([`Endpoint::buffer_early`], `zero_rtt_buffered`).
     pub zero_rtt_buffered: u32,
-    /// Buffered 0-RTT packets pruned (`zero_rtt_buffered_pruned`). Not counted, as the endpoint
-    /// does not buffer 0-RTT packets.
+    /// Connection IDs whose kept 0-RTT datagrams the endpoint dropped to make room for a newer
+    /// ID, each once however many datagrams it held (`zero_rtt_buffered_pruned`).
     pub zero_rtt_buffered_pruned: u32,
     /// Packets routed to the linked worker (`packet_routed_to_linked_worker`). Not counted here:
     /// the driver counts each datagram it hands to the member a [`Route::Predecessor`] names, as
@@ -779,7 +782,10 @@ pub struct Endpoint<P: Prioritizer = MvfstOrder> {
     /// check that the 1-RTT hit path does not make any.
     #[cfg(test)]
     counting_calls: u32,
-    /// What its connections recycle their buffers through.
+    /// 0-RTT datagrams for connection IDs it does not know yet.
+    early: EarlyDatagrams,
+    /// What its connections recycle their buffers through, and what the 0-RTT datagrams it keeps
+    /// in `early` take their buffers from.
     pools: EndpointPools,
     _plug: PhantomData<fn() -> P>,
 }
@@ -813,6 +819,108 @@ impl EndpointPools {
     /// Returns whether `a` and `b` are handles on the same pools.
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         a.datagrams.same(&b.datagrams) && a.pages.same(&b.pages)
+    }
+}
+
+/// The most connection IDs whose 0-RTT datagrams a server endpoint keeps, as mvfst does.
+const EARLY_IDS: usize = 20;
+/// The most 0-RTT datagrams it keeps for each, as mvfst does.
+const EARLY_PER_ID: usize = 20;
+
+/// 0-RTT datagrams for connection IDs a server does not know yet, kept until an Initial creates
+/// their connection. A new ID past [`EARLY_IDS`] evicts the ID whose first datagram came first,
+/// whatever came for it since, as mvfst's cache does.
+#[derive(Debug, Default)]
+struct EarlyDatagrams {
+    /// A slot for each ID, at most [`EARLY_IDS`]. A slot whose ID was replayed is free and keeps
+    /// its storage for the next ID.
+    slots: Vec<EarlySlot>,
+    /// The IDs taken so far, which orders the slots by their first datagram.
+    taken: u64,
+}
+
+/// What [`EarlyDatagrams::keep`] did with a datagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// It kept the datagram.
+    Kept,
+    /// It kept the datagram for a new ID, which evicted the ID whose first datagram came first.
+    Evicted,
+    /// It dropped the datagram, as its ID holds [`EARLY_PER_ID`] datagrams.
+    Full,
+}
+
+/// The 0-RTT datagrams kept for one connection ID.
+#[derive(Debug)]
+struct EarlySlot {
+    /// The ID, or `None` for a free slot.
+    dcid: Option<ConnectionId>,
+    /// The ID's place in the order of first datagrams.
+    first: u64,
+    /// Its datagrams, oldest first, each with its metadata and a buffer from the pool.
+    datagrams: Vec<(RxMeta, Vec<u8>)>,
+}
+
+impl EarlyDatagrams {
+    /// Keeps a copy of `datagram`, for `dcid`, in a buffer from `pool`, unless `dcid` holds
+    /// [`EARLY_PER_ID`] datagrams. The buffers of an ID it evicts go back to `pool`.
+    fn keep(
+        &mut self,
+        dcid: ConnectionId,
+        meta: &RxMeta,
+        datagram: &[u8],
+        pool: &DatagramPool,
+    ) -> Kept {
+        if let Some(slot) = self.slots.iter_mut().find(|slot| slot.dcid == Some(dcid)) {
+            if slot.datagrams.len() >= EARLY_PER_ID {
+                return Kept::Full;
+            }
+            slot.datagrams.push((*meta, pool.copy(datagram)));
+            return Kept::Kept;
+        }
+        let first = self.taken;
+        self.taken += 1;
+        let (slot, evicted) = self.free_slot(pool);
+        slot.dcid = Some(dcid);
+        slot.first = first;
+        slot.datagrams.push((*meta, pool.copy(datagram)));
+        if evicted { Kept::Evicted } else { Kept::Kept }
+    }
+
+    /// Returns a free slot, evicting the oldest ID when every slot holds one, and whether it did.
+    fn free_slot(&mut self, pool: &DatagramPool) -> (&mut EarlySlot, bool) {
+        if let Some(index) = self.slots.iter().position(|slot| slot.dcid.is_none()) {
+            return (&mut self.slots[index], false);
+        }
+        if self.slots.len() < EARLY_IDS {
+            self.slots.push(EarlySlot {
+                dcid: None,
+                first: 0,
+                datagrams: Vec::with_capacity(EARLY_PER_ID),
+            });
+            let slot = self
+                .slots
+                .last_mut()
+                .expect("should hold the slot just pushed");
+            return (slot, false);
+        }
+        let oldest = self
+            .slots
+            .iter_mut()
+            .min_by_key(|slot| slot.first)
+            .expect("should hold EARLY_IDS slots");
+        pool.recycle_all(oldest.datagrams.drain(..).map(|(_, data)| data));
+        (oldest, true)
+    }
+
+    /// Takes the slot of `dcid`, which is then free, if it holds one.
+    fn take(&mut self, dcid: &ConnectionId) -> Option<&mut EarlySlot> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.dcid.as_ref() == Some(dcid))?;
+        slot.dcid = None;
+        Some(slot)
     }
 }
 
@@ -919,6 +1027,7 @@ impl<P: Prioritizer> Endpoint<P> {
             counters: EndpointCounters::default(),
             #[cfg(test)]
             counting_calls: 0,
+            early: EarlyDatagrams::default(),
             pools: EndpointPools::new(),
             _plug: PhantomData,
         }
@@ -963,6 +1072,44 @@ impl<P: Prioritizer> Endpoint<P> {
             return Route::Existing(key);
         }
         self.route_rest(now, meta, datagram, header, false)
+    }
+
+    /// Keeps a 0-RTT datagram for a connection ID the server does not know yet, which
+    /// [`route`](Self::route) dropped as [`RxDropReason::UnknownConnection`], until an Initial for
+    /// that ID creates its connection: [`accept`](Self::accept) then feeds it the ID's datagrams.
+    /// The driver offers a datagram only once it has decided that it is this worker's. A server
+    /// endpoint takes 0-RTT long headers of the versions it serves; a client endpoint takes
+    /// nothing. As mvfst does, it keeps up to 20 datagrams for each of up to 20 IDs, in buffers
+    /// from its pool, drops a datagram past its ID's 20, and makes room for a new ID by evicting
+    /// the ID whose first datagram came first. Returns whether it took the datagram, kept or
+    /// dropped past the limit.
+    pub fn buffer_early(&mut self, meta: &RxMeta, datagram: &[u8]) -> bool {
+        let Some(server) = &self.server else {
+            return false;
+        };
+        let Ok(Header::Protected(header)) = Header::parse(datagram, self.config.local_cid_len())
+        else {
+            return false;
+        };
+        let takes = header
+            .version()
+            .is_some_and(|version| server.versions().contains(&version));
+        if header.ty() != PacketType::ZeroRtt || !takes {
+            return false;
+        }
+        let Ok(dcid) = ConnectionId::new(header.dcid()) else {
+            return false;
+        };
+        let kept = self.early.keep(dcid, meta, datagram, &self.pools.datagrams);
+        // mvfst drops a datagram past its ID's limit without a count.
+        if kept == Kept::Full {
+            return true;
+        }
+        if kept == Kept::Evicted {
+            bump(&mut self.counters.zero_rtt_buffered_pruned);
+        }
+        bump(&mut self.counters.zero_rtt_buffered);
+        true
     }
 
     /// Routes what [`route`](Self::route) leaves: long headers, datagrams that do not parse, and
@@ -1510,7 +1657,9 @@ impl<P: Prioritizer> Endpoint<P> {
     }
 
     /// Creates and routes the server connection for an Initial, to be stored by the driver under
-    /// `key`. Fails with [`AcceptError::Undecryptable`] unless a packet of its datagram decrypts.
+    /// `key`, and feeds it the 0-RTT datagrams kept for the Initial's Destination Connection ID
+    /// ([`buffer_early`](Self::buffer_early)). Fails with [`AcceptError::Undecryptable`] unless a
+    /// packet of its datagram decrypts, which leaves the kept datagrams where they are.
     pub fn accept<R: Random>(
         &mut self,
         cx: &mut Inputs<'_, R>,
@@ -1566,6 +1715,9 @@ impl<P: Prioritizer> Endpoint<P> {
         if summary.packets == 0 {
             return Err(AcceptError::Undecryptable);
         }
+        // Before the routes, so that a panic while a kept datagram is read, which the driver
+        // contains to this attempt, leaves no route to a connection the endpoint never returned.
+        self.replay_early(cx.now, &incoming.dcid, &mut conn);
         let chosen_routed = self.insert_route(incoming.dcid, key);
         let own_routed = self.insert_route(local_cid, key);
         debug_assert!(
@@ -1574,6 +1726,27 @@ impl<P: Prioritizer> Endpoint<P> {
         );
         self.counters.count_draws(draws);
         Ok(conn)
+    }
+
+    /// Feeds `conn`, just created for the client's first Destination Connection ID `dcid`, the
+    /// 0-RTT datagrams kept for that ID, oldest first, each with its own metadata, so that one
+    /// from another address than the Initial's is dropped as a peer address change. The buffers
+    /// go back to the pool.
+    fn replay_early(&mut self, now: Instant, dcid: &ConnectionId, conn: &mut Connection<P>) {
+        let Some(slot) = self.early.take(dcid) else {
+            return;
+        };
+        for (meta, mut data) in slot.datagrams.drain(..) {
+            let summary = conn.recv_batch(
+                now,
+                &mut [RxDatagram {
+                    meta: &meta,
+                    data: &mut data,
+                }],
+            );
+            self.counters.count_accept(&summary);
+            self.pools.datagrams.recycle(data);
+        }
     }
 
     /// Creates a client connection to `remote`, to be stored by the driver under `key`.
@@ -1846,6 +2019,27 @@ impl<P: Prioritizer> Endpoint<P> {
     #[cfg(test)]
     pub(crate) fn pages(&self) -> &PagePool {
         &self.pools.pages
+    }
+
+    /// Returns the 0-RTT datagrams it keeps for the connection ID `dcid`, for tests.
+    #[cfg(test)]
+    pub(crate) fn early_datagrams_of(&self, dcid: &[u8]) -> usize {
+        self.early
+            .slots
+            .iter()
+            .find(|slot| slot.dcid.as_ref().is_some_and(|id| &id[..] == dcid))
+            .map_or(0, |slot| slot.datagrams.len())
+    }
+
+    /// Returns the 0-RTT datagrams it keeps for connection IDs it does not know, for tests.
+    #[cfg(test)]
+    pub(crate) fn early_datagrams(&self) -> usize {
+        self.early
+            .slots
+            .iter()
+            .filter(|slot| slot.dcid.is_some())
+            .map(|slot| slot.datagrams.len())
+            .sum()
     }
 }
 
@@ -4925,5 +5119,267 @@ mod tests {
         summary.count_drop(PacketDrop::DecryptionErrorInitial);
         counters.count_accept(&summary);
         assert_eq!(counters, full);
+    }
+
+    /// Returns a 0-RTT packet with the connection IDs of `initial`, a client's first Initial. Its
+    /// payload is not encrypted: the buffer reads only the header, and a server without early data
+    /// drops it as [`PacketDrop::DecryptionError0Rtt`].
+    fn zero_rtt_like(initial: &[u8]) -> Vec<u8> {
+        let dcid_len = usize::from(initial[5]);
+        let scid_len = usize::from(initial[6 + dcid_len]);
+        // The long header form, the fixed bit and the 0-RTT type, then the Initial's version and
+        // connection IDs, a Length of 40 and the rest of the packet.
+        let mut datagram = vec![0xd0];
+        datagram.extend_from_slice(&initial[1..7 + dcid_len + scid_len]);
+        datagram.extend_from_slice(&[0x40, 40]);
+        datagram.resize(datagram.len() + 40, 0x33);
+        datagram
+    }
+
+    /// Returns the first datagrams of `count` clients, each with its own connection IDs.
+    fn first_datagrams(setup: &Setup, now: Instant, count: u64) -> Vec<Vec<u8>> {
+        (0..count)
+            .map(|seed| client_seeded(setup, now, 100 + seed).1)
+            .collect()
+    }
+
+    /// Accepts `incoming` as connection `index`, and returns the endpoint's counters.
+    fn accept_early(
+        endpoint: &mut Endpoint,
+        setup: &Setup,
+        now: Instant,
+        incoming: Incoming,
+        index: u32,
+    ) -> EndpointCounters {
+        let mut rng = TestRng::new(u64::from(index));
+        let mut cx = Inputs {
+            now,
+            unix_now: unix_now(),
+            rng: &mut rng,
+        };
+        let key = ConnKey {
+            index,
+            generation: 1,
+        };
+        endpoint
+            .accept(
+                &mut cx,
+                key,
+                incoming,
+                &setup.pair().server,
+                ConnOptions::default(),
+            )
+            .unwrap();
+        endpoint.take_counters()
+    }
+
+    #[test]
+    fn a_21st_connection_id_evicts_the_one_buffered_first() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let initials = first_datagrams(&setup, now, 21);
+        let early: Vec<Vec<u8>> = initials
+            .iter()
+            .map(|initial| zero_rtt_like(initial))
+            .collect();
+        for datagram in &early[..20] {
+            assert!(endpoint.buffer_early(&meta(now), datagram));
+        }
+        // A second datagram for the first ID does not save it: the ID buffered first goes first.
+        assert!(endpoint.buffer_early(&meta(now), &early[0]));
+        assert!(endpoint.buffer_early(&meta(now), &early[20]));
+        let counters = endpoint.take_counters();
+        assert_eq!(
+            (
+                counters.zero_rtt_buffered,
+                counters.zero_rtt_buffered_pruned
+            ),
+            (22, 1),
+            "one ID pruned, with its two datagrams"
+        );
+        assert_eq!(endpoint.early_datagrams(), 20);
+        assert_eq!(
+            endpoint.pools.datagrams.spare_buffers(),
+            1,
+            "the first ID's two buffers went back to the pool, and the 21st ID's datagram took one"
+        );
+        let last = incoming(endpoint.route(now, &meta(now), &initials[20]));
+        let counters = accept_early(&mut endpoint, &setup, now, last, 1);
+        assert_eq!(
+            counters.accept_drops[PacketDrop::DecryptionError0Rtt.index()],
+            1,
+            "the 21st ID's datagram is replayed"
+        );
+        let first = incoming(endpoint.route(now, &meta(now), &initials[0]));
+        let counters = accept_early(&mut endpoint, &setup, now, first, 2);
+        assert_eq!(
+            counters.accept_drops[PacketDrop::DecryptionError0Rtt.index()],
+            0,
+            "the first ID has nothing to replay"
+        );
+        assert_eq!(endpoint.early_datagrams(), 19);
+    }
+
+    #[test]
+    fn an_endpoint_keeps_at_most_20_datagrams_for_each_of_20_connection_ids() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let initials = first_datagrams(&setup, now, 25);
+        for initial in &initials {
+            let datagram = zero_rtt_like(initial);
+            for _ in 0..25 {
+                assert!(endpoint.buffer_early(&meta(now), &datagram));
+            }
+        }
+        assert_eq!(endpoint.early_datagrams(), 400);
+        let held: Vec<usize> = initials
+            .iter()
+            .map(|initial| endpoint.early_datagrams_of(&initial[6..6 + usize::from(initial[5])]))
+            .collect();
+        let mut expected = vec![0; 5];
+        expected.resize(25, 20);
+        assert_eq!(held, expected, "20 for each of the 20 newest IDs");
+        let counters = endpoint.take_counters();
+        assert_eq!(
+            (
+                counters.zero_rtt_buffered,
+                counters.zero_rtt_buffered_pruned
+            ),
+            (500, 5),
+            "the datagrams past an ID's 20 are dropped without a count"
+        );
+    }
+
+    #[test]
+    fn only_a_server_endpoint_takes_0rtt_packets_and_only_of_its_versions() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let early = zero_rtt_like(&client(&setup, now).1);
+        let mut handshake = early.clone();
+        // The long header form, the fixed bit and the Handshake type.
+        handshake[0] = 0xe0;
+        let mvfst = Setup {
+            client_versions: vec![Version::MVFST],
+            ..Setup::default()
+        };
+        let other_version = zero_rtt_like(&client(&mvfst, now).1);
+        let mut endpoint = server(&setup);
+        assert!(
+            !endpoint.buffer_early(&meta(now), &handshake),
+            "a Handshake packet"
+        );
+        assert!(
+            !endpoint.buffer_early(&meta(now), &other_version),
+            "a version the server does not take"
+        );
+        let mut client_endpoint = Endpoint::new(setup.pair().endpoint, None);
+        assert!(
+            !client_endpoint.buffer_early(&meta(now), &early),
+            "a client endpoint"
+        );
+        assert_eq!(
+            (
+                endpoint.early_datagrams(),
+                client_endpoint.early_datagrams()
+            ),
+            (0, 0)
+        );
+        assert!(endpoint.buffer_early(&meta(now), &early), "a 0-RTT packet");
+    }
+
+    #[cfg(feature = "aws-lc-rs")]
+    #[test]
+    fn a_panic_while_a_kept_datagram_is_fed_to_a_new_connection_leaves_no_route_to_it() {
+        use std::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
+
+        use rustls::server::ClientHello;
+        use rustls::server::ResolvesServerCert;
+        use rustls::sign::CertifiedKey;
+
+        /// A certificate resolver that panics, as an application's may.
+        #[derive(Debug)]
+        struct PanickingResolver;
+
+        impl ResolvesServerCert for PanickingResolver {
+            fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+                panic!("an application bug in a certificate resolver");
+            }
+        }
+
+        let now = test_epoch();
+        // A post-quantum ClientHello takes two Initials. The rest of it comes behind a kept
+        // 0-RTT packet, so the server calls its certificate resolver as it reads the kept datagram.
+        let setup = Setup {
+            pq: true,
+            ..Setup::default()
+        };
+        let (rustls_server, rustls_client) = setup.rustls();
+        let mut tls = rustls::ServerConfig::clone(&rustls_server);
+        tls.cert_resolver = Arc::new(PanickingResolver);
+        let config = setup.pair_with(Arc::new(tls).into(), rustls_client.into());
+        let mut endpoint = Endpoint::new(config.endpoint, Some(config.server.clone()));
+        let (mut conn, first) = client(&setup, now);
+        let second = next_datagram(&mut conn, now);
+        let kept = [zero_rtt_like(&first), second.clone()].concat();
+        let incoming = incoming(endpoint.route(now, &meta(now), &first));
+        assert!(endpoint.buffer_early(&meta(now), &kept));
+        let mut rng = TestRng::new(2);
+        let mut cx = Inputs {
+            now,
+            unix_now: unix_now(),
+            rng: &mut rng,
+        };
+        let accepted = catch_unwind(AssertUnwindSafe(|| {
+            endpoint.accept(
+                &mut cx,
+                KEY,
+                incoming,
+                &config.server,
+                ConnOptions::default(),
+            )
+        }));
+        assert!(accepted.is_err(), "the resolver panics");
+        // The driver frees the attempt's key, so the client's next Initial starts a new attempt.
+        assert_eq!(endpoint.route_count(), 0);
+        let route = endpoint.route(now, &meta(now), &second);
+        assert!(
+            matches!(route, Route::Accept(_)),
+            "the second Initial goes to a new attempt: {route:?}"
+        );
+    }
+
+    #[test]
+    fn an_initial_that_does_not_open_leaves_the_datagrams_kept_for_its_id() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (_, initial) = client(&setup, now);
+        let dcid = &initial[6..6 + usize::from(initial[5])];
+        // Past the header and the header protection sample, so only the packet's AEAD fails.
+        let mut forged = initial.clone();
+        forged[100] ^= 0xff;
+        assert!(endpoint.buffer_early(&meta(now), &zero_rtt_like(&initial)));
+        // Anyone can forge an Initial for an ID whose 0-RTT came first, so one that does not open
+        // takes nothing.
+        let incoming = offer(&mut endpoint, now, &forged);
+        let error = accept_as_key(&mut endpoint, &setup, now, incoming).unwrap_err();
+        assert!(matches!(error, AcceptError::Undecryptable), "{error:?}");
+        assert_eq!(
+            endpoint.early_datagrams_of(dcid),
+            1,
+            "the datagram stays kept"
+        );
+        let incoming = offer(&mut endpoint, now, &initial);
+        accept_as_key(&mut endpoint, &setup, now, incoming).unwrap();
+        let counters = endpoint.take_counters();
+        assert_eq!(
+            counters.accept_drops[PacketDrop::DecryptionError0Rtt.index()],
+            1,
+            "the client's own Initial is fed the kept datagram"
+        );
+        assert_eq!(endpoint.early_datagrams(), 0);
     }
 }

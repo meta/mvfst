@@ -8,18 +8,19 @@
 //! Buffering packets until their keys arrive does not allocate once the endpoint's pool holds
 //! buffers, on a server, 0-RTT included, or a client, and replaying a server's buffered 0-RTT
 //! allocates nothing per packet. Neither does queuing and sealing a datagram from shared parts or
-//! an attempt that seals a PING. Census tests count what one side of a connected pair allocates on
-//! a steady path after a warm-up: bulk send with ACK processing, also with BBRv3 and pacing and on
-//! 64 incremental streams, bulk receive with consume, also under one percent loss,
-//! DATAGRAM receive, and a loss and retransmit cycle, plus a forged Initial through route and
-//! accept. Stream censuses count what a receive buffer allocates for in-order read cycles,
-//! published at each insert or once per batch, and for a short request, whose bytes the application
-//! either drops or holds, and what a send buffer allocates for in-order ACKs and for a first push
-//! after a reaped stream. Key censuses count what one level's key set and one key update built from
-//! raw traffic secrets allocate. The census of a path that is already clean asserts 0, the
-//! short-request and first-push censuses pin their count, and the other censuses assert their count
-//! as an upper bound. A global allocator counts every allocation on each test's thread, and the
-//! binary holds only these tests.
+//! an attempt that seals a PING. Once warm, a server endpoint also keeps, evicts and replays 0-RTT
+//! datagrams for connection IDs it does not know yet without allocating. Census tests count what
+//! one side of a connected pair allocates on a steady path after a warm-up: bulk send with ACK
+//! processing, also with BBRv3 and pacing and on 64 incremental streams, bulk receive with consume,
+//! also under one percent loss, DATAGRAM receive, and a loss and retransmit cycle, plus a forged
+//! Initial through route and accept. Stream censuses count what a receive buffer allocates for
+//! in-order read cycles, published at each insert or once per batch, and for a short request, whose
+//! bytes the application either drops or holds, and what a send buffer allocates for in-order ACKs
+//! and for a first push after a reaped stream. Key censuses count what one level's key set and one
+//! key update built from raw traffic secrets allocate. The census of a path that is already clean
+//! asserts 0, the short-request and first-push censuses pin their count, and the other censuses
+//! assert their count as an upper bound. A global allocator counts every allocation on each test's
+//! thread, and the binary holds only these tests.
 //!
 //! Bulk send is counted under the version 2 connection ID layout too, where route misses that
 //! drop allocate nothing.
@@ -53,6 +54,7 @@ use mvfstr_proto::Endpoint;
 use mvfstr_proto::EndpointConfig;
 use mvfstr_proto::InlineSealer;
 use mvfstr_proto::Inputs;
+use mvfstr_proto::PacketDrop;
 use mvfstr_proto::Random;
 use mvfstr_proto::Route;
 use mvfstr_proto::RxDatagram;
@@ -80,6 +82,7 @@ use mvfstr_proto::testing::Loss;
 use mvfstr_proto::testing::Pair;
 use mvfstr_proto::testing::PairConfig;
 use mvfstr_proto::testing::TestRng;
+use mvfstr_proto::testing::VecSink;
 use mvfstr_tls::ManualTimeProvider;
 use mvfstr_tls::ServerVerification;
 use mvfstr_tls::TlsConnId;
@@ -91,6 +94,7 @@ use mvfstr_wire::PacketType;
 use rustls::NamedGroup;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::pki_types::ServerName;
 use rustls::pki_types::UnixTime;
 
 thread_local! {
@@ -430,6 +434,163 @@ fn buffered_0rtt_allocates_nothing_once_the_endpoints_pool_holds_buffers() {
         replay, replay_alone,
         "replaying the copies allocates nothing"
     );
+}
+
+/// Returns a 0-RTT packet with the connection IDs of `initial`, a client's first Initial. Its
+/// payload is not encrypted, so a server without early data drops it when it is replayed.
+fn zero_rtt_like(initial: &[u8]) -> Vec<u8> {
+    let dcid_len = usize::from(initial[5]);
+    let scid_len = usize::from(initial[6 + dcid_len]);
+    // The long header form, the fixed bit and the 0-RTT type, then the Initial's version and
+    // connection IDs, a Length of 40 and the rest of the packet.
+    let mut datagram = vec![0xd0];
+    datagram.extend_from_slice(&initial[1..7 + dcid_len + scid_len]);
+    datagram.extend_from_slice(&[0x40, 40]);
+    datagram.resize(datagram.len() + 40, 0x33);
+    datagram
+}
+
+/// Returns the first datagram of a new client of `config`, whose connection IDs come from `seed`.
+fn client_initial(config: &PairConfig, now: Instant, seed: u64) -> Vec<u8> {
+    let mut endpoint = Endpoint::new(config.endpoint.clone(), None);
+    let mut rng = TestRng::new(seed);
+    let mut cx = Inputs {
+        now,
+        unix_now: unix_now(),
+        rng: &mut rng,
+    };
+    let key = ConnKey {
+        index: 1,
+        generation: 1,
+    };
+    let mut conn = endpoint
+        .connect(
+            &mut cx,
+            key,
+            "10.0.0.2:4433".parse().expect("an address"),
+            ServerName::try_from("localhost").expect("a server name"),
+            &config.client,
+            ConnOptions::default(),
+        )
+        .expect("a client connection");
+    let limits = TxLimits {
+        now,
+        max_segments: 1,
+        max_datagram: 1500,
+        max_bytes: u32::MAX,
+        epoch: None,
+    };
+    let mut sink = VecSink::new(1500);
+    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    sink.take().remove(0).data
+}
+
+/// What one round of [`early_round`] allocated.
+struct EarlyRound {
+    /// While the endpoint buffered and evicted.
+    buffering: usize,
+    /// While it accepted the Initial whose datagrams it replayed.
+    replaying: usize,
+    /// While a twin endpoint that buffered nothing accepted the same Initial.
+    alone: usize,
+}
+
+/// Has `endpoint` buffer 20 0-RTT datagrams for each client of `initials`, of which the last
+/// evicts the oldest ID it holds, then accept the last client's Initial as connection `index`,
+/// which replays its datagrams. `twin`, which buffers nothing, accepts the same Initial.
+fn early_round(
+    endpoint: &mut Endpoint,
+    twin: &mut Endpoint,
+    config: &PairConfig,
+    now: Instant,
+    initials: &[Vec<u8>],
+    index: u32,
+) -> EarlyRound {
+    let meta = RxMeta {
+        src: "10.0.0.1:50000".parse().expect("an address"),
+        dst_ip: Some("10.0.0.2".parse().expect("an address")),
+        ecn: Ecn::NotEct,
+        ttl: None,
+        stride: 0,
+        rx_time: RxTime::at(now),
+    };
+    let early: Vec<Vec<u8>> = initials
+        .iter()
+        .map(|initial| zero_rtt_like(initial))
+        .collect();
+    let before = ALLOCATIONS.with(Cell::get);
+    for datagram in &early {
+        for _ in 0..20 {
+            assert!(endpoint.buffer_early(&meta, datagram));
+        }
+    }
+    let buffering = ALLOCATIONS.with(Cell::get) - before;
+    let counters = endpoint.take_counters();
+    assert_eq!(counters.zero_rtt_buffered as usize, 20 * initials.len());
+    assert!(counters.zero_rtt_buffered_pruned > 0, "an ID is evicted");
+    let last = initials.last().expect("an Initial");
+    let accept = |endpoint: &mut Endpoint| {
+        let Route::Accept(incoming) = endpoint.route(now, &meta, last) else {
+            panic!("the endpoint offers the Initial for acceptance");
+        };
+        let mut rng = TestRng::new(7);
+        let mut cx = Inputs {
+            now,
+            unix_now: unix_now(),
+            rng: &mut rng,
+        };
+        let key = ConnKey {
+            index,
+            generation: 1,
+        };
+        let before = ALLOCATIONS.with(Cell::get);
+        let conn = endpoint
+            .accept(
+                &mut cx,
+                key,
+                incoming,
+                &config.server,
+                ConnOptions::default(),
+            )
+            .expect("the endpoint accepts the Initial");
+        let allocations = ALLOCATIONS.with(Cell::get) - before;
+        drop(conn);
+        allocations
+    };
+    let replaying = accept(endpoint);
+    let alone = accept(twin);
+    assert_eq!(
+        endpoint.take_counters().accept_drops[PacketDrop::DecryptionError0Rtt.index()],
+        20,
+        "the last ID's datagrams are replayed"
+    );
+    EarlyRound {
+        buffering,
+        replaying,
+        alone,
+    }
+}
+
+#[test]
+fn early_datagrams_are_buffered_evicted_and_replayed_without_allocating_once_warm() {
+    let config = lossless();
+    let server = || Endpoint::new(config.endpoint.clone(), Some(config.server.clone()));
+    let (mut endpoint, mut twin) = (server(), server());
+    let now = epoch();
+    let first: Vec<Vec<u8>> = (0..21)
+        .map(|seed| client_initial(&config, now, seed))
+        .collect();
+    let second: Vec<Vec<u8>> = (100..121)
+        .map(|seed| client_initial(&config, now, seed))
+        .collect();
+    let warm = early_round(&mut endpoint, &mut twin, &config, now, &first, 1);
+    assert!(
+        warm.buffering > 0,
+        "the first round fills the pool and the slots"
+    );
+    let round = early_round(&mut endpoint, &mut twin, &config, now, &second, 2);
+    assert_eq!(round.buffering, 0, "buffering and evicting reuse them");
+    assert_eq!(round.replaying, round.alone, "replaying allocates nothing");
 }
 
 #[test]

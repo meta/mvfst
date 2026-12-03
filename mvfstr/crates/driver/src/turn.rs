@@ -4100,6 +4100,15 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     replies.extend(self.accept(server, now, incoming));
                 }
                 Route::Stateless(reply) => replies.push(reply),
+                // Steering hands this worker the long headers for the IDs that went to it.
+                Route::Drop(RxDropReason::UnknownConnection) => {
+                    self.buffer_early(
+                        &mut self.endpoint.borrow_mut(),
+                        now,
+                        &waiting.meta,
+                        &waiting.datagram,
+                    );
+                }
                 Route::Drop(_) => {}
                 // This worker forwards only what its socket receives.
                 Route::OtherWorker(_) => self.forward_dropped.set(self.forward_dropped.get() + 1),
@@ -4207,6 +4216,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     Route::Drop(RxDropReason::UnknownConnection) => {
                         if self.steer(now, meta, datagram, false) {
                             self.stats.borrow_mut().steered_unknown();
+                        } else {
+                            self.buffer_early(&mut endpoint, now, meta, datagram);
                         }
                     }
                     Route::Drop(_) => {}
@@ -4279,6 +4290,19 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             &self.forward_dropped
         };
         count.set(count.get() + 1);
+    }
+
+    /// Offers `endpoint` a long header for an unknown connection that is this worker's, such as
+    /// 0-RTT that came before its Initial, and counts what its buffer took. With steering, the
+    /// worker that buffers an ID's datagrams keeps the ID's Initial.
+    fn buffer_early(&self, endpoint: &mut Endpoint, now: Instant, meta: &RxMeta, datagram: &[u8]) {
+        if !endpoint.buffer_early(meta, datagram) {
+            return;
+        }
+        self.stats.borrow_mut().buffered_unknown();
+        if let Some(steering) = &self.steering {
+            steering.keep(now, datagram);
+        }
     }
 
     /// Hands a datagram to the worker steering picks for it: a datagram of a new connection

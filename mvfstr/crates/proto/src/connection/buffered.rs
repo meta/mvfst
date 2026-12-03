@@ -58,7 +58,7 @@ impl DatagramPool {
     }
 
     /// Returns a buffer that holds a copy of `packet`.
-    fn copy(&self, packet: &[u8]) -> Vec<u8> {
+    pub(crate) fn copy(&self, packet: &[u8]) -> Vec<u8> {
         let spare = self.spares().buffers.pop();
         let mut buffer =
             spare.unwrap_or_else(|| Vec::with_capacity(packet.len().max(BUFFER_CAPACITY)));
@@ -73,14 +73,21 @@ impl DatagramPool {
         queue
     }
 
-    fn recycle(&self, buffer: Vec<u8>) {
+    /// Takes back `buffer`, as [`recycle_all`](Self::recycle_all) does.
+    pub(crate) fn recycle(&self, buffer: Vec<u8>) {
         self.recycle_all([buffer]);
+    }
+
+    /// Returns how many spare buffers it holds, for tests.
+    #[cfg(test)]
+    pub(crate) fn spare_buffers(&self) -> usize {
+        self.spares().buffers.len()
     }
 
     /// Keeps up to [`MAX_SPARE_BUFFERS`] of `buffers`. A buffer that grew past
     /// [`BUFFER_CAPACITY`] for a larger packet goes back to the allocator, so that the pool's
     /// spare buffers hold at most about 1.5 MB.
-    fn recycle_all(&self, buffers: impl IntoIterator<Item = Vec<u8>>) {
+    pub(crate) fn recycle_all(&self, buffers: impl IntoIterator<Item = Vec<u8>>) {
         let mut spares = self.spares();
         for mut buffer in buffers {
             if buffer.capacity() <= BUFFER_CAPACITY && spares.buffers.len() < MAX_SPARE_BUFFERS {

@@ -351,7 +351,8 @@ pub struct StatsBlock {
     /// The bytes of those datagrams (`bytes_read`).
     pub bytes_received: u64,
     /// Packets the connections processed: those of their receive batches, those a TLS host's step
-    /// replayed, and those of each new connection's first datagram (`packet_processed`).
+    /// replayed, and those of each new connection's first datagram and of the 0-RTT datagrams the
+    /// endpoint kept for it (`packet_processed`).
     pub packets_processed: u64,
     /// Packets and datagrams dropped for an mvfst `PacketDropReason` named after a
     /// [`PacketDrop`], at its [`index`](PacketDrop::index) (`packet_drop_reason_<R>`): the
@@ -364,14 +365,21 @@ pub struct StatsBlock {
     /// reason and feeds `quic_mvfstr_integrity_limit_drop` instead.
     pub drops: [u64; PacketDrop::COUNT],
     /// Packets the connections buffered until they could open them, in their receive batches and
-    /// in the datagram of each new connection, and the 0-RTT packets servers kept until they
-    /// decided on early data (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`, as mvfst counts
-    /// each 0-RTT or 1-RTT packet it buffers for its keys).
+    /// in the datagrams the endpoint hands each new connection, and the 0-RTT packets servers kept
+    /// until they decided on early data (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`, as
+    /// mvfst counts each 0-RTT or 1-RTT packet it buffers for its keys).
     pub buffered_for_keys: u64,
-    /// Datagrams for unknown connections that no other worker took and that have no other reason,
-    /// and short headers for this worker and process whether or not their stateless reset was
-    /// built (`packet_drop_reason_CONNECTION_NOT_FOUND`).
+    /// Datagrams for unknown connections that no other worker took, that the endpoint neither kept
+    /// as 0-RTT for an unknown connection ID nor dropped past that ID's limit (which mvfst does not
+    /// count either), and that have no other reason, and short headers for this worker and process
+    /// whether or not their stateless reset was built (`packet_drop_reason_CONNECTION_NOT_FOUND`).
     pub connection_not_found: u64,
+    /// 0-RTT datagrams the endpoint kept for connection IDs it did not know yet, until an Initial
+    /// created their connection (`zero_rtt_buffered`).
+    pub zero_rtt_buffered: u64,
+    /// Connection IDs whose kept 0-RTT datagrams the endpoint dropped to make room for a newer
+    /// ID, each once however many datagrams it held (`zero_rtt_buffered_pruned`).
+    pub zero_rtt_buffered_pruned: u64,
     /// Initials that came to an endpoint that does not serve
     /// (`packet_drop_reason_WORKER_NOT_INITIALIZED`).
     pub worker_not_initialized: u64,
@@ -601,8 +609,9 @@ pub(crate) struct Collector {
     /// Bumped by each take; a connection last harvested in an older epoch is harvested at its next
     /// touch.
     epoch: u32,
-    /// `UnknownConnection` drops another worker took, which the endpoint's counters include.
-    steered_unknown: u64,
+    /// `UnknownConnection` drops that another worker or the endpoint's 0-RTT buffer took, which the
+    /// endpoint's counters include.
+    taken_unknown: u64,
     /// The driver's cumulative counts as of the last fold.
     seen_tx: TxCounters,
     seen_src_port_drops: u64,
@@ -898,7 +907,12 @@ impl Collector {
 
     /// Counts an `UnknownConnection` drop that another worker took.
     pub(crate) fn steered_unknown(&mut self) {
-        self.steered_unknown += 1;
+        self.taken_unknown += 1;
+    }
+
+    /// Counts an `UnknownConnection` drop that the endpoint's 0-RTT buffer took.
+    pub(crate) fn buffered_unknown(&mut self) {
+        self.taken_unknown += 1;
     }
 
     /// Counts a connection attempt the application or a quiesce turned away.
@@ -955,14 +969,14 @@ impl Collector {
             conns_rate_limited: _,
             new_tokens_received: _,
             token_decrypt_failures: _,
-            zero_rtt_buffered: _,
-            zero_rtt_buffered_pruned: _,
+            zero_rtt_buffered,
+            zero_rtt_buffered_pruned,
             routed_to_linked_worker: _,
             cid_collisions,
             cid_exhausted,
             cid_draws,
         } = counters;
-        let steered = std::mem::take(&mut self.steered_unknown);
+        let taken = std::mem::take(&mut self.taken_unknown);
         let block = &mut self.block;
         for (total, &count) in block.initials.iter_mut().zip(&initials) {
             *total += u64::from(count);
@@ -971,7 +985,7 @@ impl Collector {
         block.initials_reserved += u64::from(initials_reserved);
         block.drops[PacketDrop::ParseErrorLongHeader.index()] += u64::from(malformed);
         block.connection_not_found +=
-            u64::from(unknown_connection).saturating_sub(steered) + u64::from(not_found);
+            u64::from(unknown_connection).saturating_sub(taken) + u64::from(not_found);
         block.unknown_cid_version += u64::from(unknown_cid_version);
         block.wrong_host += u64::from(wrong_host);
         block.cannot_forward += u64::from(cannot_forward);
@@ -993,6 +1007,8 @@ impl Collector {
         }
         block.cid_collisions += u64::from(cid_collisions);
         block.cid_exhausted += u64::from(cid_exhausted);
+        block.zero_rtt_buffered += u64::from(zero_rtt_buffered);
+        block.zero_rtt_buffered_pruned += u64::from(zero_rtt_buffered_pruned);
     }
 
     /// Adds what the driver's cumulative counts gained since the last call: the server and own
