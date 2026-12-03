@@ -25,6 +25,8 @@ use mvfstr_proto::Version;
 use mvfstr_proto::config::TransportConfigBuilder;
 use mvfstr_tls::ServerVerification;
 use rustls::CipherSuite;
+use rustls::NamedGroup;
+use rustls::client::Resumption;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
@@ -33,13 +35,14 @@ use rustls::time_provider::DefaultTimeProvider;
 
 use crate::flags::CidFormat;
 use crate::flags::Flags;
+use crate::flags::HandshakeKind;
 use crate::flags::MIN_BURST;
 use crate::flags::PACING_TICK_US;
 use crate::flags::QuicVersion;
 use crate::flags::TlsBackend;
 
 /// The application protocol the mvfst tperf server selects.
-const ALPN: &[u8] = b"quic_test";
+pub(crate) const ALPN: &[u8] = b"quic_test";
 
 /// The name the client sends as SNI and the certificate holds, as mvfst tperf's client sends.
 pub(crate) const SERVER_NAME: &str = "tperf";
@@ -166,7 +169,9 @@ pub(crate) fn self_signed()
 /// and mvfst's aliases of them, which mvfst's tperf server accepts too. With `--compat_mvfst`, a
 /// ClientHello of MVFST or its alias may also leave out ALPN, as mvfst's tperf client does. With
 /// `--tls_backend=external` the second value is the rustls config for the TLS host that runs the
-/// handshakes, and `--compat_mvfst` does not apply.
+/// handshakes, and `--compat_mvfst` does not apply. With `--tickets` each connection gets one
+/// session ticket, as mvfst's server writes one, which allows early data, and the server accepts
+/// early data on it; without it the server keeps rustls's tickets, which do not.
 pub(crate) fn server_config(
     flags: &Flags,
 ) -> Result<(Arc<ServerConfig>, Option<Arc<rustls::ServerConfig>>), SetupError> {
@@ -179,14 +184,22 @@ pub(crate) fn server_config(
             key.clone_key(),
             alpn,
         )
-        .map(Arc::new)
     };
-    let main = tls(&[ALPN])?;
+    let mut main = tls(&[ALPN])?;
+    if flags.tickets {
+        main.send_tls13_tickets = 1;
+    }
     let (backend, host_tls) = match flags.tls_backend {
-        TlsBackend::Inline => (ServerTls::Rustls(main), None),
-        TlsBackend::External => (ServerTls::External, Some(main)),
+        TlsBackend::Inline => (ServerTls::Rustls(Arc::new(main)), None),
+        // The host runs the config that accepting early data gives an inline server.
+        TlsBackend::External if flags.tickets => (
+            ServerTls::External,
+            Some(Arc::new(mvfstr_tls::early_data_server_config(&main))),
+        ),
+        TlsBackend::External => (ServerTls::External, Some(Arc::new(main))),
     };
     let mut builder = ServerConfig::builder(backend)
+        .accept_early_data(flags.tickets)
         .transport(server_transport(flags)?)
         .versions(vec![
             Version::V1,
@@ -196,7 +209,7 @@ pub(crate) fn server_config(
             Version::MVFST_ALIAS,
         ]);
     if flags.compat_mvfst && host_tls.is_none() {
-        builder = builder.mvfst_tls(tls(&[])?);
+        builder = builder.mvfst_tls(Arc::new(tls(&[])?));
     }
     Ok((builder.build()?, host_tls))
 }
@@ -230,7 +243,7 @@ pub(crate) fn endpoint_config(flags: &Flags) -> Result<Arc<EndpointConfig>, Setu
 }
 
 /// Returns mvfstr_crypto's default provider, preferring AES-128-GCM as mvfst's tperf peers do.
-fn provider() -> CryptoProvider {
+pub(crate) fn provider() -> CryptoProvider {
     let mut provider = mvfstr_crypto::default_provider();
     provider
         .cipher_suites
@@ -240,18 +253,33 @@ fn provider() -> CryptoProvider {
 
 /// Returns the client's settings: version 1 with ALPN `quic_test`, or with `--quic_version=mvfst`
 /// MVFST without ALPN, as mvfst's tperf client offers. The client accepts any server certificate,
-/// as that client does.
+/// as that client does. Under `--handshakes` it offers only X25519, the group every server of the
+/// handshake bench is compared on, and keeps the session tickets its connections receive unless
+/// `--handshake_kind` is full; with zero_rtt it also sends early data.
 pub(crate) fn client_config(flags: &Flags, peer: IpAddr) -> Result<Arc<ClientConfig>, SetupError> {
     let (version, alpn, policy): (Version, &[&[u8]], AlpnPolicy) = match flags.quic_version {
         QuicVersion::V1 => (Version::V1, &[ALPN], AlpnPolicy::Required),
         QuicVersion::Mvfst => (Version::MVFST, &[], AlpnPolicy::AllowMissing),
     };
-    let tls = mvfstr_tls::client_config(
-        provider(),
+    let mut provider = provider();
+    if flags.handshakes.is_some() {
+        provider
+            .kx_groups
+            .retain(|group| group.name() == NamedGroup::X25519);
+    }
+    let mut tls = mvfstr_tls::client_config(
+        provider,
         Arc::new(DefaultTimeProvider),
         ServerVerification::AcceptAnyCertificate,
         alpn,
     )?;
+    if flags.handshakes.is_some() {
+        let kind = flags.handshake_kind.unwrap_or_default();
+        if kind == HandshakeKind::Full {
+            tls.resumption = Resumption::disabled();
+        }
+        tls.enable_early_data = kind == HandshakeKind::ZeroRtt;
+    }
     Ok(ClientConfig::builder(Arc::new(tls))
         .transport(client_transport(flags, peer)?)
         .versions(vec![version])

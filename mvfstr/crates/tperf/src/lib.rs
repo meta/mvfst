@@ -18,14 +18,24 @@
 //! only when both run on one host, and counts the objects that do not match its flags as bad. The
 //! server prints a `tperf_server_summary` line when SIGINT or SIGTERM ends it.
 //!
-//! [`run_cli`] is the whole program. [`start_hosted_server`] runs its server on a worker that
-//! another event loop drives. The crate builds only on Linux.
+//! Under `--handshakes` the client measures handshakes instead: it makes that many connections one
+//! after another, each with a request and an answer of 64 bytes, as full, resumed or 0-RTT
+//! handshakes (`--handshake_kind`), and prints a `tperf_handshake_summary` line. A server given
+//! `--handshakes` stops after finishing with that many connections, warm-up ones included, and
+//! prints a `tperf_handshake_server_summary` line, which it also prints before failing when SIGINT
+//! or SIGTERM stops it sooner; `--tickets` has it issue tickets that allow early data and accept
+//! early data on them.
+//!
+//! [`run_cli`] is the whole program, and [`run_cli_with`] is the program with a TLS host the
+//! caller supplies for a server's External handshakes. [`start_hosted_server`] runs its server on
+//! a worker that another event loop drives. The crate builds only on Linux.
 
 #![deny(unsafe_code)]
 
 mod client;
 mod config;
 mod flags;
+mod handshake;
 mod manual;
 mod object;
 mod pin;
@@ -44,16 +54,37 @@ pub use crate::config::SetupError;
 pub use crate::flags::FlagError;
 pub use crate::flags::Flags;
 use crate::flags::Mode;
+use crate::flags::TlsBackend;
 use crate::report::closed_line;
+use crate::run::HandshakeStop;
 pub use crate::run::HostedServer;
 pub use crate::run::RunError;
 pub use crate::run::SpawnDriver;
 pub use crate::run::start_hosted_server;
 pub use crate::run::start_hosted_server_with;
+pub use crate::server::ExternalTlsHost;
+use crate::server::MakeHost;
 use crate::signal::SignalSet;
 
 /// Runs tperf with `args`, the arguments after the program name, and returns its exit status.
 pub fn run_cli(args: impl IntoIterator<Item = String>) -> ExitCode {
+    match Flags::parse(args) {
+        Ok(flags) => run(&flags, None),
+        Err(error) => {
+            eprintln!("mvfstr-tperf: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs tperf as [`run_cli`] does, as a server with `--tls_backend=external` whose handshakes run
+/// on the TLS host that `make_host` returns, called on the server's worker thread before its
+/// driver starts, rather than on tperf's rustls host. `args` must name both, `--mode=server` and
+/// `--tls_backend=external`.
+pub fn run_cli_with(
+    args: impl IntoIterator<Item = String>,
+    make_host: impl FnOnce() -> ExternalTlsHost + Send + 'static,
+) -> ExitCode {
     let flags = match Flags::parse(args) {
         Ok(flags) => flags,
         Err(error) => {
@@ -61,6 +92,15 @@ pub fn run_cli(args: impl IntoIterator<Item = String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if flags.mode != Mode::Server || flags.tls_backend != TlsBackend::External {
+        eprintln!("mvfstr-tperf: a supplied TLS host serves --mode=server --tls_backend=external");
+        return ExitCode::FAILURE;
+    }
+    run(&flags, Some(Box::new(make_host)))
+}
+
+/// Runs tperf with `flags`, a server's handshakes on the host `make_host` makes, if given.
+fn run(flags: &Flags, make_host: Option<MakeHost>) -> ExitCode {
     if flags.pin {
         match pin::pin(flags.mode) {
             Ok(cpu) => eprintln!("Pinned to CPU {cpu}"),
@@ -68,8 +108,8 @@ pub fn run_cli(args: impl IntoIterator<Item = String>) -> ExitCode {
         }
     }
     let result = match flags.mode {
-        Mode::Server => serve(&flags),
-        Mode::Client => run::run_client(&flags, &mut io::stdout().lock()),
+        Mode::Server => serve(flags, make_host),
+        Mode::Client => run::run_client(flags, &mut io::stdout().lock()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -81,14 +121,26 @@ pub fn run_cli(args: impl IntoIterator<Item = String>) -> ExitCode {
 }
 
 /// Runs a server until SIGINT or SIGTERM, with a stats line for each connection that closes under
-/// `--stats`, and the server's summary line at the end.
-fn serve(flags: &Flags) -> Result<(), RunError> {
+/// `--stats`, and the server's summary line at the end. Under `--handshakes` it stops once it has
+/// finished with that many connections, and prints its handshake summary line instead; a signal
+/// that comes first stops it too, after the line, as a failure.
+fn serve(flags: &Flags, make_host: Option<MakeHost>) -> Result<(), RunError> {
     // Blocked before the server's threads start, so that they inherit the mask and only the wait
     // below takes the signals.
     let signals = SignalSet::block(&[libc::SIGINT, libc::SIGTERM]).map_err(RunError::Signals)?;
-    let server = run::start_server(flags)?;
+    let server = run::start_server_supplied(flags, make_host)?;
     eprintln!("tperf server started at: {}", server.addr());
     eprintln!("{}", server.startup_line());
+    if let Some(conns) = flags.handshakes {
+        let (stop, tally) = server.wait_handshakes(conns, signals)?;
+        let mut out = io::stdout().lock();
+        writeln!(out, "{}", tally.line()).map_err(RunError::Output)?;
+        out.flush().map_err(RunError::Output)?;
+        return match stop {
+            HandshakeStop::Finished => Ok(()),
+            HandshakeStop::Signal(signal) => Err(RunError::Stopped(signal)),
+        };
+    }
     let summary = server.summary();
     thread::spawn(move || {
         if signals.wait().is_ok() {

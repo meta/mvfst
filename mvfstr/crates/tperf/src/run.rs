@@ -8,6 +8,7 @@
 //! Running either side: one Roxygen worker per side with one endpoint driver on it, on the event
 //! loop `--host_loop` chooses.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::io;
 use std::io::Write;
@@ -17,6 +18,7 @@ use std::net::ToSocketAddrs;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use mvfstr_driver::DriverError;
@@ -25,6 +27,7 @@ use mvfstr_driver::EndpointDriverBuilder;
 use mvfstr_driver::EndpointHandle;
 use mvfstr_driver::HostTimers;
 use mvfstr_driver::QuicApplication;
+use mvfstr_driver::StatsDelta;
 use mvfstr_driver::Steering;
 use mvfstr_driver::WorkBudget;
 use mvfstr_io::Backend;
@@ -52,9 +55,16 @@ use crate::client::Outcome;
 use crate::config;
 use crate::config::SERVER_NAME;
 use crate::config::SetupError;
+use crate::flags::FlagError;
 use crate::flags::Flags;
+use crate::flags::HandshakeKind;
 use crate::flags::HostLoop;
 use crate::flags::Mode;
+use crate::handshake::HandshakeApp;
+use crate::handshake::HandshakeOutcome;
+use crate::handshake::HandshakeServerTally;
+use crate::handshake::HandshakeSession;
+use crate::handshake::HandshakeTally;
 use crate::manual::ManualWorker;
 use crate::manual::io_host;
 use crate::report::ConnTally;
@@ -67,9 +77,12 @@ use crate::report::startup_line;
 use crate::report::summary_line;
 use crate::server::Closed;
 use crate::server::Driver;
+use crate::server::MakeHost;
 use crate::server::ServerApp;
 use crate::server::ServerCounters;
 use crate::server::Settings;
+use crate::server::rustls_host;
+use crate::signal::SignalSet;
 
 /// The capacity of a worker's command queue; each side submits one command.
 const WORKER_COMMANDS: usize = 64;
@@ -87,6 +100,19 @@ const NANOS_PER_SEC: u128 = 1_000_000_000;
 
 /// The connections the server's send buffer has room for, each with one run beyond the horizon.
 const SIZED_CONNECTIONS: usize = 16;
+
+/// Takes what the driver of a server counts, as [`EndpointHandle::take_stats`] does.
+type TakeStats = Box<dyn Fn(&mut StatsDelta)>;
+
+/// Opens a connection of a handshake client.
+type ConnectNext = Box<dyn Fn(HandshakeSession) -> Result<(), String>>;
+
+thread_local! {
+    /// Takes the counts of the server driver that tperf runs on this worker.
+    static SERVER_STATS: RefCell<Option<TakeStats>> = const { RefCell::new(None) };
+    /// Opens the connections of the handshake client that tperf runs on this worker.
+    static HANDSHAKE_CLIENT: RefCell<Option<ConnectNext>> = const { RefCell::new(None) };
+}
 
 /// The worker of one side, on the event loop `--host_loop` chooses.
 enum Worker {
@@ -127,11 +153,12 @@ impl Worker {
 
 /// A server running on its own worker until dropped.
 pub(crate) struct RunningServer {
-    _worker: Worker,
+    worker: Worker,
     addr: SocketAddr,
     startup: String,
     closed: mpsc::Receiver<Closed>,
     summary: ServerSummary,
+    finished: mpsc::Receiver<()>,
 }
 
 /// What a server's summary line reads, from any thread.
@@ -175,6 +202,85 @@ impl RunningServer {
     pub(crate) fn summary(&self) -> ServerSummary {
         self.summary.clone()
     }
+
+    /// Returns the channel that carries a message for each connection the server has finished
+    /// with, in handshake mode.
+    #[cfg(test)]
+    pub(crate) fn finished_connections(&self) -> &mpsc::Receiver<()> {
+        &self.finished
+    }
+
+    /// Returns what the server has counted in handshake mode, as [`handshake_tally`] reads it.
+    #[cfg(test)]
+    pub(crate) fn handshake_tally(&self) -> Result<HandshakeServerTally, RunError> {
+        handshake_tally(&self.worker, &self.summary)
+    }
+
+    /// Waits until the server has finished with `conns` connections in handshake mode, or until
+    /// one of `signals` arrives, which every thread of the process must block, whichever comes
+    /// first. Returns which it was and what the server counted until then.
+    pub(crate) fn wait_handshakes(
+        self,
+        conns: u32,
+        signals: SignalSet,
+    ) -> Result<(HandshakeStop, HandshakeServerTally), RunError> {
+        let Self {
+            worker,
+            summary,
+            finished,
+            ..
+        } = self;
+        let (stop_tx, stop) = mpsc::channel();
+        let signalled = stop_tx.clone();
+        thread::spawn(move || {
+            if let Ok(signal) = signals.wait() {
+                let _ = signalled.send(Some(HandshakeStop::Signal(signal)));
+            }
+        });
+        thread::spawn(move || {
+            let all = (0..conns).try_for_each(|_| finished.recv()).is_ok();
+            // `None` when the worker stopped first.
+            let _ = stop_tx.send(all.then_some(HandshakeStop::Finished));
+        });
+        let stopped = stop.recv().ok().flatten().ok_or(RunError::WorkerGone)?;
+        Ok((stopped, handshake_tally(&worker, &summary)?))
+    }
+}
+
+/// Why a server in handshake mode stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandshakeStop {
+    /// It finished with the connections it was to serve.
+    Finished,
+    /// This signal came first.
+    Signal(libc::c_int),
+}
+
+/// Returns what the server on `worker` with `summary` has counted in handshake mode: its
+/// connections, and what its driver counted of their early data since the last call, read on its
+/// worker. The driver counts a connection whole once it has finished with it.
+fn handshake_tally(
+    worker: &Worker,
+    summary: &ServerSummary,
+) -> Result<HandshakeServerTally, RunError> {
+    let (counted_tx, counted) = mpsc::channel();
+    worker.submit(move |_| {
+        let mut delta = StatsDelta::default();
+        SERVER_STATS.with(|take| {
+            if let Some(take) = take.borrow().as_ref() {
+                take(&mut delta);
+            }
+        });
+        let _ = counted_tx.send(delta.counters);
+    })?;
+    let counters = counted.recv().map_err(|_| RunError::WorkerGone)?;
+    Ok(HandshakeServerTally {
+        conns: summary.counters.tally().conns,
+        zero_rtt_accepted: counters.conn.zero_rtt_accepted,
+        zero_rtt_rejected: counters.conn.zero_rtt_rejected,
+        buffered_for_keys: counters.buffered_for_keys,
+        zero_rtt_buffered: counters.zero_rtt_buffered,
+    })
 }
 
 impl fmt::Debug for RunningServer {
@@ -276,11 +382,12 @@ pub fn start_hosted_server_with<B: Backend>(
     let setup = ServerSetup::new(flags)?;
     let (backend, timers) = open(setup.addr, &backend_options(flags))
         .map_err(|error| RunError::Start(error.to_string()))?;
-    let (addr, caps) = spawn_server(
+    let (addr, caps, _) = spawn_server(
         spawn,
         setup.endpoint,
         setup.settings,
         setup.segments,
+        setup.host,
         |builder| builder.serve(backend, setup.server).host_timers(timers),
     )
     .map_err(RunError::Start)?;
@@ -308,6 +415,9 @@ struct ServerSetup {
     segments: u16,
     closed: mpsc::Receiver<Closed>,
     summary: ServerSummary,
+    finished: mpsc::Receiver<()>,
+    /// Under `--tls_backend=external`, what makes the TLS host of the server's driver.
+    host: Option<MakeHost>,
 }
 
 impl ServerSetup {
@@ -318,11 +428,13 @@ impl ServerSetup {
         let (server, host_tls) = config::server_config(flags)?;
         let transport = Arc::clone(server.transport());
         let (closed_tx, closed) = mpsc::channel();
-        let settings = Settings::new(flags, closed_tx, host_tls);
+        let (finished_tx, finished) = mpsc::channel();
+        let settings = Settings::new(flags, closed_tx, finished_tx);
         let summary = ServerSummary {
             mode: write_mode(flags),
             counters: settings.counters(),
         };
+        let host = host_tls.map(|tls| rustls_host(tls, &summary.counters));
         Ok(Self {
             addr,
             endpoint,
@@ -333,17 +445,44 @@ impl ServerSetup {
             segments: max_segments(flags),
             closed,
             summary,
+            finished,
+            host,
         })
     }
 }
 
 /// Starts a server configured by `flags`.
+#[cfg(test)]
 pub(crate) fn start_server(flags: &Flags) -> Result<RunningServer, RunError> {
-    start_server_with(flags, backend_options(flags))
+    start_server_with(flags, backend_options(flags), None)
 }
 
-/// Starts a server configured by `flags`, with the socket settings `options`.
-fn start_server_with(flags: &Flags, options: MmsgOptions) -> Result<RunningServer, RunError> {
+/// Starts a server configured by `flags`, which must name the External TLS backend, whose
+/// handshakes run on the host that `make_host` makes on the server's worker.
+#[cfg(test)]
+pub(crate) fn start_server_with_host(
+    flags: &Flags,
+    make_host: MakeHost,
+) -> Result<RunningServer, RunError> {
+    start_server_supplied(flags, Some(make_host))
+}
+
+/// Starts a server configured by `flags`, whose External handshakes run on the host that
+/// `make_host` makes on the server's worker, if given, and otherwise on tperf's rustls host.
+pub(crate) fn start_server_supplied(
+    flags: &Flags,
+    make_host: Option<MakeHost>,
+) -> Result<RunningServer, RunError> {
+    start_server_with(flags, backend_options(flags), make_host)
+}
+
+/// Starts a server configured by `flags`, with the socket settings `options`, and with the TLS
+/// host `make_host` makes, if given, for `--tls_backend=external`.
+fn start_server_with(
+    flags: &Flags,
+    options: MmsgOptions,
+    make_host: Option<MakeHost>,
+) -> Result<RunningServer, RunError> {
     let ServerSetup {
         addr,
         endpoint,
@@ -354,7 +493,10 @@ fn start_server_with(flags: &Flags, options: MmsgOptions) -> Result<RunningServe
         segments,
         closed,
         summary,
+        finished,
+        host,
     } = ServerSetup::new(flags)?;
+    let host = make_host.or(host);
     let worker = Worker::new(flags.host_loop)?;
     let (started_tx, started) = mpsc::channel();
     let host_loop = flags.host_loop;
@@ -364,7 +506,7 @@ fn start_server_with(flags: &Flags, options: MmsgOptions) -> Result<RunningServe
             HostLoop::Manual => serve::<HostBackend<ManualHost>>,
         };
         let _ = started_tx.send(serve(
-            worker, endpoint, settings, addr, server, options, segments,
+            worker, endpoint, settings, addr, server, options, segments, host,
         ));
     })?;
     let (addr, caps) = started
@@ -372,7 +514,7 @@ fn start_server_with(flags: &Flags, options: MmsgOptions) -> Result<RunningServe
         .map_err(|_| RunError::WorkerGone)?
         .map_err(RunError::Start)?;
     Ok(RunningServer {
-        _worker: worker,
+        worker,
         addr,
         startup: startup_line(
             &transport,
@@ -383,6 +525,7 @@ fn start_server_with(flags: &Flags, options: MmsgOptions) -> Result<RunningServe
         ),
         closed,
         summary,
+        finished,
     })
 }
 
@@ -390,7 +533,133 @@ fn start_server_with(flags: &Flags, options: MmsgOptions) -> Result<RunningServe
 pub(crate) fn run_client(flags: &Flags, out: &mut impl Write) -> Result<(), RunError> {
     let remote = resolve(flags)?;
     let client = config::client_config(flags, remote.ip())?;
-    run_client_with(flags, remote, client, out).map(drop)
+    match flags.handshakes {
+        Some(measured) => run_handshakes(flags, measured, remote, client, out),
+        None => run_client_with(flags, remote, client, out).map(drop),
+    }
+}
+
+/// Runs a client in handshake mode, which connects to `remote` with the config `client`, one
+/// connection after another: a warm-up connection that fetches a ticket for a resumption, then
+/// `measured` connections. Writes its summary line to `out`. Refuses a `measured` that leaves no
+/// room in a `u32` for the warm-up connection as a bad `--handshakes` value, before connecting.
+fn run_handshakes(
+    flags: &Flags,
+    measured: u32,
+    remote: SocketAddr,
+    client: Arc<ClientConfig>,
+    out: &mut impl Write,
+) -> Result<(), RunError> {
+    let kind = flags.handshake_kind.unwrap_or_default();
+    let warmup = u32::from(kind != HandshakeKind::Full);
+    let connections = warmup.checked_add(measured).ok_or_else(|| {
+        RunError::Flag(FlagError::BadValue {
+            flag: "handshakes".to_owned(),
+            value: measured.to_string(),
+        })
+    })?;
+    let endpoint = config::endpoint_config(flags)?;
+    let options = backend_options(flags);
+    let name =
+        ServerName::try_from(SERVER_NAME).map_err(|error| RunError::Start(error.to_string()))?;
+    let worker = Worker::new(flags.host_loop)?;
+    let (started_tx, started) = mpsc::channel();
+    let host_loop = flags.host_loop;
+    worker.submit(move |worker| {
+        let start = match host_loop {
+            HostLoop::Tokio => start_handshakes::<MmsgBackend>,
+            HostLoop::Manual => start_handshakes::<HostBackend<ManualHost>>,
+        };
+        let _ = started_tx.send(start(worker, endpoint, options, remote, name, client));
+    })?;
+    started
+        .recv()
+        .map_err(|_| RunError::WorkerGone)?
+        .map_err(RunError::Start)?;
+    let (outcomes_tx, outcomes) = mpsc::channel();
+    let mut tally = HandshakeTally::new(kind, warmup);
+    let (mut started, mut drained) = (0, 0);
+    let mut result = Ok(());
+    'conns: for index in 0..connections {
+        let session = HandshakeSession::new(outcomes_tx.clone());
+        let failed = outcomes_tx.clone();
+        worker.submit(move |_| {
+            let connected = HANDSHAKE_CLIENT.with(|connect| match connect.borrow().as_ref() {
+                Some(connect) => connect(session),
+                None => Err("the handshake client has no driver".to_owned()),
+            });
+            if let Err(error) = connected {
+                let _ = failed.send(HandshakeOutcome::NotStarted(error));
+            }
+        })?;
+        started += 1;
+        loop {
+            match outcomes.recv() {
+                Ok(HandshakeOutcome::Answered(handshake)) => {
+                    if index >= warmup {
+                        tally.add(&handshake);
+                    }
+                    break;
+                }
+                Ok(HandshakeOutcome::Drained) => drained += 1,
+                Ok(HandshakeOutcome::Closed(reason)) => {
+                    result = Err(RunError::Closed(reason));
+                    break 'conns;
+                }
+                Ok(HandshakeOutcome::NotStarted(error)) => {
+                    started -= 1;
+                    result = Err(RunError::Start(error));
+                    break 'conns;
+                }
+                Err(_) => {
+                    result = Err(RunError::WorkerGone);
+                    break 'conns;
+                }
+            }
+        }
+    }
+    if result.is_ok() {
+        result = writeln!(out, "{}", tally.line()).map_err(RunError::Output);
+    }
+    while drained < started
+        && let Ok(outcome) = outcomes.recv_timeout(DRAIN_WAIT)
+    {
+        if matches!(outcome, HandshakeOutcome::Drained) {
+            drained += 1;
+        }
+    }
+    worker.shutdown()?;
+    result
+}
+
+/// Starts the driver of a handshake client on `worker`, on backend `B`, and keeps what opens its
+/// connections to `remote` for the commands that open them.
+fn start_handshakes<B: TperfBackend>(
+    worker: &WorkerContext,
+    endpoint: Arc<EndpointConfig>,
+    options: MmsgOptions,
+    remote: SocketAddr,
+    name: ServerName<'static>,
+    client: Arc<ClientConfig>,
+) -> Result<(), String> {
+    let driver = EndpointDriver::<_, B>::builder(endpoint, HandshakeApp)
+        .backend_options(B::options(options))
+        .spawn(worker)
+        .map_err(|error| error.to_string())?;
+    let connect = move |session| {
+        driver
+            .connect(
+                remote,
+                name.clone(),
+                Arc::clone(&client),
+                ConnOptions::default(),
+                session,
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    };
+    HANDSHAKE_CLIENT.with(|slot| *slot.borrow_mut() = Some(Box::new(connect)));
+    Ok(())
 }
 
 /// Runs a client that connects to `remote` with the config `client` and every other setting from
@@ -486,26 +755,42 @@ fn serve<B: TperfBackend>(
     server: Arc<ServerConfig>,
     options: MmsgOptions,
     segments: u16,
+    host: Option<MakeHost>,
 ) -> Result<(SocketAddr, TxCaps), String> {
     // Opened here as the driver would open it, and given to it, as a forward-only group needs.
     let options = B::options(options);
     let backend = B::bind(addr, &options).map_err(|error| error.to_string())?;
-    spawn_server::<B>(OnWorker(worker), endpoint, settings, segments, |builder| {
-        builder.serve(backend, server).backend_options(options)
-    })
+    let (addr, caps, driver) = spawn_server::<B>(
+        OnWorker(worker),
+        endpoint,
+        settings,
+        segments,
+        host,
+        |builder| builder.serve(backend, server).backend_options(options),
+    )?;
+    SERVER_STATS.with(|take| {
+        *take.borrow_mut() = Some(Box::new(move |delta: &mut StatsDelta| {
+            if let Some(driver) = driver.get() {
+                driver.take_stats(delta);
+            }
+        }));
+    });
+    Ok((addr, caps))
 }
 
-/// Starts the server's driver with `spawn`, on backend `B`, after `socket` sets up its server
-/// socket on the builder, and returns the socket's address and capabilities.
+/// Starts the server's driver with `spawn`, on backend `B`, with the TLS host `host` makes, if
+/// given, after `socket` sets up its server socket on the builder, and returns the socket's
+/// address and capabilities, and the driver.
 fn spawn_server<B: Backend>(
     spawn: impl SpawnDriver,
     endpoint: Arc<EndpointConfig>,
     settings: Settings,
     segments: u16,
+    host: Option<MakeHost>,
     socket: impl FnOnce(
         EndpointDriverBuilder<ServerApp<B>, B>,
     ) -> EndpointDriverBuilder<ServerApp<B>, B>,
-) -> Result<(SocketAddr, TxCaps), String> {
+) -> Result<(SocketAddr, TxCaps, Driver<B>), String> {
     let driver = Driver::<B>::default();
     let budget = settings.work_budget;
     let hold = settings.release_hold;
@@ -527,13 +812,22 @@ fn spawn_server<B: Backend>(
     if let Some(hold) = hold {
         builder = builder.release_hold(hold);
     }
+    let mut on_waker = None;
+    if let Some(make) = host {
+        let (host, waker) = make().into_parts();
+        builder = builder.tls_host(host);
+        on_waker = waker;
+    }
     let handle = spawn.spawn(builder).map_err(|error| error.to_string())?;
+    if let (Some(set), Some(waker)) = (on_waker, handle.tls_waker()) {
+        set(waker);
+    }
     let started = handle
         .local_addr()
         .zip(handle.server_caps())
         .ok_or_else(|| "the server driver has no socket".to_owned());
     let _ = driver.set(handle);
-    started
+    started.map(|(addr, caps)| (addr, caps, driver))
 }
 
 /// Starts a client driver on `worker`, on backend `B`, and opens a connection to `remote` for
@@ -710,6 +1004,10 @@ pub enum RunError {
     Output(io::Error),
     /// The server could not block the signals that end it.
     Signals(io::Error),
+    /// A signal stopped a server in handshake mode before it finished with its connections.
+    Stopped(libc::c_int),
+    /// A flag's value cannot run, though it parses.
+    Flag(FlagError),
 }
 
 impl fmt::Display for RunError {
@@ -724,6 +1022,11 @@ impl fmt::Display for RunError {
             Self::WorkerGone => f.write_str("the worker stopped without a result"),
             Self::Output(error) => write!(f, "cannot write the results: {error}"),
             Self::Signals(error) => write!(f, "cannot block SIGINT and SIGTERM: {error}"),
+            Self::Stopped(signal) => write!(
+                f,
+                "signal {signal} stopped the server before it finished with its connections"
+            ),
+            Self::Flag(error) => write!(f, "{error}"),
         }
     }
 }
@@ -737,7 +1040,8 @@ impl std::error::Error for RunError {
             | Self::Signals(error) => Some(error),
             Self::Setup(error) => Some(error),
             Self::Worker(error) => Some(error),
-            Self::Start(_) | Self::Closed(_) | Self::WorkerGone => None,
+            Self::Flag(error) => Some(error),
+            Self::Start(_) | Self::Closed(_) | Self::WorkerGone | Self::Stopped(_) => None,
         }
     }
 }
@@ -756,6 +1060,9 @@ impl From<ManagedWorkerError> for RunError {
 
 #[cfg(test)]
 mod tests {
+    use std::net::UdpSocket;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering as AtomicOrdering;
     use std::task::Context;
     use std::task::Poll;
 
@@ -771,6 +1078,13 @@ mod tests {
     use mvfstr_proto::ConnStats;
     use mvfstr_proto::StreamId;
     use mvfstr_proto::StreamReady;
+    use mvfstr_proto::TlsConnId;
+    use mvfstr_proto::TlsHost;
+    use mvfstr_proto::TlsInput;
+    use mvfstr_proto::TlsPoll;
+    use mvfstr_proto::TlsStep;
+    use mvfstr_tls::testing::RustlsHost;
+    use rustls::time_provider::DefaultTimeProvider;
 
     use super::*;
     use crate::flags::CidFormat;
@@ -779,6 +1093,7 @@ mod tests {
     use crate::object::HEADER_LEN;
     use crate::report;
     use crate::report::format_g;
+    use crate::server::ExternalTlsHost;
 
     /// Returns flags for a `mode` side on IPv4 loopback at `port`, 0 for an ephemeral port.
     fn loopback(mode: Mode, port: u16) -> Flags {
@@ -1150,7 +1465,7 @@ mod tests {
             max_unsent: 1500,
             ..backend_options(&flags)
         };
-        let server = start_server_with(&flags, options).unwrap();
+        let server = start_server_with(&flags, options, None).unwrap();
         client_output(
             &server,
             Flags {
@@ -2592,5 +2907,251 @@ mod tests {
         for key in HOLD_KEYS {
             assert_eq!(served.int(key), 0, "{key} without a hold: {line}");
         }
+    }
+
+    /// The keys of a handshake client's summary line.
+    const HANDSHAKE_KEYS: [&str; 7] = [
+        "kind",
+        "connections",
+        "warmup",
+        "resumed",
+        "early_accepted",
+        "group",
+        "suite",
+    ];
+
+    /// How long a test waits for a server to finish with a connection.
+    const FINISH_WAIT: Duration = Duration::from_secs(10);
+
+    const KINDS: [HandshakeKind; 3] = [
+        HandshakeKind::Full,
+        HandshakeKind::Resumed,
+        HandshakeKind::ZeroRtt,
+    ];
+
+    /// Returns the connections a handshake client of `kind` makes for `measured` measured ones,
+    /// and so the ones its server serves: a resuming client first fetches a ticket.
+    fn served(kind: HandshakeKind, measured: u32) -> u32 {
+        measured + u32::from(kind != HandshakeKind::Full)
+    }
+
+    /// Returns flags for a server on loopback that issues tickets, runs its handshakes on
+    /// `backend` and finishes after `conns` connections.
+    fn handshake_server(backend: TlsBackend, conns: u32) -> Flags {
+        Flags {
+            tls_backend: backend,
+            tickets: true,
+            handshakes: Some(conns),
+            ..loopback(Mode::Server, 0)
+        }
+    }
+
+    /// Runs a client of `measured` handshakes of `kind` against `server`, and returns what it
+    /// printed.
+    fn handshake_client(server: &RunningServer, kind: HandshakeKind, measured: u32) -> String {
+        client_output(
+            server,
+            Flags {
+                handshakes: Some(measured),
+                handshake_kind: Some(kind),
+                duration_secs: 1,
+                ..loopback(Mode::Client, 0)
+            },
+        )
+    }
+
+    /// Waits until `server` has finished with `conns` connections, checks that it finishes with
+    /// no more, and returns what it counted.
+    fn finish(server: &RunningServer, conns: u32, case: &str) -> HandshakeServerTally {
+        for conn in 1..=conns {
+            server
+                .finished_connections()
+                .recv_timeout(FINISH_WAIT)
+                .unwrap_or_else(|error| panic!("{case}: connection {conn} of {conns}: {error}"));
+        }
+        assert!(
+            server
+                .finished_connections()
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "{case}: no connection beyond the client's"
+        );
+        server.handshake_tally().unwrap()
+    }
+
+    /// Checks the summary line in `output` of a client that made `measured` handshakes of `kind`
+    /// with tickets that allow early data.
+    fn check_handshakes(output: &str, kind: HandshakeKind, measured: u64, case: &str) {
+        let summary = read_summary(output, "tperf_handshake_summary", &HANDSHAKE_KEYS);
+        let name = match kind {
+            HandshakeKind::Full => "full",
+            HandshakeKind::Resumed => "resumed",
+            HandshakeKind::ZeroRtt => "zero_rtt",
+        };
+        let resumes = kind != HandshakeKind::Full;
+        let early = kind == HandshakeKind::ZeroRtt;
+        assert_eq!(summary.get("kind"), name, "{case}");
+        assert_eq!(
+            (
+                summary.int("connections"),
+                summary.int("warmup"),
+                summary.int("resumed"),
+                summary.int("early_accepted"),
+            ),
+            (
+                measured,
+                u64::from(resumes),
+                if resumes { measured } else { 0 },
+                if early { measured } else { 0 },
+            ),
+            "{case}: {output}"
+        );
+        assert_eq!(
+            (summary.get("group"), summary.get("suite")),
+            ("X25519", "TLS13_AES_128_GCM_SHA256"),
+            "{case}"
+        );
+    }
+
+    #[test]
+    fn full_resumed_and_zero_rtt_handshakes_run_on_either_tls_backend_and_the_server_finishes_after_its_connections()
+     {
+        for backend in [TlsBackend::Inline, TlsBackend::External] {
+            for kind in KINDS {
+                let case = format!("{backend:?} {kind:?}");
+                let conns = served(kind, 5);
+                let server = start_server(&handshake_server(backend, conns)).unwrap();
+                let output = handshake_client(&server, kind, 5);
+                check_handshakes(&output, kind, 5, &case);
+                let tally = finish(&server, conns, &case);
+                assert_eq!(tally.conns, u64::from(conns), "{case}");
+                let early = if kind == HandshakeKind::ZeroRtt { 5 } else { 0 };
+                assert_eq!(
+                    (tally.zero_rtt_accepted, tally.zero_rtt_rejected),
+                    (early, 0),
+                    "{case}: {tally:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_external_servers_handshakes_run_on_the_drivers_tls_host() {
+        let server = start_server(&Flags {
+            tls_backend: TlsBackend::External,
+            ..loopback(Mode::Server, 0)
+        })
+        .unwrap();
+        let output = client_output(
+            &server,
+            Flags {
+                duration_secs: 1,
+                ..loopback(Mode::Client, 0)
+            },
+        );
+        let parsed =
+            report::parse(&output).unwrap_or_else(|| panic!("no result lines in {output:?}"));
+        assert!(parsed.bytes > 0, "{output}");
+        assert!(
+            server
+                .summary
+                .counters
+                .driver_host_calls
+                .load(AtomicOrdering::Relaxed)
+                > 0,
+            "the driver's TLS phase called the host"
+        );
+    }
+
+    /// A TLS host that runs each handshake on rustls and counts the inputs it is handed.
+    struct CountingHost {
+        inner: RustlsHost,
+        inputs: Arc<AtomicU64>,
+    }
+
+    impl TlsHost for CountingHost {
+        fn handle(&mut self, conn: TlsConnId, input: TlsInput<'_>) -> TlsPoll {
+            self.inputs.fetch_add(1, AtomicOrdering::Relaxed);
+            self.inner.handle(conn, input)
+        }
+
+        fn poll_ready(&mut self) -> Option<(TlsConnId, TlsStep)> {
+            self.inner.poll_ready()
+        }
+
+        fn cancel(&mut self, conn: TlsConnId) {
+            self.inner.cancel(conn);
+        }
+    }
+
+    #[test]
+    fn a_host_supplied_through_the_seam_serves_full_resumed_and_zero_rtt_handshakes() {
+        for kind in KINDS {
+            let case = format!("{kind:?}");
+            let inputs = Arc::new(AtomicU64::new(0));
+            let counted = Arc::clone(&inputs);
+            let (cert, key) = config::self_signed().unwrap();
+            let tls = mvfstr_tls::server_config(
+                config::provider(),
+                Arc::new(DefaultTimeProvider),
+                vec![cert],
+                key,
+                &[config::ALPN],
+            )
+            .unwrap();
+            let tls = Arc::new(mvfstr_tls::early_data_server_config(&tls));
+            let conns = served(kind, 5);
+            let server = start_server_with_host(
+                &handshake_server(TlsBackend::External, conns),
+                Box::new(move || {
+                    ExternalTlsHost::new(Box::new(CountingHost {
+                        inner: RustlsHost::server(tls),
+                        inputs: counted,
+                    }))
+                }),
+            )
+            .unwrap();
+            let output = handshake_client(&server, kind, 5);
+            assert!(
+                inputs.load(AtomicOrdering::Relaxed) >= u64::from(conns),
+                "{case}: every handshake ran on the supplied host"
+            );
+            check_handshakes(&output, kind, 5, &case);
+            assert_eq!(finish(&server, conns, &case).conns, u64::from(conns));
+        }
+    }
+
+    #[test]
+    fn a_resuming_client_refuses_a_handshake_count_that_its_warm_up_connection_overflows() {
+        // An address that never answers: a connection that started would reach it.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let port = silent.local_addr().unwrap().port();
+        for kind in ["resumed", "zero_rtt"] {
+            let args = [
+                "--mode=client".to_owned(),
+                "--host=127.0.0.1".to_owned(),
+                format!("--port={port}"),
+                "--handshakes=4294967295".to_owned(),
+                format!("--handshake_kind={kind}"),
+            ];
+            let mut out = Vec::new();
+            let result = run_client(&Flags::parse(args).unwrap(), &mut out);
+            let bad = FlagError::BadValue {
+                flag: "handshakes".to_owned(),
+                value: "4294967295".to_owned(),
+            };
+            assert!(
+                matches!(&result, Err(RunError::Flag(error)) if *error == bad),
+                "{kind}: {result:?}"
+            );
+            assert!(out.is_empty(), "{kind}: no summary line");
+        }
+        let mut datagram = [0; 1500];
+        assert_eq!(
+            silent.recv(&mut datagram).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "no connection started"
+        );
     }
 }

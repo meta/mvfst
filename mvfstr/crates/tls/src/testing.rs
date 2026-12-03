@@ -35,11 +35,13 @@ use crate::session::rustls_version;
 /// A [`TlsHost`] that runs each connection's handshake on rustls's QUIC state machine, as an
 /// External session's host, so that tests can compare the External backend with the rustls one.
 ///
-/// rustls hands out built packet keys rather than traffic secrets, so the host gives each
-/// connection a copy of its config whose key log collects the secrets, and delivers those.
+/// rustls hands out built packet keys rather than traffic secrets, so the host runs its
+/// connections on a copy of its config whose key log collects the secrets, and delivers those.
 pub struct RustlsHost {
     server: Option<Arc<ServerConfig>>,
     client: Option<Arc<ClientConfig>>,
+    /// The key log of the config the host's connections run on.
+    log: Arc<SecretLog>,
     conns: HashMap<TlsConnId, Hosted>,
     /// Whether each step waits in `held` until [`poll_ready`](TlsHost::poll_ready).
     deferred: bool,
@@ -49,7 +51,6 @@ pub struct RustlsHost {
 /// One connection's rustls state.
 struct Hosted {
     conn: quic::Connection,
-    log: Arc<SecretLog>,
     /// The level of the bytes rustls writes next.
     level: Level,
     /// Whether the peer's transport parameters and the ALPN went out in a step.
@@ -57,14 +58,20 @@ struct Hosted {
     /// Whether a step reported the handshake's success, and early data accepted.
     success_reported: bool,
     early_reported: bool,
+    /// Whether a step carried the client's early secret, which rustls logs once.
+    early_delivered: bool,
 }
 
 impl RustlsHost {
     /// Builds a host for server connections.
     pub fn server(config: Arc<ServerConfig>) -> RustlsHost {
+        let log = Arc::new(SecretLog::new(config.key_log.clone()));
+        let mut config = ServerConfig::clone(&config);
+        config.key_log = log.clone();
         RustlsHost {
-            server: Some(config),
+            server: Some(Arc::new(config)),
             client: None,
+            log,
             conns: HashMap::new(),
             deferred: false,
             held: VecDeque::new(),
@@ -73,9 +80,13 @@ impl RustlsHost {
 
     /// Builds a host for client connections.
     pub fn client(config: Arc<ClientConfig>) -> RustlsHost {
+        let log = Arc::new(SecretLog::new(config.key_log.clone()));
+        let mut config = ClientConfig::clone(&config);
+        config.key_log = log.clone();
         RustlsHost {
             server: None,
-            client: Some(config),
+            client: Some(Arc::new(config)),
+            log,
             conns: HashMap::new(),
             deferred: false,
             held: VecDeque::new(),
@@ -98,25 +109,18 @@ impl RustlsHost {
     /// Returns `None` if the host cannot create it.
     fn start(&mut self, conn: TlsConnId, start: Start<'_>, step: &mut TlsStep) -> Option<()> {
         let version = rustls_version(start.version).ok()?;
-        let log = Arc::new(SecretLog::default());
         let rustls_conn: quic::Connection = match (start.side, &self.server, &self.client) {
             (Side::Server, Some(config), _) => {
-                let mut config = ServerConfig::clone(config);
-                log.forward_to(config.key_log.clone());
-                config.key_log = log.clone();
                 let params = start.transport_params.to_vec();
-                quic::ServerConnection::new(Arc::new(config), version, params)
+                quic::ServerConnection::new(config.clone(), version, params)
                     .ok()?
                     .into()
             }
             (Side::Client, _, Some(config)) => {
-                let mut config = ClientConfig::clone(config);
-                log.forward_to(config.key_log.clone());
-                config.key_log = log.clone();
                 let name = start.server_name.unwrap_or_default().to_string();
                 let name = ServerName::try_from(name).ok()?;
                 let params = start.transport_params.to_vec();
-                quic::ClientConnection::new(Arc::new(config), version, name, params)
+                quic::ClientConnection::new(config.clone(), version, name, params)
                     .ok()?
                     .into()
             }
@@ -124,13 +128,13 @@ impl RustlsHost {
         };
         let mut hosted = Hosted {
             conn: rustls_conn,
-            log,
             level: Level::Initial,
             params_reported: false,
             success_reported: false,
             early_reported: false,
+            early_delivered: false,
         };
-        hosted.write(step);
+        hosted.write(&self.log, step);
         self.conns.insert(conn, hosted);
         Some(())
     }
@@ -145,15 +149,15 @@ struct Start<'a> {
 }
 
 impl Hosted {
-    /// Feeds rustls the bytes and puts what it writes into `step`.
-    fn read(&mut self, data: &[bytes::Bytes], step: &mut TlsStep) {
+    /// Feeds rustls the bytes and puts what it writes into `step`, with the secrets from `log`.
+    fn read(&mut self, log: &SecretLog, data: &[bytes::Bytes], step: &mut TlsStep) {
         for chunk in data {
             if let Err(error) = self.conn.read_hs(chunk) {
                 step.alert = Some(u8::from(self.alert_for(&error)));
                 return;
             }
         }
-        self.write(step);
+        self.write(log, step);
         // A resuming client holds the parameters stored with the session until the server's
         // EncryptedExtensions replace them, which happens before its 1-RTT keys.
         let current = match self.conn {
@@ -192,12 +196,14 @@ impl Hosted {
         }
     }
 
-    /// Drains what rustls writes into `step`, replacing its keys with the logged secrets.
-    fn write(&mut self, step: &mut TlsStep) {
+    /// Drains what rustls writes into `step`, replacing its keys with the secrets from `log`.
+    fn write(&mut self, log: &SecretLog, step: &mut TlsStep) {
         // rustls has 0-RTT keys once a client offers early data or a server accepts it.
-        if self.conn.zero_rtt_keys().is_some()
-            && let Some(early) = self.log.take("CLIENT_EARLY_TRAFFIC_SECRET")
+        if !self.early_delivered
+            && self.conn.zero_rtt_keys().is_some()
+            && let Some(early) = log.take(CLIENT_EARLY)
         {
+            self.early_delivered = true;
             step.client_early = Some(early);
             step.suite = self.suite();
             // A server has the keys only once it accepts early data.
@@ -210,12 +216,12 @@ impl Hosted {
             match change {
                 quic::KeyChange::Handshake { .. } => {
                     self.level = Level::Handshake;
-                    step.handshake = Some(self.log.pair("HANDSHAKE_TRAFFIC_SECRET"));
+                    step.handshake = Some(log.pair(CLIENT_HANDSHAKE, SERVER_HANDSHAKE));
                 }
                 quic::KeyChange::OneRtt { .. } => {
                     self.level = Level::OneRtt;
-                    step.app = Some(self.log.pair("TRAFFIC_SECRET_0"));
-                    step.exporter = self.log.take("EXPORTER_SECRET");
+                    step.app = Some(log.pair(CLIENT_APP, SERVER_APP));
+                    step.exporter = log.take(EXPORTER);
                 }
             }
             step.suite = self.suite();
@@ -229,50 +235,102 @@ impl Hosted {
     }
 }
 
-/// A key log that keeps one connection's secrets, by label, and passes them on to the key log
-/// of the config it replaced.
-#[derive(Default)]
+const CLIENT_EARLY: &str = "CLIENT_EARLY_TRAFFIC_SECRET";
+const CLIENT_HANDSHAKE: &str = "CLIENT_HANDSHAKE_TRAFFIC_SECRET";
+const SERVER_HANDSHAKE: &str = "SERVER_HANDSHAKE_TRAFFIC_SECRET";
+const CLIENT_APP: &str = "CLIENT_TRAFFIC_SECRET_0";
+const SERVER_APP: &str = "SERVER_TRAFFIC_SECRET_0";
+const EXPORTER: &str = "EXPORTER_SECRET";
+
+/// The labels of the secrets the host delivers.
+const LABELS: [&str; 6] = [
+    CLIENT_EARLY,
+    CLIENT_HANDSHAKE,
+    SERVER_HANDSHAKE,
+    CLIENT_APP,
+    SERVER_APP,
+    EXPORTER,
+];
+
+/// A key log that keeps the secrets the host delivers, by connection and label, and passes every
+/// secret on to the key log of the config it replaced. rustls logs only while the host handles a
+/// connection's input, so a secret belongs to the connection [`enter`](Self::enter) named last.
 struct SecretLog {
-    forward: Mutex<Option<Arc<dyn KeyLog>>>,
-    secrets: Mutex<Vec<(String, Vec<u8>)>>,
+    forward: Arc<dyn KeyLog>,
+    state: Mutex<LogState>,
+}
+
+#[derive(Default)]
+struct LogState {
+    current: Option<TlsConnId>,
+    secrets: Vec<(TlsConnId, &'static str, TrafficSecret)>,
 }
 
 impl SecretLog {
-    fn forward_to(&self, log: Arc<dyn KeyLog>) {
-        *self.forward.lock().expect("should not be poisoned") = Some(log);
+    fn new(forward: Arc<dyn KeyLog>) -> SecretLog {
+        SecretLog {
+            forward,
+            state: Mutex::default(),
+        }
     }
 
-    /// Removes and returns the secret logged under `label`.
+    fn state(&self) -> std::sync::MutexGuard<'_, LogState> {
+        self.state.lock().expect("should not be poisoned")
+    }
+
+    /// Makes `conn` the connection whose secrets rustls logs and the host takes.
+    fn enter(&self, conn: TlsConnId) {
+        self.state().current = Some(conn);
+    }
+
+    /// Drops the secrets of `conn` the host did not take.
+    fn forget(&self, conn: TlsConnId) {
+        self.state()
+            .secrets
+            .retain(|(logged, _, _)| *logged != conn);
+    }
+
+    /// Removes and returns the current connection's secret logged under `label`.
     fn take(&self, label: &str) -> Option<TrafficSecret> {
-        let mut secrets = self.secrets.lock().expect("should not be poisoned");
-        let at = secrets.iter().position(|(logged, _)| logged == label)?;
-        let (_, secret) = secrets.swap_remove(at);
-        TrafficSecret::new(&secret).ok()
+        let mut state = self.state();
+        let current = state.current?;
+        let at = state
+            .secrets
+            .iter()
+            .position(|(conn, logged, _)| *conn == current && *logged == label)?;
+        let (_, _, secret) = state.secrets.swap_remove(at);
+        Some(secret)
     }
 
-    /// Removes and returns the client's and the server's secrets logged under `suffix`.
-    fn pair(&self, suffix: &str) -> SecretPair {
-        let take = |side: &str| {
-            self.take(&format!("{side}_{suffix}"))
+    /// Removes and returns the current connection's client and server secrets logged under
+    /// `client` and `server`.
+    fn pair(&self, client: &str, server: &str) -> SecretPair {
+        let take = |label: &str| {
+            self.take(label)
                 .expect("rustls logs a secret before it installs its keys")
         };
         SecretPair {
-            client: take("CLIENT"),
-            server: take("SERVER"),
+            client: take(client),
+            server: take(server),
         }
     }
 }
 
 impl KeyLog for SecretLog {
     fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
-        let forward = self.forward.lock().expect("should not be poisoned");
-        if let Some(log) = &*forward
-            && log.will_log(label)
-        {
-            log.log(label, client_random, secret);
+        if self.forward.will_log(label) {
+            self.forward.log(label, client_random, secret);
         }
-        let mut secrets = self.secrets.lock().expect("should not be poisoned");
-        secrets.push((label.to_string(), secret.to_vec()));
+        let Some(label) = LABELS.into_iter().find(|known| *known == label) else {
+            return;
+        };
+        let Ok(secret) = TrafficSecret::new(secret) else {
+            return;
+        };
+        let mut state = self.state();
+        if let Some(conn) = state.current {
+            state.secrets.push((conn, label, secret));
+        }
     }
 }
 
@@ -285,6 +343,7 @@ impl fmt::Debug for SecretLog {
 impl TlsHost for RustlsHost {
     fn handle(&mut self, conn: TlsConnId, input: TlsInput<'_>) -> TlsPoll {
         let mut step = TlsStep::default();
+        self.log.enter(conn);
         match input {
             TlsInput::Start {
                 side,
@@ -293,6 +352,7 @@ impl TlsHost for RustlsHost {
                 server_name,
                 ..
             } => {
+                self.log.forget(conn);
                 let start = Start {
                     side,
                     version,
@@ -300,16 +360,18 @@ impl TlsHost for RustlsHost {
                     server_name,
                 };
                 if self.start(conn, start, &mut step).is_none() {
+                    self.log.forget(conn);
                     step.alert = Some(u8::from(AlertDescription::InternalError));
                 }
             }
             TlsInput::Crypto { data, .. } => match self.conns.get_mut(&conn) {
-                Some(hosted) => hosted.read(data, &mut step),
+                Some(hosted) => hosted.read(&self.log, data, &mut step),
                 None => step.alert = Some(u8::from(AlertDescription::InternalError)),
             },
             TlsInput::WriteTicket { .. } => {}
             TlsInput::Finish => {
                 self.conns.remove(&conn);
+                self.log.forget(conn);
             }
         }
         if self.deferred {
@@ -325,6 +387,7 @@ impl TlsHost for RustlsHost {
 
     fn cancel(&mut self, conn: TlsConnId) {
         self.conns.remove(&conn);
+        self.log.forget(conn);
         self.held.retain(|(held, _)| *held != conn);
     }
 }
@@ -711,6 +774,7 @@ pub(crate) mod fixtures {
 mod tests {
     use bytes::Bytes;
     use mvfstr_crypto::KeySet;
+    use mvfstr_crypto::PacketKeys;
     use mvfstr_wire::Side;
     use mvfstr_wire::Version;
 
@@ -718,6 +782,7 @@ mod tests {
     use super::*;
     use crate::external::TlsSuite;
     use crate::session::Level;
+    use crate::session::TlsSession;
 
     fn ready(poll: TlsPoll) -> TlsStep {
         match poll {
@@ -928,5 +993,178 @@ mod tests {
         let (conn, _) = host.poll_ready().unwrap();
         assert_eq!(conn, TlsConnId(8));
         assert!(host.poll_ready().is_none());
+    }
+
+    /// Hands `host` the start of connection `conn` on `side`.
+    fn start(host: &mut RustlsHost, conn: TlsConnId, side: Side) -> TlsStep {
+        let start = TlsInput::Start {
+            side,
+            version: Version::V1,
+            transport_params: match side {
+                Side::Client => CLIENT_PARAMS,
+                Side::Server => SERVER_PARAMS,
+            },
+            server_name: Some("localhost"),
+            peer: None,
+        };
+        ready(host.handle(conn, start))
+    }
+
+    #[test]
+    fn a_hosts_connections_run_on_its_one_config_until_they_end() {
+        let cert = Cert::new();
+        let hosts = [
+            (
+                Side::Server,
+                RustlsHost::server(server_config(&cert, &[b"h3"], &[&X25519])),
+            ),
+            (Side::Client, RustlsHost::client(client_config(&[b"h3"]))),
+        ];
+        for (side, mut host) in hosts {
+            // The host and each connection running on its config hold the config.
+            let holders = |host: &RustlsHost| match side {
+                Side::Server => Arc::strong_count(host.server.as_ref().unwrap()),
+                Side::Client => Arc::strong_count(host.client.as_ref().unwrap()),
+            };
+            let alone = holders(&host);
+            start(&mut host, TlsConnId(1), side);
+            let one = holders(&host);
+            start(&mut host, TlsConnId(2), side);
+            let two = holders(&host);
+            assert!(
+                one > alone && two - one == one - alone,
+                "{side:?}: every connection runs on the host's config (holders {alone}, {one}, {two})"
+            );
+            ready(host.handle(TlsConnId(1), TlsInput::Finish));
+            host.cancel(TlsConnId(2));
+            assert_eq!(holders(&host), alone, "{side:?}");
+        }
+    }
+
+    #[test]
+    fn a_server_host_hands_over_an_early_secret_once_and_keeps_no_secret_of_an_ended_connection() {
+        let cert = Cert::new();
+        let config = Arc::new(crate::early_data_server_config(&server_config(
+            &cert,
+            &[b"h3"],
+            &[&X25519],
+        )));
+        let client = |early_data| {
+            let mut config = ClientConfig::clone(&client_config(&[b"h3"]));
+            config.enable_early_data = early_data;
+            let config = Arc::new(config);
+            move || {
+                let tls = TlsSession::client(
+                    config.clone(),
+                    Version::V1,
+                    localhost(),
+                    CLIENT_PARAMS.to_vec(),
+                );
+                Peer::inline(tls.unwrap())
+            }
+        };
+        let mut host = RustlsHost::server(config.clone());
+        let (early, late) = (TlsConnId(1), TlsConnId(2));
+        // The fixtures' fixed random source names every ticket alike in the server's single-use
+        // store, so each client resumes before the next one's full handshake stores its ticket.
+        let mut resume = |conn, connect: &dyn Fn() -> Peer| {
+            let mut server = Peer::rustls_server(config.clone(), Version::V1);
+            run(&mut connect(), &mut server).unwrap();
+            let mut server = Peer::rustls_server(config.clone(), Version::V1);
+            connect().write(&mut server).unwrap();
+            let data = [Bytes::from(server.inbox[Level::Initial as usize].clone())];
+            start(&mut host, conn, Side::Server);
+            let input = TlsInput::Crypto {
+                level: Level::Initial,
+                data: &data,
+            };
+            ready(host.handle(conn, input))
+        };
+        let late_step = resume(late, &client(false));
+        let early_step = resume(early, &client(true));
+        assert!(early_step.client_early.is_some() && early_step.early_success);
+        assert!(late_step.client_early.is_none() && late_step.app.is_some());
+        for conn in [early, late] {
+            let kind = host.conns[&conn].conn.handshake_kind();
+            assert_eq!(kind, Some(rustls::HandshakeKind::Resumed), "{conn:?}");
+        }
+        // The early secret went out once, and the host stops asking rustls for 0-RTT keys.
+        assert!(host.conns[&early].early_delivered);
+        assert!(!host.conns[&late].early_delivered);
+
+        // rustls logs the early secret of every resumption, so the connection that did not offer
+        // early data leaves its secret in the log until it ends.
+        let kept = |host: &RustlsHost, conn| {
+            let state = host.log.state();
+            state.secrets.iter().filter(|(of, ..)| *of == conn).count()
+        };
+        assert_eq!([kept(&host, early), kept(&host, late)], [0, 1]);
+        ready(host.handle(early, TlsInput::Finish));
+        assert_eq!(kept(&host, late), 1);
+        host.cancel(late);
+        assert!(host.log.state().secrets.is_empty());
+    }
+
+    #[test]
+    fn a_connection_started_under_a_reused_id_without_a_cancel_takes_its_own_early_secret() {
+        let cert = Cert::new();
+        let config = Arc::new(crate::early_data_server_config(&server_config(
+            &cert,
+            &[b"h3"],
+            &[&X25519],
+        )));
+        let mut host = RustlsHost::server(config.clone());
+        let conn = TlsConnId(1);
+        // As in the test above, each resumption follows its own full handshake.
+        let resume = |host: &mut RustlsHost, early_data| {
+            let mut client = ClientConfig::clone(&client_config(&[b"h3"]));
+            client.enable_early_data = early_data;
+            let client = Arc::new(client);
+            let connect = || {
+                let tls = TlsSession::client(
+                    client.clone(),
+                    Version::V1,
+                    localhost(),
+                    CLIENT_PARAMS.to_vec(),
+                );
+                Peer::inline(tls.unwrap())
+            };
+            let mut server = Peer::rustls_server(config.clone(), Version::V1);
+            run(&mut connect(), &mut server).unwrap();
+            let mut server = Peer::rustls_server(config.clone(), Version::V1);
+            connect().write(&mut server).unwrap();
+            let data = [Bytes::from(server.inbox[Level::Initial as usize].clone())];
+            start(host, conn, Side::Server);
+            let input = TlsInput::Crypto {
+                level: Level::Initial,
+                data: &data,
+            };
+            ready(host.handle(conn, input))
+        };
+
+        // A resumption without early data leaves its early secret in the log, and the ID starts
+        // again with neither Finish nor cancel.
+        resume(&mut host, false);
+        let kept = host
+            .log
+            .state()
+            .secrets
+            .iter()
+            .filter(|(of, ..)| *of == conn)
+            .count();
+        assert_eq!(kept, 1, "the first connection's early secret is left");
+        let step = resume(&mut host, true);
+        let suite = step.suite.expect("the step names its suite");
+        let early = step.client_early.expect("the host accepted 0-RTT");
+        let ours = PacketKeys::from_traffic_secret(suite.algorithm(), &early);
+        let theirs = host.conns[&conn]
+            .conn
+            .zero_rtt_keys()
+            .expect("rustls accepted 0-RTT");
+        assert_eq!(
+            sealed(&ours),
+            rustls_sealed(&theirs),
+            "the early secret is the one rustls derived for the connection now under the ID"
+        );
     }
 }

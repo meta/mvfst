@@ -70,6 +70,18 @@ pub(crate) enum TlsBackend {
     External,
 }
 
+/// The handshakes a client's measured connections make under `--handshakes`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HandshakeKind {
+    /// A full handshake, with resumption off.
+    #[default]
+    Full,
+    /// A resumption of a ticket from the client's earlier connections, without early data.
+    Resumed,
+    /// A resumption with early data, the request sent in 0-RTT.
+    ZeroRtt,
+}
+
 /// The parsed flags.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Flags {
@@ -139,6 +151,16 @@ pub struct Flags {
     /// The time in µs after which the server driver reads its socket past the readiness the host
     /// last reported; 0 sets no such time. With both at 0 the driver never does.
     pub(crate) rx_probe_us: u32,
+    /// The connections a client makes one after another under `--handshakes`, each carrying one
+    /// request and its answer, or the connections a server serves before it exits; `None` runs
+    /// the throughput benchmark.
+    pub(crate) handshakes: Option<u32>,
+    /// The handshakes of a client's measured connections, if `--handshake_kind` was given; a full
+    /// handshake otherwise.
+    pub(crate) handshake_kind: Option<HandshakeKind>,
+    /// Whether the server issues session tickets that allow early data and accepts early data on
+    /// them.
+    pub(crate) tickets: bool,
 }
 
 /// The pacing tick mvfst tperf's `--pacing` sets, in µs.
@@ -192,6 +214,9 @@ impl Default for Flags {
             server_rx_calls: 32,
             rx_probe_datagrams: 2_048,
             rx_probe_us: 0,
+            handshakes: None,
+            handshake_kind: None,
+            tickets: false,
         }
     }
 }
@@ -235,9 +260,10 @@ impl Flags {
             }
         }
         // Only the server opens and ends streams, as in mvfst tperf, and only it takes
-        // `--tls_backend`, a forward-only group, and a release hold, since the client never builds
-        // ahead. The client takes `--num_streams`, `--object_rate` and `--object_size` too, with
-        // the server's values, to read what it receives and label its summary line.
+        // `--tls_backend`, `--tickets`, a forward-only group, and a release hold, since the client
+        // never builds ahead. Only the client takes `--handshake_kind`, the handshakes it makes.
+        // The client takes `--num_streams`, `--object_rate` and `--object_size` too, with the
+        // server's values, to read what it receives and label its summary line.
         if flags.mode == Mode::Client {
             if flags.bytes_per_stream != 0 {
                 return Err(FlagError::ServerOnly("bytes_per_stream"));
@@ -254,8 +280,16 @@ impl Flags {
             if flags.forward_group != 0 {
                 return Err(FlagError::ServerOnly("forward_group"));
             }
+            if flags.tickets {
+                return Err(FlagError::ServerOnly("tickets"));
+            }
+            if flags.handshake_kind.is_some() && flags.handshakes.is_none() {
+                return Err(FlagError::HandshakeKindNeedsHandshakes);
+            }
         } else if flags.num_conns != 1 {
             return Err(FlagError::ClientOnly("num_conns"));
+        } else if flags.handshake_kind.is_some() {
+            return Err(FlagError::ClientOnly("handshake_kind"));
         }
         // The server runs one worker.
         if flags.forward_group > 1 {
@@ -417,6 +451,16 @@ impl Flags {
             "server_rx_calls" => self.server_rx_calls = positive(value).ok_or_else(bad)?,
             "rx_probe_datagrams" => self.rx_probe_datagrams = value.parse().map_err(|_| bad())?,
             "rx_probe_us" => self.rx_probe_us = value.parse().map_err(|_| bad())?,
+            "handshakes" => self.handshakes = Some(positive(value).ok_or_else(bad)?),
+            "handshake_kind" => {
+                self.handshake_kind = Some(match value {
+                    "full" => HandshakeKind::Full,
+                    "resumed" => HandshakeKind::Resumed,
+                    "zero_rtt" => HandshakeKind::ZeroRtt,
+                    _ => return Err(bad()),
+                })
+            }
+            "tickets" => self.tickets = bool_value()?,
             // glog's flags, which mvfst tperf needs to print its results.
             "minloglevel" | "v" => {}
             "logtostderr" => {
@@ -429,7 +473,7 @@ impl Flags {
 }
 
 /// The boolean flags, which gflags also takes as `--flag` and `--noflag`.
-const BOOL_FLAGS: [&str; 10] = [
+const BOOL_FLAGS: [&str; 11] = [
     "pin",
     "autotune_window",
     "pacing",
@@ -440,10 +484,11 @@ const BOOL_FLAGS: [&str; 10] = [
     "compat_mvfst",
     "stats",
     "logtostderr",
+    "tickets",
 ];
 
 /// The flags that take a value, which gflags also takes from the next argument.
-const VALUE_FLAGS: [&str; 31] = [
+const VALUE_FLAGS: [&str; 33] = [
     "mode",
     "host",
     "port",
@@ -473,6 +518,8 @@ const VALUE_FLAGS: [&str; 31] = [
     "server_rx_calls",
     "rx_probe_datagrams",
     "rx_probe_us",
+    "handshakes",
+    "handshake_kind",
     "minloglevel",
     "v",
 ];
@@ -532,6 +579,8 @@ pub enum FlagError {
     },
     /// `--forward_group` is neither 0 nor the server's worker count, 1.
     ForwardGroupNotWorkerCount(u16),
+    /// `--handshake_kind` was set without `--handshakes`.
+    HandshakeKindNeedsHandshakes,
     /// The value does not parse or is out of the flag's range.
     BadValue {
         /// The flag's name.
@@ -583,6 +632,11 @@ impl fmt::Display for FlagError {
             Self::BadValue { flag, value } => {
                 write!(f, "illegal value '{value}' specified for flag '{flag}'")
             }
+            Self::HandshakeKindNeedsHandshakes => write!(
+                f,
+                "--handshake_kind needs --handshakes: without it the client runs the throughput \
+                 benchmark"
+            ),
             Self::ReleaseHoldNeedsTxtime => write!(
                 f,
                 "--release_hold_us needs --txtime: only a socket with kernel release holds runs"
@@ -654,6 +708,9 @@ mod tests {
             server_rx_calls: 32,
             rx_probe_datagrams: 2_048,
             rx_probe_us: 0,
+            handshakes: None,
+            handshake_kind: None,
+            tickets: false,
         };
         assert_eq!(flags, expected);
     }
@@ -727,6 +784,9 @@ mod tests {
                 server_rx_calls: 32,
                 rx_probe_datagrams: 2_048,
                 rx_probe_us: 0,
+                handshakes: None,
+                handshake_kind: None,
+                tickets: false,
             }
         );
         let server = parse(&[
@@ -984,6 +1044,90 @@ mod tests {
             Err(FlagError::ServerOnly("tls_backend"))
         );
         assert!(parse(&["--mode=client", "--num_streams=1", "--bytes_per_stream=0"]).is_ok());
+    }
+
+    #[test]
+    fn handshakes_handshake_kind_and_tickets_parse_and_each_side_refuses_the_others() {
+        assert_eq!(
+            parse(&[
+                "--mode=client",
+                "--handshakes=5",
+                "--handshake_kind=resumed"
+            ]),
+            Ok(Flags {
+                mode: Mode::Client,
+                handshakes: Some(5),
+                handshake_kind: Some(HandshakeKind::Resumed),
+                ..Flags::default()
+            })
+        );
+        for (value, kind) in [
+            ("full", HandshakeKind::Full),
+            ("resumed", HandshakeKind::Resumed),
+            ("zero_rtt", HandshakeKind::ZeroRtt),
+        ] {
+            assert_eq!(
+                parse(&[
+                    "--mode",
+                    "client",
+                    "--handshakes",
+                    "2000",
+                    "--handshake_kind",
+                    value
+                ])
+                .map(|flags| (flags.handshakes, flags.handshake_kind)),
+                Ok((Some(2000), Some(kind))),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            parse(&["--mode=client", "--handshakes=5"]).map(|flags| flags.handshake_kind),
+            Ok(None),
+            "a full handshake unless the kind is given"
+        );
+        assert_eq!(
+            parse(&["--handshakes=6", "--tickets"]),
+            Ok(Flags {
+                handshakes: Some(6),
+                tickets: true,
+                ..Flags::default()
+            }),
+            "a server takes the connections it serves before it exits, and tickets"
+        );
+        assert!(parse(&["--tickets=true"]).unwrap().tickets);
+        assert!(!parse(&["--tickets", "--notickets"]).unwrap().tickets);
+        assert_eq!(
+            parse(&["--handshake_kind=resumed"]),
+            Err(FlagError::ClientOnly("handshake_kind")),
+            "a server is not told the kind"
+        );
+        assert_eq!(
+            parse(&["--mode=client", "--handshakes=5", "--tickets"]),
+            Err(FlagError::ServerOnly("tickets"))
+        );
+        assert_eq!(
+            parse(&["--mode=client", "--handshake_kind=zero_rtt"]),
+            Err(FlagError::HandshakeKindNeedsHandshakes),
+            "a kind without --handshakes would run the throughput benchmark"
+        );
+        for arg in [
+            "--handshakes=0",
+            "--handshakes=-1",
+            "--handshakes=many",
+            "--handshake_kind=psk",
+            "--tickets=maybe",
+            "--tls_backend=fizz",
+        ] {
+            let (flag, value) = arg[2..].split_once('=').unwrap();
+            assert_eq!(
+                parse(&["--mode=client", arg]),
+                Err(FlagError::BadValue {
+                    flag: flag.to_owned(),
+                    value: value.to_owned(),
+                }),
+                "{arg}"
+            );
+        }
     }
 
     #[test]

@@ -12,7 +12,11 @@
 //! By default each stream's producer pushes a block whenever the driver polls it, and the driver's
 //! wire order shares the connection among the streams. Under `--object_rate` the connection
 //! writes objects on a clock instead: on each tick it queues an object on every stream, and pushes
-//! the queued objects itself, round robin.
+//! the queued objects itself, round robin. Under `--handshakes` it opens no stream and answers
+//! each request of the client's instead.
+//!
+//! Under `--tls_backend=external` the handshakes run on a TLS host that the server's driver runs:
+//! rustls behind the External interface, or a host the caller supplies.
 
 use std::cell::Cell;
 use std::cell::OnceCell;
@@ -28,6 +32,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::task::Context;
 use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -50,12 +55,15 @@ use mvfstr_proto::Dir;
 use mvfstr_proto::SendOrder;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
+#[cfg(test)]
 use mvfstr_proto::TlsConnId;
 use mvfstr_proto::TlsHost;
+#[cfg(test)]
 use mvfstr_proto::TlsPoll;
 use mvfstr_tls::testing::RustlsHost;
 
 use crate::flags::Flags;
+use crate::handshake;
 use crate::object::HEADER_LEN;
 use crate::object::ObjectHeader;
 use crate::object::ObjectQueue;
@@ -84,13 +92,92 @@ pub(crate) struct Closed {
     pub(crate) dropped_initials: u64,
 }
 
-/// The ID of a session's connection to its own TLS host.
-const HOSTED: TlsConnId = TlsConnId(0);
+/// A TLS host for the handshakes of a server with `--tls_backend=external`, which a caller of
+/// [`run_cli_with`](crate::run_cli_with) supplies in place of tperf's own rustls host. The server's
+/// driver runs it on the driver's thread, as proxygend runs its Fizz host.
+pub struct ExternalTlsHost {
+    host: Box<dyn TlsHost>,
+    on_waker: Option<Box<dyn FnOnce(Waker)>>,
+}
 
-/// How long a session whose handshake runs on its own TLS host waits before it polls the host
-/// again. The driver does not report when the client's next flight arrives, and polling on every
-/// driver turn would keep the worker busy until the client answers or times out.
-const TLS_POLL: Duration = Duration::from_millis(1);
+impl ExternalTlsHost {
+    /// Wraps `host`.
+    pub fn new(host: Box<dyn TlsHost>) -> Self {
+        Self {
+            host,
+            on_waker: None,
+        }
+    }
+
+    /// Has `set` receive, once the driver has started, the waker that the host wakes when a step
+    /// it answered `Pending` is ready.
+    pub fn with_waker(mut self, set: impl FnOnce(Waker) + 'static) -> Self {
+        self.on_waker = Some(Box::new(set));
+        self
+    }
+
+    /// Returns the host, and what receives the driver's waker for it.
+    pub(crate) fn into_parts(self) -> (Box<dyn TlsHost>, Option<Box<dyn FnOnce(Waker)>>) {
+        (self.host, self.on_waker)
+    }
+}
+
+impl fmt::Debug for ExternalTlsHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalTlsHost")
+            .field("on_waker", &self.on_waker.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Makes a server's [`ExternalTlsHost`] on the server's worker thread.
+pub(crate) type MakeHost = Box<dyn FnOnce() -> ExternalTlsHost + Send>;
+
+/// Returns what makes the host of a server with `--tls_backend=external`: rustls with `tls`,
+/// behind the External interface, as a TLS library such as Fizz runs, on the server's driver.
+pub(crate) fn rustls_host(
+    tls: Arc<rustls::ServerConfig>,
+    counters: &Arc<ServerCounters>,
+) -> MakeHost {
+    #[cfg(test)]
+    let counters = Arc::clone(counters);
+    #[cfg(not(test))]
+    let _ = counters;
+    Box::new(move || {
+        let host = RustlsHost::server(tls);
+        #[cfg(test)]
+        let host = CountedHost {
+            inner: host,
+            counters,
+        };
+        ExternalTlsHost::new(Box::new(host))
+    })
+}
+
+/// In tests, a host that counts the calls of the server's driver in the server's counters.
+#[cfg(test)]
+struct CountedHost {
+    inner: RustlsHost,
+    counters: Arc<ServerCounters>,
+}
+
+#[cfg(test)]
+impl TlsHost for CountedHost {
+    fn handle(&mut self, conn: TlsConnId, input: mvfstr_proto::TlsInput<'_>) -> TlsPoll {
+        self.counters
+            .driver_host_calls
+            .fetch_add(1, Ordering::Relaxed);
+        self.inner.handle(conn, input)
+    }
+
+    fn poll_ready(&mut self) -> Option<(TlsConnId, mvfstr_proto::TlsStep)> {
+        self.inner.poll_ready()
+    }
+
+    fn cancel(&mut self, conn: TlsConnId) {
+        self.inner.cancel(conn);
+    }
+}
 
 /// The settings every connection of a server shares.
 #[derive(Clone, Debug)]
@@ -113,8 +200,12 @@ pub(crate) struct Settings {
     /// The workers of the driver's forward-only group, from `--forward_group`; `None` for no
     /// group.
     pub(crate) forward_group: Option<u16>,
-    /// The rustls config of each connection's TLS host under `--tls_backend=external`.
-    host_tls: Option<Arc<rustls::ServerConfig>>,
+    /// Under `--handshakes`, whether the connections answer the client's requests and open no
+    /// streams.
+    answer: bool,
+    /// Where a session tells that the server has finished with its connection, under
+    /// `--handshakes`.
+    finished: mpsc::Sender<()>,
     /// What the server has done, for its summary line.
     counters: Arc<ServerCounters>,
     /// Objects per second per stream under `--object_rate`, else 0.
@@ -128,11 +219,11 @@ pub(crate) struct Settings {
 
 impl Settings {
     /// Creates the settings from `flags`, with closed connections reported to `closed` and, under
-    /// `--tls_backend=external`, the handshakes run on TLS hosts with `host_tls`.
+    /// `--handshakes`, each connection the server has finished with to `finished`.
     pub(crate) fn new(
         flags: &Flags,
         closed: mpsc::Sender<Closed>,
-        host_tls: Option<Arc<rustls::ServerConfig>>,
+        finished: mpsc::Sender<()>,
     ) -> Self {
         Self {
             num_streams: flags.num_streams,
@@ -147,7 +238,8 @@ impl Settings {
             server_rx_calls: NonZeroU16::new(flags.server_rx_calls).unwrap_or(NonZeroU16::MIN),
             rx_probe: flags.rx_probe(),
             forward_group: (flags.forward_group > 0).then_some(flags.forward_group),
-            host_tls,
+            answer: flags.handshakes.is_some(),
+            finished,
             counters: Arc::default(),
             object_rate: flags.object_rate,
             object_size: flags.object_size,
@@ -209,10 +301,6 @@ impl<B: Backend> QuicApplication for ServerApp<B> {
             self.settings.counters.copy_driver(&driver.stats());
         }
         Ok(ServerSession {
-            tls_host: self.settings.host_tls.clone().map(|tls| Hosted {
-                host: RustlsHost::server(tls),
-                poll_at: None,
-            }),
             settings: self.settings.clone(),
             driver: Rc::clone(&self.driver),
             producers: HashMap::new(),
@@ -222,6 +310,7 @@ impl<B: Backend> QuicApplication for ServerApp<B> {
                 .pace
                 .as_ref()
                 .map(|pace| PacedWriter::new(Rc::clone(pace), self.settings.num_streams)),
+            answers: Vec::new(),
         })
     }
 }
@@ -236,49 +325,40 @@ pub(crate) struct ServerSession<B: Backend> {
     to_open: u32,
     /// The handle that wakes the session to replace a finished stream, set once connected.
     handle: Option<ConnHandle>,
-    /// Under `--tls_backend=external`, the TLS host of the connection's handshake, until the
-    /// handshake completes or the connection closes.
-    tls_host: Option<Hosted>,
     /// Under `--object_rate`, the writer of the connection's streams.
     paced: Option<PacedWriter>,
-}
-
-/// A connection's TLS host, rustls behind the External interface, and when the session polls
-/// it next.
-struct Hosted {
-    host: RustlsHost,
-    poll_at: Option<Instant>,
-}
-
-impl fmt::Debug for Hosted {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Hosted")
-            .field("poll_at", &self.poll_at)
-            .finish_non_exhaustive()
-    }
+    /// Under `--handshakes`, the rest of each answer that its stream has not taken yet.
+    answers: Vec<(StreamId, Bytes)>,
 }
 
 impl<B: Backend> ServerSession<B> {
-    /// Hands the connection's TLS inputs to its host and delivers each step, or cancels the
-    /// host's work once the connection has closed.
-    fn run_tls(&mut self, conn: &mut Conn<'_>) {
-        let Some(Hosted { host, .. }) = &mut self.tls_host else {
+    /// Under `--handshakes`, reads and discards what the client sends on stream `id`, and once
+    /// the request's FIN has arrived answers with a message of as many bytes and a FIN.
+    fn answer(&mut self, conn: &mut Conn<'_>, id: StreamId, ready: StreamReady) {
+        let Ok(mut stream) = conn.stream(id) else {
             return;
         };
-        if conn.take_tls_cancel() {
-            host.cancel(HOSTED);
-            return;
+        let len = stream.readable().chain_length();
+        if len > 0 {
+            let _ = stream.consume(len);
         }
-        let now = conn.now();
-        while let Some(input) = conn.tls_input() {
-            // The rustls host answers every input at once.
-            let TlsPoll::Ready(step) = host.handle(HOSTED, input) else {
-                return;
+        if ready == StreamReady::Finished && id.dir() == Dir::Bi {
+            self.answers.push((id, handshake::message()));
+        }
+        // An answer that its stream did not take whole waits for the stream's `Writable` edge.
+        self.answers.retain_mut(|(id, answer)| {
+            let Ok(mut stream) = conn.stream(*id) else {
+                return false;
             };
-            if conn.tls_deliver(now, step).is_err() {
-                return;
+            if stream.send(answer).is_err() {
+                return false;
             }
-        }
+            if !answer.is_empty() {
+                return true;
+            }
+            let _ = stream.finish();
+            false
+        });
     }
 
     /// Opens the pending streams while the client's stream limit allows.
@@ -299,9 +379,10 @@ impl<B: Backend> QuicSession for ServerSession<B> {
     fn on_event(&mut self, conn: &mut Conn<'_>, event: ConnEvent) {
         match event {
             ConnEvent::Connected => {
-                // The step that completed the handshake was followed by the ticket and `Finish`.
-                self.tls_host = None;
                 self.handle = Some(conn.handle());
+                if self.settings.answer {
+                    return;
+                }
                 if let Some(paced) = &mut self.paced {
                     paced.start(conn.now());
                     paced.pump(conn, &self.settings);
@@ -318,8 +399,6 @@ impl<B: Backend> QuicSession for ServerSession<B> {
                 if let Some(paced) = &mut self.paced {
                     paced.stop();
                 }
-                self.run_tls(conn);
-                self.tls_host = None;
                 let endpoint = self.driver.get().map(|driver| driver.stats());
                 if let Some(stats) = &endpoint {
                     self.settings.counters.copy_driver(stats);
@@ -340,6 +419,10 @@ impl<B: Backend> QuicSession for ServerSession<B> {
     }
 
     fn on_stream(&mut self, conn: &mut Conn<'_>, id: StreamId, ready: StreamReady) {
+        if self.settings.answer {
+            self.answer(conn, id, ready);
+            return;
+        }
         if ready == StreamReady::Writable
             && let Some(paced) = &mut self.paced
         {
@@ -380,10 +463,6 @@ impl<B: Backend> QuicSession for ServerSession<B> {
     }
 
     fn poll_session(&mut self, _cx: &mut Context<'_>, conn: &mut Conn<'_>) -> Poll<()> {
-        self.run_tls(conn);
-        if let Some(hosted) = &mut self.tls_host {
-            hosted.poll_at = Some(conn.now() + TLS_POLL);
-        }
         match &mut self.paced {
             Some(paced) => {
                 let now = conn.now();
@@ -395,10 +474,14 @@ impl<B: Backend> QuicSession for ServerSession<B> {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        let tls = self.tls_host.as_ref().and_then(|hosted| hosted.poll_at);
-        match &self.paced {
-            None => tls,
-            Some(paced) => tls.into_iter().chain(paced.deadline()).min(),
+        self.paced.as_ref().and_then(PacedWriter::deadline)
+    }
+}
+
+impl<B: Backend> Drop for ServerSession<B> {
+    fn drop(&mut self) {
+        if self.settings.answer {
+            let _ = self.settings.finished.send(());
         }
     }
 }
@@ -772,6 +855,9 @@ pub(crate) struct ServerCounters {
     objects_sent: AtomicU64,
     objects_dropped: AtomicU64,
     late_ticks: AtomicU64,
+    /// The calls the server's driver made to its TLS host, in tests.
+    #[cfg(test)]
+    pub(crate) driver_host_calls: AtomicU64,
     /// The driver's counters in the summary's fields of the same names, copied whole on each
     /// accept and close; the server's own fields stay 0 there.
     driver: Mutex<ServerTally>,
@@ -886,11 +972,11 @@ mod tests {
         let (closed, _) = mpsc::channel();
         let flags = Flags::parse(["--work_budget_us=250".to_owned()]).unwrap();
         assert_eq!(
-            Settings::new(&flags, closed.clone(), None).work_budget,
+            Settings::new(&flags, closed.clone(), mpsc::channel().0).work_budget,
             Some(Duration::from_micros(250))
         );
         assert_eq!(
-            Settings::new(&Flags::default(), closed, None).work_budget,
+            Settings::new(&Flags::default(), closed, mpsc::channel().0).work_budget,
             None
         );
     }
@@ -906,7 +992,7 @@ mod tests {
                 release_hold,
                 ..Flags::default()
             };
-            Settings::new(&flags, closed.clone(), None).release_hold
+            Settings::new(&flags, closed.clone(), mpsc::channel().0).release_hold
         };
         assert_eq!(
             hold(Some(Duration::from_micros(50))),
@@ -919,7 +1005,7 @@ mod tests {
         );
         assert_eq!(hold(None), None, "off");
         assert_eq!(
-            Settings::new(&Flags::default(), closed, None).release_hold,
+            Settings::new(&Flags::default(), closed, mpsc::channel().0).release_hold,
             None
         );
     }
@@ -927,7 +1013,7 @@ mod tests {
     #[test]
     fn the_receive_flags_give_the_driver_its_receive_bound_and_its_probe() {
         let (closed, _) = mpsc::channel();
-        let settings = Settings::new(&Flags::default(), closed.clone(), None);
+        let settings = Settings::new(&Flags::default(), closed.clone(), mpsc::channel().0);
         assert_eq!(settings.server_rx_calls.get(), 32);
         assert_eq!(settings.rx_probe, Flags::default().rx_probe());
         let flags = Flags {
@@ -936,7 +1022,7 @@ mod tests {
             rx_probe_us: 0,
             ..Flags::default()
         };
-        let settings = Settings::new(&flags, closed.clone(), None);
+        let settings = Settings::new(&flags, closed.clone(), mpsc::channel().0);
         assert_eq!(
             (settings.server_rx_calls.get(), settings.rx_probe),
             (4, None),
@@ -948,7 +1034,7 @@ mod tests {
             ..Flags::default()
         };
         assert_eq!(
-            Settings::new(&flags, closed, None).rx_probe,
+            Settings::new(&flags, closed, mpsc::channel().0).rx_probe,
             Some(RxProbe {
                 datagrams: std::num::NonZeroU64::new(8_192),
                 after: None,
@@ -1223,7 +1309,7 @@ mod tests {
     fn paced_server(args: &[&str], epoch: Instant) -> (Settings, Rc<Pace>) {
         let flags = Flags::parse(args.iter().map(|arg| (*arg).to_owned())).unwrap();
         let (closed, _) = mpsc::channel();
-        let settings = Settings::new(&flags, closed, None);
+        let settings = Settings::new(&flags, closed, mpsc::channel().0);
         let ticks = Ticks::new(epoch, EPOCH_NS, flags.object_rate);
         let pace = Rc::new(Pace::new(ticks, settings.counters()));
         (settings, pace)
