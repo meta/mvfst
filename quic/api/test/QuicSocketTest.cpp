@@ -84,3 +84,52 @@ TEST_F(QuicSocketTest, ObserverSharedPtrAddRemoveWithContainer) {
   EXPECT_CALL(*obs1, observerDetach(socket_.get()));
   EXPECT_TRUE(socket_->removeObserver(obs1));
 }
+
+TEST_F(QuicSocketTest, ObserverEventsFollowAddAndRemove) {
+  using Events = SocketObserverInterface::Events;
+  auto observerContainer =
+      std::make_shared<quic::SocketObserverContainer>(socket_.get());
+  auto rttObserver = std::make_shared<NiceMock<MockLegacyObserver>>(
+      LegacyObserver::EventSetBuilder().enable(Events::rttSamples).build());
+  auto writeObserver = std::make_shared<NiceMock<MockLegacyObserver>>(
+      LegacyObserver::EventSetBuilder()
+          .enable(Events::rttSamples, Events::packetsWrittenEvents)
+          .build());
+  EXPECT_FALSE(observerContainer->hasObserversForEvent<Events::rttSamples>());
+
+  observerContainer->addObserver(rttObserver);
+  observerContainer->addObserver(writeObserver);
+  EXPECT_TRUE(observerContainer->hasObserversForEvent<Events::rttSamples>());
+  EXPECT_TRUE(
+      observerContainer->hasObserversForEvent<Events::packetsWrittenEvents>());
+  EXPECT_FALSE(observerContainer->hasObserversForEvent<Events::lossEvents>());
+
+  EXPECT_TRUE(observerContainer->removeObserver(writeObserver));
+  EXPECT_TRUE(observerContainer->hasObserversForEvent<Events::rttSamples>());
+  EXPECT_FALSE(
+      observerContainer->hasObserversForEvent<Events::packetsWrittenEvents>());
+
+  // Adding an observer twice keeps one copy, so one removal detaches it.
+  observerContainer->addObserver(rttObserver);
+  EXPECT_TRUE(observerContainer->removeObserver(rttObserver));
+  EXPECT_FALSE(observerContainer->hasObserversForEvent<Events::rttSamples>());
+}
+
+TEST_F(QuicSocketTest, ObserverEventsAfterRemovalDuringCallback) {
+  using Events = SocketObserverInterface::Events;
+  auto observerContainer =
+      std::make_shared<quic::SocketObserverContainer>(socket_.get());
+  auto observer = std::make_shared<NiceMock<MockLegacyObserver>>(
+      LegacyObserver::EventSetBuilder().enable(Events::evbEvents).build());
+  observerContainer->addObserver(observer);
+  EXPECT_TRUE(observerContainer->hasObserversForEvent<Events::evbEvents>());
+
+  EXPECT_CALL(*observer, evbAttach(socket_.get(), nullptr))
+      .WillOnce(InvokeWithoutArgs([&]() {
+        EXPECT_TRUE(observerContainer->removeObserver(observer.get()));
+      }));
+  observerContainer->invokeInterfaceMethod<Events::evbEvents>(
+      [](auto* obs, auto* socket) { obs->evbAttach(socket, nullptr); });
+  EXPECT_EQ(0, observerContainer->numObservers());
+  EXPECT_FALSE(observerContainer->hasObserversForEvent<Events::evbEvents>());
+}
