@@ -68,7 +68,9 @@ quic::Expected<Optional<uint64_t>, QuicError> writeStreamFrameHeader(
     bool fin,
     Optional<bool> skipLenHint,
     bool appendFrame) {
-  if (builder.remainingSpaceInPkt() == 0) {
+  // Only writeReservedFrameFirst() below changes the space before the header.
+  uint32_t remaining = builder.remainingSpaceInPkt();
+  if (remaining == 0) {
     return std::nullopt;
   }
   if (writeBufferLen == 0 && !fin) {
@@ -85,9 +87,9 @@ quic::Expected<Optional<uint64_t>, QuicError> writeStreamFrameHeader(
     return quic::make_unexpected(idIntSize.error());
   }
   uint64_t headerSize = sizeof(uint8_t) + idIntSize.value();
-  if (builder.remainingSpaceInPkt() < headerSize) {
+  if (remaining < headerSize) {
     MVVLOG(4) << "No space in packet for stream header. stream=" << id
-              << " remaining=" << builder.remainingSpaceInPkt();
+              << " remaining=" << remaining;
     return std::nullopt;
   }
   QuicInteger offsetInt(offset);
@@ -116,19 +118,19 @@ quic::Expected<Optional<uint64_t>, QuicError> writeStreamFrameHeader(
   } else {
     // Check if we can fill the entire packet with the rest of this stream
     // frame.
-    shouldSkipLengthField =
-        dataLen > 0 && dataLen >= builder.remainingSpaceInPkt() - headerSize;
+    shouldSkipLengthField = dataLen > 0 && dataLen >= remaining - headerSize;
     // Space the builder holds back for a later frame is not the end of the
     // packet. If this frame will carry data, have the builder write that frame
     // first so this one still ends the packet; otherwise keep the length.
     if (shouldSkipLengthField && builder.reservesTrailingSpace()) {
-      shouldSkipLengthField = builder.remainingSpaceInPkt() > headerSize &&
-          builder.writeReservedFrameFirst();
+      shouldSkipLengthField =
+          remaining > headerSize && builder.writeReservedFrameFirst();
+      remaining = builder.remainingSpaceInPkt();
     }
   }
   // At most we can write the minimal between data length and what the packet
   // builder allows us to write.
-  dataLen = std::min(dataLen, builder.remainingSpaceInPkt() - headerSize);
+  dataLen = std::min(dataLen, remaining - headerSize);
   if (!shouldSkipLengthField) {
     const auto lengthFieldSize = getStreamFrameDataLengthSize(dataLen);
     if (!lengthFieldSize) {
@@ -140,16 +142,15 @@ quic::Expected<Optional<uint64_t>, QuicError> writeStreamFrameHeader(
     dataLenLen = *lengthFieldSize;
   }
   if (dataLenLen > 0) {
-    if (dataLen != 0 &&
-        headerSize + dataLenLen >= builder.remainingSpaceInPkt()) {
+    if (dataLen != 0 && headerSize + dataLenLen >= remaining) {
       MVVLOG(4) << "No space in packet for stream header. stream=" << id
-                << " remaining=" << builder.remainingSpaceInPkt();
+                << " remaining=" << remaining;
       return std::nullopt;
     }
     // We have to encode the actual data length in the header.
     headerSize += dataLenLen;
-    if (builder.remainingSpaceInPkt() < dataLen + headerSize) {
-      dataLen = builder.remainingSpaceInPkt() - headerSize;
+    if (remaining < dataLen + headerSize) {
+      dataLen = remaining - headerSize;
     }
   }
   bool shouldSetFin = fin && dataLen == writeBufferLen;
@@ -157,9 +158,9 @@ quic::Expected<Optional<uint64_t>, QuicError> writeStreamFrameHeader(
     // This would be an empty non-fin stream frame.
     return std::nullopt;
   }
-  if (builder.remainingSpaceInPkt() < headerSize) {
+  if (remaining < headerSize) {
     MVVLOG(4) << "No space in packet for stream header. stream=" << id
-              << " remaining=" << builder.remainingSpaceInPkt();
+              << " remaining=" << remaining;
     return std::nullopt;
   }
 
