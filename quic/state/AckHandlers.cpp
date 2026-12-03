@@ -600,6 +600,7 @@ quic::Expected<AckEvent, QuicError> processAckFrame(
   // ClonedPacketIdentifier; or the ClonedPacketIdentifier is in
   // conn.outstandings.clonedPacketIdentifiers
   ack.ackedPackets.reserve(packetsWithHandlerContext.size());
+  const AckEvent::AckPacket::DetailsPerStream noStreamDetails{};
   Optional<StreamId> previousWriteStreamId;
   Optional<uint64_t> previousWriteStreamNextOffset;
   bool previousWriteStreamFin{false};
@@ -621,7 +622,22 @@ quic::Expected<AckEvent, QuicError> processAckFrame(
     incrementEcnCountForAckedPacket(conn, pnSpace);
 
     const auto processAllFrames = packetWithHandlerContextItr->processAllFrames;
-    AckEvent::AckPacket::DetailsPerStream detailsPerStream;
+    auto maybeRxTimestamp = packetReceiveTimeStamps.find(
+        outstandingPacket->packet.header.getPacketSequenceNum());
+    // ack.ackedPackets has room for every packet, so this reference stays
+    // valid while the frames below record stream deliveries into it.
+    auto& ackedPacket = ack.ackedPackets.emplace_back(
+        outstandingPacket->packet.header.getPacketSequenceNum(),
+        outstandingPacket->metadata,
+        noStreamDetails,
+        outstandingPacket->lastAckedPacketInfo,
+        static_cast<bool>(outstandingPacket->isAppLimited),
+        maybeRxTimestamp != packetReceiveTimeStamps.end()
+            ? OptionalMicros(
+                  std::chrono::microseconds(maybeRxTimestamp->second))
+            : std::nullopt);
+    ackedPacket.framesProcessed = processAllFrames;
+    ackedPacket.firstArrival = packetWithHandlerContextItr->firstArrival;
     for (auto& packetFrame : outstandingPacket->packet.frames) {
       if (!processAllFrames &&
           packetFrame.type() != QuicWriteFrame::Type::WriteAckFrame) {
@@ -663,31 +679,12 @@ quic::Expected<AckEvent, QuicError> processAckFrame(
       if (ackedWriteFrame) {
         recordStreamFrameDelivery(
             conn,
-            detailsPerStream,
+            ackedPacket.detailsPerStream,
             *ackedWriteFrame,
             streamFrameDelivery,
             isPreviouslySentStreamFrame(*ackedWriteFrame));
       }
     }
-    auto maybeRxTimestamp = packetReceiveTimeStamps.find(
-        outstandingPacket->packet.header.getPacketSequenceNum());
-    CongestionController::AckEvent::AckPacket::Builder()
-        .setPacketNum(outstandingPacket->packet.header.getPacketSequenceNum())
-        .setOutstandingPacketMetadata(outstandingPacket->metadata)
-        .setDetailsPerStream(std::move(detailsPerStream))
-        .setLastAckedPacketInfo(
-            outstandingPacket->lastAckedPacketInfo
-                ? &outstandingPacket->lastAckedPacketInfo.value()
-                : nullptr)
-        .setAppLimited(outstandingPacket->isAppLimited)
-        .setFramesProcessed(processAllFrames)
-        .setFirstArrival(packetWithHandlerContextItr->firstArrival)
-        .setReceiveDeltaTimeStamp(
-            maybeRxTimestamp != packetReceiveTimeStamps.end()
-                ? OptionalMicros(
-                      std::chrono::microseconds(maybeRxTimestamp->second))
-                : std::nullopt)
-        .buildInto(ack.ackedPackets);
   }
   FOLLY_SDT(
       quic, process_ack_frame_num_acked_packets, processingStats.ackedPackets);

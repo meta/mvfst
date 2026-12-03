@@ -899,7 +899,6 @@ quic::Expected<void, QuicError> updateConnection(
   [[maybe_unused]] uint32_t ackFrameCounter = 0;
   uint32_t streamBytesSent = 0;
   uint32_t newStreamBytesSent = 0;
-  OutstandingPacketWrapper::Metadata::DetailsPerStream detailsPerStream;
   auto packetNumberSpace = packet.header.getPacketNumberSpace();
   MVVLOG(10) << nodeToString(conn.nodeType) << " sent packetNum=" << packetNum
              << " in space=" << packetNumberSpace << " size=" << encodedSize
@@ -965,7 +964,6 @@ quic::Expected<void, QuicError> updateConnection(
         conn.streamManager->updateWritableStreams(
             *stream, getSendConnFlowControlBytesWire(conn) > 0);
         streamBytesSent += writeStreamFrame.len;
-        detailsPerStream.addFrame(writeStreamFrame, newStreamDataWritten);
         break;
       }
       case QuicWriteFrame::Type::WriteCryptoFrame: {
@@ -1198,18 +1196,26 @@ quic::Expected<void, QuicError> updateConnection(
   }
   conn.lossState.totalAckElicitingPacketsSent++;
 
+  auto& packets = conn.outstandings.packets;
   auto packetIt =
       std::find_if(
-          conn.outstandings.packets.rbegin(),
-          conn.outstandings.packets.rend(),
+          packets.rbegin(),
+          packets.rend(),
           [packetNum](const auto& packetWithTime) {
             return packetWithTime.packet.header.getPacketSequenceNum() <
                 packetNum;
           })
           .base();
-
-  auto& pkt = *conn.outstandings.packets.emplace(
-      packetIt,
+  // New packets almost always go at the end, where deque::emplace() returns a
+  // copy of the end iterator read back right after updating it. That read
+  // stalls store forwarding, so packets at the end use emplace_back().
+  auto emplacePacket = [&](auto&&... args) -> OutstandingPacketWrapper& {
+    if (packetIt == packets.end()) {
+      return packets.emplace_back(std::forward<decltype(args)>(args)...);
+    }
+    return *packets.emplace(packetIt, std::forward<decltype(args)>(args)...);
+  };
+  auto& pkt = emplacePacket(
       std::move(packet),
       sentTime,
       pathInfo.id,
@@ -1222,10 +1228,19 @@ quic::Expected<void, QuicError> updateConnection(
       conn.lossState.inflightBytes + encodedSize,
       conn.lossState,
       conn.writeCount,
-      std::move(detailsPerStream),
+      OutstandingPacketWrapper::Metadata::DetailsPerStream(),
       conn.appLimitedTracker.getTotalAppLimitedTime(),
       &conn,
       &notifyPacketProcessorsOnDestroy);
+  // Fill the stream details in place; each frame's origin records whether it
+  // carried new data.
+  for (const auto& frame : pkt.packet.frames) {
+    if (const auto* streamFrame = frame.asWriteStreamFrame()) {
+      pkt.metadata.detailsPerStream.addFrame(
+          *streamFrame,
+          streamFrame->origin == WriteStreamFrame::Origin::NewData);
+    }
+  }
 
   maybeAddPacketMark(conn, pkt);
 
