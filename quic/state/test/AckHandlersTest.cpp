@@ -4499,7 +4499,7 @@ class AckEventForAppDataTest : public Test {
                *conn_,
                *pathInfo,
                std::nullopt,
-               packet.packet,
+               RegularQuicWritePacket(packet.packet),
                timepoint,
                getEncodedSize(packet),
                getEncodedBodySize(packet))
@@ -8773,7 +8773,7 @@ class AckEventFirstArrivalTest : public AckEventUndeliveredStreamFrameTest {
                      *getConn(),
                      *pathInfo,
                      cloneId,
-                     clone.packet,
+                     RegularQuicWritePacket(clone.packet),
                      Clock::now(),
                      getEncodedSize(clone),
                      getEncodedBodySize(clone),

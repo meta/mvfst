@@ -222,7 +222,7 @@ bool handleStreamBufMetaWritten(
     QuicConnectionStateBase& conn,
     const PathInfo& path,
     Optional<ClonedPacketIdentifier> clonedPacketIdentifier,
-    RegularQuicWritePacket packet,
+    RegularQuicWritePacket&& packet,
     TimePoint time,
     uint32_t encodedSize,
     uint32_t encodedBodySize,

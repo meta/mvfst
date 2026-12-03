@@ -370,18 +370,26 @@ uint64_t writeSconePacketIfNeeded(
   return sconeSize;
 }
 
-[[nodiscard]] quic::Expected<DataPathResult, QuicError>
-continuousMemoryBuildScheduleEncrypt(
+// Buffer positions for one packet built in the connection's shared buffer.
+struct ContinuousMemoryPacket {
+  uint64_t rollbackSize{0};
+  uint64_t sconePacketSize{0};
+  uint64_t flowIndSize{0};
+  uint64_t packetStart{0};
+};
+
+void rollbackContinuousMemoryPacket(
     QuicConnectionStateBase& connection,
-    PacketHeader header,
+    const ContinuousMemoryPacket& state) {
+  connection.bufAccessor->trimEnd(
+      connection.bufAccessor->length() - state.rollbackSize);
+}
+
+[[nodiscard]] quic::Expected<ContinuousMemoryPacket, QuicError>
+prepareContinuousMemoryPacket(
+    QuicConnectionStateBase& connection,
+    const PacketHeader& header,
     PacketNumberSpace pnSpace,
-    PacketNum packetNum,
-    uint64_t cipherOverhead,
-    QuicPacketScheduler& scheduler,
-    uint64_t writableBytes,
-    IOBufQuicBatch& ioBufBatch,
-    const Aead& aead,
-    const PacketNumberCipher& headerCipher,
     TimePoint sendTime) {
   if (connection.bufAccessor->tailroom() < connection.udpSendPacketLen) {
     return quic::make_unexpected(QuicError(
@@ -389,95 +397,91 @@ continuousMemoryBuildScheduleEncrypt(
         "Insufficient ContinuousMemory buffer tailroom"));
   }
 
-  const auto rollbackSize = connection.bufAccessor->length();
-  auto rollbackBuf = [&]() {
-    connection.bufAccessor->trimEnd(
-        connection.bufAccessor->length() - rollbackSize);
-  };
+  ContinuousMemoryPacket state;
+  state.rollbackSize = connection.bufAccessor->length();
 
   // SCONE: If needed, build the SCONE packet and write it to the buffer first.
-  uint64_t sconePacketSize =
+  state.sconePacketSize =
       writeSconePacketIfNeeded(connection, header, pnSpace, sendTime);
 
   // SCONE flow indicator: reserve space for the 2-byte indicator appended
   // after the encrypted packet (must check header before it's moved)
-  uint64_t flowIndSize = sconeFlowIndicatorSize(connection, header);
+  state.flowIndSize = sconeFlowIndicatorSize(connection, header);
 
   // Defensive check: ensure we have enough space for the regular packet
-  if (connection.udpSendPacketLen < sconePacketSize + flowIndSize) {
-    rollbackBuf();
+  if (connection.udpSendPacketLen < state.sconePacketSize + state.flowIndSize) {
+    rollbackContinuousMemoryPacket(connection, state);
     return quic::make_unexpected(QuicError(
         QuicErrorCode(TransportErrorCode::INTERNAL_ERROR),
         "Insufficient space after SCONE packet"));
   }
 
-  const auto packetStart = connection.bufAccessor->length();
+  state.packetStart = connection.bufAccessor->length();
+  return state;
+}
 
-  // The builder must return the buffer before rollback can trim it.
-  auto result = [&]() {
-    // It's the scheduler's job to invoke encode header
-    InplaceQuicPacketBuilder pktBuilder(
-        *connection.bufAccessor,
-        connection.udpSendPacketLen - sconePacketSize - flowIndSize,
-        std::move(header),
-        getPacketNumberEncodingBase(connection, pnSpace, packetNum));
-    pktBuilder.accountForCipherOverhead(cipherOverhead);
-    PROTO_OOPS_LOG_BUILDER_IF(
-        connection.nodeType == QuicNodeType::Server && !scheduler.hasData(),
-        connection.oopsLogger,
-        proto_oops::makeConnectionSpecificOopsFieldsBuilder(connection),
-        "quic_transport_functions",
-        "invariant_violation: packet scheduler selected with no data");
-    MVCHECK(scheduler.hasData());
-    return scheduler.scheduleFramesForPacket(
-        std::move(pktBuilder), writableBytes);
-  }();
-  if (!result.has_value()) {
-    rollbackBuf();
-    return quic::make_unexpected(result.error());
-  }
-  MVCHECK(connection.bufAccessor->ownsBuffer());
-  auto& packet = result->packet;
-  if (!packet || packet->packet.frames.empty()) {
-    rollbackBuf();
-    auto flushResult = ioBufBatch.flush();
-    if (!flushResult.has_value()) {
-      return quic::make_unexpected(flushResult.error());
-    }
-    updateErrnoCount(connection, ioBufBatch);
-    if (connection.loopDetectorCallback) {
-      connection.writeDebugState.noWriteReason = NoWriteReason::NO_FRAME;
-    }
-    return DataPathResult::makeBuildFailure();
-  }
-  if (packet->body.empty()) {
-    // No more space remaining.
-    rollbackBuf();
-    auto flushResult = ioBufBatch.flush();
-    if (!flushResult.has_value()) {
-      return quic::make_unexpected(flushResult.error());
-    }
-    updateErrnoCount(connection, ioBufBatch);
-    if (connection.loopDetectorCallback) {
-      connection.writeDebugState.noWriteReason = NoWriteReason::NO_BODY;
-    }
-    return DataPathResult::makeBuildFailure();
-  }
-  MVCHECK(!packet->header.isChained());
-  auto headerLen = packet->header.length();
-  MVCHECK(
-      packet->body.data() > connection.bufAccessor->data() &&
-      packet->body.tail() <= connection.bufAccessor->tail());
-  MVCHECK(
-      packet->header.data() >= connection.bufAccessor->data() &&
-      packet->header.tail() < connection.bufAccessor->tail());
+[[nodiscard]] quic::Expected<SchedulingResult, QuicError>
+scheduleContinuousMemoryPacket(
+    QuicConnectionStateBase& connection,
+    const ContinuousMemoryPacket& state,
+    PacketHeader header,
+    PacketNumberSpace pnSpace,
+    PacketNum packetNum,
+    uint64_t cipherOverhead,
+    QuicPacketScheduler& scheduler,
+    uint64_t writableBytes) {
+  // The builder returns the buffer when it goes out of scope, before any
+  // rollback trims it.
+  InplaceQuicPacketBuilder pktBuilder(
+      *connection.bufAccessor,
+      connection.udpSendPacketLen - state.sconePacketSize - state.flowIndSize,
+      std::move(header),
+      getPacketNumberEncodingBase(connection, pnSpace, packetNum));
+  pktBuilder.accountForCipherOverhead(cipherOverhead);
+  PROTO_OOPS_LOG_BUILDER_IF(
+      connection.nodeType == QuicNodeType::Server && !scheduler.hasData(),
+      connection.oopsLogger,
+      proto_oops::makeConnectionSpecificOopsFieldsBuilder(connection),
+      "quic_transport_functions",
+      "invariant_violation: packet scheduler selected with no data");
+  MVCHECK(scheduler.hasData());
+  return scheduler.scheduleFramesForPacket(
+      std::move(pktBuilder), writableBytes);
+}
+
+// Outcome of encrypting a packet and adding it to the batch. The packet itself
+// stays with the caller.
+struct ContinuousMemoryWriteResult {
+  bool buildSuccess{false};
+  bool writeSuccess{false};
+  uint64_t encodedSize{0};
+  uint64_t encodedBodySize{0};
+};
+
+// Encrypts the packet that starts at state.packetStart in the write buffer,
+// protects its header and adds it to the batch. header holds the packet's
+// header bytes, which are the associated data.
+[[nodiscard]] quic::Expected<ContinuousMemoryWriteResult, QuicError>
+encryptAndWritePacket(
+    QuicConnectionStateBase& connection,
+    const ContinuousMemoryPacket& state,
+    const Buf& header,
+    HeaderForm headerForm,
+    PacketNum packetNum,
+    IOBufQuicBatch& ioBufBatch,
+    const Aead& aead,
+    const PacketNumberCipher& headerCipher,
+    TimePoint sendTime) {
+  const auto packetStart = state.packetStart;
+  const auto sconePacketSize = state.sconePacketSize;
+  const auto flowIndSize = state.flowIndSize;
+  auto headerLen = header.length();
   // Trim off everything before the current packet, and the header length, so
   // buf's data starts from the body part of buf.
   connection.bufAccessor->trimStart(packetStart + headerLen);
   // buf and packetBuf is actually the same.
   auto buf = connection.bufAccessor->obtain();
-  auto encryptResult =
-      aead.inplaceEncrypt(std::move(buf), &packet->header, packetNum);
+  auto encryptResult = aead.inplaceEncrypt(std::move(buf), &header, packetNum);
   if (!encryptResult.has_value()) {
     return quic::make_unexpected(encryptResult.error());
   }
@@ -486,7 +490,6 @@ continuousMemoryBuildScheduleEncrypt(
   // Include header back.
   packetBuf->prepend(headerLen);
 
-  HeaderForm headerForm = packet->packet.header.getHeaderForm();
   auto headerEncryptResult = encryptPacketHeader(
       headerForm,
       packetBuf->writableData(),
@@ -494,9 +497,6 @@ continuousMemoryBuildScheduleEncrypt(
       packetBuf->data() + headerLen,
       packetBuf->length() - headerLen,
       headerCipher);
-  if (!headerEncryptResult.has_value()) {
-    return quic::make_unexpected(headerEncryptResult.error());
-  }
   if (!headerEncryptResult.has_value()) {
     return quic::make_unexpected(headerEncryptResult.error());
   }
@@ -520,8 +520,11 @@ continuousMemoryBuildScheduleEncrypt(
     packetBuf->coalesce();
     connection.bufAccessor->release(BufHelpers::create(packetBuf->capacity()));
     connection.primingData.emplace_back(std::move(packetBuf));
-    return DataPathResult::makeWriteResult(
-        true, std::move(result.value()), encodedSize, encodedBodySize);
+    return ContinuousMemoryWriteResult{
+        .buildSuccess = true,
+        .writeSuccess = true,
+        .encodedSize = encodedSize,
+        .encodedBodySize = encodedBodySize};
   }
   connection.bufAccessor->release(std::move(packetBuf));
 
@@ -544,11 +547,71 @@ continuousMemoryBuildScheduleEncrypt(
     return quic::make_unexpected(writeResult.error());
   }
   updateErrnoCount(connection, ioBufBatch);
-  return DataPathResult::makeWriteResult(
-      writeResult.value(),
-      std::move(result.value()),
-      encodedSize,
-      encodedBodySize);
+  return ContinuousMemoryWriteResult{
+      .buildSuccess = true,
+      .writeSuccess = writeResult.value(),
+      .encodedSize = encodedSize,
+      .encodedBodySize = encodedBodySize};
+}
+
+[[nodiscard]] quic::Expected<ContinuousMemoryWriteResult, QuicError>
+encryptAndWriteContinuousMemoryPacket(
+    QuicConnectionStateBase& connection,
+    const ContinuousMemoryPacket& state,
+    quic::Expected<SchedulingResult, QuicError>& result,
+    PacketNum packetNum,
+    IOBufQuicBatch& ioBufBatch,
+    const Aead& aead,
+    const PacketNumberCipher& headerCipher,
+    TimePoint sendTime) {
+  if (!result.has_value()) {
+    rollbackContinuousMemoryPacket(connection, state);
+    return quic::make_unexpected(result.error());
+  }
+  MVCHECK(connection.bufAccessor->ownsBuffer());
+  auto& packet = result->packet;
+  if (!packet || packet->packet.frames.empty()) {
+    rollbackContinuousMemoryPacket(connection, state);
+    auto flushResult = ioBufBatch.flush();
+    if (!flushResult.has_value()) {
+      return quic::make_unexpected(flushResult.error());
+    }
+    updateErrnoCount(connection, ioBufBatch);
+    if (connection.loopDetectorCallback) {
+      connection.writeDebugState.noWriteReason = NoWriteReason::NO_FRAME;
+    }
+    return ContinuousMemoryWriteResult{};
+  }
+  if (packet->body.empty()) {
+    // No more space remaining.
+    rollbackContinuousMemoryPacket(connection, state);
+    auto flushResult = ioBufBatch.flush();
+    if (!flushResult.has_value()) {
+      return quic::make_unexpected(flushResult.error());
+    }
+    updateErrnoCount(connection, ioBufBatch);
+    if (connection.loopDetectorCallback) {
+      connection.writeDebugState.noWriteReason = NoWriteReason::NO_BODY;
+    }
+    return ContinuousMemoryWriteResult{};
+  }
+  MVCHECK(!packet->header.isChained());
+  MVCHECK(
+      packet->body.data() > connection.bufAccessor->data() &&
+      packet->body.tail() <= connection.bufAccessor->tail());
+  MVCHECK(
+      packet->header.data() >= connection.bufAccessor->data() &&
+      packet->header.tail() < connection.bufAccessor->tail());
+  return encryptAndWritePacket(
+      connection,
+      state,
+      packet->header,
+      packet->packet.header.getHeaderForm(),
+      packetNum,
+      ioBufBatch,
+      aead,
+      headerCipher,
+      sendTime);
 }
 
 } // namespace
@@ -818,7 +881,7 @@ quic::Expected<void, QuicError> updateConnection(
     QuicConnectionStateBase& conn,
     const PathInfo& pathInfo,
     Optional<ClonedPacketIdentifier> clonedPacketIdentifier,
-    RegularQuicWritePacket packet,
+    RegularQuicWritePacket&& packet,
     TimePoint sentTime,
     uint32_t encodedSize,
     uint32_t encodedBodySize,
@@ -1850,10 +1913,11 @@ void updatePacketLimitForImminentStreams(
  * 1. Make a BatchWriter for the requested batching mode.
  * 2. Make an IOBufQuicBatch to hold the data. This owns the BatchWriter created
  *    above which it will use to write its data to the socket later.
- * 3. continuousMemoryBuildScheduleEncrypt writes the scheduler's data for one
- *    packet into the write buffer and calls the IOBufQuicBatch's write()
- *    function, which wraps around the BatchWriter it owns. It is called
- *    repeatedly until one of the limits described above is hit.
+ * 3. scheduleContinuousMemoryPacket writes the scheduler's data for one packet
+ *    into the write buffer, and encryptAndWriteContinuousMemoryPacket encrypts
+ *    it and calls the IOBufQuicBatch's write() function, which wraps around the
+ *    BatchWriter it owns. This repeats until one of the limits described above
+ *    is hit.
  * 4. After each packet is written, the connection state is updated to reflect a
  *    packet being sent.
  * 5. Once the limit is hit, the IOBufQuicBatch is flushed to give it another
@@ -2002,14 +2066,27 @@ quic::Expected<WriteQuicDataResult, QuicError> writeConnectionDataToSocket(
           std::move(writeQueueTransaction));
     });
 
-    auto ret = continuousMemoryBuildScheduleEncrypt(
+    auto prepared =
+        prepareContinuousMemoryPacket(connection, header, pnSpace, sentTime);
+    if (!prepared.has_value()) {
+      return quic::make_unexpected(prepared.error());
+    }
+    // The scheduled packet stays here until updateConnection moves it into the
+    // outstanding packets.
+    auto scheduled = scheduleContinuousMemoryPacket(
         connection,
+        *prepared,
         std::move(header),
         pnSpace,
         packetNum,
         cipherOverhead,
         scheduler,
-        writableBytes,
+        writableBytes);
+    auto ret = encryptAndWriteContinuousMemoryPacket(
+        connection,
+        *prepared,
+        scheduled,
+        packetNum,
         ioBufBatch,
         aead,
         headerCipher,
@@ -2035,12 +2112,12 @@ quic::Expected<WriteQuicDataResult, QuicError> writeConnectionDataToSocket(
     // pretend write was also successful but packet is lost somewhere in the
     // network.
     bytesWritten += ret->encodedSize;
-    if (ret->result && ret->result->shortHeaderPadding > 0) {
+    auto& result = scheduled.value();
+    if (result.shortHeaderPadding > 0) {
       shortHeaderPaddingCount++;
-      shortHeaderPadding += ret->result->shortHeaderPadding;
+      shortHeaderPadding += result.shortHeaderPadding;
     }
 
-    auto& result = ret->result;
     // This call to updateConnection will attempt to erase streams from the
     // write queue that have already been removed in QuicPacketScheduler.
     // Removing non-existent streams can be O(N), consider passing the
@@ -2048,13 +2125,13 @@ quic::Expected<WriteQuicDataResult, QuicError> writeConnectionDataToSocket(
     auto updateConnResult = updateConnection(
         connection,
         *pathInfo,
-        std::move(result->clonedPacketIdentifier),
-        std::move(result->packet->packet),
+        std::move(result.clonedPacketIdentifier),
+        std::move(result.packet->packet),
         sentTime,
         static_cast<uint32_t>(ret->encodedSize),
         static_cast<uint32_t>(ret->encodedBodySize),
-        result->transmissionReason,
-        result->isPtoRetransmission);
+        result.transmissionReason,
+        result.isPtoRetransmission);
     if (!updateConnResult.has_value()) {
       return quic::make_unexpected(updateConnResult.error());
     }

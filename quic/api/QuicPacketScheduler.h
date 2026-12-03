@@ -46,6 +46,20 @@ struct SchedulingResult {
         shortHeaderPadding(shortHeaderPaddingIn),
         transmissionReason(transmissionReasonIn),
         isPtoRetransmission(isPtoRetransmissionIn) {}
+
+  // Constructs the packet in place, saving a move of it on every write.
+  explicit SchedulingResult(
+      Optional<ClonedPacketIdentifier> clonedPacketIdentifierIn,
+      PacketBuilderInterface::Packet&& packetIn,
+      size_t shortHeaderPaddingIn = 0,
+      PacketTransmissionReason transmissionReasonIn =
+          PacketTransmissionReason::Normal,
+      bool isPtoRetransmissionIn = false)
+      : clonedPacketIdentifier(std::move(clonedPacketIdentifierIn)),
+        packet(std::in_place, std::move(packetIn)),
+        shortHeaderPadding(shortHeaderPaddingIn),
+        transmissionReason(transmissionReasonIn),
+        isPtoRetransmission(isPtoRetransmissionIn) {}
 };
 
 /**

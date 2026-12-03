@@ -1820,7 +1820,7 @@ TEST_P(QuicPacketSchedulerTest, CloningSchedulerWithInplaceBuilderFullPacket) {
       conn,
       *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
       std::nullopt,
-      result->packet->packet,
+      std::move(result->packet->packet),
       Clock::now(),
       bufferLength,
       0);
@@ -1974,7 +1974,7 @@ TEST_P(QuicPacketSchedulerTest, CloneLargerThanOriginalPacket) {
       conn,
       *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
       std::nullopt,
-      packetResult->packet->packet,
+      std::move(packetResult->packet->packet),
       Clock::now(),
       encodedSize,
       0);
@@ -3600,7 +3600,7 @@ TEST_P(QuicPacketSchedulerTest, WriteLossWithoutFlowControl) {
           conn,
           *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
           std::nullopt,
-          packet1,
+          RegularQuicWritePacket(packet1),
           Clock::now(),
           1000,
           0)
@@ -3636,7 +3636,7 @@ TEST_P(QuicPacketSchedulerTest, WriteLossWithoutFlowControl) {
           conn,
           *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
           std::nullopt,
-          packet2,
+          RegularQuicWritePacket(packet2),
           Clock::now(),
           1000,
           0)
@@ -3686,7 +3686,7 @@ TEST_P(QuicPacketSchedulerTest, WriteLossWithoutFlowControlSequential) {
           conn,
           *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
           std::nullopt,
-          packet1,
+          RegularQuicWritePacket(packet1),
           Clock::now(),
           1000,
           0)
@@ -3722,7 +3722,7 @@ TEST_P(QuicPacketSchedulerTest, WriteLossWithoutFlowControlSequential) {
           conn,
           *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
           std::nullopt,
-          packet2,
+          RegularQuicWritePacket(packet2),
           Clock::now(),
           1000,
           0)
@@ -3778,7 +3778,7 @@ TEST_P(QuicPacketSchedulerTest, MultipleStreamsRunOutOfFlowControl) {
       conn,
       *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
       std::nullopt,
-      packet1,
+      RegularQuicWritePacket(packet1),
       Clock::now(),
       1200,
       0));
@@ -3819,7 +3819,7 @@ TEST_P(QuicPacketSchedulerTest, MultipleStreamsRunOutOfFlowControl) {
       conn,
       *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
       std::nullopt,
-      packet2,
+      RegularQuicWritePacket(packet2),
       Clock::now(),
       1000,
       0));
@@ -3874,7 +3874,7 @@ TEST_P(QuicPacketSchedulerTest, RunOutFlowControlDuringStreamWrite) {
           conn,
           *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
           std::nullopt,
-          packet1,
+          RegularQuicWritePacket(packet1),
           Clock::now(),
           1200,
           0)
@@ -4455,7 +4455,7 @@ TEST_P(QuicPacketSchedulerTest, RstStreamSchedulerReliableReset) {
           conn,
           *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
           std::nullopt,
-          packetResult1.value().packet->packet,
+          RegularQuicWritePacket(packetResult1.value().packet->packet),
           Clock::now(),
           encodedSize1,
           0)
@@ -4486,7 +4486,7 @@ TEST_P(QuicPacketSchedulerTest, RstStreamSchedulerReliableReset) {
           conn,
           *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
           std::nullopt,
-          packetResult2.value().packet->packet,
+          std::move(packetResult2.value().packet->packet),
           Clock::now(),
           encodedSize2,
           0)

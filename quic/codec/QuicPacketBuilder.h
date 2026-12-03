@@ -54,7 +54,7 @@ class PacketBuilderInterface {
     Buf header;
     Buf body;
 
-    Packet(RegularQuicWritePacket packetIn, Buf headerIn, Buf&& bodyIn)
+    Packet(RegularQuicWritePacket&& packetIn, Buf&& headerIn, Buf&& bodyIn)
         : packet(std::move(packetIn)),
           header(std::move(headerIn)),
           body(std::move(bodyIn)) {}

@@ -256,7 +256,7 @@ class QuicTransportFunctionsTest : public Test {
         conn,
         *currentPathInfo_,
         std::move(clonedPacketIdentifier),
-        packet.packet,
+        std::move(packet.packet),
         TimePoint{},
         static_cast<uint32_t>(getEncodedSize(packet)),
         static_cast<uint32_t>(getEncodedBodySize(packet)));
@@ -281,7 +281,7 @@ class QuicTransportFunctionsTest : public Test {
         conn,
         *currentPathInfo_,
         std::nullopt,
-        packet.packet,
+        std::move(packet.packet),
         TimePoint{},
         static_cast<uint32_t>(getEncodedSize(packet)),
         static_cast<uint32_t>(getEncodedBodySize(packet)),
@@ -320,7 +320,7 @@ TEST_P(
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       Clock::now(),
       50,
       0);
@@ -513,7 +513,7 @@ TEST_F(QuicTransportFunctionsTest, StreamFrameOriginRecordsUnifiedPtoProbe) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint{},
                    static_cast<uint32_t>(getEncodedSize(packet)),
                    static_cast<uint32_t>(getEncodedBodySize(packet)),
@@ -673,7 +673,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnection) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint{},
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -738,7 +738,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnection) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet2.packet,
+      std::move(packet2.packet),
       TimePoint(),
       getEncodedSize(packet2),
       getEncodedBodySize(packet2));
@@ -870,7 +870,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionPacketRetrans) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet1.packet,
+      std::move(packet1.packet),
       TimePoint{},
       getEncodedSize(packet1),
       getEncodedBodySize(packet1));
@@ -935,7 +935,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionPacketRetrans) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet2.packet,
+      std::move(packet2.packet),
       TimePoint(),
       getEncodedSize(packet2),
       getEncodedBodySize(packet2));
@@ -1043,7 +1043,7 @@ TEST_F(
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet1.packet,
+                   std::move(packet1.packet),
                    TimePoint{},
                    getEncodedSize(packet1),
                    getEncodedBodySize(packet1))
@@ -1133,7 +1133,7 @@ TEST_F(
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet2.packet,
+                   std::move(packet2.packet),
                    TimePoint(),
                    getEncodedSize(packet2),
                    getEncodedBodySize(packet2))
@@ -1203,7 +1203,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionPacketSorting) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   handshakePacket.packet,
+                   std::move(handshakePacket.packet),
                    TimePoint{},
                    getEncodedSize(handshakePacket),
                    getEncodedBodySize(handshakePacket))
@@ -1212,7 +1212,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionPacketSorting) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   initialPacket.packet,
+                   std::move(initialPacket.packet),
                    TimePoint{},
                    getEncodedSize(initialPacket),
                    getEncodedBodySize(initialPacket))
@@ -1221,7 +1221,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionPacketSorting) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   appDataPacket.packet,
+                   std::move(appDataPacket.packet),
                    TimePoint{},
                    getEncodedSize(appDataPacket),
                    getEncodedBodySize(appDataPacket))
@@ -1274,7 +1274,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionFinOnly) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    getEncodedSize(packet),
                    getEncodedBodySize(packet))
@@ -1326,7 +1326,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionAllBytesExceptFin) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    getEncodedSize(packet),
                    getEncodedBodySize(packet))
@@ -1375,7 +1375,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionEmptyAckWriteResult) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -1415,7 +1415,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionPureAckCounter) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -1436,7 +1436,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionPureAckCounter) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet2.packet,
+      std::move(packet2.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -1470,7 +1470,7 @@ TEST_F(QuicTransportFunctionsTest, TestPaddingPureAckPacketIsStillPureAck) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -1509,7 +1509,7 @@ TEST_F(QuicTransportFunctionsTest, TestImplicitAck) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -1532,7 +1532,7 @@ TEST_F(QuicTransportFunctionsTest, TestImplicitAck) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -1565,7 +1565,7 @@ TEST_F(QuicTransportFunctionsTest, TestImplicitAck) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -1584,7 +1584,7 @@ TEST_F(QuicTransportFunctionsTest, TestImplicitAck) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -1644,7 +1644,7 @@ TEST_F(QuicTransportFunctionsTest, TestImplicitAckWithSkippedPacketNumber) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -1671,7 +1671,7 @@ TEST_F(QuicTransportFunctionsTest, TestImplicitAckWithSkippedPacketNumber) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -1753,7 +1753,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionHandshakeCounter) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -1777,7 +1777,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionHandshakeCounter) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      nonHandshake.packet,
+      std::move(nonHandshake.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -1832,7 +1832,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionForOneRttCryptoData) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    getEncodedSize(packet),
                    getEncodedBodySize(packet))
@@ -1851,7 +1851,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionForOneRttCryptoData) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   nonHandshake.packet,
+                   std::move(nonHandshake.packet),
                    TimePoint(),
                    getEncodedSize(packet),
                    getEncodedBodySize(packet))
@@ -1916,7 +1916,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionWithPureAck) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    getEncodedSize(packet),
                    getEncodedBodySize(packet))
@@ -1969,7 +1969,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionWithBytesStats) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    555,
                    500)
@@ -2059,7 +2059,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionWithAppLimitedStats) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    555,
                    500)
@@ -2120,7 +2120,7 @@ TEST_F(
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    555,
                    500)
@@ -2219,7 +2219,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionStreamWindowUpdate) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -2256,7 +2256,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionConnWindowUpdate) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -2296,7 +2296,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionSkipAPacketNumber) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   RegularQuicWritePacket(packet.packet),
                    TimePoint(),
                    getEncodedSize(packet),
                    getEncodedBodySize(packet))
@@ -2316,7 +2316,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionSkipAPacketNumber) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    getEncodedSize(packet),
                    getEncodedBodySize(packet))
@@ -2337,7 +2337,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsEmptyPacket) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -2358,7 +2358,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsNoStreamsInPacket) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -2380,7 +2380,7 @@ TEST_F(QuicTransportFunctionsTest, TestPingFrameCounter) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -2405,7 +2405,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsSingleStream) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -2451,7 +2451,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsSingleStreamMultipleFrames) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -2494,7 +2494,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsSingleStreamRetransmit) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -2534,7 +2534,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsSingleStreamRetransmit) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -2581,7 +2581,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsSingleStreamRetransmit) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -2623,7 +2623,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsSingleStreamRetransmit) {
       *conn,
       *currentPathInfo_,
       std::nullopt,
-      packet.packet,
+      std::move(packet.packet),
       TimePoint(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
@@ -2676,7 +2676,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsSingleStreamFinWithRetransmit) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet1.packet,
+                   std::move(packet1.packet),
                    TimePoint(),
                    getEncodedSize(packet1),
                    getEncodedBodySize(packet1))
@@ -2693,7 +2693,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsSingleStreamFinWithRetransmit) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet2.packet,
+                   std::move(packet2.packet),
                    TimePoint(),
                    getEncodedSize(packet2),
                    getEncodedBodySize(packet2))
@@ -2747,7 +2747,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsSingleStreamFinWithRetransmit) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet3.packet,
+                   std::move(packet3.packet),
                    TimePoint(),
                    getEncodedSize(packet3),
                    getEncodedBodySize(packet3))
@@ -2803,7 +2803,7 @@ TEST_F(
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet1.packet,
+                   std::move(packet1.packet),
                    TimePoint(),
                    getEncodedSize(packet1),
                    getEncodedBodySize(packet1))
@@ -2820,7 +2820,7 @@ TEST_F(
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet2.packet,
+                   std::move(packet2.packet),
                    TimePoint(),
                    getEncodedSize(packet2),
                    getEncodedBodySize(packet2))
@@ -2837,7 +2837,7 @@ TEST_F(
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet3.packet,
+                   std::move(packet3.packet),
                    TimePoint(),
                    getEncodedSize(packet3),
                    getEncodedBodySize(packet3))
@@ -2901,7 +2901,7 @@ TEST_F(
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet4.packet,
+                   std::move(packet4.packet),
                    TimePoint(),
                    getEncodedSize(packet4),
                    getEncodedBodySize(packet4))
@@ -2957,7 +2957,7 @@ TEST_F(
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet1.packet,
+                   std::move(packet1.packet),
                    TimePoint(),
                    getEncodedSize(packet1),
                    getEncodedBodySize(packet1))
@@ -2975,7 +2975,7 @@ TEST_F(
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet2.packet,
+                   std::move(packet2.packet),
                    TimePoint(),
                    getEncodedSize(packet2),
                    getEncodedBodySize(packet2))
@@ -2993,7 +2993,7 @@ TEST_F(
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet3.packet,
+                   std::move(packet3.packet),
                    TimePoint(),
                    getEncodedSize(packet3),
                    getEncodedBodySize(packet3))
@@ -3057,7 +3057,7 @@ TEST_F(
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet4.packet,
+                   std::move(packet4.packet),
                    TimePoint(),
                    getEncodedSize(packet4),
                    getEncodedBodySize(packet4))
@@ -3136,7 +3136,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsMultipleStreams) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet1.packet,
+                   std::move(packet1.packet),
                    TimePoint(),
                    getEncodedSize(packet1),
                    getEncodedBodySize(packet1))
@@ -3211,7 +3211,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsMultipleStreams) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet2.packet,
+                   std::move(packet2.packet),
                    TimePoint(),
                    getEncodedSize(packet1),
                    getEncodedBodySize(packet1))
@@ -5002,7 +5002,7 @@ TEST_F(QuicTransportFunctionsTest, UpdateConnectionCloneCounterAppData) {
                    *conn,
                    *currentPathInfo_,
                    clonedPacketIdentifier,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    123,
                    100)
@@ -5031,7 +5031,7 @@ TEST_F(QuicTransportFunctionsTest, UpdateConnectionCloneCounterHandshake) {
                    *conn,
                    *currentPathInfo_,
                    clonedPacketIdentifier,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    123,
                    123)
@@ -5060,7 +5060,7 @@ TEST_F(QuicTransportFunctionsTest, UpdateConnectionCloneCounterInitial) {
                    *conn,
                    *currentPathInfo_,
                    clonedPacketIdentifier,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    123,
                    123)
@@ -5084,7 +5084,7 @@ TEST_F(QuicTransportFunctionsTest, ClearBlockedFromPendingEvents) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    getEncodedSize(packet),
                    getEncodedBodySize(packet))
@@ -5109,7 +5109,7 @@ TEST_F(QuicTransportFunctionsTest, ClonedBlocked) {
                    *conn,
                    *currentPathInfo_,
                    clonedPacketIdentifier,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    getEncodedSize(packet),
                    getEncodedBodySize(packet))
@@ -5132,7 +5132,7 @@ TEST_F(QuicTransportFunctionsTest, TwoConnWindowUpdateWillCrash) {
           *conn,
           *currentPathInfo_,
           std::nullopt,
-          packet.packet,
+          std::move(packet.packet),
           TimePoint(),
           getEncodedSize(packet),
           getEncodedBodySize(packet)),
@@ -5154,7 +5154,7 @@ TEST_F(QuicTransportFunctionsTest, WriteStreamFrameIsNotPureAck) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    getEncodedSize(packet),
                    getEncodedBodySize(packet))
@@ -5174,7 +5174,7 @@ TEST_F(QuicTransportFunctionsTest, ClearRstFromPendingEvents) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    getEncodedSize(packet),
                    getEncodedBodySize(packet))
@@ -5200,7 +5200,7 @@ TEST_F(QuicTransportFunctionsTest, ClonedRst) {
                    *conn,
                    *currentPathInfo_,
                    clonedPacketIdentifier,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    getEncodedSize(packet),
                    getEncodedBodySize(packet))
@@ -5218,7 +5218,7 @@ TEST_F(QuicTransportFunctionsTest, TotalBytesSentUpdate) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint{},
                    4321,
                    4000)
@@ -5236,7 +5236,7 @@ TEST_F(QuicTransportFunctionsTest, TotalPacketsSentUpdate) {
                    *conn,
                    *currentPathInfo_,
                    std::nullopt,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint{},
                    4321,
                    0)
@@ -5259,7 +5259,7 @@ TEST_F(QuicTransportFunctionsTest, TimeoutBasedRetxCountUpdate) {
                    *conn,
                    *currentPathInfo_,
                    clonedPacketIdentifier,
-                   packet.packet,
+                   std::move(packet.packet),
                    TimePoint(),
                    0,
                    0)
@@ -5982,7 +5982,7 @@ TEST_F(QuicTransportFunctionsTest, MissingStreamFrameBytes) {
                      *conn,
                      *currentPathInfo_,
                      std::nullopt,
-                     packet.packet,
+                     std::move(packet.packet),
                      TimePoint(),
                      getEncodedSize(packet),
                      getEncodedBodySize(packet))
@@ -5999,7 +5999,7 @@ TEST_F(QuicTransportFunctionsTest, MissingStreamFrameBytes) {
                     *conn,
                     *currentPathInfo_,
                     std::nullopt,
-                    packet.packet,
+                    std::move(packet.packet),
                     TimePoint(),
                     getEncodedSize(packet),
                     getEncodedBodySize(packet))
@@ -6025,7 +6025,7 @@ TEST_F(QuicTransportFunctionsTest, MissingStreamFrameBytesEof) {
                      *conn,
                      *currentPathInfo_,
                      std::nullopt,
-                     packet.packet,
+                     std::move(packet.packet),
                      TimePoint(),
                      getEncodedSize(packet),
                      getEncodedBodySize(packet))
@@ -6047,7 +6047,7 @@ TEST_F(QuicTransportFunctionsTest, MissingStreamFrameBytesEof) {
                     *conn,
                     *currentPathInfo_,
                     std::nullopt,
-                    packet.packet,
+                    std::move(packet.packet),
                     TimePoint(),
                     getEncodedSize(packet),
                     getEncodedBodySize(packet))
@@ -6073,7 +6073,7 @@ TEST_F(QuicTransportFunctionsTest, MissingStreamFrameBytesSingleByteWrite) {
                      *conn,
                      *currentPathInfo_,
                      std::nullopt,
-                     packet.packet,
+                     std::move(packet.packet),
                      TimePoint(),
                      getEncodedSize(packet),
                      getEncodedBodySize(packet))
@@ -6090,7 +6090,7 @@ TEST_F(QuicTransportFunctionsTest, MissingStreamFrameBytesSingleByteWrite) {
                     *conn,
                     *currentPathInfo_,
                     std::nullopt,
-                    packet.packet,
+                    std::move(packet.packet),
                     TimePoint(),
                     getEncodedSize(packet),
                     getEncodedBodySize(packet))
@@ -6312,7 +6312,7 @@ TEST_F(QuicTransportFunctionsTest, WriterCoalescesSconeAndShortHeader) {
       *conn,
       *currentPathInfo_,
       std::nullopt, /* clonedPacketIdentifier */
-      packet.packet,
+      std::move(packet.packet),
       Clock::now(),
       getEncodedSize(packet),
       getEncodedBodySize(packet));
