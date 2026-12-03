@@ -1303,8 +1303,9 @@ fn a_server_sends_at_most_three_times_what_it_received_before_validation() {
     assert!(!pair.server.has_event(&ConnEvent::Connected));
 }
 
-/// The server transport configs whose credit for an unvalidated address the verdict tests run
-/// under: RFC 9000's three times the bytes received.
+/// The server transport configs whose credit for an unvalidated address every verdict test runs
+/// under: RFC 9000's three times the bytes received. The test of a verdict that limits the
+/// writable bytes also runs mvfst's per-packet credit, with a certificate and a bound of its own.
 fn credit_settings() -> [(&'static str, Arc<TransportConfig>); 1] {
     [("RFC 9000's 3x credit", Arc::new(TransportConfig::default()))]
 }

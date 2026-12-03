@@ -839,11 +839,13 @@ enum Miss {
     Unrouted(RxDropReason),
 }
 
-/// What the connections of an endpoint recycle their buffers through: spare buffers for the
-/// packets they keep until their keys arrive, and free pages for the data they receive. A clone is
-/// a handle on the same pools. Endpoints given clones with [`Endpoint::set_pools`] share them, and
-/// the pools' caps then bound those endpoints together rather than each: at most 1,024 spare
-/// buffers of up to 1,500 bytes, 64 spare packet queues and 64 free pages of 16 KiB.
+/// What an endpoint and its connections recycle their buffers through: spare buffers for the
+/// packets the connections keep until their keys arrive and for the 0-RTT datagrams the endpoint
+/// keeps for connection IDs it does not know yet, and free pages for the data the connections
+/// receive. A clone is a handle on the same pools. Endpoints given clones with
+/// [`Endpoint::set_pools`] share them, and the pools' caps then bound those endpoints together
+/// rather than each: at most 1,024 spare buffers of up to 1,500 bytes, 64 spare packet queues and
+/// 64 free pages of 16 KiB.
 #[derive(Clone, Debug, Default)]
 pub struct EndpointPools {
     datagrams: DatagramPool,
@@ -951,6 +953,13 @@ impl EarlyDatagrams {
             .expect("should hold EARLY_IDS slots");
         pool.recycle_all(oldest.datagrams.drain(..).map(|(_, data)| data));
         (oldest, true)
+    }
+
+    /// Returns whether it keeps datagrams for `dcid`.
+    fn holds(&self, dcid: &ConnectionId) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.dcid.as_ref() == Some(dcid))
     }
 
     /// Takes the slot of `dcid`, which is then free, if it holds one.
@@ -1150,6 +1159,14 @@ impl<P: Prioritizer> Endpoint<P> {
         }
         bump(&mut self.counters.zero_rtt_buffered);
         true
+    }
+
+    /// Returns whether the endpoint keeps 0-RTT datagrams for the connection ID that `incoming`'s
+    /// Initial carries, which [`accept`](Self::accept) would replay into its connection. A driver
+    /// that spreads new connections over workers keeps such an Initial with them. It compares at
+    /// most 20 IDs.
+    pub fn holds_early(&self, incoming: &Incoming) -> bool {
+        self.early.holds(&incoming.dcid)
     }
 
     /// Routes what [`route`](Self::route) leaves: long headers, datagrams that do not parse, and
@@ -1621,15 +1638,17 @@ impl<P: Prioritizer> Endpoint<P> {
         self.chain = chain;
     }
 
-    /// Makes the connections the endpoint creates afterwards recycle their buffers through
-    /// `pools`, which other endpoints may share, instead of the pools the endpoint made for itself.
-    /// The pools lock to take and give back a buffer, so endpoints that share them should run on
-    /// one thread to keep the locks uncontended. Set them once, before any connection.
+    /// Makes the connections the endpoint creates afterwards, and the 0-RTT datagrams it keeps,
+    /// take and recycle their buffers through `pools`, which other endpoints may share, instead
+    /// of the pools the endpoint made for itself. The pools lock to take and give back a buffer,
+    /// so endpoints that share them should run on one thread to keep the locks uncontended. Set
+    /// them once, before any connection.
     pub fn set_pools(&mut self, pools: EndpointPools) {
         self.pools = pools;
     }
 
-    /// Returns the pools the connections the endpoint creates recycle their buffers through.
+    /// Returns the pools the endpoint's connections and the 0-RTT datagrams it keeps recycle their
+    /// buffers through.
     pub fn pools(&self) -> &EndpointPools {
         &self.pools
     }
@@ -5383,6 +5402,30 @@ mod tests {
             "the first ID has nothing to replay"
         );
         assert_eq!(endpoint.early_datagrams(), 19);
+    }
+
+    #[test]
+    fn an_initial_finds_its_ids_0rtt_held_until_the_endpoint_evicts_the_id() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let initials = first_datagrams(&setup, now, 21);
+        let holds = |endpoint: &mut Endpoint, initial: &[u8]| {
+            let incoming = incoming(endpoint.route(now, &meta(now), initial));
+            endpoint.holds_early(&incoming)
+        };
+        assert!(!holds(&mut endpoint, &initials[0]), "nothing is kept");
+        assert!(endpoint.buffer_early(&meta(now), &zero_rtt_like(&initials[0])));
+        assert!(holds(&mut endpoint, &initials[0]), "its 0-RTT is kept");
+        assert!(!holds(&mut endpoint, &initials[1]), "another ID's Initial");
+        for initial in &initials[1..] {
+            assert!(endpoint.buffer_early(&meta(now), &zero_rtt_like(initial)));
+        }
+        assert!(
+            !holds(&mut endpoint, &initials[0]),
+            "the 21st ID evicted the first"
+        );
+        assert!(holds(&mut endpoint, &initials[20]));
     }
 
     #[test]

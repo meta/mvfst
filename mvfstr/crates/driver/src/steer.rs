@@ -19,8 +19,10 @@
 //! server's ID as its destination once a packet from the server arrives, as RFC 9000 requires,
 //! so from its second flight on the kernel delivers every packet to the target. The worker that
 //! received the first datagram remembers where it sent the client's ID and sends later datagrams
-//! carrying it, such as a retransmitted Initial, to the same worker. A datagram whose connection ID
-//! names another worker is dropped.
+//! carrying it, such as a retransmitted Initial, to the same worker. A worker whose endpoint keeps
+//! 0-RTT datagrams for the ID, which came ahead of the Initial, keeps the Initial instead, so that
+//! the connection it creates replays them. A datagram whose connection ID names another worker is
+//! dropped.
 //!
 //! A forward-only group ([`Steering::forward_only`]) steers no new connection: the kernel, or a
 //! program of the operator's, places each client's first Initial, and the worker that receives it
@@ -59,7 +61,7 @@ use crate::wake::Shared;
 /// The most IDs a worker remembers; past it the one remembered first is forgotten first, even if
 /// later datagrams carried it. A worker that receives more new connections than this within a
 /// lifetime forgets IDs by this bound rather than by their lifetime.
-const HANDOFFS: usize = 4096;
+pub(crate) const HANDOFFS: usize = 4096;
 
 /// [`Steering::lifetime`] for IDs kept until newer ones take their room.
 const FOREVER: u64 = u64::MAX;
@@ -342,9 +344,9 @@ impl Member {
         }
     }
 
-    /// Records this worker for the destination connection ID of `datagram`, a long header that
-    /// it keeps for a connection it does not have yet, such as 0-RTT that came before its
-    /// Initial, so that [`steer_new`](Self::steer_new) keeps that Initial here.
+    /// Records this worker for the destination connection ID of `datagram`, a client Initial that
+    /// it keeps without asking [`steer_new`](Self::steer_new), because its endpoint holds 0-RTT
+    /// for that ID, so that the client's later Initials stay here as well.
     pub(crate) fn keep(&self, now: Instant, datagram: &[u8]) {
         if let Some(cid) = long_header_dcid(datagram) {
             self.handoffs
@@ -396,6 +398,18 @@ impl Member {
         if !self.group.forward_only {
             self.group.outlast(handoff_lifetime(transport));
         }
+    }
+
+    /// Returns each connection ID the member remembers and the worker it went to, in the order
+    /// it first remembered them, for tests.
+    #[cfg(test)]
+    pub(crate) fn handoffs(&self) -> Vec<(ConnectionId, u16)> {
+        let handoffs = self.handoffs.borrow();
+        handoffs
+            .order
+            .iter()
+            .filter_map(|cid| Some((*cid, handoffs.targets.get(cid)?.0)))
+            .collect()
     }
 
     /// Passes each datagram other workers handed to this one to `f`, oldest first.

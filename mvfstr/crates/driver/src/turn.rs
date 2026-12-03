@@ -1652,6 +1652,15 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         (sched.waiting.datagrams.len(), sched.kept_accept.is_some())
     }
 
+    /// Returns each connection ID the driver's steering member remembers and the worker it went
+    /// to, oldest first.
+    #[cfg(test)]
+    pub(crate) fn handoffs(&self) -> Vec<(mvfstr_proto::ConnectionId, u16)> {
+        self.steering
+            .as_ref()
+            .map_or_else(Vec::new, Member::handoffs)
+    }
+
     /// Returns the bytes charged for the Initials that wait for a later turn.
     #[cfg(test)]
     pub(crate) fn waiting_bytes(&self) -> usize {
@@ -4038,7 +4047,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
 
     /// Routes a datagram another worker forwarded, at `now`. One for another connection of this
     /// worker is delivered to it, and an Initial waits for a turn's connection attempt as any
-    /// other does; one for a third worker is dropped, never forwarded again.
+    /// other does. 0-RTT for a connection of this worker that does not exist yet is offered to the
+    /// endpoint's buffer, as mvfst buffers it on the worker it was forwarded to. One for a third
+    /// worker is dropped, never forwarded again.
     fn route_forwarded(
         &self,
         now: Instant,
@@ -4060,6 +4071,13 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 self.queue_waiting(waiting);
             }
             Route::Stateless(reply) => replies.push(reply),
+            Route::Drop(RxDropReason::UnknownConnection) => {
+                self.buffer_early(
+                    &mut self.endpoint.borrow_mut(),
+                    &waiting.meta,
+                    &waiting.datagram,
+                );
+            }
             Route::Drop(_) => {}
             Route::OtherWorker(_) => self.forward_dropped.set(self.forward_dropped.get() + 1),
             Route::Predecessor(member) => {
@@ -4134,7 +4152,6 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 Route::Drop(RxDropReason::UnknownConnection) => {
                     self.buffer_early(
                         &mut self.endpoint.borrow_mut(),
-                        now,
                         &waiting.meta,
                         &waiting.datagram,
                     );
@@ -4233,7 +4250,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 match endpoint.route(now, meta, datagram) {
                     Route::Existing(key) => routed.push((key, at.handled, meta, datagram)),
                     Route::Accept(new) => {
-                        if self.steer(now, meta, datagram, true) {
+                        if self.steer_initial(&endpoint, now, &new) {
                             continue;
                         }
                         if self.turn_handshakes.get() < self.limits.handshakes {
@@ -4247,7 +4264,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                         if self.steer(now, meta, datagram, false) {
                             self.stats.borrow_mut().steered_unknown();
                         } else {
-                            self.buffer_early(&mut endpoint, now, meta, datagram);
+                            self.buffer_early(&mut endpoint, meta, datagram);
                         }
                     }
                     Route::Drop(_) => {}
@@ -4323,16 +4340,29 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     }
 
     /// Offers `endpoint` a long header for an unknown connection that is this worker's, such as
-    /// 0-RTT that came before its Initial, and counts what its buffer took. With steering, the
-    /// worker that buffers an ID's datagrams keeps the ID's Initial.
-    fn buffer_early(&self, endpoint: &mut Endpoint, now: Instant, meta: &RxMeta, datagram: &[u8]) {
-        if !endpoint.buffer_early(meta, datagram) {
-            return;
+    /// 0-RTT that came before its Initial, and counts what its buffer took. It writes no steering
+    /// record: [`steer_initial`](Self::steer_initial) asks the buffer itself.
+    fn buffer_early(&self, endpoint: &mut Endpoint, meta: &RxMeta, datagram: &[u8]) {
+        if endpoint.buffer_early(meta, datagram) {
+            self.stats.borrow_mut().buffered_unknown();
         }
-        self.stats.borrow_mut().buffered_unknown();
-        if let Some(steering) = &self.steering {
+    }
+
+    /// Hands the Initial of `incoming`, a new connection attempt, to the worker steering picks for
+    /// it, as [`steer`](Self::steer) does, unless `endpoint` keeps 0-RTT datagrams for its
+    /// connection ID: then the Initial stays here, where its accept replays them, and steering
+    /// records this worker for the ID as it records any Initial a worker keeps. Returns whether
+    /// this worker is done with it.
+    fn steer_initial(&self, endpoint: &Endpoint, now: Instant, incoming: &Incoming) -> bool {
+        let (meta, datagram) = incoming.datagram();
+        if let Some(steering) = &self.steering
+            && !steering.forwards()
+            && endpoint.holds_early(incoming)
+        {
             steering.keep(now, datagram);
+            return false;
         }
+        self.steer(now, meta, datagram, true)
     }
 
     /// Hands a datagram to the worker steering picks for it: a datagram of a new connection

@@ -19,12 +19,22 @@ use std::time::Instant;
 use mvfstr_io::Backend;
 use mvfstr_proto::CidLayout;
 use mvfstr_proto::ClientConfig;
+use mvfstr_proto::ConnKey;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::Ecn;
+use mvfstr_proto::Endpoint;
+use mvfstr_proto::EndpointConfig;
+use mvfstr_proto::InlineSealer;
+use mvfstr_proto::Inputs;
 use mvfstr_proto::MvfstV2Fields;
+use mvfstr_proto::PacketDrop;
+use mvfstr_proto::Random;
 use mvfstr_proto::RxMeta;
 use mvfstr_proto::RxTime;
+use mvfstr_proto::TxLimits;
+use mvfstr_proto::testing::VecSink;
 use rustls::pki_types::ServerName;
+use rustls::pki_types::UnixTime;
 
 use crate::EndpointDriver;
 use crate::EndpointHandle;
@@ -41,6 +51,7 @@ use crate::lab::Probe;
 use crate::lab::lab_configs;
 use crate::lab::nth_socket;
 use crate::lab::transport;
+use crate::tests::zero_rtt_like;
 use crate::turn::Limits;
 use crate::turn::MIN_INITIAL_DATAGRAM;
 use crate::turn::Mark;
@@ -68,6 +79,8 @@ struct Group {
     sessions: Vec<Rc<RefCell<Vec<Rc<Probe>>>>>,
     client: Handle,
     client_config: Arc<ClientConfig>,
+    /// The client driver's endpoint config.
+    endpoint: Arc<EndpointConfig>,
 }
 
 impl Group {
@@ -121,7 +134,7 @@ impl Group {
             workers[usize::from(index)] = Some(worker);
             tasks[usize::from(index)] = Some(lab.last_spawned());
         }
-        let client = EndpointDriver::builder(endpoint, LabApp::client(&lab.net))
+        let client = EndpointDriver::builder(Arc::clone(&endpoint), LabApp::client(&lab.net))
             .backend_options(options)
             .host_timers(Lab::timers())
             .spawn(lab.ctx())
@@ -134,6 +147,7 @@ impl Group {
             sessions,
             client,
             client_config,
+            endpoint,
         }
     }
 
@@ -189,6 +203,58 @@ impl Group {
             .into_iter()
             .find(|arrival| arrival.data[0] & 0x80 == 0)
             .expect("the client sends a 1-RTT datagram")
+    }
+}
+
+impl Group {
+    /// Returns the datagram of the first Initial of a client, run by the test rather than the
+    /// client driver, whose first destination connection ID is `dcid`.
+    fn client_initial_to(&self, dcid: [u8; 8]) -> Vec<u8> {
+        let now = self.lab.net.now();
+        let mut endpoint = Endpoint::new(Arc::clone(&self.endpoint), None);
+        let mut rng = Choosing(dcid);
+        let mut inputs = Inputs {
+            now,
+            unix_now: UnixTime::now(),
+            rng: &mut rng,
+        };
+        let key = ConnKey {
+            index: 0,
+            generation: 0,
+        };
+        let mut conn = endpoint
+            .connect(
+                &mut inputs,
+                key,
+                addr(0),
+                ServerName::try_from("localhost").expect("a name"),
+                &self.client_config,
+                ConnOptions::default(),
+            )
+            .expect("a client connection");
+        let mut sink = VecSink::new(1500);
+        let limits = TxLimits {
+            now,
+            max_segments: 1,
+            max_datagram: 1500,
+            max_bytes: u32::MAX,
+            epoch: None,
+        };
+        conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        let initial = sink.take().swap_remove(0).data;
+        assert_eq!(initial[6..14], dcid, "the Initial carries the chosen ID");
+        initial
+    }
+}
+
+/// A random source that gives the same eight bytes wherever eight are asked for, so that a client
+/// endpoint picks them as its first destination connection ID.
+struct Choosing([u8; 8]);
+
+impl Random for Choosing {
+    fn fill(&mut self, dest: &mut [u8]) {
+        dest.chunks_mut(8)
+            .for_each(|chunk| chunk.copy_from_slice(&self.0[..chunk.len()]));
     }
 }
 
@@ -499,4 +565,65 @@ fn a_forwarded_short_header_for_no_connection_of_its_worker_gets_that_workers_re
         .map(|arrival| arrival.src)
         .collect();
     assert_eq!(replies, [addr(1)], "the reset leaves worker 1's socket");
+}
+
+#[test]
+fn a_forwarded_0rtt_packet_for_no_connection_is_buffered_on_its_worker_and_replayed_there() {
+    let group = Group::new(2, |_| Limits::default());
+    // A client chose an ID of this host that names worker 1, and its 0-RTT packet, then its
+    // Initial, reached worker 0.
+    let initial = group.client_initial_to(naming(1));
+    for data in [zero_rtt_like(&initial), initial] {
+        group.lab.net.inject(
+            addr(0),
+            Arrival {
+                src: nth_socket(200),
+                stride: u16::try_from(data.len()).expect("a datagram"),
+                data,
+            },
+        );
+        group.lab.settle();
+    }
+    assert_eq!(
+        group.sessions[1].borrow().len(),
+        1,
+        "worker 1 accepts the connection"
+    );
+    let (zero, one) = (take(group.worker(0)), take(group.worker(1)));
+    assert_eq!(
+        (
+            zero.counters.forwarded_out,
+            one.counters.forwarded_in,
+            one.counters.forward_dropped
+        ),
+        (2, 2, 0),
+        "worker 0 forwards both packets to worker 1"
+    );
+    assert_eq!(
+        (
+            zero.counters.zero_rtt_buffered,
+            one.counters.zero_rtt_buffered
+        ),
+        (0, 1),
+        "worker 1 buffers the 0-RTT packet"
+    );
+    assert_eq!(
+        one.counters.drops[PacketDrop::DecryptionError0Rtt.index()],
+        1,
+        "and replays it into the connection the Initial creates"
+    );
+    assert_eq!(
+        (
+            zero.counters.connection_not_found,
+            one.counters.connection_not_found
+        ),
+        (0, 0),
+        "neither worker counts the 0-RTT packet as for no connection"
+    );
+    let initials = [zero, one].map(|delta| delta.counters.initials.iter().sum::<u64>());
+    assert_eq!(
+        initials,
+        [1, 0],
+        "only worker 0, whose socket received it, counts the client Initial"
+    );
 }

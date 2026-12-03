@@ -73,7 +73,9 @@ use crate::lab::Probe;
 use crate::lab::SERVER;
 use crate::lab::lab_configs;
 use crate::lab::nth_socket;
+use crate::steer::HANDOFFS;
 use crate::test_support::ORDER;
+use crate::test_support::client_config_offering;
 use crate::test_support::configs_drawing_from;
 use crate::turn::Limits;
 
@@ -2136,9 +2138,14 @@ fn a_long_header_handed_to_the_worker_that_took_its_connection_is_not_connection
 
 /// Hands the server each of `datagrams` from one lab socket, then settles the lab.
 fn inject_all(rig: &Rig, datagrams: impl IntoIterator<Item = Vec<u8>>) {
+    inject_all_to(rig, SERVER, datagrams);
+}
+
+/// Hands `addr` each of `datagrams` from one lab socket, then settles the lab.
+fn inject_all_to(rig: &Rig, addr: SocketAddr, datagrams: impl IntoIterator<Item = Vec<u8>>) {
     for data in datagrams {
         rig.lab.net.inject(
-            SERVER,
+            addr,
             Arrival {
                 src: nth_socket(50),
                 stride: data.len() as u16,
@@ -2291,6 +2298,179 @@ fn the_worker_that_buffered_a_clients_0rtt_keeps_its_initial() {
         (1, 1),
         "worker 1 buffers the 0-RTT datagram and replays it into the connection it accepts"
     );
+}
+
+/// Returns each connection ID that `handle`'s steering member remembers and the worker it went
+/// to, oldest first.
+fn handoffs(handle: &Handle) -> Vec<(ConnectionId, u16)> {
+    handle.core().expect("the driver runs").handoffs()
+}
+
+/// Returns the destination connection ID of `initial`, a client's first Initial.
+fn dcid_of(initial: &[u8]) -> ConnectionId {
+    // A long header: the destination connection ID's length at offset 5, the ID from 6.
+    ConnectionId::new(&initial[6..6 + usize::from(initial[5])]).expect("a connection ID")
+}
+
+/// Returns a 0-RTT packet for the `n`-th of many connection IDs the server does not know.
+fn nth_unknown_zero_rtt(n: u16) -> Vec<u8> {
+    let mut datagram = zero_rtt_like(&unknown_initial());
+    // A long header's destination connection ID starts at offset 6.
+    datagram[6..8].copy_from_slice(&n.to_be_bytes());
+    datagram
+}
+
+#[test]
+fn a_buffered_0rtt_datagram_writes_no_handoff_record_and_its_initial_stays_with_it() {
+    let (rig, other, other_addr, initial) = steered_pair(|_| None);
+    inject_each(&rig, other_addr, [zero_rtt_like(&initial)]);
+    let records = handoffs(&other);
+    assert!(
+        records.is_empty(),
+        "worker 1 buffers the 0-RTT datagram and remembers nothing for it: {records:?}"
+    );
+    // The group's first new connection would go to worker 0, but worker 1's endpoint holds the
+    // Initial's 0-RTT.
+    inject_each(&rig, other_addr, [initial.clone()]);
+    assert_eq!(rig.attempts.get(), 0, "worker 0 is not asked");
+    assert_eq!(other.stats().steered_out, 0);
+    assert_eq!(
+        handoffs(&other),
+        [(dcid_of(&initial), 1)],
+        "the Initial, kept here, records worker 1 as any Initial a worker keeps does"
+    );
+    let counters = take(&other).counters;
+    assert_eq!(
+        (
+            counters.zero_rtt_buffered,
+            counters.drops[PacketDrop::DecryptionError0Rtt.index()]
+        ),
+        (1, 1),
+        "worker 1 replays the 0-RTT datagram into the connection it accepts"
+    );
+}
+
+#[test]
+fn a_flood_of_0rtt_headers_leaves_the_handoff_records_that_keep_a_client_hello_together() {
+    let group = Steering::new(2);
+    let rig = Rig::new(Plan {
+        steering: Some(Arc::clone(&group)),
+        ..Plan::default()
+    });
+    let other_addr = SocketAddr::from(([127, 0, 0, 1], 444));
+    let other = rig.spawn_worker(&group, 1, other_addr);
+    rig.lab.net.hold(other_addr);
+    let (session, _, _) = Watched::new(&rig.lab.net, 0, Some(0));
+    rig.client
+        .connect(
+            other_addr,
+            ServerName::try_from("localhost").expect("a name"),
+            client_config_offering(&[&[b'x'; 200][..]; 5]),
+            ConnOptions {
+                transport: Some(config(Settings::default())),
+            },
+            session,
+        )
+        .expect("the client connects");
+    rig.lab.settle();
+    let hello: Vec<Vec<u8>> = rig
+        .lab
+        .net
+        .take_held()
+        .into_iter()
+        .map(|arrival| arrival.data)
+        .collect();
+    assert_eq!(hello.len(), 2, "the ClientHello takes two datagrams");
+    // The group's first new connection goes to worker 0, so worker 1 hands it the first datagram
+    // and records worker 0 for its ID.
+    inject_each(&rig, other_addr, [hello[0].clone()]);
+    let held = (dcid_of(&hello[0]), 0);
+    assert_eq!(handoffs(&other), [held]);
+
+    // 0-RTT headers for more new IDs than a worker remembers, each of which worker 1 buffers.
+    let flood = u16::try_from(HANDOFFS + 1).expect("should fit: 4,097");
+    inject_all_to(&rig, other_addr, (0..flood).map(nth_unknown_zero_rtt));
+    assert_eq!(
+        take(&other).counters.zero_rtt_buffered,
+        u64::from(flood),
+        "worker 1 buffers each header"
+    );
+    let records = handoffs(&other);
+    assert_eq!(
+        (records.len(), records.contains(&held)),
+        (1, true),
+        "the flood writes no record and leaves worker 0's"
+    );
+
+    // The group's counter would now pick worker 1, but the record sends the second datagram to
+    // the worker that has the first.
+    inject_each(&rig, other_addr, [hello[1].clone()]);
+    assert_eq!(other.stats().steered_out, 2);
+    assert_eq!(rig.attempts.get(), 1, "worker 0 is asked once");
+}
+
+#[test]
+fn an_initial_whose_0rtt_its_worker_evicted_is_steered_as_any_new_initial() {
+    let (rig, other, other_addr, initial) = steered_pair(|_| None);
+    // Worker 1 buffers the client's 0-RTT datagram, then one for each of 20 other IDs, the last of
+    // which evicts it.
+    inject_each(
+        &rig,
+        other_addr,
+        std::iter::once(zero_rtt_like(&initial)).chain((0..20).map(nth_unknown_zero_rtt)),
+    );
+    assert_eq!(take(&other).counters.zero_rtt_buffered_pruned, 1);
+    let records = handoffs(&other);
+    assert!(
+        records.is_empty(),
+        "nothing remembers the evicted ID: {records:?}"
+    );
+    // The group's first new connection goes to worker 0.
+    inject_each(&rig, other_addr, [initial.clone()]);
+    assert_eq!(other.stats().steered_out, 1);
+    assert_eq!(rig.attempts.get(), 1, "worker 0 is asked");
+    assert_eq!(handoffs(&other), [(dcid_of(&initial), 0)]);
+}
+
+#[test]
+fn an_initial_kept_with_its_0rtt_keeps_the_clients_next_initial_after_an_eviction() {
+    let group = Steering::new(2);
+    let rig = Rig::new(Plan {
+        steering: Some(Arc::clone(&group)),
+        limits: Limits {
+            handshakes: 1,
+            ..Limits::default()
+        },
+        ..Plan::default()
+    });
+    let other = rig.spawn_worker(&group, 1, SocketAddr::from(([127, 0, 0, 1], 444)));
+    rig.lab.net.hold(SERVER);
+    rig.connect(config(Settings::default()), 0, Some(0));
+    rig.connect(config(Settings::default()), 0, Some(0));
+    rig.lab.settle();
+    let [first, initial] = <[Arrival; 2]>::try_from(rig.lab.net.take_held())
+        .unwrap_or_else(|held| panic!("two clients' Initials, not {}", held.len()))
+        .map(|arrival| arrival.data);
+    // In one batch: a first client's Initial, which takes the turn's one connection attempt and
+    // the group's first new connection; a second client's 0-RTT datagram and Initial, which waits
+    // for the next turn; 0-RTT datagrams for 20 other IDs, which evict the second client's; and
+    // the second client's Initial again, which the group's counter would send to worker 1.
+    inject_all(
+        &rig,
+        [first, zero_rtt_like(&initial), initial.clone()]
+            .into_iter()
+            .chain((0..20).map(nth_unknown_zero_rtt))
+            .chain([initial]),
+    );
+    assert_eq!(rig.take_server().counters.zero_rtt_buffered_pruned, 1);
+    assert_eq!(
+        rig.server.stats().steered_out,
+        0,
+        "the record the second client's Initial wrote as it stayed with its 0-RTT keeps its next \
+         Initial here"
+    );
+    assert_eq!(other.stats().steered_in, 0);
+    assert_eq!(rig.attempts.get(), 2, "worker 0 accepts both clients");
 }
 
 #[test]
