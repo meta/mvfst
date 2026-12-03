@@ -798,7 +798,7 @@ fn a_refused_step_says_why() {
 }
 
 /// A [`RustlsHost`] whose steps the function changes before the connection gets them.
-struct Rewriting<F>(RustlsHost, F);
+pub(super) struct Rewriting<F>(pub(super) RustlsHost, pub(super) F);
 
 impl<F: FnMut(&mut TlsStep)> TlsHost for Rewriting<F> {
     fn handle(&mut self, conn: TlsConnId, input: TlsInput<'_>) -> TlsPoll {

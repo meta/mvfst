@@ -57,8 +57,11 @@ mvfstr is under active development, and its APIs will change before 1.0.
 
 ## Current limits
 
-- 0-RTT is not supported. A client does not keep the tokens that a server
-  sends in NEW_TOKEN frames.
+- A rustls server accepts 0-RTT only on session tickets that its config keeps
+  in its session store, not on stateless tickets, and not on a connection that
+  advertises max_datagram_frame_size.
+- A server does not send NEW_TOKEN frames, and a client does not keep the
+  tokens that a server sends in them.
 - A server does not send Retry packets, and a client discards them.
 - Path MTU discovery is not supported. A connection sends datagrams of a
   configured size, 1,200 bytes by default, or, if configured to, the peer's

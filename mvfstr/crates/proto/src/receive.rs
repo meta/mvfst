@@ -144,7 +144,8 @@ pub struct RxDatagram<'a> {
 pub struct RecvSummary {
     /// Packets decrypted and processed.
     pub packets: u32,
-    /// Packets buffered until their keys arrive.
+    /// Packets buffered until their keys arrive, but 0-RTT packets, which
+    /// [`ConnCounters::buffered_zero_rtt`](crate::ConnCounters::buffered_zero_rtt) counts.
     pub buffered: u32,
     /// Whether the connection may have work for its TLS host: an input from
     /// [`tls_input`](crate::Connection::tls_input), or a cancel from
@@ -227,8 +228,9 @@ listed_enum! {
         /// A later packet of a datagram, for a Destination Connection ID other than the first
         /// one's.
         ParseErrorDcid,
-        /// A 0-RTT packet that a server cannot open: one before the keys of early data it accepted,
-        /// or one that fails authentication.
+        /// A 0-RTT packet that a server cannot open: one without keys, because the server rejected
+        /// early data, cannot accept it or has dropped its 0-RTT keys, or one that fails
+        /// authentication.
         DecryptionError0Rtt,
         /// For a packet number space whose keys are discarded.
         CipherUnavailable,

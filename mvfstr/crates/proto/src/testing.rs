@@ -1022,8 +1022,11 @@ pub(crate) mod fixtures {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use mvfstr_crypto::TAG_LEN;
     use mvfstr_tls::ManualTimeProvider;
     use mvfstr_tls::ServerVerification;
+    use mvfstr_wire::HeaderSpec;
+    use mvfstr_wire::PacketWriter;
     use mvfstr_wire::Version;
     use rustls::NamedGroup;
     use rustls::crypto::CryptoProvider;
@@ -1034,9 +1037,14 @@ pub(crate) mod fixtures {
     use crate::AlpnPolicy;
     use crate::ClientConfig;
     use crate::ClientTls;
+    use crate::Connection;
     use crate::EndpointConfig;
+    use crate::InlineSealer;
+    use crate::SealJob;
+    use crate::Sealer;
     use crate::ServerConfig;
     use crate::ServerTls;
+    use crate::SlotId;
     use crate::TransportConfig;
 
     /// Returns the server's fixed Ed25519 key. Ed25519 signatures have a fixed length and are
@@ -1185,6 +1193,41 @@ pub(crate) mod fixtures {
                 .expect("an endpoint config");
             PairConfig::new(client, server, endpoint)
         }
+    }
+
+    /// Seals a 0-RTT packet that `client`, a resuming client that holds 0-RTT keys, could send to
+    /// the server's original Destination Connection ID, with packet number `pn` and `payload`,
+    /// whole frames encoded: a 0-RTT injector for tests of a server, whose frames may be ones a
+    /// client must not send.
+    pub(crate) fn seal_zero_rtt(client: &Connection, pn: u64, payload: &[u8]) -> Vec<u8> {
+        let keys = client
+            .early_write_keys()
+            .expect("a client that sends 0-RTT");
+        let ids = client.conn_ids();
+        let header = HeaderSpec::ZeroRtt {
+            version: client.version(),
+            dcid: ids
+                .client_chosen_dest
+                .expect("a client's first Destination Connection ID"),
+            scid: ids.client.expect("the client's own connection ID"),
+        };
+        let mut buf = vec![0; 1500];
+        let mut w = PacketWriter::new(&mut buf, header, pn, 4, TAG_LEN).expect("a 0-RTT header");
+        w.put_ack_eliciting_bytes(payload)
+            .expect("the payload fits a packet");
+        let layout = w.finish();
+        let job = SealJob {
+            slot: SlotId(0),
+            keys,
+            pn,
+            hdr_len: u16::try_from(layout.hdr_len).expect("a header of a datagram"),
+            len: u16::try_from(layout.len).expect("a packet of a datagram"),
+        };
+        InlineSealer
+            .seal(job, &mut buf)
+            .expect("the 0-RTT keys seal the packet");
+        buf.truncate(layout.len);
+        buf
     }
 
     #[cfg(feature = "aws-lc-rs")]

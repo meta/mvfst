@@ -38,6 +38,8 @@ mod datagram_tests;
 #[cfg(test)]
 mod deadline_tests;
 #[cfg(test)]
+mod early_tests;
+#[cfg(test)]
 mod horizon_tests;
 mod key_update;
 #[cfg(test)]
@@ -323,11 +325,14 @@ struct RetryState {
 #[derive(Debug)]
 struct EarlyState {
     /// A client's 0-RTT write keys, until the handshake completes; a server's 0-RTT read keys,
-    /// until it opens a 1-RTT packet.
+    /// from the TLS output that accepts early data until three PTOs after the server opens its
+    /// first 1-RTT packet.
     keys: Option<PacketKeys>,
     /// A client's view of the parameters the server remembered (RFC 9000), in force until the
     /// server's own arrive.
     params: Option<TransportParameters>,
+    /// When a server drops its 0-RTT keys, once it has opened a 1-RTT packet (RFC 9001).
+    discard_at: Option<Instant>,
 }
 
 /// What a connection is created with; the endpoint builds it.
@@ -833,10 +838,12 @@ impl<P: Prioritizer> Connection<P> {
             .flatten();
         let acks = self.sources.ack.iter().filter_map(|ack| ack.deadline());
         let key_discard = self.key_phases.as_ref().and_then(KeyPhases::discard_at);
+        let early_discard = self.early.as_ref().and_then(|early| early.discard_at);
         [
             self.idle_deadline(),
             loss,
             key_discard,
+            early_discard,
             self.path_deadline(),
             self.keepalive_deadline(),
         ]
@@ -894,6 +901,13 @@ impl<P: Prioritizer> Connection<P> {
         }
         if let Some(phases) = &mut self.key_phases {
             phases.discard_due(now);
+        }
+        if self
+            .early
+            .as_ref()
+            .is_some_and(|early| early.discard_at.is_some_and(|at| now >= at))
+        {
+            self.early = None;
         }
         self.on_path_deadline(now);
         self.check_retire_bound(now);
@@ -1617,6 +1631,7 @@ impl<P: Prioritizer> Connection<P> {
         self.early = Some(Box::new(EarlyState {
             keys: Some(keys),
             params: Some(view),
+            discard_at: None,
         }));
         self.push_event(ConnEvent::EarlyDataWritable);
     }
@@ -1627,6 +1642,12 @@ impl<P: Prioritizer> Connection<P> {
             return None;
         }
         self.early.as_ref()?.keys.as_ref()
+    }
+
+    /// Returns a resuming client's 0-RTT write keys, for a test that seals 0-RTT packets itself.
+    #[cfg(test)]
+    pub(crate) fn early_write_keys(&self) -> Option<&PacketKeys> {
+        self.zero_rtt_write_keys()
     }
 
     /// Returns whether this endpoint can seal a packet in `space`: with its keys, or with 0-RTT
@@ -2319,10 +2340,16 @@ pub struct ConnCounters {
     /// Moves of the current path to the address of the peer's newest packet, counted at the move
     /// as mvfst does, before the new path is validated (`connection_migration`).
     pub migrations: u32,
-    /// Early data a server accepted (`zero_rtt_accepted`). Not counted.
+    /// Early data a server accepted, on either TLS backend (`zero_rtt_accepted`).
     pub zero_rtt_accepted: u32,
-    /// Early data a server rejected (`zero_rtt_rejected`). Not counted.
+    /// Early data a server rejected because its TLS host refused the resumed session's app token
+    /// (`zero_rtt_rejected`), as mvfst counts only its app-token check's refusals. Other refusals,
+    /// and every rustls refusal, are not counted.
     pub zero_rtt_rejected: u32,
+    /// 0-RTT packets a server kept until it decided on early data
+    /// (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`, as mvfst counts each 0-RTT packet it
+    /// buffers); [`RecvSummary::buffered`] counts the other packets kept for their keys.
+    pub buffered_zero_rtt: u32,
     /// NEW_TOKEN frames sent (`new_token_issued`). Not counted, as a server does not send them.
     pub new_tokens_issued: u32,
     /// ACKs with legacy receive timestamps (`ack_receive_timestamps_received_legacy`). Not

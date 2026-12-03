@@ -58,8 +58,8 @@ pub enum KeyChange {
         /// The updater that derives the keys of key phases 1, 2 and on.
         update: KeyUpdater,
     },
-    /// The 0-RTT keys, which only an External session reports: a client's write keys, or the read
-    /// keys of a server that accepted early data. They leave the CRYPTO level unchanged.
+    /// The 0-RTT keys: an External client's write keys, or the read keys of a server that accepted
+    /// early data, which come before its Handshake keys. They leave the CRYPTO level unchanged.
     ZeroRtt(PacketKeys),
 }
 
@@ -296,6 +296,12 @@ fn transport_parameters_extension(version: Version) -> u16 {
     }
 }
 
+/// Returns whether a rustls server on `config` can accept early data: rustls accepts it only on
+/// a session resumed from the config's store, so never while the config's ticketer is enabled.
+fn allows_early_data(config: &ServerConfig) -> bool {
+    config.max_early_data_size > 0 && !config.ticketer.enabled()
+}
+
 /// The TLS 1.3 handshake of one QUIC connection.
 ///
 /// The connection feeds received CRYPTO bytes in with [`read_crypto`](Self::read_crypto), at
@@ -330,6 +336,10 @@ pub struct RustlsSession {
     /// Whether a server has given rustls its Initial bytes and not yet drained the answer, a
     /// ServerHello or HelloRetryRequest. Initial bytes that arrive before that answer are refused.
     hello_unanswered: bool,
+    /// Whether a server's config lets rustls accept early data.
+    early_possible: bool,
+    /// Whether a server accepted early data and reported its 0-RTT keys.
+    early_accepted: bool,
     post_handshake: PostHandshake,
 }
 
@@ -605,12 +615,22 @@ impl TlsSession {
         }
     }
 
-    /// Returns whether early data is accepted: by this server, or by the server a client sent it
-    /// to. On rustls only a client reports it.
+    /// Returns whether early data is accepted: by this server, once it has reported its 0-RTT
+    /// keys, or by the server a client sent it to.
     pub fn is_early_data_accepted(&self) -> bool {
         match self {
             Self::Rustls(session) => session.is_early_data_accepted(),
             Self::External(session) => session.is_early_data_accepted(),
+        }
+    }
+
+    /// Returns whether this is a server that may accept early data: an External server, whose host
+    /// decides, or a rustls server whose config allows early data. Either reports 0-RTT keys from
+    /// [`write_crypto`](Self::write_crypto) before its Handshake keys if it accepts.
+    pub fn may_accept_early_data(&self) -> bool {
+        match self {
+            Self::Rustls(session) => session.early_possible,
+            Self::External(session) => session.side() == Side::Server,
         }
     }
 
@@ -665,6 +685,8 @@ impl RustlsSession {
             alpn_choice: None,
             partial_hello: Vec::new(),
             hello_unanswered: false,
+            early_possible: false,
+            early_accepted: false,
             post_handshake: PostHandshake::default(),
         })
     }
@@ -675,9 +697,12 @@ impl RustlsSession {
         transport_params: Vec<u8>,
     ) -> Result<Box<RustlsSession>, TlsError> {
         let quic_version = rustls_version(version)?;
+        let early_possible = allows_early_data(&config);
         let conn = quic::ServerConnection::new(config, quic_version, transport_params)
             .map_err(TlsError::Config)?;
-        Ok(RustlsSession::new(conn.into(), version))
+        let mut session = RustlsSession::new(conn.into(), version);
+        session.early_possible = early_possible;
+        Ok(session)
     }
 
     fn side(&self) -> Side {
@@ -778,6 +803,7 @@ impl RustlsSession {
         // refuses it.
         if extension_in(body, ALPN) == Some(false) {
             let quic_version = rustls_version(self.version)?;
+            self.early_possible = allows_early_data(&choice.without_alpn);
             let conn = quic::ServerConnection::new(
                 choice.without_alpn,
                 quic_version,
@@ -810,6 +836,20 @@ impl RustlsSession {
         }
         let start = buf.len();
         let level = self.write_level;
+        if self.early_possible && !self.early_accepted && level == Level::Initial {
+            // rustls holds a server's 0-RTT keys once it has read a ClientHello whose early data
+            // it accepts, ahead of the ServerHello this call would drain.
+            if let Some(keys) = self.conn().and_then(quic::Connection::zero_rtt_keys) {
+                let keys =
+                    PacketKeys::from_rustls(keys).map_err(|error| self.refuse_keys(error))?;
+                self.early_accepted = true;
+                return Ok(Some(CryptoOutput {
+                    level,
+                    len: 0,
+                    keys: Some(KeyChange::ZeroRtt(keys)),
+                }));
+            }
+        }
         let Some(conn) = self.conn_mut() else {
             return Ok(None);
         };
@@ -878,7 +918,7 @@ impl RustlsSession {
         match &self.state {
             RustlsState::Running(conn) => match &**conn {
                 quic::Connection::Client(conn) => conn.is_early_data_accepted(),
-                quic::Connection::Server(_) => false,
+                quic::Connection::Server(_) => self.early_accepted,
             },
             RustlsState::Finished {
                 early_data_accepted,
@@ -1009,6 +1049,7 @@ fn tls_vector(bytes: &[u8], len_bytes: usize) -> Option<(&[u8], &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::fixtures::*;
 
     /// Builds a ClientHello message with these extensions, each a type and a body.
     fn client_hello(extensions: &[(u16, &[u8])]) -> Vec<u8> {
@@ -1035,6 +1076,64 @@ mod tests {
     #[test]
     fn a_session_is_two_words_with_both_arms_boxed() {
         assert_eq!(size_of::<TlsSession>(), 2 * size_of::<usize>());
+    }
+
+    #[test]
+    fn a_rustls_server_that_accepts_early_data_reports_its_0rtt_read_keys_first() {
+        let cert = Cert::new();
+        let early = Arc::new(crate::early_data_server_config(&server_config(
+            &cert,
+            &[b"h3"],
+            &[&X25519],
+        )));
+        let mut client_tls = ClientConfig::clone(&client_config(&[b"h3"]));
+        client_tls.enable_early_data = true;
+        let client_tls = Arc::new(client_tls);
+        let client = || {
+            let tls = TlsSession::client(
+                client_tls.clone(),
+                Version::V1,
+                localhost(),
+                CLIENT_PARAMS.to_vec(),
+            );
+            Peer::inline(tls.unwrap())
+        };
+        let handshake = |server: &Arc<ServerConfig>| {
+            let (mut client, mut server) =
+                (client(), Peer::rustls_server(server.clone(), Version::V1));
+            run(&mut client, &mut server).unwrap();
+            (client, server)
+        };
+
+        // A full handshake, which leaves the client a ticket that allows early data.
+        let (_, server) = handshake(&early);
+        assert!(server.tls.may_accept_early_data());
+        assert!(!server.tls.is_early_data_accepted());
+        assert!(server.fingerprints()[0].starts_with("Handshake"));
+
+        let (client, mut server) = handshake(&early);
+        let keys = client
+            .tls
+            .rustls()
+            .unwrap()
+            .zero_rtt_keys()
+            .expect("the client sent 0-RTT");
+        let fingerprints = server.fingerprints();
+        assert_eq!(
+            fingerprints[0],
+            format!("ZeroRtt {:?}", rustls_sealed(&keys))
+        );
+        assert!(fingerprints[1].starts_with("Handshake") && fingerprints.len() == 3);
+        assert!(server.tls.is_early_data_accepted());
+        server.tls.finish();
+        assert!(server.tls.is_early_data_accepted(), "kept after finish");
+
+        // A server whose config does not allow early data refuses the client's offer.
+        let plain = server_config(&cert, &[b"h3"], &[&X25519]);
+        let (_, server) = handshake(&plain);
+        assert!(!server.tls.may_accept_early_data());
+        assert!(!server.tls.is_early_data_accepted());
+        assert!(server.fingerprints()[0].starts_with("Handshake"));
     }
 
     #[test]

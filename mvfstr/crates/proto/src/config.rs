@@ -49,6 +49,9 @@ pub enum ConfigError {
     AlpnRequiredWithoutProtocols,
     /// The rustls config enables early data; 0-RTT is not supported.
     EarlyDataUnsupported,
+    /// [`ServerConfigBuilder::accept_early_data`] with a rustls config that issues stateless
+    /// session tickets, under which rustls never accepts early data.
+    EarlyDataWithStatelessTickets,
     /// rustls refuses to create a QUIC connection with the config, for example because it does
     /// not enable TLS 1.3.
     Tls(rustls::Error),
@@ -67,6 +70,9 @@ impl fmt::Display for ConfigError {
                 f.write_str("ALPN is required but the TLS config lists no protocols")
             }
             Self::EarlyDataUnsupported => f.write_str("0-RTT early data is not supported"),
+            Self::EarlyDataWithStatelessTickets => f.write_str(
+                "0-RTT needs stateful session tickets, but the TLS config issues stateless ones",
+            ),
             Self::Tls(error) => write!(f, "rustls refuses the config for QUIC: {error}"),
         }
     }
@@ -1057,8 +1063,9 @@ impl TransportConfigBuilder {
     }
 
     /// Sets how many packets a connection keeps until their keys arrive, as RFC 9001 allows, such
-    /// as a client's Handshake packets that come before the ServerHello is read, or 1-RTT packets
-    /// that come before the handshake completes. At most
+    /// as a client's Handshake packets that come before the ServerHello is read, 1-RTT packets
+    /// that come before the handshake completes, or a server's 0-RTT packets that come before it
+    /// decides on early data. At most
     /// [`TransportConfig::MAX_BUFFERED_PACKETS`]. Default 20.
     pub fn buffered_packets(mut self, count: usize) -> Self {
         self.config.buffered_packets = count;
@@ -1494,22 +1501,26 @@ impl ServerConfigBuilder {
     }
 
     /// Sets whether connections on the main rustls config accept 0-RTT: the server then issues
-    /// session tickets allowing early data and reads 0-RTT packets that follow the client's
-    /// Initial. A connection that advertises max_datagram_frame_size does neither, because
-    /// RFC 9221 requires a server that accepts 0-RTT to advertise at least the value of the
-    /// connection that issued the ticket, and the tickets do not carry it. Test grade, for
-    /// exercising clients: it does not guard against replay beyond rustls's single-use stateful
-    /// tickets and does not limit early data. Default false, and the rustls config itself must not
-    /// enable early data either way.
+    /// session tickets allowing early data, resumes them from a
+    /// [`SingleUseTicketStore`](mvfstr_tls::SingleUseTicketStore) around the config's session
+    /// store, and reads 0-RTT packets, keeping those that arrive before it decides with the packets
+    /// that wait for keys. A ticket resumes one connection, so replayed early data is accepted at
+    /// most once per ticket, and only by the process that issued it. A connection that advertises
+    /// max_datagram_frame_size does none of this, because RFC 9221 requires a server that accepts
+    /// 0-RTT to advertise at least the value of the connection that issued the ticket, and the
+    /// tickets do not carry it. Early data is limited only by flow control. Default false; the
+    /// rustls config itself must not enable early data either way, and must keep its tickets in
+    /// its session store rather than issue stateless ones.
     pub fn accept_early_data(mut self, accept: bool) -> Self {
         self.accept_early_data = accept;
         self
     }
 
     /// Validates the settings and the parts of each rustls config QUIC depends on: a TLS 1.3
-    /// cipher suite usable for QUIC, ALPN protocols when required, early data disabled, and
-    /// whatever else rustls needs to create a QUIC connection, such as TLS 1.3 being enabled. The
-    /// host of a [`ServerTls::External`] server checks its own TLS settings.
+    /// cipher suite usable for QUIC, ALPN protocols when required, early data disabled, no
+    /// ticketer under [`accept_early_data`](Self::accept_early_data), and whatever else rustls
+    /// needs to create a QUIC connection, such as TLS 1.3 being enabled. The host of a
+    /// [`ServerTls::External`] server checks its own TLS settings.
     pub fn build(self) -> Result<Arc<ServerConfig>, ConfigError> {
         let c = &self.config;
         check_versions(&c.versions)?;
@@ -1518,6 +1529,9 @@ impl ServerConfigBuilder {
         }
         if let ServerTls::Rustls(tls) = &c.tls {
             check_server_tls(tls, c.alpn)?;
+            if self.accept_early_data && tls.ticketer.enabled() {
+                return Err(ConfigError::EarlyDataWithStatelessTickets);
+            }
         }
         if let Some(tls) = &c.mvfst_tls {
             // A TLS host answers ClientHellos without ALPN itself.
@@ -1530,10 +1544,7 @@ impl ServerConfigBuilder {
         if self.accept_early_data
             && let ServerTls::Rustls(tls) = &config.tls
         {
-            // rustls's QUIC server accepts only this early data size, the one RFC 9001 requires.
-            let mut tls = rustls::ServerConfig::clone(tls);
-            tls.max_early_data_size = u32::MAX;
-            tls.send_tls13_tickets = tls.send_tls13_tickets.max(1);
+            let tls = mvfstr_tls::early_data_server_config(tls);
             config.tls_without_early_data = Some(config.tls.clone());
             config.tls = ServerTls::Rustls(Arc::new(tls));
         }
@@ -2781,6 +2792,44 @@ mod tests {
         let early = early.tls().rustls().unwrap();
         assert_eq!(early.max_early_data_size, u32::MAX);
         assert!(early.send_tls13_tickets >= 1);
+    }
+
+    /// A ticketer whose tickets carry the session itself, unprotected.
+    #[derive(Debug)]
+    struct Stateless;
+
+    impl rustls::server::ProducesTickets for Stateless {
+        fn enabled(&self) -> bool {
+            true
+        }
+
+        fn lifetime(&self) -> u32 {
+            3600
+        }
+
+        fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+            Some(plain.to_vec())
+        }
+
+        fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+            Some(cipher.to_vec())
+        }
+    }
+
+    #[test]
+    fn accept_early_data_refuses_a_config_with_stateless_tickets() {
+        let mut tls = server_tls(&[b"h3"]);
+        tls.ticketer = Arc::new(Stateless);
+        let tls = Arc::new(tls);
+        assert!(
+            ServerConfig::builder(tls.clone()).build().is_ok(),
+            "without early data, stateless tickets are the caller's choice"
+        );
+        let early = ServerConfig::builder(tls).accept_early_data(true).build();
+        assert_eq!(
+            early.unwrap_err(),
+            ConfigError::EarlyDataWithStatelessTickets
+        );
     }
 
     /// Asserts that rustls refused the config because it does not enable TLS 1.3.

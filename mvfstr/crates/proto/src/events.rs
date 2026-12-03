@@ -59,11 +59,17 @@ pub enum ConnEvent {
     /// the session. Queued by `Connection::client`, so it is the first event, ready before the
     /// first transmit attempt; at most once per connection.
     EarlyDataWritable,
-    /// The server accepted or rejected the client's 0-RTT, just before `Connected`. On
+    /// The server decided on the client's 0-RTT, at most once per connection.
+    ///
+    /// A client hears whether the server accepted or rejected, just before `Connected`. On
     /// rejection every stream the client opened is gone without edges, as if never opened, and
     /// stream numbering starts over.
+    ///
+    /// A server hears only that it accepted, after `WriteKeysReady` and before the streams and
+    /// other events the client's 0-RTT packets bring, and so before `Connected`. It reads 0-RTT
+    /// packets that arrive before its decision once it accepts, and drops them if it rejects.
     EarlyData {
-        /// Whether the server accepted the early data.
+        /// Whether the server accepted the early data; always true on a server.
         accepted: bool,
     },
     /// The handshake completed: 1-RTT keys are installed and the peer's transport parameters

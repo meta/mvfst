@@ -6,10 +6,11 @@
  */
 
 //! Buffering packets until their keys arrive does not allocate once the endpoint's pool holds
-//! buffers, on a server or a client, and neither does queuing and sealing a datagram from shared
-//! parts or an attempt that seals a PING. Census tests count what one side of a connected pair
-//! allocates on a steady path after a warm-up: bulk send with ACK processing, also with BBRv3 and
-//! pacing and on 64 incremental streams, bulk receive with consume, also under one percent loss,
+//! buffers, on a server, 0-RTT included, or a client, and replaying a server's buffered 0-RTT
+//! allocates nothing per packet. Neither does queuing and sealing a datagram from shared parts or
+//! an attempt that seals a PING. Census tests count what one side of a connected pair allocates on
+//! a steady path after a warm-up: bulk send with ACK processing, also with BBRv3 and pacing and on
+//! 64 incremental streams, bulk receive with consume, also under one percent loss,
 //! DATAGRAM receive, and a loss and retransmit cycle, plus a forged Initial through route and
 //! accept. Stream censuses count what a receive buffer allocates for in-order read cycles,
 //! published at each insert or once per batch, and for a short request, whose bytes the application
@@ -41,6 +42,7 @@ use mvfstr_proto::Bytes;
 use mvfstr_proto::CidLayout;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::CongestionControl;
+use mvfstr_proto::ConnEvent;
 use mvfstr_proto::ConnKey;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::Connection;
@@ -59,6 +61,7 @@ use mvfstr_proto::RxTime;
 use mvfstr_proto::SegmentSink;
 use mvfstr_proto::SendOrder;
 use mvfstr_proto::ServerConfig;
+use mvfstr_proto::ServerTls;
 use mvfstr_proto::Side;
 use mvfstr_proto::SlotId;
 use mvfstr_proto::Stop;
@@ -79,6 +82,10 @@ use mvfstr_proto::testing::PairConfig;
 use mvfstr_proto::testing::TestRng;
 use mvfstr_tls::ManualTimeProvider;
 use mvfstr_tls::ServerVerification;
+use mvfstr_tls::TlsConnId;
+use mvfstr_tls::TlsHost;
+use mvfstr_tls::TlsPoll;
+use mvfstr_tls::testing::RustlsHost;
 use mvfstr_wire::Header;
 use mvfstr_wire::PacketType;
 use rustls::NamedGroup;
@@ -291,6 +298,138 @@ fn buffered_packets_allocate_nothing_once_the_endpoints_pool_holds_buffers() {
     );
     pair.reconnect();
     assert_eq!(buffer_copies(&mut pair), 0, "a second connection reuses it");
+}
+
+/// Returns a lossless pair config whose client sends 0-RTT when it resumes and whose server's
+/// handshakes run on a TLS host, and the early-data rustls config for the host.
+fn early_data_config() -> (PairConfig, Arc<rustls::ServerConfig>) {
+    let plain = lossless();
+    let server_tls = plain.server.tls().rustls().expect("a rustls server");
+    let host = Arc::new(mvfstr_tls::early_data_server_config(server_tls));
+    let mut client_tls =
+        rustls::ClientConfig::clone(plain.client.tls().rustls().expect("a rustls client"));
+    client_tls.enable_early_data = true;
+    let client = ClientConfig::builder(Arc::new(client_tls))
+        .build()
+        .expect("a client config");
+    let server = ServerConfig::builder(ServerTls::External)
+        .build()
+        .expect("a server config");
+    let config = PairConfig {
+        client,
+        server,
+        ..plain
+    };
+    (config, host)
+}
+
+/// Resumes the pair's session on a new connection whose client sends a request in 0-RTT. Feeds the
+/// server `copies` copies of the client's 0-RTT packet before its TLS host, running `host`, reads
+/// the ClientHello, which the server keeps with the first 0-RTT packet until the host accepts the
+/// early data. Then delivers the host's steps, the last of which replays the kept packets, and
+/// completes the handshake. Returns the allocations made while the server kept the copies and
+/// while it took the host's steps; the host's own work is not counted.
+fn resume_with_0rtt_copies(
+    pair: &mut Pair,
+    host: &Arc<rustls::ServerConfig>,
+    copies: usize,
+) -> (usize, usize) {
+    pair.reconnect();
+    // The test hands the server's inputs to the host itself, to count only the connection's work.
+    pair.server.tls = None;
+    let mut tls: Box<dyn TlsHost> = Box::new(RustlsHost::server(host.clone()));
+    let conn_id = TlsConnId(u64::from(pair.server.key.index));
+    let client = pair.client.conn_mut();
+    let id = client
+        .open_stream(Dir::Bi, ORDER)
+        .expect("0-RTT opens a stream");
+    let mut stream = client.stream(id).expect("an open stream");
+    assert_eq!(stream.send(&mut Bytes::from_static(b"GET /")), Ok(5));
+    let limit = pair.now + LIMIT;
+    assert!(pair.run_until(limit, |pair| pair.server.conn.is_some()));
+    let packet = packet_of(&pair.client.sent[0].1.data, PacketType::ZeroRtt);
+    let mut datagrams = vec![packet; copies];
+    let meta = RxMeta {
+        src: pair.client.addr,
+        dst_ip: Some(pair.server.addr.ip()),
+        ecn: Ecn::NotEct,
+        ttl: None,
+        stride: 0,
+        rx_time: RxTime::at(pair.now),
+    };
+    let now = pair.now;
+    let server = pair.server.conn_mut();
+    let kept = server.take_counters().buffered_zero_rtt;
+    let before = ALLOCATIONS.with(Cell::get);
+    for data in &mut datagrams {
+        let summary = server.recv_batch(now, &mut [RxDatagram { meta: &meta, data }]);
+        assert_eq!(
+            (summary.buffered, summary.packets, summary.dropped()),
+            (0, 0, 0)
+        );
+    }
+    let buffering = ALLOCATIONS.with(Cell::get) - before;
+    assert_eq!(
+        (kept, server.take_counters().buffered_zero_rtt),
+        (1, copies as u32),
+        "the first 0-RTT packet, then each copy, is kept"
+    );
+    let mut replay = 0;
+    while let Some(input) = server.tls_input() {
+        let TlsPoll::Ready(step) = tls.handle(conn_id, input) else {
+            panic!("the host answers at once");
+        };
+        let before = ALLOCATIONS.with(Cell::get);
+        server
+            .tls_deliver(now, step)
+            .expect("the server takes the host's step");
+        replay += ALLOCATIONS.with(Cell::get) - before;
+    }
+    // A copy is found to repeat the first packet only once the 0-RTT keys open it.
+    assert_eq!(
+        server.take_counters().duplicates,
+        copies as u32,
+        "each copy is opened at the replay"
+    );
+    pair.set_tls_host(Side::Server, tls, Duration::ZERO);
+    assert!(pair.handshake(limit), "the handshake completes");
+    assert!(
+        pair.server
+            .has_event(&ConnEvent::EarlyData { accepted: true }),
+        "the host accepts the early data"
+    );
+    let quiet = pair.now + Duration::from_millis(200);
+    pair.run(quiet);
+    (buffering, replay)
+}
+
+#[test]
+fn buffered_0rtt_allocates_nothing_once_the_endpoints_pool_holds_buffers() {
+    let (config, host) = early_data_config();
+    let mut pair = Pair::new(epoch(), unix_now(), config);
+    pair.set_tls_host(
+        Side::Server,
+        Box::new(RustlsHost::server(host.clone())),
+        Duration::ZERO,
+    );
+    let limit = pair.now + LIMIT;
+    assert!(
+        pair.handshake(limit),
+        "a full handshake leaves the client tickets"
+    );
+    let quiet = pair.now + Duration::from_millis(200);
+    pair.run(quiet);
+    let (buffering, _) = resume_with_0rtt_copies(&mut pair, &host, COPIES);
+    assert!(buffering > 0, "the first resumption fills the pool");
+    let (buffering, replay) = resume_with_0rtt_copies(&mut pair, &host, COPIES);
+    assert_eq!(buffering, 0, "a second resumption reuses it");
+    // The steps install keys and the replay of the first packet opens its stream, the same work
+    // with or without copies, so the difference is what replaying and recycling the copies costs.
+    let (_, replay_alone) = resume_with_0rtt_copies(&mut pair, &host, 0);
+    assert_eq!(
+        replay, replay_alone,
+        "replaying the copies allocates nothing"
+    );
 }
 
 #[test]

@@ -239,13 +239,14 @@ impl Default for CodeCounts {
 }
 
 /// Declares [`ConnTotals`] with one `u64` field per [`ConnCounters`] field but the replayed
-/// packets, their drops and the connection's own resets, which [`StatsBlock`] counts with the
-/// others.
+/// packets, their drops, the connection's own resets and its buffered 0-RTT packets, which
+/// [`StatsBlock`] counts with the others.
 macro_rules! conn_totals {
     ($($(#[$doc:meta])* $field:ident,)*) => {
         /// The [`ConnCounters`] of the driver's connections, summed. The replayed packets, their
-        /// drops and the connections' own resets are counted in [`StatsBlock::packets_processed`],
-        /// [`StatsBlock::drops`] and [`StatsBlock::stream_resets`].
+        /// drops, the connections' own resets and their buffered 0-RTT packets are counted in
+        /// [`StatsBlock::packets_processed`], [`StatsBlock::drops`],
+        /// [`StatsBlock::stream_resets`] and [`StatsBlock::buffered_for_keys`].
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         #[non_exhaustive]
         pub struct ConnTotals {
@@ -254,17 +255,21 @@ macro_rules! conn_totals {
 
         impl ConnTotals {
             /// Adds `counters`, and returns the ones counted apart: their replayed packets, the
-            /// drops among them, and their own resets.
-            fn add(&mut self, counters: ConnCounters) -> (u32, [u16; PacketDrop::COUNT], ResetCodes) {
+            /// drops among them, their own resets and their buffered 0-RTT packets.
+            fn add(
+                &mut self,
+                counters: ConnCounters,
+            ) -> (u32, [u16; PacketDrop::COUNT], ResetCodes, u32) {
                 // Every field is named, so that a field added to `ConnCounters` is added here.
                 let ConnCounters {
                     replayed_packets,
                     drops,
                     local_resets,
+                    buffered_zero_rtt,
                     $($field,)*
                 } = counters;
                 $(self.$field += u64::from($field);)*
-                (replayed_packets, drops, local_resets)
+                (replayed_packets, drops, local_resets, buffered_zero_rtt)
             }
         }
     };
@@ -359,8 +364,9 @@ pub struct StatsBlock {
     /// reason and feeds `quic_mvfstr_integrity_limit_drop` instead.
     pub drops: [u64; PacketDrop::COUNT],
     /// Packets the connections buffered until they could open them, in their receive batches and
-    /// in the datagram of each new connection (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`,
-    /// as mvfst counts each 1-RTT packet it buffers for its keys).
+    /// in the datagram of each new connection, and the 0-RTT packets servers kept until they
+    /// decided on early data (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`, as mvfst counts
+    /// each 0-RTT or 1-RTT packet it buffers for its keys).
     pub buffered_for_keys: u64,
     /// Datagrams for unknown connections that no other worker took and that have no other reason,
     /// and short headers for this worker and process whether or not their stateless reset was
@@ -757,8 +763,9 @@ impl Collector {
 
     /// Adds the counters harvested from a connection.
     fn add_conn(&mut self, counters: ConnCounters) {
-        let (replayed, drops, local_resets) = self.block.conn.add(counters);
+        let (replayed, drops, local_resets, buffered_zero_rtt) = self.block.conn.add(counters);
         self.block.packets_processed += u64::from(replayed);
+        self.block.buffered_for_keys += u64::from(buffered_zero_rtt);
         add_drops(&mut self.block.drops, drops.map(u32::from));
         let resets = &mut self.block.stream_resets;
         for (code, count) in local_resets.iter() {
@@ -1673,6 +1680,33 @@ mod tests {
             counted.drops[PacketDrop::InvalidSrcPort.index()],
             0,
             "the source port drops count it"
+        );
+    }
+
+    #[test]
+    fn harvested_0rtt_counts_reach_the_stats_block() {
+        let mut collector = Collector::default();
+        collector.add_conn(ConnCounters {
+            zero_rtt_accepted: 1,
+            zero_rtt_rejected: 2,
+            buffered_zero_rtt: 3,
+            ..ConnCounters::default()
+        });
+        collector.summary(&RecvSummary {
+            buffered: 4,
+            ..RecvSummary::default()
+        });
+        let counted = take(&mut collector);
+        assert_eq!(
+            (
+                counted.conn.zero_rtt_accepted,
+                counted.conn.zero_rtt_rejected
+            ),
+            (1, 2)
+        );
+        assert_eq!(
+            counted.buffered_for_keys, 7,
+            "buffered 0-RTT counts with the other packets buffered for their keys"
         );
     }
 

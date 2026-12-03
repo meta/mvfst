@@ -409,11 +409,10 @@ impl<P: Prioritizer> Connection<P> {
             PacketType::Initial => Space::Initial,
             PacketType::Handshake => Space::Handshake,
             PacketType::OneRtt => Space::Data,
-            // A server reads 0-RTT only with the keys of early data it accepted, and drops 0-RTT
-            // packets that come before those keys.
+            // A server reads 0-RTT only with the keys of early data it accepted.
             PacketType::ZeroRtt if self.zero_rtt_read_keys().is_some() => Space::Data,
             PacketType::ZeroRtt => {
-                summary.count_drop(PacketDrop::DecryptionError0Rtt);
+                self.recv_unkeyed_zero_rtt(meta, datagram_len, packet, &info, summary);
                 return;
             }
         };
@@ -472,9 +471,14 @@ impl<P: Prioritizer> Connection<P> {
             return;
         }
         if space == Space::Data && !zero_rtt {
-            // A 1-RTT packet ends the client's 0-RTT (RFC 9001).
-            if self.side == Side::Server {
-                self.early = None;
+            // A 1-RTT packet ends the client's 0-RTT, though a server still reads 0-RTT packets
+            // reordered behind it for a while (RFC 9001).
+            if self
+                .early
+                .as_ref()
+                .is_some_and(|early| early.discard_at.is_none())
+            {
+                self.start_zero_rtt_discard(now);
             }
             if let Err(error) = self.on_one_rtt_opened(now, read, pn) {
                 self.close_on_error(now, error);
@@ -648,12 +652,70 @@ impl<P: Prioritizer> Connection<P> {
         Ok((pn, first, ReadKey::Current, plaintext))
     }
 
-    /// Returns a server's 0-RTT read keys while it takes 0-RTT packets.
+    /// Returns a server's 0-RTT read keys while it takes 0-RTT packets: from the end of the TLS
+    /// output that accepted early data.
     fn zero_rtt_read_keys(&self) -> Option<&mvfstr_crypto::PacketKeys> {
-        if self.side != Side::Server {
+        if self.side != Side::Server || !self.early_data_decided() {
             return None;
         }
         self.early.as_ref()?.keys.as_ref()
+    }
+
+    /// Returns whether a server has decided on early data: TLS reports 0-RTT keys, if it accepts,
+    /// with or before the Handshake keys.
+    fn early_data_decided(&self) -> bool {
+        let handshake = &self.spaces[Space::Handshake.index()];
+        handshake.keys.is_some() || handshake.discarded
+    }
+
+    /// Handles a 0-RTT packet without keys. A server whose TLS may still accept early data keeps
+    /// it with the packets waiting for keys, to replay once it has decided; every other such
+    /// packet is dropped.
+    #[cold]
+    fn recv_unkeyed_zero_rtt(
+        &mut self,
+        meta: &RxMeta,
+        datagram_len: usize,
+        packet: &[u8],
+        info: &PacketInfo,
+        summary: &mut RecvSummary,
+    ) {
+        let pending = self.side == Side::Server
+            && !self.early_data_decided()
+            && self.tls.may_accept_early_data();
+        if !pending {
+            summary.count_drop(PacketDrop::DecryptionError0Rtt);
+            return;
+        }
+        if let Some(reason) = self.stale(Space::Data, datagram_len, info) {
+            summary.count_drop(reason);
+            return;
+        }
+        if self.integrity_exceeded {
+            summary.count_drop(PacketDrop::IntegrityLimit);
+            return;
+        }
+        let limit = self.config.buffered_packets();
+        if self
+            .buffered
+            .push(Space::Data, meta, datagram_len, packet, limit)
+        {
+            bump(&mut self.counters.buffered_zero_rtt);
+        } else {
+            summary.count_drop(PacketDrop::MaxBuffered);
+        }
+    }
+
+    /// Sets when a server drops its 0-RTT keys, at its first opened 1-RTT packet: three PTOs
+    /// later, so that 0-RTT packets reordered behind it are still read (RFC 9001).
+    #[cold]
+    fn start_zero_rtt_discard(&mut self, now: Instant) {
+        let at = now + 3 * self.pto_interval();
+        if let Some(early) = &mut self.early
+            && self.side == Side::Server
+        {
+            early.discard_at = Some(at);
+        }
     }
 
     /// Counts a packet that failed authentication; past the integrity limit, the connection
@@ -874,6 +936,15 @@ impl<P: Prioritizer> Connection<P> {
                             frame_type: Some(frame_type(kind)),
                             ..e
                         })?;
+                }
+                Frame::RetireConnectionId { .. } if ty == PacketType::ZeroRtt => {
+                    // RFC 9000 leaves the frame in 0-RTT to the server, which refuses it as it
+                    // refuses the other frames a client cannot send there.
+                    return Err(ConnError {
+                        code: TransportErrorCode::PROTOCOL_VIOLATION,
+                        frame_type: Some(frame_type(kind)),
+                        reason: "frame not allowed in this packet type",
+                    });
                 }
                 Frame::RetireConnectionId { seq } => {
                     let local = &mut self.sources.cids.local;
@@ -1140,6 +1211,9 @@ impl<P: Prioritizer> Connection<P> {
     /// Takes TLS's output: CRYPTO bytes to send at each level and new keys; then the peer's
     /// transport parameters and handshake completion, once TLS has them.
     pub(super) fn drain_tls(&mut self) -> Result<(), ConnError> {
+        // Set once a server's TLS installs its Handshake keys, by which it has decided on early
+        // data.
+        let mut decided = false;
         loop {
             self.tls_out.clear();
             let output = self.tls.write_crypto(&mut self.tls_out).map_err(|error| {
@@ -1167,6 +1241,7 @@ impl<P: Prioritizer> Connection<P> {
                     self.spaces[Space::Handshake.index()].keys = Some(keys);
                     self.recovery.set_handshake_keys();
                     self.replay_due = true;
+                    decided = self.side == Side::Server;
                 }
                 Some(KeyChange::OneRtt { keys, update }) => {
                     self.integrity_limit = self.integrity_limit.min(keys.remote.integrity_limit());
@@ -1177,24 +1252,12 @@ impl<P: Prioritizer> Connection<P> {
                         self.side == Side::Server && self.config.hold_at_write_keys();
                     self.push_event(ConnEvent::WriteKeysReady);
                 }
-                Some(KeyChange::ZeroRtt(_)) | None => {}
+                Some(KeyChange::ZeroRtt(keys)) => self.install_zero_rtt_keys(keys),
+                None => {}
             }
         }
-        // A server that accepted early data reads 0-RTT (RFC 9001); otherwise rustls does not
-        // return 0-RTT keys. 0-RTT packets stay unread if the keys are refused.
-        if self.side == Side::Server
-            && !self.handshake.complete
-            && self.early.is_none()
-            && let Some(keys) = self
-                .tls
-                .rustls()
-                .and_then(|tls| tls.zero_rtt_keys())
-                .and_then(|keys| mvfstr_crypto::PacketKeys::from_rustls(keys).ok())
-        {
-            self.early = Some(Box::new(super::EarlyState {
-                keys: Some(keys),
-                params: None,
-            }));
+        if decided {
+            self.settle_server_early_data();
         }
         if self.handshake.peer_params.is_none()
             && let Some(raw) = self.tls.peer_transport_params()
@@ -1311,6 +1374,37 @@ impl<P: Prioritizer> Connection<P> {
         };
         self.push_event(ConnEvent::EarlyData { accepted });
         Ok(available)
+    }
+
+    /// Installs a server's 0-RTT read keys, which TLS reports before its Handshake keys if it
+    /// accepts early data. A client's are not taken from TLS output.
+    #[cold]
+    fn install_zero_rtt_keys(&mut self, keys: mvfstr_crypto::PacketKeys) {
+        if self.side == Side::Server && !self.early_data_decided() && self.early.is_none() {
+            self.early = Some(Box::new(super::EarlyState {
+                keys: Some(keys),
+                params: None,
+                discard_at: None,
+            }));
+        }
+    }
+
+    /// Settles a server's early data once its TLS has decided, after the decision's output is
+    /// drained. If it accepted, the acceptance is counted and its event queued, after
+    /// `WriteKeysReady` and before the replay of the 0-RTT packets kept for the decision. If a TLS
+    /// host refused the resumed session's app token, the refusal is counted.
+    #[cold]
+    fn settle_server_early_data(&mut self) {
+        if self.zero_rtt_read_keys().is_some() {
+            bump(&mut self.counters.zero_rtt_accepted);
+            self.push_event(ConnEvent::EarlyData { accepted: true });
+        } else if self
+            .tls
+            .app_token_verdict()
+            .is_some_and(|verdict| !verdict.accepted)
+        {
+            bump(&mut self.counters.zero_rtt_rejected);
+        }
     }
 
     /// Completes the handshake, and for a server also confirms it (RFC 9001).

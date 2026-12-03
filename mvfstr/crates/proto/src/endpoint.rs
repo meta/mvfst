@@ -321,7 +321,9 @@ pub struct EndpointCounters {
     /// (`packet_drop_reason_*`).
     pub accept_drops: [u32; PacketDrop::COUNT],
     /// Packets buffered in that datagram until they can be opened
-    /// (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`).
+    /// (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`), but 0-RTT packets, which the
+    /// connection's [`ConnCounters::buffered_zero_rtt`](crate::ConnCounters::buffered_zero_rtt)
+    /// counts.
     pub accept_buffered: u32,
     /// Route misses for another host, [`RxDropReason::WrongHost`], each counted as it is
     /// classified, whether or not its stateless reset is built (`ROUTING_ERROR_WRONG_HOST`).

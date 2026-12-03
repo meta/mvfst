@@ -29,6 +29,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::ServerName;
 use rustls::pki_types::UnixTime;
+use rustls::server::StoresServerSessions;
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::ClientCertVerifier;
 use rustls::time_provider::TimeProvider;
@@ -96,6 +97,58 @@ fn build_server_config(
         .with_single_cert(cert_chain, key)?;
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Ok(config)
+}
+
+/// Returns a copy of `config` that accepts 0-RTT (RFC 9001): early data of the one size rustls's
+/// QUIC server allows, at least one session ticket per handshake, and a [`SingleUseTicketStore`]
+/// around the config's session store, which the copy shares with `config`.
+///
+/// rustls accepts early data only on a session it resumes from its store, never under a ticketer
+/// that issues stateless tickets, which the caller leaves disabled. The store lets a ticket resume
+/// one connection, so replayed early data is accepted at most once by the process whose store
+/// holds the ticket, and a process that does not share the store does not resume the ticket at all
+/// (RFC 8446).
+pub fn early_data_server_config(config: &ServerConfig) -> ServerConfig {
+    let mut config = config.clone();
+    config.max_early_data_size = u32::MAX;
+    config.send_tls13_tickets = config.send_tls13_tickets.max(1);
+    config.session_storage = Arc::new(SingleUseTicketStore::new(config.session_storage.clone()));
+    config
+}
+
+/// A server session store that hands out each session once: looking a session up removes it,
+/// through [`get`](StoresServerSessions::get) as through [`take`](StoresServerSessions::take).
+///
+/// It wraps the store that keeps the sessions, and keeps its promise only if that store's `take`
+/// removes what it returns, as rustls's in-memory default does.
+#[derive(Debug)]
+pub struct SingleUseTicketStore {
+    inner: Arc<dyn StoresServerSessions>,
+}
+
+impl SingleUseTicketStore {
+    /// Wraps `inner`, which keeps the sessions.
+    pub fn new(inner: Arc<dyn StoresServerSessions>) -> SingleUseTicketStore {
+        SingleUseTicketStore { inner }
+    }
+}
+
+impl StoresServerSessions for SingleUseTicketStore {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        self.inner.put(key, value)
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.inner.take(key)
+    }
+
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.inner.take(key)
+    }
+
+    fn can_cache(&self) -> bool {
+        self.inner.can_cache()
+    }
 }
 
 /// How a client checks the server's certificate.
@@ -284,6 +337,41 @@ mod tests {
         time.set(later);
         assert_eq!(client.time_provider.current_time(), Some(later));
         assert!(!client.enable_early_data);
+    }
+
+    #[test]
+    fn an_early_data_config_takes_0rtt_and_resumes_each_ticket_once() {
+        let time = Arc::new(ManualTimeProvider::new(UnixTime::since_unix_epoch(
+            Duration::from_secs(1_790_000_000),
+        )));
+        let (chain, key) = self_signed();
+        let server =
+            server_config(mvfstr_crypto::default_provider(), time, chain, key, &[]).unwrap();
+        let early = early_data_server_config(&server);
+        assert_eq!(early.max_early_data_size, u32::MAX);
+        assert!(early.send_tls13_tickets >= 1);
+        assert!(!early.ticketer.enabled());
+        assert_eq!(
+            server.max_early_data_size, 0,
+            "the plain config is unchanged"
+        );
+
+        // A session stored through either config is handed out once, by a lookup of either kind.
+        assert!(
+            server
+                .session_storage
+                .put(b"first".to_vec(), b"one".to_vec())
+        );
+        assert_eq!(early.session_storage.get(b"first"), Some(b"one".to_vec()));
+        assert_eq!(early.session_storage.take(b"first"), None);
+        assert_eq!(server.session_storage.get(b"first"), None);
+        assert!(
+            early
+                .session_storage
+                .put(b"second".to_vec(), b"two".to_vec())
+        );
+        assert_eq!(early.session_storage.take(b"second"), Some(b"two".to_vec()));
+        assert_eq!(early.session_storage.get(b"second"), None);
     }
 
     #[test]
