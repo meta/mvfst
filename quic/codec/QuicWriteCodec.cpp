@@ -635,8 +635,10 @@ maybeWriteAckBaseFields(
   WriteAckFrame ackFrame;
   ackFrame.frameType = frameType;
 
-  // Reserve the number of ack blocks we could fit in the remaining space.
-  ackFrame.ackBlocks.reserve(spaceLeft / 4);
+  // The frame carries at most one block per range in the ACK state. The
+  // outstanding packet keeps this vector until the packet is acked.
+  ackFrame.ackBlocks.reserve(
+      std::min<uint64_t>(spaceLeft / 4, ackState.acks.size()));
 
   // Account for the header size
   spaceLeft -= headerSize;
