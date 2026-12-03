@@ -74,16 +74,40 @@ pub fn hkdf_expand_label(
 
 #[cfg(test)]
 thread_local! {
-    /// The labels [`expand_label`] was called with on this thread, for tests that count
-    /// derivations.
+    /// The labels expanded on this thread by [`expand_label`] and [`LabelExpander`], for tests
+    /// that count derivations.
     static LABELS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The HMAC keys built on this thread for HKDF-Expand: one per [`expand`] call and one per
+    /// [`LabelExpander`].
+    static HMAC_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Returns the labels [`expand_label`] was called with on this thread since the last call, in
-/// order.
+/// Returns the labels expanded on this thread since the last call, in order.
 #[cfg(test)]
 pub(crate) fn take_labels() -> Vec<String> {
     LABELS.with(|labels| labels.take())
+}
+
+/// Records an expanded label, for [`take_labels`].
+#[cfg(test)]
+fn record_label(label: &[u8]) {
+    let label = String::from_utf8_lossy(label).into_owned();
+    LABELS.with(|labels| labels.borrow_mut().push(label));
+}
+
+#[cfg(not(test))]
+fn record_label(_label: &[u8]) {}
+
+/// Returns how many HMAC keys HKDF-Expand built on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_hmac_keys() -> usize {
+    HMAC_KEYS.with(|keys| keys.replace(0))
+}
+
+/// Counts an HMAC key built for HKDF-Expand, for `take_hmac_keys`.
+fn count_hmac_key() {
+    #[cfg(test)]
+    HMAC_KEYS.with(|keys| keys.set(keys.get() + 1));
 }
 
 /// Fills `out` with HKDF-Expand-Label over `hash`, as [`hkdf_expand_label`] does over SHA-256.
@@ -95,11 +119,7 @@ pub(crate) fn expand_label(
     out: &mut [u8],
 ) -> Result<(), ExpandLabelError> {
     const PREFIX: &[u8] = b"tls13 ";
-    #[cfg(test)]
-    LABELS.with(|labels| {
-        let label = String::from_utf8_lossy(label).into_owned();
-        labels.borrow_mut().push(label);
-    });
+    record_label(label);
     let full_label_len =
         u8::try_from(PREFIX.len() + label.len()).map_err(|_| ExpandLabelError::TooLong)?;
     let context_len = u8::try_from(context.len()).map_err(|_| ExpandLabelError::TooLong)?;
@@ -142,10 +162,65 @@ fn expand(
     if prk.len() > MAX_SECRET_LEN {
         return Err(ExpandLabelError::SecretTooLong);
     }
+    count_hmac_key();
     hkdf::Prk::new_less_safe(hash, prk)
         .expand(info, OutLen(out.len()))
         .and_then(|okm| okm.fill(out))
         .map_err(|_| ExpandLabelError::TooLong)
+}
+
+/// HKDF-Expand-Label with an empty context for several labels over one secret, with HMAC keyed by
+/// the secret once rather than for each label.
+///
+/// Each output is at most one hash length, as every QUIC key, IV and secret is, so HKDF-Expand is
+/// its first block alone: HMAC(secret, HkdfLabel || 0x01) (RFC 5869, RFC 8446). HMAC takes a key
+/// of any length, so unlike [`expand_label`] it takes a secret of any length.
+pub(crate) struct LabelExpander {
+    key: hmac::Key,
+    hash_len: usize,
+}
+
+impl LabelExpander {
+    /// Keys HMAC over `hash` with `secret`.
+    pub(crate) fn new(hash: SecretHash, secret: &[u8]) -> LabelExpander {
+        let algorithm = match hash {
+            SecretHash::Sha256 => hmac::HMAC_SHA256,
+            SecretHash::Sha384 => hmac::HMAC_SHA384,
+        };
+        count_hmac_key();
+        LabelExpander {
+            key: hmac::Key::new(algorithm, secret),
+            hash_len: hash.output_len(),
+        }
+    }
+
+    /// Fills `out` with HKDF-Expand-Label of the secret, `label` (without the "tls13 " prefix) and
+    /// an empty context. Fails with [`ExpandLabelError::TooLong`] when the label is longer than
+    /// 249 bytes or `out` longer than one hash length, and then writes nothing.
+    pub(crate) fn expand(&self, label: &[u8], out: &mut [u8]) -> Result<(), ExpandLabelError> {
+        const PREFIX: &[u8] = b"tls13 ";
+        record_label(label);
+        if out.len() > self.hash_len {
+            return Err(ExpandLabelError::TooLong);
+        }
+        let full_label_len =
+            u8::try_from(PREFIX.len() + label.len()).map_err(|_| ExpandLabelError::TooLong)?;
+        // At most one hash length, so the HkdfLabel's 2-byte length holds it.
+        let out_len_bytes = (out.len() as u16).to_be_bytes();
+        // The HkdfLabel with an empty context, then the counter of HKDF-Expand's first block.
+        let parts: [&[u8]; 5] = [&out_len_bytes, &[full_label_len], PREFIX, label, &[0, 1]];
+        // The output length, the longest full label with its length, the context length and the
+        // counter.
+        let mut info = [0; 2 + 1 + 255 + 1 + 1];
+        let mut at = 0;
+        for part in parts {
+            info[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
+        }
+        let tag = hmac::sign(&self.key, &info[..at]);
+        out.copy_from_slice(&tag.as_ref()[..out.len()]);
+        Ok(())
+    }
 }
 
 /// An HKDF output length chosen at run time.
@@ -198,6 +273,63 @@ mod tests {
             hkdf_expand_label(secret, label, &[], &mut out).unwrap();
             assert_eq!(out, expected, "{}", String::from_utf8_lossy(label));
         }
+    }
+
+    /// An expander gives what HKDF-Expand-Label gives over the same secret, for each label below at
+    /// representative output lengths (1, 12, 16, 32 and the hash length).
+    #[test]
+    fn label_expander_matches_expand_label_for_both_hashes() {
+        // The QUIC labels, an empty label and the longest one.
+        let longest = [b'l'; 249];
+        let labels = [
+            &b"quic key"[..],
+            b"quic iv",
+            b"quic hp",
+            b"quic ku",
+            b"",
+            &longest,
+        ];
+        for hash in [SecretHash::Sha256, SecretHash::Sha384] {
+            let len = hash.output_len();
+            let secret: Vec<u8> = (0..len as u8).collect();
+            let expander = LabelExpander::new(hash, &secret);
+            for label in labels {
+                for out_len in [1, 12, 16, 32, len] {
+                    let mut expected = vec![0; out_len];
+                    expand_label(hash, &secret, label, &[], &mut expected).unwrap();
+                    let mut out = vec![0; out_len];
+                    expander.expand(label, &mut out).unwrap();
+                    let name = String::from_utf8_lossy(&label[..label.len().min(8)]);
+                    assert_eq!(hex(&out), hex(&expected), "{hash:?} {name} {out_len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn label_expander_refuses_an_output_longer_than_one_hash_length_and_writes_nothing() {
+        for hash in [SecretHash::Sha256, SecretHash::Sha384] {
+            let len = hash.output_len();
+            let expander = LabelExpander::new(hash, &vec![7; len]);
+            let mut long = vec![0; len + 1];
+            assert_eq!(
+                expander.expand(b"quic key", &mut long),
+                Err(ExpandLabelError::TooLong),
+                "{hash:?}"
+            );
+            assert!(long.iter().all(|&b| b == 0), "{hash:?}: writes nothing");
+        }
+    }
+
+    #[test]
+    fn label_expander_refuses_a_label_longer_than_249_bytes_and_writes_nothing() {
+        let expander = LabelExpander::new(SecretHash::Sha256, &[7; SHA256_LEN]);
+        let mut out = [0; 16];
+        assert_eq!(
+            expander.expand(&[b'l'; 250], &mut out),
+            Err(ExpandLabelError::TooLong)
+        );
+        assert_eq!(out, [0; 16], "a refused expansion writes nothing");
     }
 
     #[test]

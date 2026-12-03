@@ -55,6 +55,11 @@ const MIN_PARAMS: usize = 8;
 /// The TLS extension type mvfst keeps ticket parameters under, whatever the connection's version.
 const TICKET_PARAMS_EXTENSION: u16 = 0xffa5;
 
+/// The most bytes a token without application parameters takes: the extension type and length, at
+/// most 11 ticket parameters of a 4-byte ID, a 1-byte length and an 8-byte value each, the source
+/// addresses and their length, the version, and the length of the application parameters.
+const MAX_TOKEN_LEN_WITHOUT_APP_PARAMS: usize = 4 + 11 * 13 + 1 + MAX_SOURCE_ADDRESSES * 17 + 4 + 2;
+
 /// The transport parameters a server remembers in a ticket, and the hints mvfst adds to them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TicketParams {
@@ -295,7 +300,9 @@ pub fn server_app_token(inputs: &TicketInputs<'_>) -> Option<Vec<u8>> {
         ));
     }
     params.rtt_hint_ms = rtt_hint_ms(inputs.srtt);
-    let mut source_addresses = inputs.sources.to_vec();
+    // Room for the client's address, which may be new.
+    let mut source_addresses = Vec::with_capacity(inputs.sources.len() + 1);
+    source_addresses.extend_from_slice(inputs.sources);
     note_peer_address(&mut source_addresses, inputs.peer);
     let token = AppToken {
         params,
@@ -303,7 +310,7 @@ pub fn server_app_token(inputs: &TicketInputs<'_>) -> Option<Vec<u8>> {
         version: inputs.version,
         app_params: Vec::new(),
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(MAX_TOKEN_LEN_WITHOUT_APP_PARAMS);
     token.encode(&mut out).ok()?;
     Some(out)
 }

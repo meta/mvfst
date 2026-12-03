@@ -17,8 +17,8 @@ use crate::algorithm::MAX_KEY_LEN;
 use crate::algorithm::QuicAlgorithm;
 use crate::header::AeadHeaderKey;
 use crate::header::SAMPLE_LEN;
+use crate::hkdf::LabelExpander;
 use crate::hkdf::SHA256_LEN;
-use crate::hkdf::expand_label;
 use crate::packet::AeadPacketKey;
 use crate::packet::NONCE_LEN;
 use crate::packet::TAG_LEN;
@@ -48,15 +48,16 @@ impl KeyMaterial {
     }
 
     fn expand(alg: &QuicAlgorithm, hash: SecretHash, secret: &[u8]) -> KeyMaterial {
-        let mut material = KeyMaterial::expand_packet(alg, hash, secret);
+        let labels = LabelExpander::new(hash, secret);
+        let mut material = KeyMaterial::expand_packet(alg, &labels);
         let key_len = material.key_len;
-        expand_quic_label(hash, secret, b"quic hp", &mut material.hp[..key_len]);
+        expand_quic_label(&labels, b"quic hp", &mut material.hp[..key_len]);
         material
     }
 
     /// Derives the AEAD key and IV, and leaves the header-protection key zero: the keys of a later
     /// key phase keep the header-protection key of the first 1-RTT keys (RFC 9001).
-    fn expand_packet(alg: &QuicAlgorithm, hash: SecretHash, secret: &[u8]) -> KeyMaterial {
+    fn expand_packet(alg: &QuicAlgorithm, labels: &LabelExpander) -> KeyMaterial {
         let key_len = alg.key_len();
         let mut material = KeyMaterial {
             key: [0; MAX_KEY_LEN],
@@ -64,8 +65,8 @@ impl KeyMaterial {
             iv: [0; NONCE_LEN],
             hp: [0; MAX_KEY_LEN],
         };
-        expand_quic_label(hash, secret, b"quic key", &mut material.key[..key_len]);
-        expand_quic_label(hash, secret, b"quic iv", &mut material.iv);
+        expand_quic_label(labels, b"quic key", &mut material.key[..key_len]);
+        expand_quic_label(labels, b"quic iv", &mut material.iv);
         material
     }
 
@@ -86,10 +87,9 @@ impl KeyMaterial {
 }
 
 /// Fills `out` with HKDF-Expand-Label of a traffic secret with a QUIC key label and no context.
-fn expand_quic_label(hash: SecretHash, secret: &[u8], label: &[u8], out: &mut [u8]) {
-    // A secret of at most 48 bytes, fixed short labels and outputs of at most 32 bytes always fit
-    // HKDF-Expand-Label.
-    expand_label(hash, secret, label, &[], out).expect("fixed QUIC labels fit");
+fn expand_quic_label(labels: &LabelExpander, label: &[u8], out: &mut [u8]) {
+    // Fixed short labels and outputs of at most 32 bytes, within one hash length, always fit.
+    labels.expand(label, out).expect("fixed QUIC labels fit");
 }
 
 impl fmt::Debug for KeyMaterial {
@@ -365,7 +365,8 @@ impl KeyUpdater {
 
 /// Builds the packet key of a later key phase from its raw traffic secret.
 fn update_packet_key(alg: &QuicAlgorithm, secret: &TrafficSecret) -> Box<dyn PacketKey> {
-    let material = KeyMaterial::expand_packet(alg, secret.hash(), secret.as_bytes());
+    let labels = LabelExpander::new(secret.hash(), secret.as_bytes());
+    let material = KeyMaterial::expand_packet(alg, &labels);
     Box::new(aead_packet_key(alg, &material))
 }
 
@@ -409,6 +410,7 @@ mod tests {
     use crate::header::SAMPLE_LEN;
     use crate::header::protect_header;
     use crate::header::unprotect_header;
+    use crate::hkdf::take_hmac_keys;
     use crate::hkdf::take_labels;
     use crate::packet::TAG_LEN;
     use crate::seal::InlineSealer;
@@ -905,6 +907,21 @@ mod tests {
         ];
         assert_eq!(label_counts(), counts(&expected));
         assert!(local.is_none(), "write keys derived with the read keys");
+    }
+
+    #[test]
+    fn key_material_keys_hmac_once_per_secret() {
+        take_hmac_keys();
+        let _ = KeyMaterial::derive(&AES_128_GCM, &[7; SHA256_LEN]);
+        assert_eq!(take_hmac_keys(), 1, "a SHA-256 secret's key, IV and hp");
+        let sha384 = TrafficSecret::new(&[7; 48]).unwrap();
+        let _ = KeyMaterial::from_traffic_secret(&AES_256_GCM, &sha384);
+        assert_eq!(take_hmac_keys(), 1, "a SHA-384 secret's key, IV and hp");
+        let mut updater = raw_handshake();
+        take_hmac_keys();
+        drop(updater.next_keys());
+        // Each direction's "quic ku" secret, then its key and IV.
+        assert_eq!(take_hmac_keys(), 4, "a key update");
     }
 
     #[test]

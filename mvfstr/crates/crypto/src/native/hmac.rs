@@ -18,6 +18,9 @@ pub(crate) struct Algorithm(pub(super) HashAlg);
 /// HMAC-SHA256.
 pub(crate) static HMAC_SHA256: Algorithm = Algorithm(HashAlg::Sha256);
 
+/// HMAC-SHA384.
+pub(crate) static HMAC_SHA384: Algorithm = Algorithm(HashAlg::Sha384);
+
 /// An HMAC key.
 pub(crate) struct Key {
     alg: Algorithm,
