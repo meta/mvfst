@@ -1474,9 +1474,7 @@ TEST_P(QuicPacketSchedulerTest, CloneSchedulerHasHandshakeDataAndAcks) {
   BufPtr cryptoBuf = folly::IOBuf::copyBuffer("test");
   ChainedByteRangeHead cryptoRch(cryptoBuf);
   getCryptoStream(*conn.cryptoState, EncryptionLevel::Handshake)
-      ->retransmissionBuffer.emplace(
-          0,
-          std::make_unique<WriteStreamBuffer>(std::move(cryptoRch), 0, false));
+      ->retransmissionBuffer.try_emplace(0, std::move(cryptoRch), 0, false);
   conn.outstandings.packets.back().packet.frames.push_back(
       WriteCryptoFrame(0, 4));
 
@@ -3611,10 +3609,11 @@ TEST_P(QuicPacketSchedulerTest, WriteLossWithoutFlowControl) {
   EXPECT_EQ(0, getSendConnFlowControlBytesWire(conn));
   EXPECT_EQ(0, stream->pendingWrites.chainLength());
   EXPECT_EQ(1, stream->retransmissionBuffer.size());
-  EXPECT_EQ(1000, stream->retransmissionBuffer[0]->data.chainLength());
+  EXPECT_EQ(1000, stream->retransmissionBuffer.at(0).data.chainLength());
 
   // Move the bytes to loss buffer:
-  stream->lossBuffer.emplace_back(std::move(*stream->retransmissionBuffer[0]));
+  stream->lossBuffer.emplace_back(
+      std::move(stream->retransmissionBuffer.at(0)));
   stream->retransmissionBuffer.clear();
   conn.streamManager->updateWritableStreams(*stream);
   EXPECT_TRUE(scheduler.hasPendingData());
@@ -3647,7 +3646,7 @@ TEST_P(QuicPacketSchedulerTest, WriteLossWithoutFlowControl) {
   EXPECT_EQ(0, getSendConnFlowControlBytesWire(conn));
   EXPECT_TRUE(stream->lossBuffer.empty());
   EXPECT_EQ(1, stream->retransmissionBuffer.size());
-  EXPECT_EQ(1000, stream->retransmissionBuffer[0]->data.chainLength());
+  EXPECT_EQ(1000, stream->retransmissionBuffer.at(0).data.chainLength());
 }
 
 TEST_P(QuicPacketSchedulerTest, WriteLossWithoutFlowControlSequential) {
@@ -3697,10 +3696,11 @@ TEST_P(QuicPacketSchedulerTest, WriteLossWithoutFlowControlSequential) {
   EXPECT_EQ(0, getSendConnFlowControlBytesWire(conn));
   EXPECT_EQ(0, stream->pendingWrites.chainLength());
   EXPECT_EQ(1, stream->retransmissionBuffer.size());
-  EXPECT_EQ(1000, stream->retransmissionBuffer[0]->data.chainLength());
+  EXPECT_EQ(1000, stream->retransmissionBuffer.at(0).data.chainLength());
 
   // Move the bytes to loss buffer:
-  stream->lossBuffer.emplace_back(std::move(*stream->retransmissionBuffer[0]));
+  stream->lossBuffer.emplace_back(
+      std::move(stream->retransmissionBuffer.at(0)));
   stream->retransmissionBuffer.clear();
   conn.streamManager->updateWritableStreams(*stream);
   EXPECT_TRUE(scheduler.hasPendingData());
@@ -3733,7 +3733,7 @@ TEST_P(QuicPacketSchedulerTest, WriteLossWithoutFlowControlSequential) {
   EXPECT_EQ(0, getSendConnFlowControlBytesWire(conn));
   EXPECT_TRUE(stream->lossBuffer.empty());
   EXPECT_EQ(1, stream->retransmissionBuffer.size());
-  EXPECT_EQ(1000, stream->retransmissionBuffer[0]->data.chainLength());
+  EXPECT_EQ(1000, stream->retransmissionBuffer.at(0).data.chainLength());
 }
 
 TEST_P(QuicPacketSchedulerTest, MultipleStreamsRunOutOfFlowControl) {
@@ -3788,14 +3788,14 @@ TEST_P(QuicPacketSchedulerTest, MultipleStreamsRunOutOfFlowControl) {
   EXPECT_EQ(0, getSendConnFlowControlBytesWire(conn));
   EXPECT_EQ(1000, highPriStream->pendingWrites.chainLength());
   EXPECT_EQ(1, highPriStream->retransmissionBuffer.size());
-  EXPECT_EQ(1000, highPriStream->retransmissionBuffer[0]->data.chainLength());
+  EXPECT_EQ(1000, highPriStream->retransmissionBuffer.at(0).data.chainLength());
 
   auto& writeStreamFrame2 = *packet1.frames[1].asWriteStreamFrame();
   EXPECT_EQ(lowPriStreamId, writeStreamFrame2.streamId);
   EXPECT_EQ(200, writeStreamFrame2.len);
   EXPECT_TRUE(lowPriStream->lossBuffer.empty());
   EXPECT_EQ(1, lowPriStream->retransmissionBuffer.size());
-  EXPECT_EQ(200, lowPriStream->retransmissionBuffer[0]->data.chainLength());
+  EXPECT_EQ(200, lowPriStream->retransmissionBuffer.at(0).data.chainLength());
 
   // Simulate additional flow control granted
   conn.flowControlState.peerAdvertisedMaxOffset = 2000;
@@ -3828,7 +3828,7 @@ TEST_P(QuicPacketSchedulerTest, MultipleStreamsRunOutOfFlowControl) {
   EXPECT_EQ(highPriStreamId, writeStreamFrame3.streamId);
   EXPECT_EQ(0, getSendConnFlowControlBytesWire(conn));
   EXPECT_EQ(
-      1000, highPriStream->retransmissionBuffer[1000]->data.chainLength());
+      1000, highPriStream->retransmissionBuffer.at(1000).data.chainLength());
   EXPECT_EQ(1000, writeStreamFrame3.len);
 }
 
@@ -3885,14 +3885,14 @@ TEST_P(QuicPacketSchedulerTest, RunOutFlowControlDuringStreamWrite) {
   EXPECT_EQ(0, getSendConnFlowControlBytesWire(conn));
   EXPECT_EQ(0, stream1->pendingWrites.chainLength());
   EXPECT_EQ(1, stream1->retransmissionBuffer.size());
-  EXPECT_EQ(1000, stream1->retransmissionBuffer[0]->data.chainLength());
+  EXPECT_EQ(1000, stream1->retransmissionBuffer.at(0).data.chainLength());
 
   auto& writeStreamFrame2 = *packet1.frames[1].asWriteStreamFrame();
   EXPECT_EQ(streamId2, writeStreamFrame2.streamId);
   EXPECT_EQ(200, writeStreamFrame2.len);
   EXPECT_TRUE(stream2->lossBuffer.empty());
   EXPECT_EQ(1, stream2->retransmissionBuffer.size());
-  EXPECT_EQ(200, stream2->retransmissionBuffer[0]->data.chainLength());
+  EXPECT_EQ(200, stream2->retransmissionBuffer.at(0).data.chainLength());
 }
 
 TEST_P(QuicPacketSchedulerTest, DatagramFrameSchedulerMultipleFramesPerPacket) {

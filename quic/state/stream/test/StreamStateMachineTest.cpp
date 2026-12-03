@@ -671,12 +671,8 @@ TEST_F(QuicResetSentStateTest, ResetSentToClosedTransition3) {
   WriteStreamFrame streamFrame(id, 0, 7, false);
   auto buf = folly::IOBuf::create(7);
   buf->append(7);
-  stream.retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(buf), 0, false)));
+  stream.retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(buf), 0, false);
   auto result = sendAckSMHandler(stream, streamFrame);
   ASSERT_FALSE(result.hasError());
   EXPECT_EQ(stream.sendState, StreamSendState::Closed);
@@ -694,12 +690,8 @@ TEST_F(QuicResetSentStateTest, ResetSentToClosedTransition4) {
   WriteStreamFrame streamFrame(id, 0, 7, false);
   auto buf = folly::IOBuf::create(7);
   buf->append(7);
-  stream.retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(buf), 0, false)));
+  stream.retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(buf), 0, false);
   auto result = sendAckSMHandler(stream, streamFrame);
   ASSERT_FALSE(result.hasError());
   EXPECT_EQ(stream.sendState, StreamSendState::ResetSent);
@@ -756,8 +748,8 @@ void ackFramesStraddlingReliableSize(
     auto straddle = stream->retransmissionBuffer.find(straddleOffset);
     ASSERT_NE(straddle, stream->retransmissionBuffer.end());
     EXPECT_EQ(
-        straddle->second->data.chainLength(), reliableSize - straddleOffset);
-    EXPECT_FALSE(straddle->second->eof);
+        straddle->second.data.chainLength(), reliableSize - straddleOffset);
+    EXPECT_FALSE(straddle->second.eof);
   }
 
   for (auto it = sentFrames.rbegin(); it != sentFrames.rend(); ++it) {
@@ -806,7 +798,7 @@ TEST_F(QuicResetSentStateTest, LostFinTruncatedByReliableReset) {
   // Move the sent buffer to the loss buffer, as markPacketLoss does.
   auto sent = stream->retransmissionBuffer.find(0);
   ASSERT_NE(sent, stream->retransmissionBuffer.end());
-  ASSERT_TRUE(sent->second->eof);
+  ASSERT_TRUE(sent->second.eof);
   stream->insertIntoLossBuffer(std::move(sent->second));
   stream->retransmissionBuffer.erase(sent);
 
@@ -1521,12 +1513,8 @@ TEST_F(QuicUnidirectionalStreamTest, OpenFinalAckStreamFrame) {
   stream.currentWriteOffset = 2;
   auto buf = folly::IOBuf::create(1);
   buf->append(1);
-  stream.retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(1),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(buf), 1, false)));
+  stream.retransmissionBuffer.try_emplace(
+      1, ChainedByteRangeHead(buf), 1, false);
   auto result = sendAckSMHandler(stream, streamFrame);
   ASSERT_FALSE(result.hasError());
   EXPECT_EQ(stream.sendState, StreamSendState::Closed);

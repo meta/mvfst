@@ -83,8 +83,7 @@ struct QuicStreamLike {
   // are currently un-acked. Each one represents one StreamFrame that was
   // written. We need to buffer these because these might be retransmitted in
   // the future. These are associated with the starting offset of the buffer.
-  UnorderedMap<uint64_t, std::unique_ptr<WriteStreamBuffer>>
-      retransmissionBuffer;
+  UnorderedMap<uint64_t, WriteStreamBuffer> retransmissionBuffer;
 
   // Tracks intervals which we have received ACKs for. E.g. in the case of all
   // data being acked this would contain one internval from 0 -> the largest
@@ -179,21 +178,21 @@ struct QuicStreamLike {
    * Either insert a new entry into the loss buffer, or merge the buffer with
    * an existing entry.
    */
-  void insertIntoLossBuffer(std::unique_ptr<WriteStreamBuffer> buf) {
+  void insertIntoLossBuffer(WriteStreamBuffer&& buf) {
     // We assume here that we won't try to insert an overlapping buffer, as
     // that should never happen in the loss buffer.
     auto lossItr = std::upper_bound(
         lossBuffer.begin(),
         lossBuffer.end(),
-        buf->offset,
+        buf.offset,
         [](auto offset, const auto& buffer) { return offset < buffer.offset; });
     if (!lossBuffer.empty() && lossItr != lossBuffer.begin() &&
         std::prev(lossItr)->offset + std::prev(lossItr)->data.chainLength() ==
-            buf->offset) {
-      std::prev(lossItr)->data.append(std::move(buf->data));
-      std::prev(lossItr)->eof = buf->eof;
+            buf.offset) {
+      std::prev(lossItr)->data.append(std::move(buf.data));
+      std::prev(lossItr)->eof = buf.eof;
     } else {
-      lossBuffer.emplace(lossItr, std::move(*buf));
+      lossBuffer.emplace(lossItr, std::move(buf));
     }
   }
 
@@ -236,8 +235,7 @@ struct QuicStreamLike {
         }
         if (!splitBuf.empty()) {
           insertIntoLossBuffer(
-              std::make_unique<WriteStreamBuffer>(
-                  std::move(splitBuf), lossStartOffset, false));
+              WriteStreamBuffer(std::move(splitBuf), lossStartOffset, false));
         }
         return;
       }
@@ -271,11 +269,11 @@ struct QuicStreamLike {
     for (auto& [offset, buf] : retransmissionBuffer) {
       if (offset >= startingOffset) {
         offsetsToRemove.insert(offset);
-      } else if (offset + buf->data.chainLength() >= startingOffset) {
-        if (offset + buf->data.chainLength() > startingOffset) {
-          buf->eof = false;
+      } else if (offset + buf.data.chainLength() >= startingOffset) {
+        if (offset + buf.data.chainLength() > startingOffset) {
+          buf.eof = false;
         }
-        buf->data = buf->data.splitAtMost(size_t(startingOffset - offset));
+        buf.data = buf.data.splitAtMost(size_t(startingOffset - offset));
       }
     }
 

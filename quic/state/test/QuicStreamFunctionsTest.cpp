@@ -2503,10 +2503,8 @@ TEST_F(QuicStreamFunctionsTestBase, AllBytesTillFinAckedStillRetransmitting) {
   stream.finalWriteOffset = 12;
 
   auto retxBufData = IOBuf::create(10);
-  stream.retransmissionBuffer.emplace(
-      0,
-      std::make_unique<WriteStreamBuffer>(
-          ChainedByteRangeHead(retxBufData), 10, false));
+  stream.retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(retxBufData), 10, false);
   EXPECT_FALSE(allBytesTillFinAcked(stream));
 }
 
@@ -2727,8 +2725,8 @@ TEST_F(QuicStreamFunctionsTestBase, WritableList) {
 
 TEST_F(QuicStreamFunctionsTestBase, AckCryptoStream) {
   auto chlo = IOBuf::copyBuffer("CHLO");
-  conn.cryptoState->handshakeStream.retransmissionBuffer.emplace(
-      0, std::make_unique<WriteStreamBuffer>(ChainedByteRangeHead(chlo), 0));
+  conn.cryptoState->handshakeStream.retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(chlo), 0);
   ASSERT_TRUE(processCryptoStreamAck(
                   conn.cryptoState->handshakeStream, 0, chlo->length())
                   .has_value());
@@ -2807,8 +2805,8 @@ TEST_F(QuicStreamFunctionsTestBase, AckCryptoStreamRejectsInvalidOwningRange) {
 TEST_F(QuicStreamFunctionsTestBase, AckCryptoStreamOffsetLengthMismatch) {
   auto chlo = IOBuf::copyBuffer("CHLO");
   auto& cryptoStream = conn.cryptoState->handshakeStream;
-  cryptoStream.retransmissionBuffer.emplace(
-      0, std::make_unique<WriteStreamBuffer>(ChainedByteRangeHead(chlo), 0));
+  cryptoStream.retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(chlo), 0);
   ASSERT_TRUE(
       processCryptoStreamAck(cryptoStream, 1, chlo->length()).has_value());
   EXPECT_EQ(cryptoStream.retransmissionBuffer.size(), 1);

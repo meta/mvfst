@@ -124,7 +124,7 @@ TEST_F(
           .cryptoState->handshakeStream.retransmissionBuffer;
   ASSERT_FALSE(retransmissions.empty());
   auto finished =
-      folly::IOBuf::copyBuffer(retransmissions.begin()->second->data.toStr());
+      folly::IOBuf::copyBuffer(retransmissions.begin()->second.data.toStr());
   ASSERT_EQ(finished->computeChainDataLength(), consumed);
 
   deliverData(makeClientHandshakePacket(0, finished));

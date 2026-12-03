@@ -803,12 +803,8 @@ TEST_P(QuicStreamManagerTest, TestReliableResetBasic) {
   quicStreamState->currentWriteOffset += 4;
   ChainedByteRangeHead bufWritten1(
       quicStreamState->pendingWrites.splitAtMost(4));
-  quicStreamState->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(5),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              std::move(bufWritten1), 5, false)));
+  quicStreamState->retransmissionBuffer.try_emplace(
+      5, std::move(bufWritten1), 5, false);
   ASSERT_FALSE(
       updateFlowControlOnWriteToSocket(*quicStreamState, 4).hasError());
 
@@ -816,12 +812,8 @@ TEST_P(QuicStreamManagerTest, TestReliableResetBasic) {
   quicStreamState->currentWriteOffset += 2;
   ChainedByteRangeHead bufWritten2(
       quicStreamState->pendingWrites.splitAtMost(2));
-  quicStreamState->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(9),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              std::move(bufWritten2), 9, false)));
+  quicStreamState->retransmissionBuffer.try_emplace(
+      9, std::move(bufWritten2), 9, false);
   ASSERT_FALSE(
       updateFlowControlOnWriteToSocket(*quicStreamState, 2).hasError());
 

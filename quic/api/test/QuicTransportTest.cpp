@@ -204,11 +204,11 @@ void dropPackets(QuicConnectionStateBase& conn) {
           std::upper_bound(
               stream->lossBuffer.begin(),
               stream->lossBuffer.end(),
-              itr->second->offset,
+              itr->second.offset,
               [](const auto& offset, const auto& buffer) {
                 return offset < buffer.offset;
               }),
-          std::move(*itr->second));
+          std::move(itr->second));
       stream->retransmissionBuffer.erase(itr);
       conn.streamManager->updateWritableStreams(*stream);
     }
@@ -261,9 +261,9 @@ void verifyCorrectness(
   std::vector<StreamBuffer> rtxCopy;
   for (auto& itr : stream->retransmissionBuffer) {
     rtxCopy.emplace_back(
-        folly::IOBuf::copyBuffer(itr.second->data.getHead()->getRange()),
-        itr.second->offset,
-        itr.second->eof);
+        folly::IOBuf::copyBuffer(itr.second.data.getHead()->getRange()),
+        itr.second.offset,
+        itr.second.eof);
   }
   std::sort(rtxCopy.begin(), rtxCopy.end(), [](auto& s1, auto& s2) {
     return s1.offset < s2.offset;
@@ -272,10 +272,10 @@ void verifyCorrectness(
     retxBufCombined.append(s.data.move());
   }
   EXPECT_TRUE(IOBufEqualTo()(expected, *retxBufCombined.move()));
-  EXPECT_EQ(finExpected, stream->retransmissionBuffer.at(offsets.back())->eof);
+  EXPECT_EQ(finExpected, stream->retransmissionBuffer.at(offsets.back()).eof);
   std::vector<uint64_t> retxBufOffsets;
   for (const auto& b : stream->retransmissionBuffer) {
-    retxBufOffsets.push_back(b.second->offset);
+    retxBufOffsets.push_back(b.second.offset);
   }
   std::sort(retxBufOffsets.begin(), retxBufOffsets.end());
   EXPECT_EQ(offsets, retxBufOffsets);
@@ -2913,8 +2913,8 @@ TEST_F(QuicTransportTest, CloneAfterRecvReset) {
   ASSERT_FALSE(streamResult.hasError());
   auto& stream = streamResult.value();
   EXPECT_EQ(1, stream->retransmissionBuffer.size());
-  EXPECT_EQ(0, stream->retransmissionBuffer.at(0)->data.chainLength());
-  EXPECT_TRUE(stream->retransmissionBuffer.at(0)->eof);
+  EXPECT_EQ(0, stream->retransmissionBuffer.at(0).data.chainLength());
+  EXPECT_TRUE(stream->retransmissionBuffer.at(0).eof);
   EXPECT_TRUE(stream->lossBuffer.empty());
   EXPECT_EQ(0, stream->writeBuffer.chainLength());
   EXPECT_EQ(1, stream->currentWriteOffset);
@@ -3802,12 +3802,8 @@ TEST_F(QuicTransportTest, InvokeDeliveryCallbacksRetxBuffer) {
   auto streamState = streamResult.value();
   streamState->retransmissionBuffer.clear();
   auto retxBufferData = folly::IOBuf::copyBuffer("But i'm not delivered yet");
-  streamState->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(51),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(retxBufferData), 51, false)));
+  streamState->retransmissionBuffer.try_emplace(
+      51, ChainedByteRangeHead(retxBufferData), 51, false);
 
   quic::SocketAddress lAddr, rAddr;
   NetworkData emptyData;
@@ -3858,12 +3854,8 @@ TEST_F(QuicTransportTest, InvokeDeliveryCallbacksLossAndRetxBuffer) {
   streamState->retransmissionBuffer.clear();
   streamState->lossBuffer.clear();
   auto retxBufferData = folly::IOBuf::copyBuffer("But i'm not delivered yet");
-  streamState->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(51),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(retxBufferData), 51, false)));
+  streamState->retransmissionBuffer.try_emplace(
+      51, ChainedByteRangeHead(retxBufferData), 51, false);
   auto lossBufferData = folly::IOBuf::copyBuffer("And I'm lost");
   ChainedByteRangeHead lossBufferRch(lossBufferData);
   streamState->lossBuffer.emplace_back(std::move(lossBufferRch), 31, false);

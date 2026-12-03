@@ -356,7 +356,7 @@ quic::Expected<void, QuicError> sendAckSMHandler(
         }
         PROTO_OOPS_LOG_BUILDER_IF(
             stream.conn.nodeType == QuicNodeType::Server &&
-                ackedFrame.offset != ackedBuffer->second->offset,
+                ackedFrame.offset != ackedBuffer->second.offset,
             stream.conn.oopsLogger,
             proto_oops::makeConnectionSpecificOopsFieldsBuilder(stream.conn)
                 .setStreamId(stream.id)
@@ -365,10 +365,10 @@ quic::Expected<void, QuicError> sendAckSMHandler(
                         TransportErrorCode::STREAM_STATE_ERROR)),
             "quic_stream_send_handlers",
             "acked stream offset mismatch");
-        MVCHECK_EQ(ackedFrame.offset, ackedBuffer->second->offset);
+        MVCHECK_EQ(ackedFrame.offset, ackedBuffer->second.offset);
         PROTO_OOPS_LOG_BUILDER_IF(
             stream.conn.nodeType == QuicNodeType::Server &&
-                expectedLen != ackedBuffer->second->data.chainLength(),
+                expectedLen != ackedBuffer->second.data.chainLength(),
             stream.conn.oopsLogger,
             proto_oops::makeConnectionSpecificOopsFieldsBuilder(stream.conn)
                 .setStreamId(stream.id)
@@ -377,10 +377,10 @@ quic::Expected<void, QuicError> sendAckSMHandler(
                         TransportErrorCode::STREAM_STATE_ERROR)),
             "quic_stream_send_handlers",
             "acked stream length mismatch");
-        MVCHECK_EQ(expectedLen, ackedBuffer->second->data.chainLength());
+        MVCHECK_EQ(expectedLen, ackedBuffer->second.data.chainLength());
         PROTO_OOPS_LOG_BUILDER_IF(
             stream.conn.nodeType == QuicNodeType::Server &&
-                expectedFin != ackedBuffer->second->eof,
+                expectedFin != ackedBuffer->second.eof,
             stream.conn.oopsLogger,
             proto_oops::makeConnectionSpecificOopsFieldsBuilder(stream.conn)
                 .setStreamId(stream.id)
@@ -389,13 +389,13 @@ quic::Expected<void, QuicError> sendAckSMHandler(
                         TransportErrorCode::STREAM_STATE_ERROR)),
             "quic_stream_send_handlers",
             "acked stream fin mismatch");
-        MVCHECK_EQ(expectedFin, ackedBuffer->second->eof);
+        MVCHECK_EQ(expectedFin, ackedBuffer->second.eof);
         MVVLOG(10) << "Open: acked stream data stream=" << stream.id
-                   << " offset=" << ackedBuffer->second->offset
-                   << " len=" << ackedBuffer->second->data.chainLength()
-                   << " eof=" << ackedBuffer->second->eof << " " << stream.conn;
-        if (const auto len = ackedBuffer->second->data.chainLength()) {
-          const auto start = ackedBuffer->second->offset;
+                   << " offset=" << ackedBuffer->second.offset
+                   << " len=" << ackedBuffer->second.data.chainLength()
+                   << " eof=" << ackedBuffer->second.eof << " " << stream.conn;
+        if (const auto len = ackedBuffer->second.data.chainLength()) {
+          const auto start = ackedBuffer->second.offset;
           forEachUncoveredRange(
               stream.ackedIntervals,
               start,
@@ -405,9 +405,9 @@ quic::Expected<void, QuicError> sendAckSMHandler(
               });
         }
         auto updateResult = stream.updateAckedIntervals(
-            ackedBuffer->second->offset,
-            ackedBuffer->second->data.chainLength(),
-            ackedBuffer->second->eof);
+            ackedBuffer->second.offset,
+            ackedBuffer->second.data.chainLength(),
+            ackedBuffer->second.eof);
         if (!updateResult.has_value()) {
           return quic::make_unexpected(QuicError(
               TransportErrorCode::INTERNAL_ERROR,

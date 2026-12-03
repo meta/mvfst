@@ -563,25 +563,25 @@ const ChainedByteRangeHead* PacketRebuilder::cloneCryptoRetransmissionBuffer(
   }
   PROTO_OOPS_LOG_BUILDER_IF(
       conn_.nodeType == QuicNodeType::Server &&
-          iter->second->offset != frame.offset,
+          iter->second.offset != frame.offset,
       conn_.oopsLogger,
       proto_oops::makeConnectionSpecificOopsFieldsBuilder(conn_),
       "quic_packet_rebuilder",
       "invariant_violation: crypto clone retransmission offset mismatch");
   MVDCHECK(
-      iter->second->offset == frame.offset,
+      iter->second.offset == frame.offset,
       "WriteCryptoFrame cloning: offset mismatch. " << conn_);
   PROTO_OOPS_LOG_BUILDER_IF(
       conn_.nodeType == QuicNodeType::Server &&
-          iter->second->data.chainLength() != frame.len,
+          iter->second.data.chainLength() != frame.len,
       conn_.oopsLogger,
       proto_oops::makeConnectionSpecificOopsFieldsBuilder(conn_),
       "quic_packet_rebuilder",
       "invariant_violation: crypto clone retransmission length mismatch");
   MVDCHECK(
-      iter->second->data.chainLength() == frame.len,
+      iter->second.data.chainLength() == frame.len,
       "WriteCryptoFrame cloning: Len mismatch. " << conn_);
-  return &(iter->second->data);
+  return &(iter->second.data);
 }
 
 const ChainedByteRangeHead* PacketRebuilder::cloneRetransmissionBuffer(
@@ -617,17 +617,17 @@ const ChainedByteRangeHead* PacketRebuilder::cloneRetransmissionBuffer(
   if (iter != stream->retransmissionBuffer.end()) {
     PROTO_OOPS_LOG_BUILDER_IF(
         conn_.nodeType == QuicNodeType::Server && frame.len &&
-            iter->second->data.empty(),
+            iter->second.data.empty(),
         conn_.oopsLogger,
         proto_oops::makeConnectionSpecificOopsFieldsBuilder(conn_),
         "quic_packet_rebuilder",
         "invariant_violation: non-empty stream frame has empty "
         "retransmission data while cloning");
     MVDCHECK(
-        !frame.len || !iter->second->data.empty(),
+        !frame.len || !iter->second.data.empty(),
         "WriteStreamFrame cloning: frame is not empty but StreamBuffer has"
             << " empty data. " << conn_);
-    return frame.len ? &(iter->second->data) : nullptr;
+    return frame.len ? &(iter->second.data) : nullptr;
   }
   return nullptr;
 }

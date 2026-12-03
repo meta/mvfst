@@ -62,9 +62,8 @@ TEST_F(StreamStateFunctionsTests, BasicResetTest) {
 
   std::string retxBufData = "How would I know?";
   BufPtr retxBuf = folly::IOBuf::copyBuffer(retxBufData);
-  stream.retransmissionBuffer.emplace(
-      34,
-      std::make_unique<WriteStreamBuffer>(ChainedByteRangeHead(retxBuf), 34));
+  stream.retransmissionBuffer.try_emplace(
+      34, ChainedByteRangeHead(retxBuf), 34);
   auto currentWriteOffset = stream.currentWriteOffset;
   auto currentReadOffset = stream.currentReadOffset;
   EXPECT_TRUE(stream.writable());
@@ -104,9 +103,8 @@ TEST_F(StreamStateFunctionsTests, BasicReliableResetTest) {
 
   std::string retxBufData = "How would I know?";
   BufPtr retxBuf = folly::IOBuf::copyBuffer(retxBufData);
-  stream.retransmissionBuffer.emplace(
-      34,
-      std::make_unique<WriteStreamBuffer>(ChainedByteRangeHead(retxBuf), 34));
+  stream.retransmissionBuffer.try_emplace(
+      34, ChainedByteRangeHead(retxBuf), 34);
   auto currentWriteOffset = stream.currentWriteOffset;
   auto currentReadOffset = stream.currentReadOffset;
   EXPECT_TRUE(stream.writable());

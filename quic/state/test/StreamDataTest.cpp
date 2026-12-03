@@ -21,10 +21,10 @@ BufPtr createBuffer(uint32_t len) {
   return buf;
 }
 
-std::unique_ptr<WriteStreamBuffer>
+WriteStreamBuffer
 createWriteStreamBuffer(uint32_t offset, BufPtr& buf, bool eof) {
   ChainedByteRangeHead cbrh(buf);
-  return std::make_unique<WriteStreamBuffer>(std::move(cbrh), offset, eof);
+  return WriteStreamBuffer(std::move(cbrh), offset, eof);
 }
 
 void addDataToBufQueue(BufQueue& bufQueue, uint32_t len) {
@@ -139,11 +139,11 @@ TEST(StreamDataTest, RetxBufferRemovalExactMatch) {
   state.removeFromRetransmissionBufStartingAtOffset(17);
   EXPECT_EQ(state.retransmissionBuffer.size(), 2);
 
-  EXPECT_EQ(state.retransmissionBuffer[1]->offset, 1);
-  EXPECT_EQ(state.retransmissionBuffer[1]->data.chainLength(), 2);
+  EXPECT_EQ(state.retransmissionBuffer.at(1).offset, 1);
+  EXPECT_EQ(state.retransmissionBuffer.at(1).data.chainLength(), 2);
 
-  EXPECT_EQ(state.retransmissionBuffer[5]->offset, 5);
-  EXPECT_EQ(state.retransmissionBuffer[5]->data.chainLength(), 8);
+  EXPECT_EQ(state.retransmissionBuffer.at(5).offset, 5);
+  EXPECT_EQ(state.retransmissionBuffer.at(5).data.chainLength(), 8);
 }
 
 TEST(StreamDataTest, RetxBufferRemovalPartialMatch) {
@@ -162,11 +162,11 @@ TEST(StreamDataTest, RetxBufferRemovalPartialMatch) {
   state.removeFromRetransmissionBufStartingAtOffset(6);
   EXPECT_EQ(state.retransmissionBuffer.size(), 2);
 
-  EXPECT_EQ(state.retransmissionBuffer[1]->offset, 1);
-  EXPECT_EQ(state.retransmissionBuffer[1]->data.chainLength(), 2);
+  EXPECT_EQ(state.retransmissionBuffer.at(1).offset, 1);
+  EXPECT_EQ(state.retransmissionBuffer.at(1).data.chainLength(), 2);
 
-  EXPECT_EQ(state.retransmissionBuffer[5]->offset, 5);
-  EXPECT_EQ(state.retransmissionBuffer[5]->data.chainLength(), 1);
+  EXPECT_EQ(state.retransmissionBuffer.at(5).offset, 5);
+  EXPECT_EQ(state.retransmissionBuffer.at(5).data.chainLength(), 1);
 }
 
 TEST(StreamDataTest, RetxBufferRemovalNoMatch) {
@@ -185,14 +185,14 @@ TEST(StreamDataTest, RetxBufferRemovalNoMatch) {
   state.removeFromRetransmissionBufStartingAtOffset(20);
   EXPECT_EQ(state.retransmissionBuffer.size(), 3);
 
-  EXPECT_EQ(state.retransmissionBuffer[1]->offset, 1);
-  EXPECT_EQ(state.retransmissionBuffer[1]->data.chainLength(), 2);
+  EXPECT_EQ(state.retransmissionBuffer.at(1).offset, 1);
+  EXPECT_EQ(state.retransmissionBuffer.at(1).data.chainLength(), 2);
 
-  EXPECT_EQ(state.retransmissionBuffer[5]->offset, 5);
-  EXPECT_EQ(state.retransmissionBuffer[5]->data.chainLength(), 8);
+  EXPECT_EQ(state.retransmissionBuffer.at(5).offset, 5);
+  EXPECT_EQ(state.retransmissionBuffer.at(5).data.chainLength(), 8);
 
-  EXPECT_EQ(state.retransmissionBuffer[17]->offset, 17);
-  EXPECT_EQ(state.retransmissionBuffer[17]->data.chainLength(), 3);
+  EXPECT_EQ(state.retransmissionBuffer.at(17).offset, 17);
+  EXPECT_EQ(state.retransmissionBuffer.at(17).data.chainLength(), 3);
 }
 
 TEST(StreamDataTest, WriteBufferRemovalAll) {

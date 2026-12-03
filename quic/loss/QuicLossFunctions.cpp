@@ -295,13 +295,13 @@ quic::Expected<void, QuicError> markPacketLoss(
         }
         PROTO_OOPS_LOG_BUILDER_IF(
             conn.nodeType == QuicNodeType::Server &&
-                bufferItr->second->offset != frame.offset,
+                bufferItr->second.offset != frame.offset,
             conn.oopsLogger,
             proto_oops::makeConnectionSpecificOopsFieldsBuilder(conn),
             "quic_loss_functions",
             "invariant_violation: crypto retransmission buffer offset "
             "mismatch while marking packet lost");
-        MVDCHECK_EQ(bufferItr->second->offset, frame.offset);
+        MVDCHECK_EQ(bufferItr->second.offset, frame.offset);
         cryptoStream->insertIntoLossBuffer(std::move(bufferItr->second));
         cryptoStream->retransmissionBuffer.erase(bufferItr);
         break;

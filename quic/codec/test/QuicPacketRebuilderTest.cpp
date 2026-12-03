@@ -246,18 +246,10 @@ TEST_F(QuicPacketRebuilderTest, RebuildPacket) {
           .hasError());
   auto packet1 = std::move(regularBuilder1).buildPacket();
   ASSERT_EQ(8, packet1.packet.frames.size());
-  stream->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(buf), 0, true)));
-  conn.cryptoState->oneRttStream.retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(cryptoBuf), 0, true)));
+  stream->retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(buf), 0, true);
+  conn.cryptoState->oneRttStream.retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(cryptoBuf), 0, true);
   // Write an updated ackState that should be used when rebuilding the AckFrame
   conn.ackStates.appDataAckState.acks.insert(1000, 1200);
   conn.ackStates.appDataAckState.largestRecvdPacketTime = quic::Clock::now();
@@ -410,12 +402,7 @@ TEST_F(QuicPacketRebuilderTest, FinOnlyStreamRebuild) {
   (void)writeStreamFrameHeader(
       regularBuilder1, streamId, 0, 0, 0, true, std::nullopt /* skipLenHint */);
   auto packet1 = std::move(regularBuilder1).buildPacket();
-  stream->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(), 0, true)));
+  stream->retransmissionBuffer.try_emplace(0, ChainedByteRangeHead(), 0, true);
 
   // rebuild a packet from the built out packet
   ShortHeader shortHeader2(
@@ -477,12 +464,8 @@ TEST_F(QuicPacketRebuilderTest, RebuildDataStreamAndEmptyCryptoStream) {
           .hasError());
   auto packet1 = std::move(regularBuilder1).buildPacket();
   ASSERT_EQ(2, packet1.packet.frames.size());
-  stream->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(buf), 0, true)));
+  stream->retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(buf), 0, true);
   // Do not add the buf to crypto stream's retransmission buffer,
   // imagine it was cleared
 
@@ -594,12 +577,8 @@ TEST_F(QuicPacketRebuilderTest, CannotRebuild) {
       regularBuilder1, buf->clone(), buf->computeChainDataLength());
   auto packet1 = std::move(regularBuilder1).buildPacket();
   ASSERT_EQ(5, packet1.packet.frames.size());
-  stream->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(buf), 0, true)));
+  stream->retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(buf), 0, true);
 
   // new builder has a much smaller writable bytes limit
   ShortHeader shortHeader2(
@@ -784,12 +763,8 @@ TEST_P(TimestampRebuildPolicyTest, PreservesRebuiltStreamBeforeFreshTimestamp) {
       originalPacket.packet.frames.size());
   auto outstanding = makeDummyOutstandingPacket(originalPacket.packet, 50);
 
-  stream->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(streamData), 0, false)));
+  stream->retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(streamData), 0, false);
   conn.peerTimestampFrameState.canReceive = true;
   conn.transportSettings.oneRttTimestampFrameWriteMode = testCase.writeMode;
   conn.transportSettings.timestampFrameTimestampExponent = 0;
@@ -950,12 +925,8 @@ TEST_P(TimestampAfterLengthlessStreamTest, RoomLeftByDroppedFrame) {
   auto originalPacket = std::move(originalBuilder).buildPacket();
   ASSERT_EQ(2, originalPacket.packet.frames.size());
   auto outstanding = makeDummyOutstandingPacket(originalPacket.packet, 50);
-  stream->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(streamData), 0, false)));
+  stream->retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(streamData), 0, false);
 
   conn.peerTimestampFrameState.canReceive = true;
   conn.transportSettings.oneRttTimestampFrameWriteMode = GetParam();
@@ -1039,12 +1010,8 @@ TEST_P(TimestampAheadOfStreamTest, FreshTimestampKeepsStreamFrameLast) {
   auto originalPacket = std::move(originalBuilder).buildPacket();
   ASSERT_EQ(2, originalPacket.packet.frames.size());
   auto outstanding = makeDummyOutstandingPacket(originalPacket.packet, 50);
-  stream->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(streamData), 0, false)));
+  stream->retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(streamData), 0, false);
 
   conn.peerTimestampFrameState.canReceive = true;
   conn.transportSettings.oneRttTimestampFrameWriteMode = GetParam().mode;
@@ -1120,12 +1087,7 @@ TEST_F(QuicPacketRebuilderTest, NoTimestampAheadOfStreamFrameWithLength) {
   auto originalPacket = std::move(originalBuilder).buildPacket();
   ASSERT_EQ(2, originalPacket.packet.frames.size());
   auto outstanding = makeDummyOutstandingPacket(originalPacket.packet, 50);
-  stream->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(), 0, true)));
+  stream->retransmissionBuffer.try_emplace(0, ChainedByteRangeHead(), 0, true);
 
   conn.peerTimestampFrameState.canReceive = true;
   conn.transportSettings.oneRttTimestampFrameWriteMode =
@@ -1220,20 +1182,13 @@ TEST_F(QuicPacketRebuilderTest, LastStreamFrameSkipLen) {
       regularBuilder, buf2->clone(), buf2->computeChainDataLength());
   auto packet = std::move(regularBuilder).buildPacket();
   auto outstandingPacket = makeDummyOutstandingPacket(packet.packet, 1200);
-  stream->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(buf1), 0, false)));
-  stream->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(buf1->computeChainDataLength()),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(buf2),
-              buf1->computeChainDataLength(),
-              true)));
+  stream->retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(buf1), 0, false);
+  stream->retransmissionBuffer.try_emplace(
+      buf1->computeChainDataLength(),
+      ChainedByteRangeHead(buf2),
+      buf1->computeChainDataLength(),
+      true);
   MockQuicPacketBuilder mockBuilder;
   size_t packetLimit = 1200;
   EXPECT_CALL(mockBuilder, remainingSpaceInPkt()).WillRepeatedly(Invoke([&]() {
@@ -1302,18 +1257,13 @@ TEST_F(QuicPacketRebuilderTest, LastStreamFrameFinOnlySkipLen) {
   writeStreamFrameData(regularBuilder, ChainedByteRangeHead(), 0);
   auto packet = std::move(regularBuilder).buildPacket();
   auto outstandingPacket = makeDummyOutstandingPacket(packet.packet, 1200);
-  stream->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(0),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(buf1), 0, false)));
-  stream->retransmissionBuffer.emplace(
-      std::piecewise_construct,
-      std::forward_as_tuple(buf1->computeChainDataLength()),
-      std::forward_as_tuple(
-          std::make_unique<WriteStreamBuffer>(
-              ChainedByteRangeHead(), buf1->computeChainDataLength(), true)));
+  stream->retransmissionBuffer.try_emplace(
+      0, ChainedByteRangeHead(buf1), 0, false);
+  stream->retransmissionBuffer.try_emplace(
+      buf1->computeChainDataLength(),
+      ChainedByteRangeHead(),
+      buf1->computeChainDataLength(),
+      true);
 
   MockQuicPacketBuilder mockBuilder;
   size_t packetLimit = 1200;

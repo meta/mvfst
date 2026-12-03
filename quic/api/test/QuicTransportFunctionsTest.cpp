@@ -695,7 +695,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnection) {
   EXPECT_EQ(conn->flowControlState.sumCurWriteOffset, 17);
 
   EXPECT_EQ(stream1->retransmissionBuffer.size(), 1);
-  auto& rt1 = *stream1->retransmissionBuffer.at(0);
+  auto& rt1 = stream1->retransmissionBuffer.at(0);
   EXPECT_EQ(rt1.offset, 0);
   std::string expected = "hey w";
   EXPECT_EQ(
@@ -703,7 +703,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnection) {
       rt1.data.getHead()->getRange());
 
   EXPECT_EQ(stream2->retransmissionBuffer.size(), 1);
-  auto& rt2 = *stream2->retransmissionBuffer.at(0);
+  auto& rt2 = stream2->retransmissionBuffer.at(0);
   EXPECT_EQ(rt2.offset, 0);
   EXPECT_EQ(
       ByteRange(buf->buffer(), buf->length()), rt2.data.getHead()->getRange());
@@ -760,13 +760,13 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnection) {
 
   EXPECT_EQ(stream1->lossBuffer.size(), 0);
   EXPECT_EQ(stream1->retransmissionBuffer.size(), 2);
-  auto& rt3 = *stream1->retransmissionBuffer.at(5);
+  auto& rt3 = stream1->retransmissionBuffer.at(5);
   expected = "hats up";
   EXPECT_EQ(
       ByteRange((uint8_t*)expected.data(), expected.size()),
       rt3.data.getHead()->getRange());
 
-  auto& rt4 = *stream1->retransmissionBuffer.at(0);
+  auto& rt4 = stream1->retransmissionBuffer.at(0);
   expected = "hey w";
   EXPECT_EQ(
       ByteRange((uint8_t*)expected.data(), expected.size()),
@@ -776,7 +776,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnection) {
   // part remains in loss buffer.
   EXPECT_EQ(stream2->lossBuffer.size(), 1);
   EXPECT_EQ(stream2->retransmissionBuffer.size(), 1);
-  auto& rt5 = *stream2->retransmissionBuffer.at(0);
+  auto& rt5 = stream2->retransmissionBuffer.at(0);
   expected = "hey wh";
   EXPECT_EQ(
       ByteRange((uint8_t*)expected.data(), expected.size()),
@@ -896,7 +896,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionPacketRetrans) {
   // verify retransmission buffer and mark stream bytes in packet1 lost
   {
     ASSERT_EQ(stream1->retransmissionBuffer.size(), 1);
-    auto& rt = *stream1->retransmissionBuffer.at(0);
+    auto& rt = stream1->retransmissionBuffer.at(0);
     EXPECT_EQ(rt.offset, 0);
     EXPECT_EQ(
         ByteRange(buf->data(), buf->length()), rt.data.getHead()->getRange());
@@ -905,7 +905,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionPacketRetrans) {
   }
   {
     ASSERT_EQ(stream2->retransmissionBuffer.size(), 1);
-    auto& rt = *stream2->retransmissionBuffer.at(0);
+    auto& rt = stream2->retransmissionBuffer.at(0);
     EXPECT_EQ(rt.offset, 0);
     EXPECT_EQ(
         ByteRange(buf->data(), buf->length()), rt.data.getHead()->getRange());
@@ -1070,7 +1070,7 @@ TEST_F(
   // verify retransmission buffer and mark stream bytes in packet1 lost
   {
     ASSERT_EQ(stream1->retransmissionBuffer.size(), 1);
-    auto& rt = *stream1->retransmissionBuffer.at(0);
+    auto& rt = stream1->retransmissionBuffer.at(0);
     EXPECT_EQ(rt.offset, 0);
     EXPECT_EQ(
         ByteRange(buf->data(), buf->length()), rt.data.getHead()->getRange());
@@ -1079,7 +1079,7 @@ TEST_F(
   }
   {
     ASSERT_EQ(stream2->retransmissionBuffer.size(), 1);
-    auto& rt = *stream2->retransmissionBuffer.at(0);
+    auto& rt = stream2->retransmissionBuffer.at(0);
     EXPECT_EQ(rt.offset, 0);
     auto expectedBuf = IOBuf::copyBuffer("hey w");
     EXPECT_EQ(
@@ -1090,7 +1090,7 @@ TEST_F(
   }
   {
     ASSERT_EQ(stream3->retransmissionBuffer.size(), 1);
-    auto& rt = *stream3->retransmissionBuffer.at(0);
+    auto& rt = stream3->retransmissionBuffer.at(0);
     EXPECT_EQ(rt.offset, 0);
     EXPECT_EQ(
         ByteRange(buf->data(), buf->length()), rt.data.getHead()->getRange());
@@ -1302,7 +1302,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionFinOnly) {
   EXPECT_TRUE(frame->fin);
 
   EXPECT_EQ(stream1->retransmissionBuffer.size(), 1);
-  auto& rt1 = *stream1->retransmissionBuffer.at(0);
+  auto& rt1 = stream1->retransmissionBuffer.at(0);
 
   EXPECT_EQ(stream1->currentWriteOffset, 1);
   EXPECT_EQ(rt1.offset, 0);
@@ -1356,7 +1356,7 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionAllBytesExceptFin) {
   EXPECT_EQ(stream1->currentWriteOffset, buf->computeChainDataLength());
 
   EXPECT_EQ(stream1->retransmissionBuffer.size(), 1);
-  auto& rt1 = *stream1->retransmissionBuffer.at(0);
+  auto& rt1 = stream1->retransmissionBuffer.at(0);
   EXPECT_EQ(rt1.offset, 0);
   EXPECT_EQ(rt1.data.chainLength(), buf->computeChainDataLength());
   EXPECT_FALSE(rt1.eof);
@@ -1546,7 +1546,7 @@ TEST_F(QuicTransportFunctionsTest, TestImplicitAck) {
 
   // Fake loss.
   ChainedByteRangeHead firstBuf(
-      std::move(initialStream->retransmissionBuffer.find(0)->second->data));
+      std::move(initialStream->retransmissionBuffer.find(0)->second.data));
   initialStream->retransmissionBuffer.erase(0);
   initialStream->lossBuffer.emplace_back(std::move(firstBuf), 0, false);
   conn->outstandings.packets.pop_front();
@@ -1598,7 +1598,7 @@ TEST_F(QuicTransportFunctionsTest, TestImplicitAck) {
 
   // Fake loss.
   firstBuf = ChainedByteRangeHead(
-      std::move(handshakeStream->retransmissionBuffer.find(0)->second->data));
+      std::move(handshakeStream->retransmissionBuffer.find(0)->second.data));
   handshakeStream->retransmissionBuffer.erase(0);
   handshakeStream->lossBuffer.emplace_back(std::move(firstBuf), 0, false);
   auto& op = conn->outstandings.packets.front();
@@ -5459,14 +5459,12 @@ TEST_F(QuicTransportFunctionsTest, HandshakeConfirmedDropCipher) {
   auto lossBufferData1 = folly::IOBuf::copyBuffer(
       "I don't see the dialup info in the meeting invite");
   initialStream->insertIntoLossBuffer(
-      std::make_unique<WriteStreamBuffer>(
-          ChainedByteRangeHead(lossBufferData1), 0, false));
+      WriteStreamBuffer(ChainedByteRangeHead(lossBufferData1), 0, false));
 
   auto lossBufferData2 =
       folly::IOBuf::copyBuffer("Traffic Protocol Weekly Sync");
   handshakeStream->insertIntoLossBuffer(
-      std::make_unique<WriteStreamBuffer>(
-          ChainedByteRangeHead(lossBufferData2), 0, false));
+      WriteStreamBuffer(ChainedByteRangeHead(lossBufferData2), 0, false));
 
   handshakeConfirmed(*conn);
   EXPECT_TRUE(initialStream->pendingWrites.empty());

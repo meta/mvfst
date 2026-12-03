@@ -635,21 +635,19 @@ void handleNewStreamDataWritten(
   // Idealy we should also check this data doesn't exist in either retx buffer
   // or loss buffer, but that's an expensive search.
   stream.currentWriteOffset += frameLen;
-  auto bufWritten = std::make_unique<WriteStreamBuffer>(
-      stream.pendingWrites,
-      static_cast<size_t>(frameLen),
-      originalOffset,
-      frameFin);
-  MVDCHECK_EQ(bufWritten->data.chainLength(), frameLen);
   // TODO: If we want to be able to write FIN out of order for DSR-ed streams,
   // this needs to be fixed:
   stream.currentWriteOffset += frameFin ? 1 : 0;
-  MVCHECK(stream.retransmissionBuffer
-              .emplace(
-                  std::piecewise_construct,
-                  std::forward_as_tuple(originalOffset),
-                  std::forward_as_tuple(std::move(bufWritten)))
-              .second);
+  auto inserted = stream.retransmissionBuffer.emplace(
+      std::piecewise_construct,
+      std::forward_as_tuple(originalOffset),
+      std::forward_as_tuple(
+          stream.pendingWrites,
+          static_cast<size_t>(frameLen),
+          originalOffset,
+          frameFin));
+  MVCHECK(inserted.second);
+  MVDCHECK_EQ(inserted.first->second.data.chainLength(), frameLen);
 }
 
 void handleRetransmissionWritten(
@@ -668,8 +666,7 @@ void handleRetransmissionWritten(
                     std::piecewise_construct,
                     std::forward_as_tuple(frameOffset),
                     std::forward_as_tuple(
-                        std::make_unique<WriteStreamBuffer>(
-                            std::move(bufWritten), frameOffset, frameFin)))
+                        std::move(bufWritten), frameOffset, frameFin))
                 .second);
   } else {
     lossBufferIter->offset += frameLen;
@@ -678,11 +675,10 @@ void handleRetransmissionWritten(
                     std::piecewise_construct,
                     std::forward_as_tuple(frameOffset),
                     std::forward_as_tuple(
-                        std::make_unique<WriteStreamBuffer>(
-                            lossBufferIter->data,
-                            static_cast<size_t>(frameLen),
-                            frameOffset,
-                            frameFin)))
+                        lossBufferIter->data,
+                        static_cast<size_t>(frameLen),
+                        frameOffset,
+                        frameFin))
                 .second);
   }
 }
