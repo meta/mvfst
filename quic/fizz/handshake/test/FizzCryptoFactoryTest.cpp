@@ -5,6 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
+#include <array>
+
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
 
@@ -12,6 +15,7 @@
 #include <quic/common/StringUtils.h>
 #include <quic/common/test/TestUtils.h>
 #include <quic/fizz/handshake/FizzCryptoFactory.h>
+#include <quic/fizz/handshake/FizzPacketNumberCipher.h>
 #include <quic/handshake/test/Mocks.h>
 
 using namespace testing;
@@ -124,6 +128,43 @@ TEST_F(FizzCryptoFactoryTest, TestPacketEncryptionKey) {
   auto secretHex2 =
       quic::hexlify(std::string(packetCipherKey_.value()->coalesce()));
   EXPECT_EQ(secretHex2, expectedKey2);
+}
+
+// Whichever AES-128 implementation the build picks, its header protection
+// masks match OpenSSL's.
+TEST(FizzCryptoFactoryHeaderCipherTest, Aes128MasksMatchOpenSSL) {
+  FizzCryptoFactory cryptoFactory;
+  auto cipher = cryptoFactory.makePacketNumberCipher(
+      fizz::CipherSuite::TLS_AES_128_GCM_SHA256);
+  ASSERT_FALSE(cipher.hasError());
+  FizzOpenSSLAes128PacketNumberCipher openssl;
+  std::array<uint8_t, 16> key{};
+  std::array<uint8_t, 16 * 5> samples{};
+  for (size_t i = 0; i < key.size(); ++i) {
+    key[i] = static_cast<uint8_t>(i * 7 + 3);
+  }
+  for (size_t i = 0; i < samples.size(); ++i) {
+    samples[i] = static_cast<uint8_t>(i * 13 + 1);
+  }
+  ASSERT_FALSE((*cipher)->setKey(ByteRange(key.data(), key.size())).hasError());
+  ASSERT_FALSE(openssl.setKey(ByteRange(key.data(), key.size())).hasError());
+
+  std::array<uint8_t, samples.size()> masks{};
+  std::array<uint8_t, samples.size()> expected{};
+  ASSERT_FALSE((*cipher)
+                   ->computeMasks(
+                       ByteRange(samples.data(), samples.size()),
+                       MutableByteRange(masks.data(), masks.size()))
+                   .hasError());
+  ASSERT_FALSE(openssl
+                   .computeMasks(
+                       ByteRange(samples.data(), samples.size()),
+                       MutableByteRange(expected.data(), expected.size()))
+                   .hasError());
+  EXPECT_EQ(masks, expected);
+  auto oneMask = (*cipher)->mask(ByteRange(samples.data(), 16));
+  ASSERT_FALSE(oneMask.hasError());
+  EXPECT_TRUE(std::equal(oneMask->begin(), oneMask->end(), expected.begin()));
 }
 
 } // namespace quic::test

@@ -131,7 +131,11 @@ mvfst_cpp_library(
     fbcode_only_deps = select({
         "DEFAULT": [],
         "ovr_config//runtime/constraints:fbcode": select({
-            "DEFAULT": [],  # @fb-only
+            # Header protection with haberdashery's AES-128 where it is built.
+            "DEFAULT": select({  # @fb-only
+                "DEFAULT": [],  # @fb-only
+                "ovr_config//os:linux-x86_64": ["fbsource//xplat/quic/facebook/handshake:xsec_aes_packet_number_cipher"],  # @fb-only
+            }),  # @fb-only
             "fbcode//quic:use_alt_crypto-enabled": ["fbsource//xplat/quic/facebook/handshake:xsec_ecb_packet_number_cipher"],  # @fb-only
             "ovr_config//build_mode:arvr_mode[enabled]": [],  # @fb-only
             "ovr_config//runtime/constraints:android-host-test": [],  # @fb-only
@@ -157,6 +161,17 @@ mvfst_cpp_library(
     preprocessor_flags = select({
         "DEFAULT": [],
         "fbsource//xplat/fizz/constraints:profile[mnscrypto-only]": ["-DMVFST_MBED"],  # @fb-only
+    }) + select({
+        "DEFAULT": [],
+        "ovr_config//runtime/constraints:fbcode": select({  # @fb-only
+            "DEFAULT": select({  # @fb-only
+                "DEFAULT": [],  # @fb-only
+                "ovr_config//os:linux-x86_64": ["-DMVFST_HABERDASHERY_HEADER_PROTECTION"],  # @fb-only
+            }),  # @fb-only
+            "fbcode//quic:use_alt_crypto-enabled": [],  # @fb-only
+            "ovr_config//build_mode:arvr_mode[enabled]": [],  # @fb-only
+            "ovr_config//runtime/constraints:android-host-test": [],  # @fb-only
+        }),  # @fb-only
     }),
     deps = [
         "fbsource//xplat/fizz/crypto:crypto",

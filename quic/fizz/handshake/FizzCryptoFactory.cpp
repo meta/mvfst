@@ -13,7 +13,20 @@
 #include QUIC_DEFAULT_AEAD_HEADER
 #include QUIC_DEFAULT_PACKET_NUM_HEADER
 
+#ifdef MVFST_HABERDASHERY_HEADER_PROTECTION
+#include <quic/facebook/handshake/XSecAesPacketNumberCipher.h> // @manual // @fb-only
+#endif
+
 namespace quic {
+
+#ifdef MVFST_HABERDASHERY_HEADER_PROTECTION
+namespace {
+bool haberdasheryAes128Supported() {
+  static const bool supported = haberdashery::broadwell::Aes128::isSupported();
+  return supported;
+}
+} // namespace
+#endif
 
 quic::Expected<BufPtr, QuicError> FizzCryptoFactory::makeInitialTrafficSecret(
     folly::StringPiece label,
@@ -132,6 +145,11 @@ quic::Expected<std::unique_ptr<PacketNumberCipher>, QuicError>
 FizzCryptoFactory::makePacketNumberCipher(fizz::CipherSuite cipher) const {
   switch (cipher) {
     case fizz::CipherSuite::TLS_AES_128_GCM_SHA256:
+#ifdef MVFST_HABERDASHERY_HEADER_PROTECTION
+      if (haberdasheryAes128Supported()) {
+        return std::make_unique<Aes128XSecEcbPacketNumberCipher>();
+      }
+#endif
       return std::make_unique<QUIC_DEFAULT_AES128_PACKET_NUM_CIPHER>();
     case fizz::CipherSuite::TLS_AES_256_GCM_SHA384:
       return std::make_unique<QUIC_DEFAULT_AES256_PACKET_NUM_CIPHER>();

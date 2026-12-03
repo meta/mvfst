@@ -70,6 +70,7 @@ mvfst_cpp_test(
         "fbsource//xplat/quic/common:string_utils",
         "fbsource//xplat/quic/common/test:test_utils",
         "fbsource//xplat/quic/fizz/handshake:fizz_handshake",
+        "fbsource//xplat/quic/fizz/handshake:fizz_packet_number_cipher",
         "fbsource//xplat/quic/handshake/test:mocks",
     ],
 )
