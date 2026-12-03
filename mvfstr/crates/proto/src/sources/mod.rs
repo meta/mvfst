@@ -20,15 +20,16 @@
 //!
 //! The Control and Scheduled sources send from the connection's [`StreamState`], which also takes
 //! their frames' acknowledgments and losses, and Control also sends the connection ID frames of
-//! [`Cids`]. The Path source sends PATH_CHALLENGE and PATH_RESPONSE for each path. Control, Path
-//! and STREAM frames change their state at write, as CRYPTO bytes do, and a packet that is never
-//! sealed returns them as lost.
+//! [`Cids`] and a server's NEW_TOKEN. The Path source sends PATH_CHALLENGE and PATH_RESPONSE for
+//! each path. Control, Path and STREAM frames change their state at write, as CRYPTO bytes do, and
+//! a packet that is never sealed returns them as lost.
 
 mod ack;
 mod close;
 mod control;
 mod crypto;
 pub(crate) mod delivery;
+mod new_token;
 pub(crate) mod path;
 mod ping;
 mod probe;
@@ -47,6 +48,7 @@ use mvfstr_wire::FrameKind;
 use mvfstr_wire::Full;
 use mvfstr_wire::PacketWriter;
 use mvfstr_wire::StreamId;
+use new_token::NewTokenSource;
 use path::PathSource;
 pub(crate) use ping::PingSource;
 pub(crate) use probe::ProbeSource;
@@ -260,6 +262,7 @@ pub(crate) enum Chosen {
     Path(path::PathCand),
     Control(control::ControlCand),
     Cid(crate::cid::CidCand),
+    NewToken,
     Probe,
     Scheduled(scheduled::ScheduledCand),
     Ping,
@@ -312,6 +315,8 @@ pub(crate) struct Sources<P: Prioritizer = MvfstOrder> {
     pub(crate) streams: StreamState<P>,
     /// The connection IDs whose frames the Control source sends after the streams'.
     pub(crate) cids: Cids,
+    /// A server's NEW_TOKEN frame, which the Control source sends last.
+    pub(crate) new_token: NewTokenSource,
     /// CRYPTO bytes retransmitted in spaces whose keys were discarded.
     discarded_retransmitted: u64,
     /// The streams whose loss counted for the packet being declared lost, kept for its storage.
@@ -383,6 +388,7 @@ impl<P: Prioritizer> Sources<P> {
             ping: PingSource::default(),
             streams,
             cids,
+            new_token: NewTokenSource::new(),
             discarded_retransmitted: 0,
             loss_counted: Vec::new(),
             #[cfg(test)]
@@ -402,13 +408,15 @@ impl<P: Prioritizer> Sources<P> {
             SourceId::Ack => tag(self.ack[space].next(cx), |()| Chosen::Ack),
             SourceId::Crypto => tag(self.crypto[space].next(cx), Chosen::Crypto),
             SourceId::Path => tag(self.path.next(cx), Chosen::Path),
-            SourceId::Control => {
-                tag(control::next(&self.streams, cx), Chosen::Control).or_else(|| {
+            // Control, connection ID and NEW_TOKEN frames all go only in the Data space.
+            SourceId::Control if cx.space != Space::Data => None,
+            SourceId::Control => tag(control::next(&self.streams, cx), Chosen::Control)
+                .or_else(|| {
                     #[cfg(test)]
                     source_polls::count();
                     tag(self.cids.next(cx), Chosen::Cid)
                 })
-            }
+                .or_else(|| tag(self.new_token.next(cx), |()| Chosen::NewToken)),
             SourceId::Probe => tag(self.probe.next(cx), |()| Chosen::Probe),
             SourceId::Scheduled => tag(scheduled::next(&self.streams, cx), Chosen::Scheduled),
             SourceId::Ping => tag(self.ping.next(cx), |()| Chosen::Ping),
@@ -428,6 +436,7 @@ impl<P: Prioritizer> Sources<P> {
             Chosen::Path(cand) => self.path.min_len(cand, cx),
             Chosen::Control(cand) => control::min_len(&self.streams, cand),
             Chosen::Cid(cand) => self.cids.min_len(cand, cx),
+            Chosen::NewToken => self.new_token.min_len((), cx),
             Chosen::Probe => self.probe.min_len((), cx),
             Chosen::Scheduled(slot) => scheduled::min_len(&self.streams, slot, cx),
             Chosen::Ping => self.ping.min_len((), cx),
@@ -462,7 +471,10 @@ impl<P: Prioritizer> Sources<P> {
             SourceId::Path => fill_from(&mut self.path, w, cx, admit),
             SourceId::Control => {
                 fill_from(&mut ControlSource(&mut self.streams), w, cx, &admit);
-                fill_from(&mut self.cids, w, cx, admit);
+                fill_from(&mut self.cids, w, cx, &admit);
+                if self.new_token.is_pending() {
+                    fill_new_token(&mut self.new_token, w, cx, admit);
+                }
             }
             SourceId::Probe => fill_from(&mut self.probe, w, cx, admit),
             SourceId::Scheduled => {
@@ -520,6 +532,12 @@ impl<P: Prioritizer> Sources<P> {
                 }
                 SentFrame::Control { kind, key, .. } if is_cid_kind(kind) => {
                     self.cids.on_lost(kind, key);
+                }
+                SentFrame::Control {
+                    kind: ControlKind::NewToken,
+                    ..
+                } => {
+                    self.new_token.on_lost();
                 }
                 SentFrame::Control { kind, key, value } if sent_owner(frame) == SourceId::Path => {
                     let slot = usize::try_from(key).unwrap_or(usize::MAX);
@@ -622,6 +640,19 @@ impl<P: Prioritizer> Sources<P> {
                         self.cids.on_acked(kind, key);
                     } else {
                         pending |= self.cids.on_lost(kind, key);
+                    }
+                }
+                (
+                    SourceId::Control,
+                    SentFrame::Control {
+                        kind: ControlKind::NewToken,
+                        ..
+                    },
+                ) => {
+                    if delivered {
+                        self.new_token.on_acked();
+                    } else {
+                        pending |= self.new_token.on_lost();
                     }
                 }
                 (SourceId::Control, SentFrame::Control { kind, key, value }) => {
@@ -749,7 +780,8 @@ pub(crate) mod min_lens {
 /// Counts the calls of a source's [`FrameSource::next`] made through [`Sources::candidate`] and
 /// [`Sources::fill`], kept per thread in tests: a test resets the count, runs an operation and
 /// reads how many sources it polled. Control's candidate polls the streams' control frames, then
-/// the connection ID frames, so it counts once or twice.
+/// the connection ID frames, so it counts once or twice; the NEW_TOKEN call that may follow only
+/// checks a pending flag and is not counted.
 #[cfg(test)]
 pub(crate) mod source_polls {
     use std::cell::Cell;
@@ -812,6 +844,19 @@ fn fill_from<S: FrameSource>(
     }
 }
 
+/// Joins the pending NEW_TOKEN frame to the packet as [`fill_from`] does. It stays out of every
+/// packet's fill, since a server sends one per connection.
+#[cold]
+#[inline(never)]
+fn fill_new_token(
+    source: &mut NewTokenSource,
+    w: &mut PacketWriter<'_>,
+    cx: &mut SendCx<'_>,
+    admit: impl Fn(Class) -> bool,
+) {
+    fill_from(source, w, cx, admit);
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -831,6 +876,7 @@ mod tests {
     use mvfstr_wire::VarInt;
 
     use super::control::ControlCand;
+    use super::delivery::Delivery;
     use super::*;
     use crate::AckPolicy;
     use crate::AppCode;
@@ -1752,8 +1798,68 @@ mod tests {
         assert!(!requeue(&mut sources, &[stop]), "STOP_SENDING acknowledged");
         assert!(
             !lost(&mut sources, ControlKind::NewToken, 0),
-            "nothing sends NEW_TOKEN again"
+            "no NEW_TOKEN was sent"
         );
+    }
+
+    #[test]
+    fn a_lost_new_token_goes_again_with_the_same_token_until_acknowledged() {
+        let mut sources = sources(server_streams(TransportParameters::default()));
+        let token = [7_u8; 60];
+        sources.new_token.send(Box::new(token));
+        let record = SentFrame::Control {
+            kind: ControlKind::NewToken,
+            key: 0,
+            value: 0,
+        };
+        assert_eq!(write_all(&mut sources.new_token), [record]);
+        assert!(write_all(&mut sources.new_token).is_empty(), "in flight");
+        assert!(requeue(&mut sources, &[record]), "lost in flight");
+        assert!(!requeue(&mut sources, &[record]), "pending already");
+        assert_eq!(
+            sources.new_token.state(),
+            (Some(&token[..]), Delivery::Pending)
+        );
+        assert_eq!(write_all(&mut sources.new_token), [record], "sent again");
+        // A packet that is built but not sealed returns the frame.
+        sources.on_unsealed(&[record]);
+        assert_eq!(write_all(&mut sources.new_token), [record], "sent again");
+        let mut sent = SentPackets::new(test_epoch(), 0);
+        sent.push_frame(record);
+        let flags = SentFlags::ACK_ELICITING | SentFlags::IN_FLIGHT;
+        sent.on_sent(0, test_epoch(), 1_200, flags, 0).unwrap();
+        sources.on_packet_event(
+            Some(Space::Data),
+            PacketEvent::Acked(sent.get(0).unwrap()),
+            LossCause::Detected,
+            None,
+        );
+        assert_eq!(sources.new_token.state(), (None, Delivery::Delivered));
+        assert!(!requeue(&mut sources, &[record]), "acknowledged");
+        assert!(write_all(&mut sources.new_token).is_empty());
+    }
+
+    #[test]
+    fn a_new_token_goes_only_in_the_data_space() {
+        let mut sources = sources(server_streams(TransportParameters::default()));
+        sources.new_token.send(Box::new([7; 60]));
+        let mut sent = Vec::new();
+        for space in [Space::Initial, Space::Handshake] {
+            let cx = SendCx {
+                now: test_epoch(),
+                release: test_epoch(),
+                space,
+                path: crate::PathId(0),
+                probes_due: 0,
+                ack_delay_exponent: 3,
+                packet: PacketCx::default(),
+                sent: &mut sent,
+            };
+            assert!(
+                sources.candidate(SourceId::Control, &cx).is_none(),
+                "{space:?}"
+            );
+        }
     }
 
     #[test]

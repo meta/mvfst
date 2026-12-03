@@ -43,6 +43,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::net::IpAddr;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -343,9 +344,10 @@ pub struct EndpointCounters {
     /// Connections that a limit on new connections answered with a Retry or a refusal
     /// (`conns_rate_limited`). Not counted.
     pub conns_rate_limited: u32,
-    /// Tokens received (`new_token_received`). Not counted.
+    /// Valid NEW_TOKEN tokens that [`Endpoint::check_token`] found (`new_token_received`).
     pub new_tokens_received: u32,
-    /// Tokens that did not decrypt (`token_decrypt_failure`). Not counted.
+    /// Tokens that [`Endpoint::check_token`] found valid as neither a retry token nor a NEW_TOKEN
+    /// token (`token_decrypt_failure`).
     pub token_decrypt_failures: u32,
     /// 0-RTT datagrams a server endpoint kept for a connection ID it did not know yet, but not
     /// those it dropped past the ID's limit ([`Endpoint::buffer_early`], `zero_rtt_buffered`).
@@ -577,6 +579,13 @@ pub struct Incoming {
     /// The Initial's Source Connection ID: the client's connection ID.
     scid: ConnectionId,
     datagram: Vec<u8>,
+    /// Where the Initial's token sits in `datagram`.
+    token: Range<usize>,
+    /// Whether [`Endpoint::check_token`] found a valid NEW_TOKEN token, which validates the
+    /// client's address.
+    address_validated: bool,
+    /// The Unix time of the token check, from which the connection dates the token it issues.
+    unix_now: Option<Duration>,
 }
 
 impl Incoming {
@@ -605,6 +614,11 @@ impl Incoming {
     pub fn datagram(&self) -> (&RxMeta, &[u8]) {
         (&self.meta, &self.datagram)
     }
+
+    /// Returns the Initial's token, empty if it has none.
+    pub fn token(&self) -> &[u8] {
+        &self.datagram[self.token.clone()]
+    }
 }
 
 impl fmt::Debug for Incoming {
@@ -628,6 +642,21 @@ pub enum StatelessKind {
     Refusal,
     /// "OK", the answer to the endpoint's health check token.
     HealthCheck,
+}
+
+/// What [`Endpoint::check_token`] found in an Initial's token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenCheck {
+    /// The endpoint has no token secret, so it did not look.
+    NoSecret,
+    /// The Initial carries no token.
+    NoToken,
+    /// A valid NEW_TOKEN token, which validates the client's address.
+    NewToken,
+    /// A valid retry token.
+    Retry,
+    /// A token valid as neither kind.
+    Invalid,
 }
 
 /// A datagram to send without a connection.
@@ -1210,12 +1239,19 @@ impl<P: Prioritizer> Endpoint<P> {
                 if let Some(member) = self.chain_owner(h.dcid()) {
                     return Route::Predecessor(member);
                 }
+                // Only the token's place is recorded here: the driver checks it once, at its accept
+                // point, where it has the Unix time.
+                let token = h.token();
+                let start = token.as_ptr().addr() - datagram.as_ptr().addr();
                 Route::Accept(Incoming {
                     meta: *meta,
                     version,
                     dcid,
                     scid,
                     datagram: datagram.to_vec(),
+                    token: start..start + token.len(),
+                    address_validated: false,
+                    unix_now: None,
                 })
             }
             Header::UnsupportedVersion(h) => {
@@ -1656,6 +1692,42 @@ impl<P: Prioritizer> Endpoint<P> {
             .is_some_and(|ports| ports.blocks(port))
     }
 
+    /// Opens the token of `incoming`, if the endpoint has a token secret, as a retry token bound to
+    /// the Initial's Destination Connection ID and the client's IP and as a NEW_TOKEN token bound
+    /// to the IP, at the Unix time `unix_now` returns, as mvfst's server does before it decides on
+    /// a new connection. Counts a valid NEW_TOKEN token as received, and a token valid as neither
+    /// kind as a decrypt failure. A valid NEW_TOKEN token validates the address of the connection
+    /// that [`accept`](Self::accept) creates for `incoming`. Call it at most once per Initial.
+    pub fn check_token(
+        &mut self,
+        incoming: &mut Incoming,
+        unix_now: impl FnOnce() -> Duration,
+    ) -> TokenCheck {
+        let Some(tokens) = self.config.token_cipher() else {
+            return TokenCheck::NoSecret;
+        };
+        if incoming.token.is_empty() {
+            return TokenCheck::NoToken;
+        }
+        let unix_now = unix_now();
+        incoming.unix_now = Some(unix_now);
+        let (token, client) = (incoming.token(), incoming.meta.src.ip());
+        // mvfst opens it as a retry token first, and as a NEW_TOKEN token whatever that gave.
+        let retry = tokens
+            .open_retry_token(token, &incoming.dcid, client, unix_now)
+            .is_some();
+        if tokens.opens_new_token(token, client, unix_now) {
+            bump(&mut self.counters.new_tokens_received);
+            incoming.address_validated = true;
+            return TokenCheck::NewToken;
+        }
+        if retry {
+            return TokenCheck::Retry;
+        }
+        bump(&mut self.counters.token_decrypt_failures);
+        TokenCheck::Invalid
+    }
+
     /// Creates and routes the server connection for an Initial, to be stored by the driver under
     /// `key`, and feeds it the 0-RTT datagrams kept for the Initial's Destination Connection ID
     /// ([`buffer_early`](Self::buffer_early)). Fails with [`AcceptError::Undecryptable`] unless a
@@ -1698,6 +1770,13 @@ impl<P: Prioritizer> Endpoint<P> {
             src_ports: Some(Arc::clone(&self.shared_src_ports)),
             pool: self.pools.datagrams.clone(),
             pages: self.pools.pages.clone(),
+            address_validated: incoming.address_validated,
+            tokens: self.config.token_cipher().map(|cipher| {
+                let unix_now = incoming
+                    .unix_now
+                    .unwrap_or_else(|| Duration::from_secs(cx.unix_now.as_secs()));
+                (Arc::clone(cipher), unix_now)
+            }),
         };
         let mut conn = Connection::server(setup, tls, without_alpn.cloned())
             .map_err(|e| AcceptError::Tls(rustls_error(e)))?;
@@ -1792,6 +1871,8 @@ impl<P: Prioritizer> Endpoint<P> {
             src_ports: None,
             pool: self.pools.datagrams.clone(),
             pages: self.pools.pages.clone(),
+            address_validated: false,
+            tokens: None,
         };
         let conn = Connection::client(setup, config.tls(), server_name)
             .map_err(|e| ConnectError::Tls(rustls_error(e)))?;

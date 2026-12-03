@@ -28,6 +28,7 @@ use rustls::pki_types::ServerName;
 use crate::cid::CidLayout;
 use crate::endpoint::HEALTH_CHECK_ANSWER;
 use crate::recovery::RecoveryConfig;
+use crate::token::TokenCipher;
 
 /// Why a builder refused its values.
 #[derive(Clone, Debug, PartialEq)]
@@ -169,6 +170,7 @@ pub struct EndpointConfig {
     reset_scheme: ResetScheme,
     reply_burst: u32,
     reply_refill: Duration,
+    tokens: Option<Arc<TokenCipher>>,
 }
 
 /// The stateless replies an endpoint sends at once by default.
@@ -192,6 +194,7 @@ impl EndpointConfig {
                 reset_scheme: ResetScheme::Mvfstr,
                 reply_burst: DEFAULT_REPLY_BURST,
                 reply_refill: DEFAULT_REPLY_REFILL,
+                tokens: None,
             },
         }
     }
@@ -238,6 +241,11 @@ impl EndpointConfig {
         (self.reply_burst, self.reply_refill)
     }
 
+    /// Returns the cipher of the endpoint's address validation tokens, if it has a token secret.
+    pub fn token_cipher(&self) -> Option<&Arc<TokenCipher>> {
+        self.tokens.as_ref()
+    }
+
     /// Returns a builder that starts from these settings, for a config that changes only a few of
     /// them, such as one per worker.
     pub fn to_builder(&self) -> EndpointConfigBuilder {
@@ -259,6 +267,7 @@ impl fmt::Debug for EndpointConfig {
             .field("reset_scheme", &self.reset_scheme)
             .field("reply_burst", &self.reply_burst)
             .field("reply_refill", &self.reply_refill)
+            .field("tokens", &self.tokens.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -328,6 +337,17 @@ impl EndpointConfigBuilder {
     pub fn reply_budget(mut self, burst: u32, refill: Duration) -> Self {
         self.config.reply_burst = burst;
         self.config.reply_refill = refill;
+        self
+    }
+
+    /// Gives a server endpoint the 32-byte secret of its address validation tokens, as mvfst's
+    /// `retryTokenSecret`. With it, the endpoint opens the token of each client Initial its driver
+    /// asks about ([`Endpoint::check_token`](crate::Endpoint::check_token)), and its connections
+    /// send a NEW_TOKEN frame once their handshake is done; a valid NEW_TOKEN token validates the
+    /// client's address. Tokens cross with mvfst servers that share the secret. By default there is
+    /// no secret, and the endpoint neither opens nor issues tokens.
+    pub fn retry_token_secret(mut self, secret: [u8; 32]) -> Self {
+        self.config.tokens = Some(Arc::new(TokenCipher::new(&secret)));
         self
     }
 

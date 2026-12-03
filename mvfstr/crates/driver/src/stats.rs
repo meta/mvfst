@@ -452,6 +452,11 @@ pub struct StatsBlock {
     pub routed_to_linked_worker: u64,
     /// Client Initials the new connection gate turned away (`new_connection_attempts_rejected`).
     pub gate_refusals: u64,
+    /// Valid NEW_TOKEN tokens in client Initials (`new_token_received`).
+    pub new_tokens_received: u64,
+    /// Tokens in client Initials valid as neither a retry token nor a NEW_TOKEN token
+    /// (`token_decrypt_failure`).
+    pub token_decrypt_failures: u64,
     /// Connection attempts the application or a quiesce refused, ignored or shed
     /// (`new_connection_attempts_rejected`).
     pub accept_refusals: u64,
@@ -967,8 +972,8 @@ impl Collector {
             cannot_forward,
             invalid_packet_cid,
             conns_rate_limited: _,
-            new_tokens_received: _,
-            token_decrypt_failures: _,
+            new_tokens_received,
+            token_decrypt_failures,
             zero_rtt_buffered,
             zero_rtt_buffered_pruned,
             routed_to_linked_worker: _,
@@ -999,6 +1004,8 @@ impl Collector {
         block.health_checks += u64::from(health_checks);
         block.replies_rate_limited += u64::from(replies_rate_limited);
         block.gate_refusals += u64::from(gate_refusals);
+        block.new_tokens_received += u64::from(new_tokens_received);
+        block.token_decrypt_failures += u64::from(token_decrypt_failures);
         block.packets_processed += u64::from(accept_packets);
         add_drops(&mut block.drops, accept_drops);
         block.buffered_for_keys += u64::from(accept_buffered);
@@ -1853,6 +1860,18 @@ mod tests {
         assert_eq!(c.drops[PacketDrop::DuplicatePacket.index()], 15);
         assert_eq!(c.drops[PacketDrop::InvalidSrcPort.index()], 0);
         assert_eq!(c.buffered_for_keys, 17);
+    }
+
+    #[test]
+    fn the_endpoint_s_token_counts_carry_over() {
+        let mut collector = Collector::default();
+        collector.fold_endpoint(EndpointCounters {
+            new_tokens_received: 2,
+            token_decrypt_failures: 3,
+            ..EndpointCounters::default()
+        });
+        let c = take(&mut collector);
+        assert_eq!((c.new_tokens_received, c.token_decrypt_failures), (2, 3));
     }
 
     #[test]

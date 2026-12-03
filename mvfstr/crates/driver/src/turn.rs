@@ -38,6 +38,8 @@ use std::task::Wake;
 use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
 use mvfstr_io::Backend;
@@ -538,6 +540,13 @@ impl Wake for TlsReady {
         self.flagged.store(true, Ordering::SeqCst);
         self.shared.wake_task();
     }
+}
+
+/// Returns the time since the Unix epoch, at which an endpoint checks a client's token.
+fn unix_time() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
 }
 
 /// Returns the ID of a connection at the driver's TLS host: its slab key's generation in the high
@@ -4336,7 +4345,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         &self,
         server: &Server<B>,
         now: Instant,
-        incoming: Incoming,
+        mut incoming: Incoming,
     ) -> Option<StatelessReply> {
         #[cfg(test)]
         self.record
@@ -4351,6 +4360,10 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 TransportErrorCode::CONNECTION_REFUSED,
             );
         }
+        // Opened before the application admits the handshake, as mvfst opens it.
+        self.endpoint
+            .borrow_mut()
+            .check_token(&mut incoming, unix_time);
         // Reserved before the application decides, so that it knows the connection's TLS host ID.
         let key = self.slab.borrow_mut().reserve();
         let info = ConnInfo {

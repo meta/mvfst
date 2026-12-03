@@ -39,6 +39,7 @@
 //! | [`cc`] | NewReno, CUBIC and BBRv3 with explicit inputs and outputs |
 //! | [`pacer`] | the per-path virtual departure clock |
 //! | `cid` | connection IDs and their layouts, reset tokens, the connection RNG |
+//! | `token` | Retry and NEW_TOKEN tokens in mvfst's format |
 //! | [`events`] | connection, stream and endpoint events |
 //! | [`testing`] | deterministic in-memory pair harness |
 
@@ -60,6 +61,7 @@ pub mod transmit;
 
 mod cid;
 mod sources;
+mod token;
 
 pub use bytes::Bytes;
 pub use cid::CidLayout;
@@ -125,6 +127,7 @@ pub use endpoint::SrcPortDrops;
 pub use endpoint::SrcPortQuery;
 pub use endpoint::StatelessKind;
 pub use endpoint::StatelessReply;
+pub use endpoint::TokenCheck;
 pub use events::AppCode;
 pub use events::CloseReason;
 pub use events::ConnEvent;
@@ -168,6 +171,9 @@ pub use streams::SendOrder;
 pub use streams::StreamError;
 pub use streams::StreamMut;
 pub use streams::StreamSendCounts;
+pub use token::NEW_TOKEN_LIFETIME;
+pub use token::RETRY_TOKEN_LIFETIME;
+pub use token::TokenCipher;
 pub use transmit::ClockEpoch;
 pub use transmit::DropReason;
 pub use transmit::PathId;

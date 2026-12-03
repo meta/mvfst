@@ -63,6 +63,8 @@ mod streams;
 mod tests;
 #[cfg(test)]
 mod tls_tests;
+#[cfg(test)]
+mod token_tests;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -165,6 +167,7 @@ use crate::streams::conn::StreamState;
 use crate::streams::guard::StreamCounters;
 use crate::streams::recv_buf::PagePool;
 use crate::streams::recv_buf::RecvBuffer;
+use crate::token::TokenCipher;
 
 /// The smallest datagram every QUIC path carries, and the least a datagram carrying a client's
 /// Initial or any ack-eliciting Initial takes (RFC 9000).
@@ -324,6 +327,14 @@ struct RetryState {
     scid: ConnectionId,
 }
 
+/// What a server issues its NEW_TOKEN token with (RFC 9000): the endpoint's token cipher, and
+/// the Unix time of the connection's creation, from which the token's issue time is counted.
+#[derive(Debug)]
+struct TokenIssue {
+    cipher: Arc<TokenCipher>,
+    unix_created_ms: u64,
+}
+
 /// 0-RTT state (RFC 9001).
 #[derive(Debug)]
 struct EarlyState {
@@ -366,6 +377,14 @@ pub(crate) struct ConnSetup {
     pub(crate) pool: DatagramPool,
     /// The endpoint's receive pages.
     pub(crate) pages: PagePool,
+    /// Whether a valid NEW_TOKEN token validated the client's address.
+    pub(crate) address_validated: bool,
+    /// The endpoint's token cipher and the Unix time at `now`, with which a server connection
+    /// issues a NEW_TOKEN token once its handshake is done.
+    /// When the client's Initial carried no token, no clock was read for it, and the time is the
+    /// driver's Unix time rounded down to the second, so the token's issue time can be up to a
+    /// second early.
+    pub(crate) tokens: Option<(Arc<TokenCipher>, Duration)>,
 }
 
 impl ConnSetup {
@@ -464,6 +483,14 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     local_tls_error: Option<Box<rustls::Error>>,
     /// The Retry a client followed.
     retry: Option<Box<RetryState>>,
+    /// What a server issues its NEW_TOKEN token with once its handshake is done.
+    token_issue: Option<TokenIssue>,
+    /// The token a test client puts in its Initials without a Retry.
+    #[cfg(test)]
+    test_token: Option<Bytes>,
+    /// The tokens of the NEW_TOKEN frames a test client received.
+    #[cfg(test)]
+    new_tokens: Vec<Vec<u8>>,
     /// The received datagrams whose header a client parsed to look for a Retry.
     #[cfg(test)]
     retry_probes: u64,
@@ -541,7 +568,8 @@ impl<P: Prioritizer> Connection<P> {
         tls: &ServerTls,
         without_alpn: Option<Arc<rustls::ServerConfig>>,
     ) -> Result<Self, TlsError> {
-        let setup = setup.with_capped_horizon();
+        let mut setup = setup.with_capped_horizon();
+        let (address_validated, tokens) = (setup.address_validated, setup.tokens.take());
         let token = setup.cids.reset_token(&setup.local_cid);
         let params = params::local_params(
             &setup.transport,
@@ -572,11 +600,31 @@ impl<P: Prioritizer> Connection<P> {
         let peer_scid = setup.remote_cid;
         let mut conn = Self::new(token, setup, session)?;
         conn.peer_initial_scid = Some(peer_scid);
+        // A valid NEW_TOKEN token validates the client's address, as mvfst's
+        // verifiedClientAddress does.
+        conn.path.validated = address_validated;
+        conn.token_issue = tokens.map(|(cipher, unix_now)| TokenIssue {
+            cipher,
+            unix_created_ms: u64::try_from(unix_now.as_millis()).unwrap_or(u64::MAX),
+        });
         if let AmplificationCredit::PerPacket { datagrams } = conn.config.amplification_credit() {
             let size = conn.config.datagram_size().initial();
             conn.path.grant = u32::from(datagrams) * u32::from(size);
         }
         Ok(conn)
+    }
+
+    /// Makes a test client put `token` in its Initials, as if it had kept it from a NEW_TOKEN
+    /// frame.
+    #[cfg(test)]
+    pub(crate) fn set_test_token(&mut self, token: Vec<u8>) {
+        self.test_token = Some(Bytes::from(token));
+    }
+
+    /// Returns the tokens of the NEW_TOKEN frames a test client received.
+    #[cfg(test)]
+    pub(crate) fn new_tokens(&self) -> &[Vec<u8>] {
+        &self.new_tokens
     }
 
     fn new(token: ResetToken, setup: ConnSetup, tls: TlsSession) -> Result<Self, TlsError> {
@@ -661,6 +709,11 @@ impl<P: Prioritizer> Connection<P> {
             },
             local_tls_error: None,
             retry: None,
+            token_issue: None,
+            #[cfg(test)]
+            test_token: None,
+            #[cfg(test)]
+            new_tokens: Vec::new(),
             #[cfg(test)]
             retry_probes: 0,
             #[cfg(test)]
@@ -717,17 +770,19 @@ impl<P: Prioritizer> Connection<P> {
             return Err(TlsDeliverError::NotPending);
         }
         self.now = self.now.max(now);
-        // A resumed ticket whose source addresses list the client's address validates it, as
-        // mvfst's isClientAddrVerified does.
-        let verified = step
-            .app_token
-            .as_ref()
-            .is_some_and(|verdict| verdict.client_address_verified);
+        let verdict = step.app_token.as_ref().map(|verdict| {
+            (
+                verdict.client_address_verified,
+                verdict.limit_writable_bytes,
+            )
+        });
         match self.tls.deliver(step) {
             Err(error) => self.close_on_error(now, recv::tls_failure(&error)),
             Ok(()) => {
-                if verified && self.side == Side::Server {
-                    self.path.validated = true;
+                if let Some((verified, limited)) = verdict
+                    && self.side == Side::Server
+                {
+                    self.credit_after_verdict(verified, limited);
                 }
                 if self.tls_host == HostState::Finishing {
                     self.tls_host = HostState::Idle;
@@ -746,6 +801,23 @@ impl<P: Prioritizer> Connection<P> {
         self.refresh_pacing_rate();
         self.wake_writable();
         Ok(())
+    }
+
+    /// Applies a resumed ticket's verdict to the current path's credit, as mvfst's app token check
+    /// does. A verdict that limits the writable bytes undoes the validation a NEW_TOKEN token gave
+    /// and, under the per-packet credit, restarts it at one grant counted against every byte sent.
+    /// A ticket that lists the client's address validates it under the RFC 9000 credit only: under
+    /// the per-packet credit mvfst's first packet has already set the limit that a match leaves.
+    fn credit_after_verdict(&mut self, verified: bool, limited: bool) {
+        let per_packet = self.path.grant != 0;
+        if limited {
+            self.path.validated = false;
+            if per_packet {
+                self.path.granted = u64::from(self.path.grant);
+            }
+        } else if verified && !per_packet {
+            self.path.validated = true;
+        }
     }
 
     /// Returns `true` once after the connection closed while its TLS host held state for it;
@@ -2407,7 +2479,8 @@ pub struct ConnCounters {
     /// (`packet_drop_reason_PARSE_ERROR_PACKET_BUFFERED`, as mvfst counts each 0-RTT packet it
     /// buffers); [`RecvSummary::buffered`] counts the other packets kept for their keys.
     pub buffered_zero_rtt: u32,
-    /// NEW_TOKEN frames sent (`new_token_issued`). Not counted, as a server does not send them.
+    /// NEW_TOKEN tokens a server issued, one per connection once its handshake is done, when its
+    /// endpoint has a token secret (`new_token_issued`). A frame sent again is not counted again.
     pub new_tokens_issued: u32,
     /// Receive timestamps of ACK_RECEIVE_TIMESTAMPS frames that named outstanding packets, mapped
     /// in 1-RTT packets with timestamps requested, as mvfst passes them

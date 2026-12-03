@@ -234,10 +234,10 @@ fn arrived_from(src: SocketAddr, arrived: Instant) -> RxMeta {
 
 /// A client that has sent its first datagram, and a server connection that has processed it
 /// and not sent anything yet.
-struct Accepted {
-    now: Instant,
-    client: Connection,
-    server: Connection,
+pub(super) struct Accepted {
+    pub(super) now: Instant,
+    pub(super) client: Connection,
+    pub(super) server: Connection,
 }
 
 fn accepted(setup: &Setup) -> Accepted {
@@ -1311,7 +1311,7 @@ fn credit_settings() -> [(&'static str, Arc<TransportConfig>); 1] {
 
 /// Returns a token check's verdict that accepts early data, with the client's address verified or
 /// with its writable bytes limited.
-fn accepting_verdict(client_address_verified: bool) -> Verdict {
+pub(super) fn accepting_verdict(client_address_verified: bool) -> Verdict {
     Verdict {
         rejection: None,
         transport_params_matching: true,
@@ -1733,15 +1733,15 @@ fn datagrams_from_another_address_earn_no_amplification_credit() {
 
 /// The credit of every elb.prod-a VIP: 5 datagrams of mvfst's 1,232 bytes for each packet
 /// received.
-const GRANT: u64 = 5 * 1232;
+pub(super) const GRANT: u64 = 5 * 1232;
 
 /// The number of names in a certificate of about 14 KB, which makes the server's flight larger
 /// than two grants.
-const LARGE_CERT: usize = 400;
+pub(super) const LARGE_CERT: usize = 400;
 
 /// A server transport with `credit` and mvfst's 1,232-byte datagrams, whose initial window leaves
 /// the credit alone to hold back its first flight.
-fn credit_of(credit: AmplificationCredit) -> Arc<TransportConfig> {
+pub(super) fn credit_of(credit: AmplificationCredit) -> Arc<TransportConfig> {
     TransportConfig::builder()
         .datagram_size(DatagramSize::Fixed(1232))
         .amplification_credit(credit)
@@ -1758,14 +1758,14 @@ fn per_packet() -> Setup {
 }
 
 /// Has `conn` send what it may at `now`; returns its datagrams and why it stopped.
-fn flight(conn: &mut Connection, now: Instant) -> (Vec<Vec<u8>>, Stop) {
+pub(super) fn flight(conn: &mut Connection, now: Instant) -> (Vec<Vec<u8>>, Stop) {
     let mut sink = VecSink::new(1500);
     let outcome = conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
     let datagrams = sink.take().into_iter().map(|d| d.data).collect();
     (datagrams, outcome.stop)
 }
 
-fn total_len(datagrams: &[Vec<u8>]) -> u64 {
+pub(super) fn total_len(datagrams: &[Vec<u8>]) -> u64 {
     datagrams.iter().map(|d| d.len() as u64).sum()
 }
 

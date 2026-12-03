@@ -16,6 +16,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
+use mvfstr_crypto::TOKEN_SALT_LEN;
 use mvfstr_crypto::unprotect_header;
 use mvfstr_tls::KeyChange;
 use mvfstr_tls::TlsError;
@@ -63,6 +64,7 @@ use crate::ConnEvent;
 use crate::Initiator;
 use crate::PacketDrop;
 use crate::Prioritizer;
+use crate::Random;
 use crate::RecvSummary;
 use crate::RxDatagram;
 use crate::RxMeta;
@@ -80,6 +82,7 @@ use crate::sources::AckedRun;
 use crate::sources::LossCause;
 use crate::streams::conn::StreamState;
 use crate::streams::recv_buf::RecvError;
+use crate::token::NEW_TOKEN_LEN;
 
 /// The TLS no_application_protocol alert (RFC 9001).
 const NO_APPLICATION_PROTOCOL: u8 = 120;
@@ -830,7 +833,7 @@ impl<P: Prioritizer> Connection<P> {
                 Frame::Ack(ack) => self.recv_ack(ack_time(rx_time, now), space, &ack)?,
                 Frame::Crypto { offset, data } => self.recv_crypto(space, offset, data)?,
                 Frame::HandshakeDone => self.recv_handshake_done()?,
-                Frame::NewToken { .. } => self.recv_new_token()?,
+                Frame::NewToken { token } => self.recv_new_token(token)?,
                 Frame::ConnectionClose {
                     error_code,
                     frame_type,
@@ -1553,6 +1556,7 @@ impl<P: Prioritizer> Connection<P> {
         self.issue_cids();
         if self.side == Side::Server {
             self.sources.crypto[Space::Data.index()].send_handshake_done();
+            self.issue_new_token();
             // A TLS host writes the session ticket that rustls sends by itself, with the app
             // token mvfst writes; the TLS session frees its copy of the server's transport
             // parameters at `finish`.
@@ -1566,6 +1570,25 @@ impl<P: Prioritizer> Connection<P> {
         }
         self.replay_due = true;
         Ok(())
+    }
+
+    /// Queues a NEW_TOKEN frame whose token binds the peer's IP and the current Unix time, if the
+    /// endpoint has a token secret, as mvfst's server sends one once its handshake is done.
+    #[cold]
+    fn issue_new_token(&mut self) {
+        let Some(issue) = self.token_issue.take() else {
+            return;
+        };
+        let issued = Duration::from_millis(issue.unix_created_ms)
+            + self.now.saturating_duration_since(self.created_at);
+        let mut salt = [0; TOKEN_SALT_LEN];
+        self.rng.fill(&mut salt);
+        let mut token = Vec::with_capacity(NEW_TOKEN_LEN);
+        issue
+            .cipher
+            .seal_new_token(&salt, self.remote.ip(), issued, &mut token);
+        self.sources.new_token.send(token.into_boxed_slice());
+        bump(&mut self.counters.new_tokens_issued);
     }
 
     /// Returns the app token of a server's session ticket, as mvfst's server writes it once its
@@ -1613,7 +1636,7 @@ impl<P: Prioritizer> Connection<P> {
 
     /// Handles NEW_TOKEN, which only a server may send (RFC 9000). A client does not keep the
     /// token, because mvfstr does not support address validation tokens for later connections.
-    fn recv_new_token(&self) -> Result<(), ConnError> {
+    fn recv_new_token(&mut self, token: &[u8]) -> Result<(), ConnError> {
         if self.side == Side::Server {
             return Err(ConnError {
                 code: TransportErrorCode::PROTOCOL_VIOLATION,
@@ -1621,6 +1644,10 @@ impl<P: Prioritizer> Connection<P> {
                 reason: "NEW_TOKEN from a client",
             });
         }
+        #[cfg(test)]
+        self.new_tokens.push(token.to_vec());
+        #[cfg(not(test))]
+        let _ = token;
         Ok(())
     }
 

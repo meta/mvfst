@@ -736,6 +736,19 @@ impl<P: Prioritizer> Connection<P> {
             .any(|space| self.recovery.probes_due(space) > 0)
     }
 
+    /// Returns the token of a client's Initials: every Initial after a Retry carries the Retry's,
+    /// as RFC 9000 requires.
+    fn initial_token(&self) -> &[u8] {
+        if let Some(retry) = &self.retry {
+            return &retry.token;
+        }
+        #[cfg(test)]
+        if let Some(token) = &self.test_token {
+            return token;
+        }
+        &[]
+    }
+
     /// Returns the room a packet in `space` needs for `payload` bytes of frames, at the largest
     /// packet number and Length field: header protection samples 16 bytes from 4 bytes past the
     /// packet number's start, and the AEAD tag follows the payload.
@@ -753,7 +766,7 @@ impl<P: Prioritizer> Connection<P> {
         let pn_offset = match space {
             // An Initial packet's long header also holds the token with its length.
             Space::Initial => {
-                let token = self.retry.as_ref().map_or(0, |retry| retry.token.len());
+                let token = self.initial_token().len();
                 let token_len = VarInt::from_u64(token as u64).map_or(8, VarInt::encoded_size);
                 long() + token_len + token
             }
@@ -1176,8 +1189,7 @@ impl<P: Prioritizer> Connection<P> {
                 version: self.version,
                 dcid,
                 scid: self.local_cid,
-                // Every Initial after a Retry carries its token, as RFC 9000 requires.
-                token: self.retry.as_ref().map_or(&[], |retry| &retry.token[..]),
+                token: self.initial_token(),
             },
             Space::Handshake => HeaderSpec::Handshake {
                 version: self.version,

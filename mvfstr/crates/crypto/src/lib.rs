@@ -8,7 +8,8 @@
 //! QUIC packet protection for mvfstr.
 //!
 //! The crate derives the Initial keys of v1, of MVFST 0xfaceb002 and of mvfst's aliases of the
-//! two ([`initial_keys`]), computes v1 Retry integrity tags, and implements AES-128-GCM,
+//! two ([`initial_keys`]), computes v1 Retry integrity tags, seals and opens address validation
+//! tokens as mvfst's servers do ([`TokenKey`]), and implements AES-128-GCM,
 //! AES-256-GCM and ChaCha20-Poly1305 packet and header protection as rustls `PacketKey`s and
 //! `HeaderProtectionKey`s, with the usage limits of RFC 9001 on every packet key.
 //! [`QuicAlgorithm`] is the `rustls::quic::Algorithm` through which rustls's TLS 1.3 key schedule
@@ -59,6 +60,7 @@ pub mod suite;
 mod testcerts;
 #[cfg(test)]
 mod testdata;
+mod token;
 mod verify;
 
 pub use algorithm::AES_128_GCM;
@@ -109,4 +111,8 @@ pub use suite::cipher_suite;
 pub use suite::derive_suite;
 pub use suite::quic_algorithm;
 pub use suite::with_quic_suites;
+pub use token::TOKEN_HEADER_LEN;
+pub use token::TOKEN_SALT_LEN;
+pub use token::TOKEN_TAG_LEN;
+pub use token::TokenKey;
 pub use verify::verify_tls13_certificate_signature;

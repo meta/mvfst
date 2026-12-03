@@ -827,7 +827,10 @@ impl Pair {
             let meta = rx_meta(src, peer.addr, now, data.len());
             match peer.endpoint.route(now, &meta, &data) {
                 Route::Existing(key) if key == peer.key => batch.push(data),
-                Route::Accept(incoming) if peer.conn.is_none() => {
+                Route::Accept(mut incoming) if peer.conn.is_none() => {
+                    // As the driver does at its accept point.
+                    peer.endpoint
+                        .check_token(&mut incoming, || Duration::from_secs(unix_now.as_secs()));
                     let mut cx = Inputs {
                         now,
                         unix_now,

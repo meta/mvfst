@@ -166,6 +166,8 @@ struct Plan {
     cid_layout: CidLayout,
     /// The health check token the server answers, if any.
     health_check: Option<&'static [u8]>,
+    /// The server's retry token secret, if any.
+    retry_secret: Option<[u8; 32]>,
 }
 
 impl Default for Plan {
@@ -181,6 +183,7 @@ impl Default for Plan {
             worker: None,
             cid_layout: CidLayout::Random,
             health_check: None,
+            retry_secret: None,
         }
     }
 }
@@ -244,6 +247,7 @@ impl Rig {
             worker,
             cid_layout,
             health_check,
+            retry_secret,
         } = plan;
         let endpoint = match health_check {
             Some(token) => endpoint
@@ -275,11 +279,11 @@ impl Rig {
             net: Some(lab.net.clone()),
             ..MemOptions::default()
         };
-        let server_endpoint = endpoint
-            .to_builder()
-            .cid_layout(cid_layout)
-            .build()
-            .expect("an endpoint config");
+        let mut server_endpoint = endpoint.to_builder().cid_layout(cid_layout);
+        if let Some(secret) = retry_secret {
+            server_endpoint = server_endpoint.retry_token_secret(secret);
+        }
+        let server_endpoint = server_endpoint.build().expect("an endpoint config");
         let mut server = EndpointDriver::builder(server_endpoint, app);
         if let Some((index, count)) = worker {
             server = server.worker(index, count);
@@ -483,6 +487,20 @@ fn unknown_initial() -> Vec<u8> {
     initial.extend_from_slice(&[0x11; 8]);
     initial.push(8);
     initial.extend_from_slice(&[0x22; 8]);
+    initial
+}
+
+/// Returns a version 1 Initial for a connection ID the server does not know, carrying `token` and
+/// padded to 1,200 bytes. Its payload does not open, so no connection comes of it.
+fn initial_with_token(token: &[u8]) -> Vec<u8> {
+    let mut initial = unknown_initial();
+    let len = u8::try_from(token.len()).expect("a short token");
+    assert!(len < 64, "a one-byte varint");
+    initial.push(len);
+    initial.extend_from_slice(token);
+    let rest = u16::try_from(1200 - initial.len() - 2).expect("a two-byte length");
+    initial.extend_from_slice(&(0x4000 | rest).to_be_bytes());
+    initial.resize(1200, 0);
     initial
 }
 
@@ -1166,6 +1184,29 @@ fn each_connection_attempt_the_application_refuses_counts_once() {
     assert!(rig.attempts.get() >= 1);
     assert_eq!(counters.accept_refusals, rig.attempts.get() as u64);
     assert_eq!(counters.congestion_controllers, [0, 0, 0]);
+}
+
+#[test]
+fn a_token_a_server_with_a_secret_cannot_open_counts_a_decrypt_failure_and_reaches_the_application()
+{
+    for (retry_secret, failures) in [(Some([0x42; 32]), 1), (None, 0)] {
+        let rig = Rig::new(Plan {
+            retry_secret,
+            ..Plan::default()
+        });
+        inject_all(&rig, [initial_with_token(&[0x5a; 60])]);
+        let counters = rig.take_server().counters;
+        assert_eq!(
+            (
+                counters.token_decrypt_failures,
+                counters.new_tokens_received
+            ),
+            (failures, 0),
+            "with a secret: {}",
+            retry_secret.is_some()
+        );
+        assert_eq!(rig.attempts.get(), 1);
+    }
 }
 
 #[test]

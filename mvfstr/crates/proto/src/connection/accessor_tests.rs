@@ -106,6 +106,8 @@ fn start_sending(
         src_ports: None,
         pool: DatagramPool::default(),
         pages: PagePool::new(),
+        address_validated: false,
+        tokens: None,
     };
     let raw = params(own.local_cid);
     let name = ServerName::try_from("localhost").unwrap();

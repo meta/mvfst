@@ -1169,6 +1169,9 @@ impl FrameSource for Cids {
         Some((Class::Control, cand))
     }
 
+    // Inlined into `Sources::candidate`, which every packet's attempt calls for each source, so
+    // the call does not keep `cx` alive there.
+    #[inline]
     fn min_len(&self, cand: CidCand, _cx: &SendCx<'_>) -> usize {
         self.frame(cand).map_or(0, |frame| frame.encoded_len())
     }
