@@ -160,12 +160,36 @@ _TPERF_DEPS = [
     "ovr_config//os:windows": [],
 })
 
+# Links jemalloc on fbcode Linux, where production servers run it. It is the
+# default allocator only for build files under fbcode/.
+fb_xplat_cxx_library(
+    name = "tperf_allocator",
+    feature = Infra_Networking_Core,
+    platforms = (CXX, FBCODE),
+    visibility = ["PUBLIC"],
+    deps = (
+        select({
+            "DEFAULT": [],
+            _FBCODE_LINUX: select({
+                "DEFAULT": [],
+                "ovr_config//os/constraints:linux": ["fbcode//common/memory:jemalloc"],
+            }),
+        })
+        if is_fbcode_compatible()
+        else []
+    ),
+)
+
+# OpenSSL 3 matches production servers, and its AES-GCM uses VAES and AVX-512
+# where available. The xsec variants below use the same OpenSSL and allocator,
+# so that only the crypto backend differs between them.
 mvfst_cpp_binary(
     name = "tperf",
     srcs = [
         "tperf.cpp",
     ],
-    deps = _TPERF_DEPS,
+    modifiers = ["ovr_config//third-party/openssl/constraints:3.x"],
+    deps = _TPERF_DEPS + [":tperf_allocator"],
 )
 
 # Same tperf binary, built with the xsec_crypto AEAD backend instead of
@@ -183,10 +207,12 @@ mvfst_cpp_binary(
     modifiers = [
         "fbcode//quic:use_alt_crypto-enabled",
         "fbcode//quic:force_alt_crypto-enabled",
+        "ovr_config//third-party/openssl/constraints:3.x",
     ],
     platforms = (FBCODE,),
     deps = _TPERF_DEPS
     + [
+        ":tperf_allocator",
         "//xsec_crypto/cpp20/haberdashery/aead/extensions:aes128gcm_zen4_extension",
     ],
 )
@@ -199,10 +225,12 @@ mvfst_cpp_binary(
     modifiers = [
         "fbcode//quic:use_alt_crypto-enabled",
         "fbcode//quic:force_alt_crypto-enabled",
+        "ovr_config//third-party/openssl/constraints:3.x",
     ],
     platforms = (FBCODE,),
     deps = _TPERF_DEPS
     + [
+        ":tperf_allocator",
         "//xsec_crypto/cpp20/haberdashery/aead/extensions:aes128gcm_zen4_benchmark_extension",
     ],
 )
