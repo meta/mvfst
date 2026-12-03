@@ -24,6 +24,10 @@ class FizzOpenSSLAes128PacketNumberCipher : public PacketNumberCipher {
   [[nodiscard]] quic::Expected<HeaderProtectionMask, QuicError> mask(
       ByteRange sample) const override;
 
+  [[nodiscard]] quic::Expected<void, QuicError> computeMasks(
+      ByteRange samples,
+      MutableByteRange masks) const override;
+
   [[nodiscard]] size_t keyLength() const override;
 
  private:
@@ -42,6 +46,10 @@ class FizzOpenSSLAes256PacketNumberCipher : public PacketNumberCipher {
 
   [[nodiscard]] quic::Expected<HeaderProtectionMask, QuicError> mask(
       ByteRange sample) const override;
+
+  [[nodiscard]] quic::Expected<void, QuicError> computeMasks(
+      ByteRange samples,
+      MutableByteRange masks) const override;
 
   [[nodiscard]] size_t keyLength() const override;
 

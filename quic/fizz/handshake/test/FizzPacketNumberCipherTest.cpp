@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <folly/String.h>
 #include <folly/portability/GTest.h>
 
 #include <fizz/record/Types.h>
@@ -116,6 +117,119 @@ TEST_P(LongPacketNumberCipherTest, TestEncryptDecrypt) {
               reinterpret_cast<const char*>(cipherBytes.packetNumber.data()),
               cipherBytes.packetNumber.size())),
       GetParam().decryptedPacketNumberBytes);
+}
+
+namespace {
+
+std::unique_ptr<PacketNumberCipher> makeAes128Cipher(
+    folly::StringPiece hexKey) {
+  auto cipherResult = FizzCryptoFactory().makePacketNumberCipher(
+      fizz::CipherSuite::TLS_AES_128_GCM_SHA256);
+  CHECK(cipherResult.has_value());
+  auto cipher = std::move(cipherResult.value());
+  const auto key = folly::unhexlify(hexKey);
+  CHECK(!cipher
+             ->setKey(ByteRange(
+                 reinterpret_cast<const uint8_t*>(key.data()), key.size()))
+             .hasError());
+  return cipher;
+}
+
+ByteRange toByteRange(const std::string& bytes) {
+  return {reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()};
+}
+
+// Masks each sample by flipping its bits, so a test can predict every mask.
+class FlipPacketNumberCipher : public PacketNumberCipher {
+ public:
+  quic::Expected<void, QuicError> setKey(ByteRange /* key */) override {
+    return {};
+  }
+
+  quic::Expected<HeaderProtectionMask, QuicError> mask(
+      ByteRange sample) const override {
+    HeaderProtectionMask result;
+    for (size_t i = 0; i < result.size(); ++i) {
+      result[i] = ~sample[i];
+    }
+    return result;
+  }
+
+  size_t keyLength() const override {
+    return 16;
+  }
+
+  const BufPtr& getKey() const override {
+    return key_;
+  }
+
+ private:
+  BufPtr key_;
+};
+
+} // namespace
+
+TEST(PacketNumberCipherMasksTest, MatchesRfc9001) {
+  // The server Initial header protection key and sample from RFC 9001,
+  // Appendix A.3, which lists the first five mask bytes.
+  const auto cipher = makeAes128Cipher("c206b8d9b9f0f37644430b490eeaa314");
+  const auto sample = folly::unhexlify("2cd0991cd25b0aac406a5816b6394100");
+  HeaderProtectionMask mask{};
+
+  ASSERT_FALSE(
+      cipher
+          ->computeMasks(
+              toByteRange(sample), MutableByteRange(mask.data(), mask.size()))
+          .hasError());
+
+  EXPECT_EQ(
+      folly::hexlify(folly::ByteRange(mask.data(), mask.size())),
+      "2ec0d8356af53be647a841efa6c1ee97");
+}
+
+TEST(PacketNumberCipherMasksTest, BatchMatchesOneMaskPerSample) {
+  const auto cipher = makeAes128Cipher("c206b8d9b9f0f37644430b490eeaa314");
+  std::string samples(3 * sizeof(Sample), '\0');
+  for (size_t i = 0; i < samples.size(); ++i) {
+    samples[i] = static_cast<char>(i * 7);
+  }
+  std::array<HeaderProtectionMask, 3> masks{};
+
+  ASSERT_FALSE(cipher
+                   ->computeMasks(
+                       toByteRange(samples),
+                       MutableByteRange(masks[0].data(), sizeof(masks)))
+                   .hasError());
+
+  for (size_t i = 0; i < masks.size(); ++i) {
+    auto expected =
+        cipher->mask(toByteRange(samples).subpiece(i * sizeof(Sample), 16));
+    ASSERT_TRUE(expected.has_value());
+    EXPECT_EQ(masks[i], expected.value()) << "sample " << i;
+  }
+}
+
+TEST(PacketNumberCipherMasksTest, DefaultComputesOneMaskPerSample) {
+  const FlipPacketNumberCipher cipher;
+  std::string samples(2 * sizeof(Sample), '\0');
+  for (size_t i = 0; i < samples.size(); ++i) {
+    samples[i] = static_cast<char>(i);
+  }
+  std::string expected(samples.size(), '\0');
+  for (size_t i = 0; i < samples.size(); ++i) {
+    expected[i] = static_cast<char>(~samples[i]);
+  }
+  std::string masks(samples.size(), '\0');
+
+  ASSERT_FALSE(
+      cipher
+          .computeMasks(
+              toByteRange(samples),
+              MutableByteRange(
+                  reinterpret_cast<uint8_t*>(masks.data()), masks.size()))
+          .hasError());
+
+  EXPECT_EQ(masks, expected);
 }
 
 INSTANTIATE_TEST_SUITE_P(

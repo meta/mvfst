@@ -8,6 +8,8 @@
 #include <quic/common/MvfstLogging.h>
 #include <quic/fizz/handshake/FizzOpenSSLPacketNumberCipher.h>
 
+#include <limits>
+
 namespace quic {
 
 static quic::Expected<void, QuicError> setKeyImpl(
@@ -29,21 +31,37 @@ static quic::Expected<void, QuicError> setKeyImpl(
   return {};
 }
 
+// ECB encrypts each 16 byte sample independently, so one call covers a batch.
+static quic::Expected<void, QuicError> computeMasksImpl(
+    const folly::ssl::EvpCipherCtxUniquePtr& context,
+    ByteRange samples,
+    MutableByteRange masks) {
+  MVCHECK_EQ(samples.size(), masks.size());
+  MVCHECK_EQ(samples.size() % sizeof(Sample), 0);
+  int outLen = 0;
+  if (samples.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      EVP_EncryptUpdate(
+          context.get(),
+          masks.data(),
+          &outLen,
+          samples.data(),
+          static_cast<int>(samples.size())) != 1 ||
+      static_cast<size_t>(outLen) != masks.size()) {
+    return quic::make_unexpected(
+        QuicError(TransportErrorCode::INTERNAL_ERROR, "Encryption error"));
+  }
+  return {};
+}
+
 static quic::Expected<HeaderProtectionMask, QuicError> maskImpl(
     const folly::ssl::EvpCipherCtxUniquePtr& context,
     ByteRange sample) {
   HeaderProtectionMask outMask;
   MVCHECK_EQ(sample.size(), outMask.size());
-  int outLen = 0;
-  if (EVP_EncryptUpdate(
-          context.get(),
-          outMask.data(),
-          &outLen,
-          sample.data(),
-          static_cast<int>(sample.size())) != 1 ||
-      static_cast<HeaderProtectionMask::size_type>(outLen) != outMask.size()) {
-    return quic::make_unexpected(
-        QuicError(TransportErrorCode::INTERNAL_ERROR, "Encryption error"));
+  auto result = computeMasksImpl(
+      context, sample, MutableByteRange(outMask.data(), outMask.size()));
+  if (result.hasError()) {
+    return quic::make_unexpected(result.error());
   }
   return outMask;
 }
@@ -76,6 +94,20 @@ FizzOpenSSLAes128PacketNumberCipher::mask(ByteRange sample) const {
 quic::Expected<HeaderProtectionMask, QuicError>
 FizzOpenSSLAes256PacketNumberCipher::mask(ByteRange sample) const {
   return maskImpl(encryptCtx_, sample);
+}
+
+quic::Expected<void, QuicError>
+FizzOpenSSLAes128PacketNumberCipher::computeMasks(
+    ByteRange samples,
+    MutableByteRange masks) const {
+  return computeMasksImpl(encryptCtx_, samples, masks);
+}
+
+quic::Expected<void, QuicError>
+FizzOpenSSLAes256PacketNumberCipher::computeMasks(
+    ByteRange samples,
+    MutableByteRange masks) const {
+  return computeMasksImpl(encryptCtx_, samples, masks);
 }
 
 constexpr size_t kAES128KeyLength = 16;

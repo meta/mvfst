@@ -471,7 +471,8 @@ encryptAndWritePacket(
     IOBufQuicBatch& ioBufBatch,
     const Aead& aead,
     const PacketNumberCipher& headerCipher,
-    TimePoint sendTime) {
+    TimePoint sendTime,
+    std::vector<UnprotectedPacketHeader>& pendingHeaders) {
   const auto packetStart = state.packetStart;
   const auto sconePacketSize = state.sconePacketSize;
   const auto flowIndSize = state.flowIndSize;
@@ -490,15 +491,23 @@ encryptAndWritePacket(
   // Include header back.
   packetBuf->prepend(headerLen);
 
-  auto headerEncryptResult = encryptPacketHeader(
-      headerForm,
-      packetBuf->writableData(),
-      headerLen,
-      packetBuf->data() + headerLen,
-      packetBuf->length() - headerLen,
-      headerCipher);
-  if (!headerEncryptResult.has_value()) {
-    return quic::make_unexpected(headerEncryptResult.error());
+  // The fields go straight into the pending entry. Copying the struct right
+  // after writing it field by field would stall on store forwarding.
+  auto& unprotectedHeader = pendingHeaders.emplace_back();
+  unprotectedHeader.headerForm = headerForm;
+  unprotectedHeader.header = packetBuf->writableData();
+  unprotectedHeader.headerLen = headerLen;
+  unprotectedHeader.encryptedBody = packetBuf->data() + headerLen;
+  unprotectedHeader.bodyLen = packetBuf->length() - headerLen;
+  // The batch protects the headers of its packets right before it sends them.
+  // A priming packet is copied out below, so its header is protected now.
+  if (connection.transportSettings.isPriming) {
+    auto headerEncryptResult =
+        encryptPacketHeaders({&unprotectedHeader, 1}, headerCipher);
+    pendingHeaders.pop_back();
+    if (!headerEncryptResult.has_value()) {
+      return quic::make_unexpected(headerEncryptResult.error());
+    }
   }
   MVCHECK(!packetBuf->isChained());
   auto encodedSize = packetBuf->length();
@@ -563,7 +572,8 @@ encryptAndWriteContinuousMemoryPacket(
     IOBufQuicBatch& ioBufBatch,
     const Aead& aead,
     const PacketNumberCipher& headerCipher,
-    TimePoint sendTime) {
+    TimePoint sendTime,
+    std::vector<UnprotectedPacketHeader>& pendingHeaders) {
   if (!result.has_value()) {
     rollbackContinuousMemoryPacket(connection, state);
     return quic::make_unexpected(result.error());
@@ -611,7 +621,8 @@ encryptAndWriteContinuousMemoryPacket(
       ioBufBatch,
       aead,
       headerCipher,
-      sendTime);
+      sendTime,
+      pendingHeaders);
 }
 
 } // namespace
@@ -1831,35 +1842,55 @@ quic::Expected<void, QuicError> encryptPacketHeader(
     const uint8_t* encryptedBody,
     size_t bodyLen,
     const PacketNumberCipher& headerCipher) {
-  // Header encryption.
-  auto packetNumberLength = parsePacketNumberLength(*header);
-  Sample sample;
-  size_t sampleBytesToUse = kMaxPacketNumEncodingSize - packetNumberLength;
-  // If there were less than 4 bytes in the packet number, some of the payload
-  // bytes will also be skipped during sampling.
-  MVCHECK_GE(bodyLen, sampleBytesToUse + sample.size());
-  encryptedBody += sampleBytesToUse;
-  memcpy(sample.data(), encryptedBody, sample.size());
+  const UnprotectedPacketHeader packet{
+      headerForm, header, headerLen, encryptedBody, bodyLen};
+  return encryptPacketHeaders({&packet, 1}, headerCipher);
+}
 
-  MutableByteRange initialByteRange(header, 1);
-  MutableByteRange packetNumByteRange(
-      header + headerLen - packetNumberLength, packetNumberLength);
-  if (headerForm == HeaderForm::Short) {
-    auto result = headerCipher.encryptShortHeader(
-        ByteRange(sample.data(), sample.size()),
-        initialByteRange,
-        packetNumByteRange);
-    if (!result.has_value()) {
-      return quic::make_unexpected(result.error());
+quic::Expected<void, QuicError> encryptPacketHeaders(
+    std::span<const UnprotectedPacketHeader> packets,
+    const PacketNumberCipher& headerCipher) {
+  // Bounds the stack used for samples and masks. Larger batches take one call
+  // per chunk.
+  constexpr size_t kMaxPacketsPerCall = 64;
+  std::array<uint8_t, kMaxPacketsPerCall * sizeof(Sample)> samples;
+  std::array<uint8_t, kMaxPacketsPerCall * sizeof(HeaderProtectionMask)> masks;
+  while (!packets.empty()) {
+    const auto chunk =
+        packets.first(std::min(packets.size(), kMaxPacketsPerCall));
+    for (size_t i = 0; i < chunk.size(); ++i) {
+      const auto& packet = chunk[i];
+      // If there were less than 4 bytes in the packet number, some of the
+      // payload bytes will also be skipped during sampling.
+      size_t sampleOffset =
+          kMaxPacketNumEncodingSize - parsePacketNumberLength(*packet.header);
+      MVCHECK_GE(packet.bodyLen, sampleOffset + sizeof(Sample));
+      memcpy(
+          samples.data() + i * sizeof(Sample),
+          packet.encryptedBody + sampleOffset,
+          sizeof(Sample));
     }
-  } else {
-    auto result = headerCipher.encryptLongHeader(
-        ByteRange(sample.data(), sample.size()),
-        initialByteRange,
-        packetNumByteRange);
-    if (!result.has_value()) {
-      return quic::make_unexpected(result.error());
+    auto maskResult = headerCipher.computeMasks(
+        ByteRange(samples.data(), chunk.size() * sizeof(Sample)),
+        MutableByteRange(
+            masks.data(), chunk.size() * sizeof(HeaderProtectionMask)));
+    if (!maskResult.has_value()) {
+      return quic::make_unexpected(maskResult.error());
     }
+    for (size_t i = 0; i < chunk.size(); ++i) {
+      const auto& packet = chunk[i];
+      const uint8_t* mask = masks.data() + i * sizeof(HeaderProtectionMask);
+      size_t packetNumberLength = parsePacketNumberLength(*packet.header);
+      packet.header[0] ^= mask[0] &
+          (packet.headerForm == HeaderForm::Short ? ShortHeader::kTypeBitsMask
+                                                  : LongHeader::kTypeBitsMask);
+      uint8_t* packetNumber =
+          packet.header + packet.headerLen - packetNumberLength;
+      for (size_t j = 0; j < packetNumberLength; ++j) {
+        packetNumber[j] ^= mask[j + 1];
+      }
+    }
+    packets = packets.subspan(chunk.size());
   }
   return {};
 }
@@ -2040,6 +2071,15 @@ quic::Expected<WriteQuicDataResult, QuicError> writeConnectionDataToSocket(
       ? connection.transportSettings.writeConnectionDataPacketsLimit
       : connection.transportSettings.maxBatchSize;
 
+  std::vector<UnprotectedPacketHeader> pendingHeaders;
+  pendingHeaders.reserve(batchSize);
+  auto protectPendingHeaders = [&]() -> quic::Expected<void, QuicError> {
+    auto result = encryptPacketHeaders(pendingHeaders, headerCipher);
+    pendingHeaders.clear();
+    return result;
+  };
+  ioBufBatch.setBeforeFlush(protectPendingHeaders);
+
   uint64_t bytesWritten = 0;
   uint64_t shortHeaderPadding = 0;
   [[maybe_unused]] uint64_t shortHeaderPaddingCount = 0;
@@ -2110,7 +2150,8 @@ quic::Expected<WriteQuicDataResult, QuicError> writeConnectionDataToSocket(
           ioBufBatch,
           aead,
           headerCipher,
-          sentTime);
+          sentTime,
+          pendingHeaders);
       if (!ret.has_value()) {
         return quic::make_unexpected(ret.error());
       }
@@ -2150,7 +2191,8 @@ quic::Expected<WriteQuicDataResult, QuicError> writeConnectionDataToSocket(
           ioBufBatch,
           aead,
           headerCipher,
-          sentTime);
+          sentTime,
+          pendingHeaders);
 
       // This is a fatal error vs. a build error.
       if (!ret.has_value()) {

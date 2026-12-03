@@ -9,6 +9,7 @@
 #include <quic/QuicException.h>
 #include <quic/api/QuicBatchWriter.h>
 #include <quic/client/state/ClientStateMachine.h>
+#include <quic/common/FunctionRef.h>
 #include <quic/state/QuicTransportStatsCallback.h>
 
 namespace quic {
@@ -48,6 +49,12 @@ class IOBufQuicBatch {
     return lastRetryableErrno_;
   }
 
+  // Runs before each flush sends the batched packets. The callable must
+  // outlive the batch.
+  void setBeforeFlush(FunctionRef<quic::Expected<void, QuicError>()> callback) {
+    beforeFlush_ = callback;
+  }
+
  private:
   void reset();
 
@@ -66,6 +73,7 @@ class IOBufQuicBatch {
   QuicClientConnectionState::HappyEyeballsState* happyEyeballsState_;
   BufQuicBatchResult result_;
   int lastRetryableErrno_{};
+  FunctionRef<quic::Expected<void, QuicError>()> beforeFlush_;
 };
 
 } // namespace quic

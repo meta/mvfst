@@ -68,6 +68,12 @@ quic::Expected<bool, QuicError> IOBufQuicBatch::flushInternal() {
   if (batchWriter_->empty()) {
     return true;
   }
+  if (beforeFlush_) {
+    auto result = beforeFlush_();
+    if (!result.has_value()) {
+      return quic::make_unexpected(result.error());
+    }
+  }
 
   bool written = false;
   bool firstAddressFailed = false;

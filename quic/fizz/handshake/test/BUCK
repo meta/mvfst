@@ -83,6 +83,7 @@ mvfst_cpp_test(
     supports_static_listing = False,
     deps = [
         "fbsource//xplat/fizz/record:record",
+        "fbsource//xplat/folly:string",
         "fbsource//xplat/folly/portability:gtest",
         "fbsource//xplat/quic/common:string_utils",
         "fbsource//xplat/quic/fizz/handshake:fizz_handshake",

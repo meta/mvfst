@@ -30,6 +30,16 @@ class PacketNumberCipher {
       ByteRange sample) const = 0;
 
   /**
+   * Computes one mask per sample. samples holds one or more 16 byte samples
+   * back to back, and masks receives the masks in the same order, so a caller
+   * can protect a batch of packets with one call. The default calls mask()
+   * once per sample.
+   */
+  [[nodiscard]] virtual quic::Expected<void, QuicError> computeMasks(
+      ByteRange samples,
+      MutableByteRange masks) const;
+
+  /**
    * Decrypts a long header from a sample.
    * sample should be 16 bytes long.
    * initialByte is the initial byte.

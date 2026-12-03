@@ -105,6 +105,41 @@ TEST(QuicBatch, SendmmsgPropagatesSocketErrors) {
   }
 }
 
+TEST(QuicBatch, BeforeFlushFailureDropsTheBatch) {
+  const std::string packet = "packet";
+  folly::EventBase evb;
+  auto qEvb = std::make_shared<FollyQuicEventBase>(&evb);
+  quic::test::MockAsyncUDPSocket sock(qEvb);
+  QuicClientConnectionState conn(
+      FizzClientQuicHandshakeContext::Builder().build());
+  BufAccessor accessor(4096);
+  conn.bufAccessor = &accessor;
+  SocketAddress peerAddress("127.0.0.1", 1234);
+  auto failingHook = []() -> quic::Expected<void, QuicError> {
+    return quic::make_unexpected(
+        QuicError(LocalErrorCode::INTERNAL_ERROR, "header protection failed"));
+  };
+  IOBufQuicBatch batch(
+      BatchWriterPtr(new SendmmsgInplacePacketBatchWriter(conn, 4)),
+      sock,
+      peerAddress,
+      nullptr,
+      nullptr);
+  batch.setBeforeFlush(failingHook);
+  EXPECT_CALL(
+      sock, writem(::testing::_, ::testing::_, ::testing::_, ::testing::_))
+      .Times(0);
+  memcpy(accessor.writableTail(), packet.data(), packet.size());
+  accessor.append(packet.size());
+  ASSERT_TRUE(batch.write(nullptr, packet.size()).has_value());
+
+  // A failed hook drops the batch, so a later flush has nothing to send.
+  EXPECT_TRUE(batch.flush().hasError());
+  EXPECT_EQ(accessor.length(), 0);
+  auto again = batch.flush();
+  ASSERT_TRUE(again.has_value());
+}
+
 class HappyEyeballsBatchTest
     : public ::testing::TestWithParam<std::tuple<QuicBatchingMode, int>> {};
 

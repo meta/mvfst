@@ -15,6 +15,21 @@
 
 namespace quic {
 
+quic::Expected<void, QuicError> PacketNumberCipher::computeMasks(
+    ByteRange samples,
+    MutableByteRange masks) const {
+  MVCHECK_EQ(samples.size(), masks.size());
+  MVCHECK_EQ(samples.size() % sizeof(Sample), 0);
+  for (size_t offset = 0; offset < samples.size(); offset += sizeof(Sample)) {
+    auto maskResult = mask(samples.subpiece(offset, sizeof(Sample)));
+    if (maskResult.hasError()) {
+      return quic::make_unexpected(maskResult.error());
+    }
+    memcpy(masks.data() + offset, maskResult->data(), maskResult->size());
+  }
+  return {};
+}
+
 quic::Expected<void, QuicError> PacketNumberCipher::decipherHeader(
     ByteRange sample,
     MutableByteRange initialByte,
@@ -27,11 +42,12 @@ quic::Expected<void, QuicError> PacketNumberCipher::decipherHeader(
       "quic_packet_number_cipher",
       "invariant_violation: packet number decrypt buffer has invalid size");
   MVCHECK_EQ(packetNumberBytes.size(), kMaxPacketNumEncodingSize);
-  auto maskResult = mask(sample);
+  HeaderProtectionMask headerMask;
+  auto maskResult = computeMasks(
+      sample, MutableByteRange(headerMask.data(), headerMask.size()));
   if (maskResult.hasError()) {
     return quic::make_unexpected(maskResult.error());
   }
-  HeaderProtectionMask headerMask = std::move(maskResult.value());
   // Mask size should be > packet number length + 1.
   PROTO_OOPS_LOG_IF(
       headerMask.size() < 5,
@@ -53,11 +69,12 @@ quic::Expected<void, QuicError> PacketNumberCipher::cipherHeader(
     MutableByteRange packetNumberBytes,
     uint8_t initialByteMask,
     uint8_t /* packetNumLengthMask */) const {
-  auto maskResult = mask(sample);
+  HeaderProtectionMask headerMask;
+  auto maskResult = computeMasks(
+      sample, MutableByteRange(headerMask.data(), headerMask.size()));
   if (maskResult.hasError()) {
     return quic::make_unexpected(maskResult.error());
   }
-  HeaderProtectionMask headerMask = std::move(maskResult.value());
   // Mask size should be > packet number length + 1.
   PROTO_OOPS_LOG_IF(
       headerMask.size() < kMaxPacketNumEncodingSize + 1,

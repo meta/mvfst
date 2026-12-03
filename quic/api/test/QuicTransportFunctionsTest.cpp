@@ -7213,4 +7213,51 @@ TEST_F(
       generic.conn->outstandings.packets.size());
 }
 
+TEST(EncryptPacketHeadersTest, MatchesPacketNumberCipher) {
+  auto cipherResult = FizzCryptoFactory().makePacketNumberCipher(
+      fizz::CipherSuite::TLS_AES_128_GCM_SHA256);
+  ASSERT_TRUE(cipherResult.has_value());
+  auto& cipher = *cipherResult.value();
+  const std::array<uint8_t, 16> key{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  ASSERT_FALSE(cipher.setKey(ByteRange(key.data(), key.size())).hasError());
+
+  // More packets than one mask computation covers, with both header forms
+  // and every packet number length. Each header ends with its packet number.
+  constexpr size_t kPackets = 70;
+  constexpr size_t kHeaderLen = 8;
+  constexpr size_t kBodyLen = 24;
+  std::vector<std::array<uint8_t, kHeaderLen>> headers(kPackets);
+  std::vector<std::array<uint8_t, kBodyLen>> bodies(kPackets);
+  std::vector<UnprotectedPacketHeader> packets;
+  for (size_t i = 0; i < kPackets; ++i) {
+    const auto form = i % 2 ? HeaderForm::Short : HeaderForm::Long;
+    for (size_t j = 0; j < kHeaderLen; ++j) {
+      headers[i][j] = static_cast<uint8_t>(i * 13 + j);
+    }
+    headers[i][0] = (form == HeaderForm::Short ? 0x40 : 0xc0) | (i % 4);
+    for (size_t j = 0; j < kBodyLen; ++j) {
+      bodies[i][j] = static_cast<uint8_t>(i * 31 + j * 7);
+    }
+    packets.push_back(
+        {form, headers[i].data(), kHeaderLen, bodies[i].data(), kBodyLen});
+  }
+  auto expected = headers;
+  for (size_t i = 0; i < kPackets; ++i) {
+    const size_t packetNumberLength = i % 4 + 1;
+    const ByteRange sample(bodies[i].data() + 4 - packetNumberLength, 16);
+    MutableByteRange initialByte(expected[i].data(), 1);
+    MutableByteRange packetNumber(
+        expected[i].data() + kHeaderLen - packetNumberLength,
+        packetNumberLength);
+    auto result = packets[i].headerForm == HeaderForm::Short
+        ? cipher.encryptShortHeader(sample, initialByte, packetNumber)
+        : cipher.encryptLongHeader(sample, initialByte, packetNumber);
+    ASSERT_FALSE(result.hasError());
+  }
+
+  ASSERT_FALSE(encryptPacketHeaders(packets, cipher).hasError());
+
+  EXPECT_EQ(headers, expected);
+}
+
 } // namespace quic::test

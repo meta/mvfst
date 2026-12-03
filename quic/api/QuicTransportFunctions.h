@@ -17,6 +17,8 @@
 #include <quic/handshake/TransportParameters.h>
 #include <quic/state/StateData.h>
 
+#include <span>
+
 // Function to schedule writing data to socket. Return number of packets
 // successfully scheduled
 namespace quic {
@@ -301,6 +303,24 @@ quic::Expected<void, QuicError> encryptPacketHeader(
     size_t headerLen,
     const uint8_t* encryptedBody,
     size_t bodyLen,
+    const PacketNumberCipher& headerCipher);
+
+// A packet with an encrypted payload whose header is not protected yet.
+struct UnprotectedPacketHeader {
+  HeaderForm headerForm;
+  uint8_t* header;
+  size_t headerLen;
+  const uint8_t* encryptedBody;
+  size_t bodyLen;
+};
+
+/**
+ * Encrypts the headers of several packets like encryptPacketHeader, computing
+ * their masks together. A batch writer can protect all of its packets before
+ * the flush with one call.
+ */
+quic::Expected<void, QuicError> encryptPacketHeaders(
+    std::span<const UnprotectedPacketHeader> packets,
     const PacketNumberCipher& headerCipher);
 
 /**
