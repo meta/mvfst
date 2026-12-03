@@ -25,7 +25,10 @@ void IntervalSet<T, Unit, Container>::insert(
   auto endIt = intersectionRange.second;
   if (firstIt == endIt) {
     insertVersion_++;
-    container_type::insert(firstIt, std::move(interval));
+    // Callers usually build the interval right before this call. Copying it
+    // as a whole reads it back with one wide load that cannot be forwarded
+    // from the two field stores, which stalls the CPU.
+    container_type::emplace(firstIt, interval.start, interval.end);
     return;
   }
   // Merge from first to last

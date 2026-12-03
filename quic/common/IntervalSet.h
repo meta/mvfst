@@ -10,6 +10,8 @@
 #include <quic/common/MvfstLogging.h>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
+#include <utility>
 
 #include <quic/common/CircularDeque.h>
 #include <quic/common/Expected.h>
@@ -91,6 +93,21 @@ class IntervalSet : private Container<Interval<T, Unit>> {
   IntervalSet() = default;
 
   IntervalSet(std::initializer_list<interval_type> intervals);
+
+  IntervalSet(const IntervalSet&) = default;
+  IntervalSet& operator=(const IntervalSet&) = default;
+  IntervalSet& operator=(IntervalSet&&) = default;
+
+  // Moving an empty set leaves the source's storage alone. Sets are often
+  // moved right after they are constructed, and copying inline storage that
+  // was just partly written stalls store forwarding.
+  IntervalSet(IntervalSet&& other) noexcept(
+      std::is_nothrow_move_assignable_v<container_type>)
+      : insertVersion_(other.insertVersion_) {
+    if (!other.empty()) {
+      container_type::operator=(std::move(static_cast<container_type&>(other)));
+    }
+  }
 
   // Range-based for loops expect begin and end to be available, and there's no
   // way to force them to instead use cbegin and cend. To provide support for
