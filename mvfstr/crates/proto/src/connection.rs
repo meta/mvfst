@@ -482,6 +482,9 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     /// The events counted since the last `take_counters`, but those the streams and the
     /// received-packet tracking count.
     counters: ConnCounters,
+    /// The low 32 bits of the datagram drop totals `gather_counters` last folded into `counters`.
+    /// Fewer than 2^32 drops come between two folds, so a wrapping difference is exact.
+    dgram_dropped_seen: (u32, u32),
     /// The rustls error behind a local TLS failure.
     local_tls_error: Option<Box<rustls::Error>>,
     /// The Retry a client followed.
@@ -710,6 +713,7 @@ impl<P: Prioritizer> Connection<P> {
                 paths_added: 1,
                 ..ConnCounters::default()
             },
+            dgram_dropped_seen: (0, 0),
             local_tls_error: None,
             retry: None,
             token_issue: None,
@@ -1548,6 +1552,17 @@ impl<P: Prioritizer> Connection<P> {
         }
         self.counters
             .add_streams(std::mem::take(&mut self.sources.streams.streams.counters));
+        let dgram = self.datagram_stats();
+        let dropped = (dgram.send_dropped as u32, dgram.recv_dropped as u32);
+        add(
+            &mut self.counters.datagram_send_dropped,
+            dropped.0.wrapping_sub(self.dgram_dropped_seen.0),
+        );
+        add(
+            &mut self.counters.datagram_recv_dropped,
+            dropped.1.wrapping_sub(self.dgram_dropped_seen.1),
+        );
+        self.dgram_dropped_seen = dropped;
     }
 
     /// Paces at the congestion controller's rate for the current window and RTT. An unpaced
@@ -2500,6 +2515,11 @@ pub struct ConnCounters {
     /// those that answer the peer's STOP_SENDING without waiting for the application
     /// (`stream_reset_reason_*`, as mvfst counts its `resetStream` calls).
     pub local_resets: ResetCodes,
+    /// Datagrams dropped unsent from a full send queue, or unsendable at their transmit
+    /// attempt (`datagram_write_dropped`).
+    pub datagram_send_dropped: u32,
+    /// Received datagrams dropped unread from a full receive queue (`datagram_read_dropped`).
+    pub datagram_recv_dropped: u32,
 }
 
 /// Counts by application error code: up to [`CAPACITY`](Self::CAPACITY) codes in the order they

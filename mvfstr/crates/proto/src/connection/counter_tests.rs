@@ -138,6 +138,58 @@ fn take_counters_hands_over_each_stream_count_once() {
     assert_eq!(server.take_counters(), ConnCounters::default());
 }
 
+/// Queues `data` on the client's send queue, and hands the server a DATAGRAM frame of `data` in
+/// a 1-RTT packet numbered `pn`.
+fn queue_datagram_on_both(pair: &mut Pair, pn: u64, data: &'static [u8]) {
+    let client = pair.client.conn_mut();
+    client
+        .send_datagram(&[Bytes::from_static(data)], ORDER, None)
+        .unwrap();
+    let frame = [Frame::Datagram {
+        data,
+        with_length: true,
+    }];
+    let packet = Forge::of(client, Space::Data, pn, &frame).seal(client);
+    let summary = deliver(pair.server.conn_mut(), pair.now, client_addr(), packet);
+    assert_eq!(summary.packets, 1);
+}
+
+/// Takes the counters of both sides, and returns the datagrams the client dropped unsent and those
+/// the server dropped unread.
+fn take_datagram_drops(pair: &mut Pair) -> (u32, u32) {
+    (
+        pair.client.conn_mut().take_counters().datagram_send_dropped,
+        pair.server.conn_mut().take_counters().datagram_recv_dropped,
+    )
+}
+
+#[test]
+fn take_counters_hands_over_each_datagram_drop_once() {
+    let transport = config(|c| {
+        c.max_datagram_frame_size(65535)
+            .datagram_send_queue(1)
+            .datagram_recv_queue(1)
+    });
+    let (_, mut pair) = handshake(Setup::default().transport(transport).pair());
+    let pn = pair.client.conn().recovery.space(Space::Data).next_pn();
+    // The client does not send and the server does not read, so each datagram after the first
+    // overflows both one-datagram queues.
+    queue_datagram_on_both(&mut pair, pn, b"one");
+    assert_eq!(take_datagram_drops(&mut pair), (0, 0));
+    queue_datagram_on_both(&mut pair, pn + 1, b"two");
+    assert_eq!(take_datagram_drops(&mut pair), (1, 1));
+    assert_eq!(take_datagram_drops(&mut pair), (0, 0), "already taken");
+    queue_datagram_on_both(&mut pair, pn + 2, b"three");
+    assert_eq!(
+        take_datagram_drops(&mut pair),
+        (1, 1),
+        "the drop since the last take, not the total"
+    );
+    let client = pair.client.conn().datagram_stats().send_dropped;
+    let server = pair.server.conn().datagram_stats().recv_dropped;
+    assert_eq!((client, server), (2, 2), "the queues' totals");
+}
+
 #[test]
 fn the_replayed_drop_counts_stay_at_their_maximum() {
     let mut counters = ConnCounters::default();

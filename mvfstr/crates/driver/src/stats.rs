@@ -338,6 +338,10 @@ conn_totals! {
     ack_timestamps_draft,
     /// Instrumentation records skipped because their buffer was full.
     tap_overflows,
+    /// Datagrams dropped unsent (`datagram_write_dropped`).
+    datagram_send_dropped,
+    /// Received datagrams dropped unread (`datagram_read_dropped`).
+    datagram_recv_dropped,
 }
 
 /// What one endpoint driver counted, for mvfst's QUIC stats; the name each field feeds is in its

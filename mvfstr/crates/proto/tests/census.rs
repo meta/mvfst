@@ -143,7 +143,7 @@ const CHAIN_IDLE_CLIENT: usize = 13_829;
 /// The driver keeps each connection's entry inline in a slab of 64-slot chunks. If each entry were
 /// a heap box of its own, the allocator's size class for that box, such as jemalloc's, would decide
 /// the real cost.
-const CONNECTION_INLINE: usize = 7_648;
+const CONNECTION_INLINE: usize = 7_664;
 
 /// Returns what ring adds to the heap of a connection on `side` when it is the only crypto
 /// backend: ring keeps its keys in Rust allocations, where aws-lc-rs keeps them in C.
