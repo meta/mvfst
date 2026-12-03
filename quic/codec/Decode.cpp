@@ -1469,16 +1469,15 @@ quic::Expected<ShortHeader, TransportErrorCode> parseShortHeader(
     // Specs asks this to be PROTOCOL_VIOLATION
     return quic::make_unexpected(TransportErrorCode::PROTOCOL_VIOLATION);
   }
-  auto invariant =
-      parseShortHeaderInvariants(initialByte, cursor, dstConnIdSize);
-  if (!invariant) {
-    MVVLOG(5) << "Error parsing short header invariant";
+  auto connId = ConnectionId::create(cursor, dstConnIdSize);
+  if (connId.hasError()) {
+    MVVLOG(5) << "Error parsing short header connection id";
     return quic::make_unexpected(TransportErrorCode::FRAME_ENCODING_ERROR);
   }
   auto protectionType = initialByte & ShortHeader::kKeyPhaseMask
       ? ProtectionType::KeyPhaseOne
       : ProtectionType::KeyPhaseZero;
-  return ShortHeader(protectionType, std::move(invariant->destinationConnId));
+  return ShortHeader(protectionType, std::move(*connId));
 }
 
 } // namespace quic
