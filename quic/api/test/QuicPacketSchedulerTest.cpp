@@ -6286,6 +6286,466 @@ TEST_F(QuicPacketSchedulerTest, EphemeralFlowWithStreamInterleaving) {
   EXPECT_EQ(0, conn.datagramState.flowManager.getFlowCount());
 }
 
+struct StreamOnlyPacketParams {
+  ProtectionType keyPhase{ProtectionType::KeyPhaseZero};
+  ConnectionId dstConnId{getTestConnectionId()};
+  uint32_t remainingBytes{kDefaultUDPSendPacketLen};
+  uint8_t cipherOverhead{16};
+  uint32_t writableBytes{kDefaultUDPSendPacketLen - 16};
+};
+
+struct WrittenPacket {
+  std::vector<uint8_t> bytes;
+  Optional<RegularQuicWritePacket> packet;
+  uint32_t headerLength{0};
+  bool streamOnly{false};
+};
+
+// Writes the same packets on two identical connections, one the way the write
+// loop does and one through scheduleFramesForPacket() only, and compares them.
+class StreamOnlyPacketTest : public Test {
+ protected:
+  std::unique_ptr<QuicClientConnectionState> createConn(
+      uint64_t streamWindow = 1000000,
+      uint64_t connWindow = 1000000) {
+    auto conn = std::make_unique<QuicClientConnectionState>(
+        FizzClientQuicHandshakeContext::Builder().build());
+    initializePathManagerState(*conn);
+    MVCHECK(
+        !conn->streamManager->setMaxLocalBidirectionalStreams(100).hasError());
+    conn->flowControlState.peerAdvertisedMaxOffset = connWindow;
+    conn->flowControlState.peerAdvertisedInitialMaxStreamOffsetBidiRemote =
+        streamWindow;
+    // Both connections need the same packet numbers.
+    conn->ackStates.appDataAckState.nextPacketNum = 0;
+    conn->transportSettings.skipOneInNPacketSequenceNumber = 0;
+    bufAccessors_.push_back(
+        std::make_unique<BufAccessor>(kDefaultMaxUDPPayload));
+    conn->bufAccessor = bufAccessors_.back().get();
+    return conn;
+  }
+
+  static FrameScheduler createScheduler(QuicClientConnectionState& conn) {
+    return std::move(
+               FrameScheduler::Builder(
+                   conn,
+                   EncryptionLevel::AppData,
+                   PacketNumberSpace::AppData,
+                   "test")
+                   .streamFrames()
+                   .resetFrames()
+                   .windowUpdateFrames()
+                   .blockedFrames()
+                   .simpleFrames()
+                   .pathValidationFrames(conn.currentPathId)
+                   .pingFrames()
+                   .datagramFrames()
+                   .immediateAckFrames()
+                   .timestampFrames()
+                   .ackFrames()
+                   .cryptoFrames())
+        .build();
+  }
+
+  // Writes the next packet. With allowStreamOnly set, writeStreamOnlyPacket()
+  // gets the first chance to write it, as in the write loop.
+  static WrittenPacket writeNextPacket(
+      QuicClientConnectionState& conn,
+      bool allowStreamOnly,
+      const StreamOnlyPacketParams& params) {
+    auto& bufAccessor = *conn.bufAccessor;
+    auto scheduler = createScheduler(conn);
+    auto packetNum = getNextPacketNum(conn, PacketNumberSpace::AppData);
+    PacketHeader header =
+        ShortHeader(params.keyPhase, params.dstConnId, packetNum);
+    auto largestAcked = getPacketNumberEncodingBase(
+        conn, PacketNumberSpace::AppData, packetNum);
+    WrittenPacket written;
+    if (allowStreamOnly) {
+      auto packet = scheduler.writeStreamOnlyPacket(
+          bufAccessor,
+          params.remainingBytes,
+          header,
+          largestAcked,
+          params.cipherOverhead,
+          params.writableBytes);
+      if (packet) {
+        written.bytes.assign(bufAccessor.data(), bufAccessor.tail());
+        written.packet.emplace(std::move(packet->packet));
+        written.headerLength = packet->headerLength;
+        written.streamOnly = true;
+        return written;
+      }
+      EXPECT_EQ(bufAccessor.length(), 0);
+    }
+    InplaceQuicPacketBuilder builder(
+        bufAccessor, params.remainingBytes, std::move(header), largestAcked);
+    builder.accountForCipherOverhead(params.cipherOverhead);
+    auto result = scheduler.scheduleFramesForPacket(
+        std::move(builder), params.writableBytes);
+    EXPECT_FALSE(result.hasError());
+    if (result.hasError() || !result->packet ||
+        result->packet->packet.frames.empty()) {
+      return written;
+    }
+    written.bytes.assign(bufAccessor.data(), bufAccessor.tail());
+    written.headerLength = result->packet->header.length();
+    written.packet.emplace(std::move(result->packet->packet));
+    return written;
+  }
+
+  // Sends the packet so that the connection moves on to the next one.
+  static void markSent(
+      QuicClientConnectionState& conn,
+      const WrittenPacket& written,
+      const StreamOnlyPacketParams& params) {
+    ASSERT_TRUE(written.packet.has_value());
+    auto result = updateConnection(
+        conn,
+        *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
+        std::nullopt,
+        RegularQuicWritePacket(*written.packet),
+        Clock::now(),
+        written.bytes.size() + params.cipherOverhead,
+        written.bytes.size() - written.headerLength + params.cipherOverhead);
+    ASSERT_FALSE(result.hasError());
+    conn.bufAccessor->clear();
+  }
+
+  static void expectSamePacket(
+      const WrittenPacket& actual,
+      const WrittenPacket& expected) {
+    EXPECT_EQ(actual.bytes, expected.bytes);
+    EXPECT_EQ(actual.headerLength, expected.headerLength);
+    ASSERT_TRUE(actual.packet.has_value());
+    ASSERT_TRUE(expected.packet.has_value());
+    EXPECT_EQ(
+        actual.packet->header.getPacketSequenceNum(),
+        expected.packet->header.getPacketSequenceNum());
+    EXPECT_EQ(
+        actual.packet->header.getProtectionType(),
+        expected.packet->header.getProtectionType());
+    EXPECT_EQ(actual.packet->empty, expected.packet->empty);
+    ASSERT_EQ(actual.packet->frames.size(), expected.packet->frames.size());
+    for (size_t i = 0; i < actual.packet->frames.size(); ++i) {
+      const auto& actualFrame = actual.packet->frames[i];
+      const auto& expectedFrame = expected.packet->frames[i];
+      ASSERT_EQ(actualFrame.type(), expectedFrame.type());
+      if (const auto* streamFrame = actualFrame.asWriteStreamFrame()) {
+        EXPECT_EQ(*streamFrame, *expectedFrame.asWriteStreamFrame());
+      } else if (const auto* padding = actualFrame.asPaddingFrame()) {
+        EXPECT_EQ(*padding, *expectedFrame.asPaddingFrame());
+      }
+    }
+  }
+
+  static void expectSameWriteQueue(
+      QuicClientConnectionState& actual,
+      QuicClientConnectionState& expected) {
+    auto& actualQueue = actual.streamManager->writeQueue();
+    auto& expectedQueue = expected.streamManager->writeQueue();
+    ASSERT_EQ(actualQueue.empty(), expectedQueue.empty());
+    if (!actualQueue.empty()) {
+      EXPECT_EQ(
+          actualQueue.peekNextScheduledID().asUint64(),
+          expectedQueue.peekNextScheduledID().asUint64());
+    }
+  }
+
+  // Writes packets on both connections until the generic one has nothing left
+  // to send, comparing each pair, and returns how many stream-only packets the
+  // first connection wrote.
+  static size_t writeAndCompare(
+      QuicClientConnectionState& fast,
+      QuicClientConnectionState& generic,
+      const std::function<StreamOnlyPacketParams(size_t)>& paramsForPacket,
+      size_t maxPackets = 100) {
+    size_t streamOnlyPackets = 0;
+    for (size_t i = 0; i < maxPackets; ++i) {
+      SCOPED_TRACE(fmt::format("packet {}", i));
+      if (!createScheduler(generic).hasData()) {
+        EXPECT_FALSE(createScheduler(fast).hasData());
+        break;
+      }
+      auto params = paramsForPacket(i);
+      auto actual = writeNextPacket(fast, true, params);
+      auto expected = writeNextPacket(generic, false, params);
+      expectSamePacket(actual, expected);
+      streamOnlyPackets += actual.streamOnly ? 1 : 0;
+      markSent(fast, actual, params);
+      markSent(generic, expected, params);
+      expectSameWriteQueue(fast, generic);
+    }
+    return streamOnlyPackets;
+  }
+
+  static void writeToStream(
+      QuicClientConnectionState& conn,
+      StreamId id,
+      size_t length,
+      bool eof,
+      std::optional<HTTPPriorityQueue::Priority> priority = std::nullopt) {
+    auto* stream = conn.streamManager->findStream(id);
+    if (!stream) {
+      id = createStream(conn, priority);
+      stream = conn.streamManager->findStream(id);
+    }
+    // The same seed gives both connections the same data.
+    std::string data(length, 'a');
+    for (size_t i = 0; i < length; ++i) {
+      data[i] = static_cast<char>('a' + (i * 7 + id) % 26);
+    }
+    ASSERT_FALSE(
+        writeDataToQuicStream(*stream, folly::IOBuf::copyBuffer(data), eof)
+            .hasError());
+  }
+
+  // writeStreamOnlyPacket() must decline without changing anything the
+  // generic path then uses.
+  static void expectDeclined(
+      QuicClientConnectionState& conn,
+      PacketHeader& header) {
+    const auto packetNum = header.getPacketSequenceNum();
+    const auto pendingBytes =
+        conn.streamManager->findStream(0)->pendingWrites.chainLength();
+    StreamOnlyPacketParams params;
+    EXPECT_FALSE(createScheduler(conn)
+                     .writeStreamOnlyPacket(
+                         *conn.bufAccessor,
+                         params.remainingBytes,
+                         header,
+                         0,
+                         params.cipherOverhead,
+                         params.writableBytes)
+                     .has_value());
+    EXPECT_EQ(conn.bufAccessor->length(), 0);
+    EXPECT_EQ(header.getPacketSequenceNum(), packetNum);
+    EXPECT_EQ(
+        conn.streamManager->findStream(0)->pendingWrites.chainLength(),
+        pendingBytes);
+  }
+
+  std::vector<std::unique_ptr<BufAccessor>> bufAccessors_;
+};
+
+TEST_F(StreamOnlyPacketTest, FullPacketsMatchScheduledPackets) {
+  auto fast = createConn();
+  auto generic = createConn();
+  // Enough data for offsets that need 1, 2 and 4 byte encodings.
+  for (auto* conn : {fast.get(), generic.get()}) {
+    writeToStream(*conn, 0, 40000, false);
+  }
+  StreamOnlyPacketParams params;
+  auto streamOnly =
+      writeAndCompare(*fast, *generic, [&](size_t) { return params; });
+  // Every packet but the last, partial one carries only new data.
+  EXPECT_GT(streamOnly, 30);
+  EXPECT_FALSE(fast->streamManager->hasWritable());
+}
+
+TEST_F(StreamOnlyPacketTest, HeaderVariantsMatchScheduledPackets) {
+  struct Case {
+    ProtectionType keyPhase;
+    ConnectionId dstConnId;
+    PacketNum firstPacketNum;
+    uint8_t cipherOverhead;
+  };
+
+  const std::vector<Case> cases = {
+      {ProtectionType::KeyPhaseOne, getTestConnectionId(), 0, 16},
+      {ProtectionType::KeyPhaseZero, ConnectionId::createZeroLength(), 0, 16},
+      {ProtectionType::KeyPhaseZero, getTestConnectionId(), 1 << 20, 16},
+      {ProtectionType::KeyPhaseOne, getTestConnectionId(), 1 << 28, 0},
+  };
+  for (size_t c = 0; c < cases.size(); ++c) {
+    SCOPED_TRACE(fmt::format("case {}", c));
+    const auto& testCase = cases[c];
+    auto fast = createConn();
+    auto generic = createConn();
+    for (auto* conn : {fast.get(), generic.get()}) {
+      conn->ackStates.appDataAckState.nextPacketNum = testCase.firstPacketNum;
+      writeToStream(*conn, 0, 5000, false);
+    }
+    StreamOnlyPacketParams params{
+        .keyPhase = testCase.keyPhase,
+        .dstConnId = testCase.dstConnId,
+        .cipherOverhead = testCase.cipherOverhead,
+        .writableBytes = static_cast<uint32_t>(
+            kDefaultUDPSendPacketLen - testCase.cipherOverhead)};
+    EXPECT_GT(
+        writeAndCompare(*fast, *generic, [&](size_t) { return params; }), 2);
+  }
+}
+
+TEST_F(StreamOnlyPacketTest, WritableBytesLimitMatchesScheduledPackets) {
+  auto fast = createConn();
+  auto generic = createConn();
+  for (auto* conn : {fast.get(), generic.get()}) {
+    writeToStream(*conn, 0, 5000, false);
+  }
+  // The congestion controller leaves less than a packet, then barely more
+  // than the header.
+  const std::vector<uint32_t> writableBytes = {700, 300, 40, 25, 20, 1200};
+  auto streamOnly = writeAndCompare(*fast, *generic, [&](size_t i) {
+    StreamOnlyPacketParams params;
+    params.writableBytes = writableBytes[i % writableBytes.size()];
+    return params;
+  });
+  EXPECT_GT(streamOnly, 4);
+}
+
+TEST_F(StreamOnlyPacketTest, FlowControlLimitMatchesScheduledPackets) {
+  for (uint64_t streamWindow : {2400, 2433, 5000}) {
+    SCOPED_TRACE(fmt::format("stream window {}", streamWindow));
+    auto fast = createConn(streamWindow, 3000);
+    auto generic = createConn(streamWindow, 3000);
+    for (auto* conn : {fast.get(), generic.get()}) {
+      writeToStream(*conn, 0, 10000, false);
+    }
+    StreamOnlyPacketParams params;
+    EXPECT_GT(
+        writeAndCompare(*fast, *generic, [&](size_t) { return params; }), 0);
+  }
+}
+
+TEST_F(StreamOnlyPacketTest, FinThatFillsThePacket) {
+  auto fast = createConn();
+  auto generic = createConn();
+  for (auto* conn : {fast.get(), generic.get()}) {
+    writeToStream(*conn, 0, 3000, true);
+  }
+  StreamOnlyPacketParams params;
+  for (size_t i = 0; i < 2; ++i) {
+    auto actual = writeNextPacket(*fast, true, params);
+    auto expected = writeNextPacket(*generic, false, params);
+    expectSamePacket(actual, expected);
+    EXPECT_TRUE(actual.streamOnly);
+    markSent(*fast, actual, params);
+    markSent(*generic, expected, params);
+  }
+  // Leave exactly enough writable bytes for the rest of the data, so that the
+  // frame both ends the packet and carries FIN.
+  auto* stream = fast->streamManager->findStream(0);
+  const auto pendingBytes = stream->pendingWrites.chainLength();
+  const auto frameHeaderLength = 1 + getQuicIntegerSize(stream->id).value() +
+      getQuicIntegerSize(stream->currentWriteOffset).value();
+  const auto headerLength = 1 + params.dstConnId.size() + 1;
+  params.writableBytes = headerLength + frameHeaderLength + pendingBytes;
+  auto actual = writeNextPacket(*fast, true, params);
+  auto expected = writeNextPacket(*generic, false, params);
+  expectSamePacket(actual, expected);
+  ASSERT_TRUE(actual.streamOnly);
+  ASSERT_EQ(actual.packet->frames.size(), 1);
+  EXPECT_TRUE(actual.packet->frames[0].asWriteStreamFrame()->fin);
+}
+
+TEST_F(StreamOnlyPacketTest, IncrementalStreamsMatchScheduledPackets) {
+  auto fast = createConn();
+  auto generic = createConn();
+  for (auto* conn : {fast.get(), generic.get()}) {
+    for (StreamId id : {0, 4, 8}) {
+      writeToStream(
+          *conn, id, 6000, true, HTTPPriorityQueue::Priority(3, true));
+    }
+  }
+  StreamOnlyPacketParams params;
+  EXPECT_GT(
+      writeAndCompare(*fast, *generic, [&](size_t) { return params; }), 10);
+}
+
+TEST_F(StreamOnlyPacketTest, OtherPendingFramesUseScheduledPackets) {
+  const std::vector<
+      std::pair<const char*, std::function<void(QuicClientConnectionState&)>>>
+      setups = {
+          {"ack", [](auto& conn) { addPlainAckState(conn); }},
+          {"conn window update",
+           [](auto& conn) { conn.pendingEvents.connWindowUpdate = true; }},
+          {"stream window update",
+           [](auto& conn) { conn.streamManager->queueWindowUpdate(0); }},
+          {"data blocked",
+           [](auto& conn) { conn.pendingEvents.sendDataBlocked = true; }},
+          {"stream blocked",
+           [](auto& conn) { conn.streamManager->queueBlocked(0, 0); }},
+          {"reset",
+           [](auto& conn) {
+             conn.pendingEvents.resets.emplace(
+                 4, RstStreamFrame(4, GenericApplicationErrorCode::UNKNOWN, 0));
+           }},
+          {"simple frame",
+           [](auto& conn) {
+             conn.pendingEvents.frames.emplace_back(HandshakeDoneFrame());
+           }},
+          {"ping", [](auto& conn) { conn.pendingEvents.sendPing = true; }},
+          {"immediate ack",
+           [](auto& conn) { conn.pendingEvents.requestImmediateAck = true; }},
+          {"crypto data",
+           [](auto& conn) {
+             writeDataToQuicStream(
+                 conn.cryptoState->oneRttStream,
+                 folly::IOBuf::copyBuffer("ticket"));
+           }},
+          {"timestamps",
+           [](auto& conn) {
+             conn.transportSettings.oneRttTimestampFrameWriteMode =
+                 TimestampFrameWriteMode::Opportunistic;
+             conn.peerTimestampFrameState.canReceive = true;
+           }},
+          {"fixed padding",
+           [](auto& conn) {
+             conn.transportSettings.fixedShortHeaderPadding = 1;
+           }},
+          {"lost data",
+           [](auto& conn) {
+             auto* stream = conn.streamManager->findStream(0);
+             stream->lossBuffer.emplace_back(
+                 ChainedByteRangeHead(folly::IOBuf::copyBuffer("lost")),
+                 0,
+                 false);
+             conn.streamManager->updateWritableStreams(*stream);
+           }},
+          {"control stream",
+           [](auto& conn) {
+             auto* control =
+                 conn.streamManager->createNextBidirectionalStream().value();
+             conn.streamManager->setStreamAsControl(*control);
+             ASSERT_FALSE(
+                 writeDataToQuicStream(
+                     *control, folly::IOBuf::copyBuffer("control"), false)
+                     .hasError());
+           }},
+      };
+  for (const auto& [name, setup] : setups) {
+    SCOPED_TRACE(name);
+    auto conn = createConn();
+    writeToStream(*conn, 0, 5000, false);
+    setup(*conn);
+    PacketHeader header =
+        ShortHeader(ProtectionType::KeyPhaseZero, getTestConnectionId(), 0);
+    expectDeclined(*conn, header);
+  }
+}
+
+TEST_F(StreamOnlyPacketTest, PacketsThatDoNotFillUseScheduledPackets) {
+  auto conn = createConn();
+  writeToStream(*conn, 0, 100, false);
+  PacketHeader header =
+      ShortHeader(ProtectionType::KeyPhaseZero, getTestConnectionId(), 0);
+  expectDeclined(*conn, header);
+
+  writeToStream(*conn, 0, 5000, false);
+  PacketHeader longHeader = LongHeader(
+      LongHeader::Types::ZeroRtt,
+      getTestConnectionId(1),
+      getTestConnectionId(),
+      0,
+      QuicVersion::MVFST);
+  expectDeclined(*conn, longHeader);
+
+  auto limited = createConn(500);
+  writeToStream(*limited, 0, 5000, false);
+  expectDeclined(*limited, header);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     QuicPacketSchedulerTest,
     QuicPacketSchedulerTest,

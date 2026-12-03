@@ -1119,7 +1119,7 @@ struct ShortHeader {
    */
   ShortHeader(
       ProtectionType protectionType,
-      ConnectionId connId,
+      const ConnectionId& connId,
       PacketNum packetNum);
 
   [[nodiscard]] ProtectionType getProtectionType() const;
@@ -1150,6 +1150,12 @@ struct PacketHeader {
 
   /* implicit */ PacketHeader(LongHeader&& longHeader);
   /* implicit */ PacketHeader(ShortHeader&& shortHeader);
+
+  // Builds a short header for writing in place.
+  PacketHeader(
+      ProtectionType protectionType,
+      const ConnectionId& connId,
+      PacketNum packetNum);
 
   PacketHeader(PacketHeader&& other) noexcept;
   PacketHeader(const PacketHeader& other);

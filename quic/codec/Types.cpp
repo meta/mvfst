@@ -34,6 +34,14 @@ PacketHeader::PacketHeader(LongHeader&& longHeaderIn)
   new (&longHeader) LongHeader(std::move(longHeaderIn));
 }
 
+PacketHeader::PacketHeader(
+    ProtectionType protectionType,
+    const ConnectionId& connId,
+    PacketNum packetNum)
+    : headerForm_(HeaderForm::Short) {
+  new (&shortHeader) ShortHeader(protectionType, connId, packetNum);
+}
+
 PacketHeader::PacketHeader(const PacketHeader& other)
     : headerForm_(other.headerForm_) {
   switch (other.headerForm_) {
@@ -253,9 +261,9 @@ ShortHeaderInvariant::ShortHeaderInvariant(ConnectionId dcid)
 
 ShortHeader::ShortHeader(
     ProtectionType protectionType,
-    ConnectionId connId,
+    const ConnectionId& connId,
     PacketNum packetNum)
-    : protectionType_(protectionType), connectionId_(std::move(connId)) {
+    : protectionType_(protectionType), connectionId_(connId) {
   MVCHECK(
       protectionType_ == ProtectionType::KeyPhaseZero ||
           protectionType_ == ProtectionType::KeyPhaseOne,

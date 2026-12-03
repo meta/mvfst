@@ -598,6 +598,95 @@ FrameScheduler::scheduleFramesForPacket(
       transmissionReason_);
 }
 
+Optional<StreamOnlyPacket> FrameScheduler::writeStreamOnlyPacket(
+    BufAccessor& bufAccessor,
+    uint32_t remainingBytes,
+    PacketHeader& header,
+    PacketNum largestAckedPacketNum,
+    uint8_t cipherOverhead,
+    uint32_t writableBytes) {
+  const ShortHeader* shortHeader = header.asShort();
+  if (!shortHeader || !streamFrameScheduler_ ||
+      remainingBytes <= cipherOverhead || hasNonStreamFrames()) {
+    return std::nullopt;
+  }
+  auto* stream = streamFrameScheduler_->nextStreamWithOnlyNewData();
+  if (!stream) {
+    return std::nullopt;
+  }
+  // The buffer only grows once the packet is complete, so returning early
+  // leaves it as it was.
+  BufWriter writer(bufAccessor.writableTail(), remainingBytes);
+  uint32_t spaceLeft = remainingBytes - cipherOverhead;
+  const auto packetNumEncoding =
+      encodeShortHeader(*shortHeader, writer, spaceLeft, largestAckedPacketNum);
+  if (!packetNumEncoding) {
+    return std::nullopt;
+  }
+  const auto headerLength = static_cast<uint32_t>(writer.getBytesWritten());
+  // scheduleFramesForPacket() also limits the frames to the writable bytes
+  // left after the header.
+  const uint32_t frameSpace = std::min(
+      spaceLeft,
+      writableBytes > headerLength ? writableBytes - headerLength : 0);
+  // The builder would pad a shorter body, and padding cannot follow a frame
+  // that runs to the end of the packet.
+  if (frameSpace + cipherOverhead <
+      minPacketBodySize(packetNumEncoding->length)) {
+    return std::nullopt;
+  }
+  const uint64_t bufferLen = stream->pendingWrites.chainLength();
+  const uint64_t flowControlLen = std::min(
+      getSendStreamFlowControlBytesWire(*stream),
+      getSendConnFlowControlBytesWire(conn_));
+  const bool canWriteFin =
+      stream->finalWriteOffset.has_value() && bufferLen <= flowControlLen;
+  const auto offset = stream->currentWriteOffset;
+  const auto dataLen = writeStreamFrameToPacketEnd(
+      writer,
+      frameSpace,
+      stream->id,
+      offset,
+      stream->pendingWrites,
+      flowControlLen,
+      canWriteFin);
+  if (!dataLen) {
+    return std::nullopt;
+  }
+  bufAccessor.append(writer.getBytesWritten());
+  conn_.streamManager->writeQueue().consume(frameSpace);
+  return Optional<StreamOnlyPacket>(
+      std::in_place,
+      std::move(header),
+      stream->id,
+      offset,
+      dataLen,
+      canWriteFin && dataLen == bufferLen,
+      headerLength,
+      transmissionReason_);
+}
+
+bool FrameScheduler::hasNonStreamFrames() const {
+  return hasPendingAcks() ||
+      (cryptoStreamScheduler_ && cryptoStreamScheduler_->hasData()) ||
+      (rstScheduler_ && rstScheduler_->hasPendingRsts()) ||
+      (windowUpdateScheduler_ &&
+       windowUpdateScheduler_->hasPendingWindowUpdates()) ||
+      (blockedScheduler_ && blockedScheduler_->hasPendingBlockedFrames()) ||
+      (simpleFrameScheduler_ &&
+       simpleFrameScheduler_->hasPendingSimpleFrames()) ||
+      (pathValidationFrameScheduler_ &&
+       pathValidationFrameScheduler_->hasPendingPathValidationFrames()) ||
+      (pingFrameScheduler_ && pingFrameScheduler_->hasPingFrame()) ||
+      (datagramFrameScheduler_ &&
+       datagramFrameScheduler_->hasPendingDatagramFrames()) ||
+      (immediateAckFrameScheduler_ &&
+       immediateAckFrameScheduler_->hasPendingImmediateAckFrame()) ||
+      (timestampFrameScheduler_ &&
+       shouldWriteOneRttTimestampFrame(conn_, false)) ||
+      conn_.transportSettings.fixedShortHeaderPadding > 0;
+}
+
 bool FrameScheduler::hasData() const {
   return hasPendingAcks() || hasImmediateData();
 }
@@ -951,6 +1040,27 @@ bool StreamFrameScheduler::hasPendingData() const {
   return conn_.streamManager->hasLoss() ||
       (conn_.streamManager->hasWritable() &&
        getSendConnFlowControlBytesWire(conn_) > 0);
+}
+
+QuicStreamState* StreamFrameScheduler::nextStreamWithOnlyNewData() const {
+  // writeStreams() starts with the control streams.
+  if (!conn_.streamManager->controlWriteQueue().empty()) {
+    return nullptr;
+  }
+  const auto& writeQueue = conn_.streamManager->writeQueue();
+  if (writeQueue.empty()) {
+    return nullptr;
+  }
+  const auto id = writeQueue.peekNextScheduledID();
+  if (!id.isStreamID()) {
+    return nullptr;
+  }
+  auto* stream = conn_.streamManager->findStream(id.asStreamID());
+  if (!stream || stream->streamSendBuffer || stream->hasLoss() ||
+      stream->pendingWrites.empty()) {
+    return nullptr;
+  }
+  return stream;
 }
 
 quic::Expected<bool, QuicError> StreamFrameScheduler::writeStreamFrame(

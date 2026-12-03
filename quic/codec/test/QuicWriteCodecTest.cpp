@@ -895,6 +895,84 @@ TEST_F(QuicWriteCodecTest, WriteStreamSpaceForOneByte) {
   EXPECT_TRUE(folly::IOBufEqualTo()(inputBuf, decodedStreamFrame.data));
 }
 
+// writeStreamFrameToPacketEnd() writes what writeStreamFrameHeader() and
+// writeStreamFrameData() write for a frame that fills the space without a
+// length field, and writes nothing when the data cannot fill it.
+TEST_F(QuicWriteCodecTest, WriteStreamFrameToPacketEnd) {
+  struct Case {
+    uint32_t space;
+    StreamId id;
+    uint64_t offset;
+    uint64_t bufferLen;
+    uint64_t flowControlLen;
+    bool fin;
+  };
+
+  // A frame for stream 4 at offset 100 has a 4 byte header.
+  const std::vector<Case> cases = {
+      {1000, 0, 0, 5000, 5000, false},
+      {1000, 64, 70000, 5000, 5000, true},
+      {1000, 4, 100, 996, 5000, true},
+      {1000, 4, 100, 5000, 996, true},
+      {1000, 4, 100, 995, 5000, true},
+      {1000, 4, 100, 5000, 995, false},
+      {5, 4, 100, 5000, 5000, false},
+      {4, 4, 100, 5000, 5000, false},
+  };
+  for (size_t i = 0; i < cases.size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto& testCase = cases[i];
+    auto data = buildRandomInputData(testCase.bufferLen);
+    ChainedByteRangeHead writeBuffer(data);
+
+    MockQuicPacketBuilder pktBuilder;
+    setupCommonExpects(pktBuilder);
+    pktBuilder.remaining_ = testCase.space;
+    auto dataLen = writeStreamFrameHeader(
+        pktBuilder,
+        testCase.id,
+        testCase.offset,
+        testCase.bufferLen,
+        testCase.flowControlLen,
+        testCase.fin,
+        std::nullopt /* skipLenHint */);
+    ASSERT_TRUE(dataLen.has_value());
+    if (dataLen.value()) {
+      writeStreamFrameData(pktBuilder, writeBuffer, *dataLen.value());
+    }
+    pktBuilder.data_->coalesce();
+    const bool fillsWithoutLength = pktBuilder.remaining_ == 0 &&
+        pktBuilder.data_->length() > 0 &&
+        !StreamTypeField(pktBuilder.data_->data()[0]).hasDataLength();
+
+    std::vector<uint8_t> written(testCase.space);
+    BufWriter writer(written.data(), written.size());
+    auto writtenLen = writeStreamFrameToPacketEnd(
+        writer,
+        testCase.space,
+        testCase.id,
+        testCase.offset,
+        writeBuffer,
+        testCase.flowControlLen,
+        testCase.fin);
+    if (!fillsWithoutLength) {
+      EXPECT_EQ(writtenLen, 0);
+      EXPECT_EQ(writer.getBytesWritten(), 0);
+      continue;
+    }
+    ASSERT_EQ(pktBuilder.frames_.size(), 1);
+    const WriteStreamFrame writtenFrame(
+        testCase.id,
+        testCase.offset,
+        writtenLen,
+        testCase.fin && writtenLen == testCase.bufferLen);
+    EXPECT_EQ(writtenFrame, *pktBuilder.frames_.front().asWriteStreamFrame());
+    const std::vector<uint8_t> expected(
+        pktBuilder.data_->data(), pktBuilder.data_->tail());
+    EXPECT_EQ(written, expected);
+  }
+}
+
 TEST_F(QuicWriteCodecTest, WriteFinToEmptyPacket) {
   MockQuicPacketBuilder pktBuilder;
   setupCommonExpects(pktBuilder);

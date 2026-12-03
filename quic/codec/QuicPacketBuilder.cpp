@@ -127,6 +127,24 @@ Optional<PacketNumEncodingResult> encodeShortHeaderHelper(
   return packetNumberEncoding;
 }
 
+Optional<PacketNumEncodingResult> encodeShortHeader(
+    const ShortHeader& shortHeader,
+    BufWriter& writer,
+    uint32_t& spaceCounter,
+    PacketNum largestAckedPacketNum) {
+  auto packetNumberEncoding = encodeShortHeaderHelper(
+      shortHeader, writer, spaceCounter, largestAckedPacketNum);
+  if (packetNumberEncoding) {
+    auto bigPacketNum = folly::Endian::big(packetNumberEncoding->result);
+    writer.push(
+        (uint8_t*)&bigPacketNum + sizeof(bigPacketNum) -
+            packetNumberEncoding->length,
+        packetNumberEncoding->length);
+    spaceCounter -= packetNumberEncoding->length;
+  }
+  return packetNumberEncoding;
+}
+
 RegularQuicPacketBuilder::RegularQuicPacketBuilder(
     uint32_t remainingBytes,
     PacketHeader header,
@@ -266,8 +284,7 @@ RegularQuicPacketBuilder::Packet RegularQuicPacketBuilder::buildPacket() && {
   MVCHECK(packetNumberEncoding_.has_value());
   // at this point everything should been set in the packet_
   LongHeader* longHeader = packet_.header.asLong();
-  size_t minBodySize = kMaxPacketNumEncodingSize -
-      packetNumberEncoding_->length + sizeof(Sample);
+  size_t minBodySize = minPacketBodySize(packetNumberEncoding_->length);
   size_t extraDataWritten = 0;
   size_t bodyLength = body_.computeChainDataLength();
   while (bodyLength + extraDataWritten + cipherOverhead_ < minBodySize &&
@@ -748,8 +765,7 @@ const PacketHeader& InplaceQuicPacketBuilder::getPacketHeader() const {
 PacketBuilderInterface::Packet InplaceQuicPacketBuilder::buildPacket() && {
   MVCHECK(packetNumberEncoding_.has_value());
   LongHeader* longHeader = packet_.header.asLong();
-  size_t minBodySize = kMaxPacketNumEncodingSize -
-      packetNumberEncoding_->length + sizeof(Sample);
+  size_t minBodySize = minPacketBodySize(packetNumberEncoding_->length);
   size_t extraDataWritten = 0;
   size_t bodyLength = bufWriter_.tail() - bodyStart_;
   while (bodyLength + extraDataWritten + cipherOverhead_ < minBodySize &&
@@ -892,15 +908,11 @@ quic::Expected<void, QuicError> InplaceQuicPacketBuilder::encodePacketHeader() {
       bufWriter_.append(packetNumberEncoding_->length + kMaxPacketLenSize);
     }
   } else {
-    ShortHeader& shortHeader = *packet_.header.asShort();
-    packetNumberEncoding_ = encodeShortHeaderHelper(
-        shortHeader, bufWriter_, remainingBytes_, largestAckedPacketNum_);
-    if (packetNumberEncoding_) {
-      appendBytes(
-          bufWriter_,
-          packetNumberEncoding_->result,
-          packetNumberEncoding_->length);
-    }
+    packetNumberEncoding_ = encodeShortHeader(
+        *packet_.header.asShort(),
+        bufWriter_,
+        remainingBytes_,
+        largestAckedPacketNum_);
   }
   bodyStart_ = bufWriter_.tail();
   return {};

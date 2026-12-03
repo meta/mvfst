@@ -63,12 +63,58 @@ struct SchedulingResult {
 };
 
 /**
+ * A short header packet with one STREAM frame of new data that runs to the end
+ * of the packet. The scheduler writes it straight into the write buffer.
+ */
+struct StreamOnlyPacket {
+  RegularQuicWritePacket packet;
+  // The first headerLength bytes of the packet in the write buffer.
+  uint32_t headerLength;
+  PacketTransmissionReason transmissionReason;
+
+  // Takes the frame's fields so that the frame is built in place. Copying a
+  // WriteStreamFrame right after writing it stalls on store forwarding.
+  StreamOnlyPacket(
+      PacketHeader&& header,
+      StreamId streamId,
+      uint64_t offset,
+      uint64_t len,
+      bool fin,
+      uint32_t headerLengthIn,
+      PacketTransmissionReason transmissionReasonIn)
+      : packet(std::move(header)),
+        headerLength(headerLengthIn),
+        transmissionReason(transmissionReasonIn) {
+    packet.frames.emplace_back(WriteStreamFrame(streamId, offset, len, fin));
+    packet.empty = false;
+  }
+};
+
+/**
  * Common interface for Quic packet schedulers
  * used at the top level.
  */
 class QuicPacketScheduler {
  public:
   virtual ~QuicPacketScheduler() = default;
+
+  /**
+   * Writes the next packet at the tail of the write buffer if it is a short
+   * header packet that needs nothing but a STREAM frame of new data, which
+   * fills it. The arguments are the ones the caller would give the
+   * InplaceQuicPacketBuilder and scheduleFramesForPacket(), and the bytes are
+   * the ones they would write. On success the header moves into the returned
+   * packet. Otherwise this returns std::nullopt without writing anything.
+   */
+  [[nodiscard]] virtual Optional<StreamOnlyPacket> writeStreamOnlyPacket(
+      BufAccessor& /* bufAccessor */,
+      uint32_t /* remainingBytes */,
+      PacketHeader& /* header */,
+      PacketNum /* largestAckedPacketNum */,
+      uint8_t /* cipherOverhead */,
+      uint32_t /* writableBytes */) {
+    return std::nullopt;
+  }
 
   /**
    * Schedules frames and writes them to the builder and returns
@@ -106,6 +152,13 @@ class StreamFrameScheduler {
       PacketBuilderInterface& builder);
 
   [[nodiscard]] bool hasPendingData() const;
+
+  /**
+   * Returns the stream that the next packet starts with if all that stream
+   * has to send is new data in its write buffer, and nullptr otherwise. Streams
+   * that use the unified send buffer return nullptr.
+   */
+  [[nodiscard]] QuicStreamState* nextStreamWithOnlyNewData() const;
 
  private:
   // Return true if this stream wrote some data
@@ -365,6 +418,14 @@ class FrameScheduler : public QuicPacketScheduler {
       PacketBuilderInterface&& builder,
       uint32_t writableBytes) override;
 
+  [[nodiscard]] Optional<StreamOnlyPacket> writeStreamOnlyPacket(
+      BufAccessor& bufAccessor,
+      uint32_t remainingBytes,
+      PacketHeader& header,
+      PacketNum largestAckedPacketNum,
+      uint8_t cipherOverhead,
+      uint32_t writableBytes) override;
+
   // If any scheduler, including AckScheduler, has pending data to send
   [[nodiscard]] bool hasData() const override;
 
@@ -381,6 +442,10 @@ class FrameScheduler : public QuicPacketScheduler {
   [[nodiscard]] folly::StringPiece name() const override;
 
  private:
+  // Whether scheduleFramesForPacket() would write anything other than STREAM
+  // frames into a short header packet.
+  [[nodiscard]] bool hasNonStreamFrames() const;
+
   Optional<StreamFrameScheduler> streamFrameScheduler_;
   Optional<AckScheduler> ackScheduler_;
   Optional<RstStreamScheduler> rstScheduler_;

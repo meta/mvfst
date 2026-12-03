@@ -198,6 +198,43 @@ void writeStreamFrameData(
   }
 }
 
+uint64_t writeStreamFrameToPacketEnd(
+    BufWriter& writer,
+    uint32_t space,
+    StreamId id,
+    uint64_t offset,
+    const ChainedByteRangeHead& writeBuffer,
+    uint64_t flowControlLen,
+    bool fin) {
+  auto idSize = getQuicIntegerSize(id);
+  auto offsetSize = getQuicIntegerSize(offset);
+  if (idSize.hasError() || offsetSize.hasError()) {
+    return 0;
+  }
+  const uint64_t headerSize =
+      sizeof(uint8_t) + idSize.value() + (offset != 0 ? offsetSize.value() : 0);
+  const uint64_t writeBufferLen = writeBuffer.chainLength();
+  if (space <= headerSize ||
+      std::min(writeBufferLen, flowControlLen) < space - headerSize) {
+    return 0;
+  }
+  const uint64_t dataLen = space - headerSize;
+  StreamTypeField::Builder streamTypeBuilder;
+  if (offset != 0) {
+    streamTypeBuilder.setOffset();
+  }
+  if (fin && dataLen == writeBufferLen) {
+    streamTypeBuilder.setFin();
+  }
+  writer.writeBE(streamTypeBuilder.build().fieldValue());
+  QuicInteger(id).encode([&](auto val) { writer.writeBE(val); });
+  if (offset != 0) {
+    QuicInteger(offset).encode([&](auto val) { writer.writeBE(val); });
+  }
+  writer.insert(&writeBuffer, dataLen);
+  return dataLen;
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 quic::Expected<Optional<WriteCryptoFrame>, QuicError> writeCryptoFrameHeader(
     uint64_t offsetIn,

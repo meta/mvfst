@@ -42,6 +42,13 @@ constexpr auto kLongHeaderHeaderSize = sizeof(uint8_t) /* Type bytes */ +
 // Appender growth byte size for in PacketBuilder:
 constexpr size_t kAppenderGrowthSize = 100;
 
+// The smallest packet body, cipher overhead included, that holds the header
+// protection sample after a packet number of packetNumLength bytes. Builders
+// pad shorter bodies.
+constexpr size_t minPacketBodySize(size_t packetNumLength) {
+  return kMaxPacketNumEncodingSize - packetNumLength + sizeof(Sample);
+}
+
 class PacketBuilderInterface {
  public:
   virtual ~PacketBuilderInterface() = default;
@@ -755,6 +762,18 @@ class PacketFrameTrackingBuilderHolder final {
  private:
   Builder builder_;
 };
+
+/**
+ * Writes a short header with its packet number, as InplaceQuicPacketBuilder
+ * does, and takes its size from spaceCounter. Returns the packet number
+ * encoding, or std::nullopt without writing anything if the header does not
+ * fit in spaceCounter, which is then set to 0.
+ */
+Optional<PacketNumEncodingResult> encodeShortHeader(
+    const ShortHeader& shortHeader,
+    BufWriter& writer,
+    uint32_t& spaceCounter,
+    PacketNum largestAckedPacketNum);
 
 /**
  * Build a SCONE packet with the given rate signal and connection IDs.

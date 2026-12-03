@@ -71,6 +71,23 @@ void writeStreamFrameData(
     uint64_t dataLen);
 
 /**
+ * Writes a STREAM frame without a length field, so that it runs to the end of
+ * the packet, filling the space left for it with data from writeBuffer. The
+ * frame has FIN if fin is set and it takes all of writeBuffer. The bytes are
+ * the ones writeStreamFrameHeader() and writeStreamFrameData() write for that
+ * frame. Returns the frame's data length, or 0 without writing anything if the
+ * data that flow control allows cannot fill the space.
+ */
+[[nodiscard]] uint64_t writeStreamFrameToPacketEnd(
+    BufWriter& writer,
+    uint32_t space,
+    StreamId id,
+    uint64_t offset,
+    const ChainedByteRangeHead& writeBuffer,
+    uint64_t flowControlLen,
+    bool fin);
+
+/**
  * Write a CryptoFrame header for up to dataLen bytes. The caller writes the
  * returned number of bytes to the builder after this function returns.
  */

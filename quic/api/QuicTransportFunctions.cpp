@@ -1382,7 +1382,7 @@ PacketHeader HeaderBuilder::operator()(
       return LongHeader(
           longType_, srcConnId, dstConnId, packetNum, version, token);
     case Kind::Short:
-      return ShortHeader(keyPhase_, dstConnId, packetNum);
+      return PacketHeader(keyPhase_, dstConnId, packetNum);
   }
   folly::assume_unreachable();
 }
@@ -1913,11 +1913,12 @@ void updatePacketLimitForImminentStreams(
  * 1. Make a BatchWriter for the requested batching mode.
  * 2. Make an IOBufQuicBatch to hold the data. This owns the BatchWriter created
  *    above which it will use to write its data to the socket later.
- * 3. scheduleContinuousMemoryPacket writes the scheduler's data for one packet
- *    into the write buffer, and encryptAndWriteContinuousMemoryPacket encrypts
- *    it and calls the IOBufQuicBatch's write() function, which wraps around the
- *    BatchWriter it owns. This repeats until one of the limits described above
- *    is hit.
+ * 3. The scheduler writes one packet into the write buffer. A packet that only
+ *    carries new data from one stream comes from writeStreamOnlyPacket(), and
+ *    any other packet from scheduleContinuousMemoryPacket.
+ *    encryptAndWritePacket encrypts it and calls the IOBufQuicBatch's write()
+ *    function, which wraps around the BatchWriter it owns. This repeats until
+ *    one of the limits described above is hit.
  * 4. After each packet is written, the connection state is updated to reflect a
  *    packet being sent.
  * 5. Once the limit is hit, the IOBufQuicBatch is flushed to give it another
@@ -2071,77 +2072,120 @@ quic::Expected<WriteQuicDataResult, QuicError> writeConnectionDataToSocket(
     if (!prepared.has_value()) {
       return quic::make_unexpected(prepared.error());
     }
-    // The scheduled packet stays here until updateConnection moves it into the
-    // outstanding packets.
-    auto scheduled = scheduleContinuousMemoryPacket(
-        connection,
-        *prepared,
-        std::move(header),
-        pnSpace,
-        packetNum,
+    // The packet stays in streamPacket or scheduled until updateConnection
+    // moves it into the outstanding packets.
+    auto streamPacket = scheduler.writeStreamOnlyPacket(
+        *connection.bufAccessor,
+        connection.udpSendPacketLen - prepared->sconePacketSize -
+            prepared->flowIndSize,
+        header,
+        getPacketNumberEncodingBase(connection, pnSpace, packetNum),
         cipherOverhead,
-        scheduler,
         writableBytes);
-    auto ret = encryptAndWriteContinuousMemoryPacket(
-        connection,
-        *prepared,
-        scheduled,
-        packetNum,
-        ioBufBatch,
-        aead,
-        headerCipher,
-        sentTime);
-
-    // This is a fatal error vs. a build error.
-    if (!ret.has_value()) {
-      return quic::make_unexpected(ret.error());
-    }
-    if (!ret->buildSuccess) {
-      // If we're returning because we couldn't schedule more packets,
-      // make sure we flush the buffer in this function.
-      auto flushResult = ioBufBatch.flush();
-      if (!flushResult.has_value()) {
-        return quic::make_unexpected(flushResult.error());
+    ContinuousMemoryWriteResult written;
+    if (streamPacket) {
+      auto headerBytes = BufHelpers::wrapBufferAsValue(
+          connection.bufAccessor->data() + prepared->packetStart,
+          streamPacket->headerLength);
+      auto ret = encryptAndWritePacket(
+          connection,
+          *prepared,
+          headerBytes,
+          HeaderForm::Short,
+          packetNum,
+          ioBufBatch,
+          aead,
+          headerCipher,
+          sentTime);
+      if (!ret.has_value()) {
+        return quic::make_unexpected(ret.error());
       }
-      updateErrnoCount(connection, ioBufBatch);
-      return WriteQuicDataResult{ioBufBatch.getPktSent(), 0, bytesWritten};
-    }
-    // If we build a packet, we updateConnection(), even if write might have
-    // been failed. Because if it builds, a lot of states need to be updated no
-    // matter the write result. We are basically treating this case as if we
-    // pretend write was also successful but packet is lost somewhere in the
-    // network.
-    bytesWritten += ret->encodedSize;
-    auto& result = scheduled.value();
-    if (result.shortHeaderPadding > 0) {
-      shortHeaderPaddingCount++;
-      shortHeaderPadding += result.shortHeaderPadding;
-    }
+      written = ret.value();
+      auto updateConnResult = updateConnection(
+          connection,
+          *pathInfo,
+          std::nullopt,
+          std::move(streamPacket->packet),
+          sentTime,
+          static_cast<uint32_t>(written.encodedSize),
+          static_cast<uint32_t>(written.encodedBodySize),
+          streamPacket->transmissionReason,
+          false /* isPtoRetransmission */);
+      if (!updateConnResult.has_value()) {
+        return quic::make_unexpected(updateConnResult.error());
+      }
+    } else {
+      auto scheduled = scheduleContinuousMemoryPacket(
+          connection,
+          *prepared,
+          std::move(header),
+          pnSpace,
+          packetNum,
+          cipherOverhead,
+          scheduler,
+          writableBytes);
+      auto ret = encryptAndWriteContinuousMemoryPacket(
+          connection,
+          *prepared,
+          scheduled,
+          packetNum,
+          ioBufBatch,
+          aead,
+          headerCipher,
+          sentTime);
 
-    // This call to updateConnection will attempt to erase streams from the
-    // write queue that have already been removed in QuicPacketScheduler.
-    // Removing non-existent streams can be O(N), consider passing the
-    // transaction set to skip this step
-    auto updateConnResult = updateConnection(
-        connection,
-        *pathInfo,
-        std::move(result.clonedPacketIdentifier),
-        std::move(result.packet->packet),
-        sentTime,
-        static_cast<uint32_t>(ret->encodedSize),
-        static_cast<uint32_t>(ret->encodedBodySize),
-        result.transmissionReason,
-        result.isPtoRetransmission);
-    if (!updateConnResult.has_value()) {
-      return quic::make_unexpected(updateConnResult.error());
+      // This is a fatal error vs. a build error.
+      if (!ret.has_value()) {
+        return quic::make_unexpected(ret.error());
+      }
+      if (!ret->buildSuccess) {
+        // If we're returning because we couldn't schedule more packets,
+        // make sure we flush the buffer in this function.
+        auto flushResult = ioBufBatch.flush();
+        if (!flushResult.has_value()) {
+          return quic::make_unexpected(flushResult.error());
+        }
+        updateErrnoCount(connection, ioBufBatch);
+        return WriteQuicDataResult{ioBufBatch.getPktSent(), 0, bytesWritten};
+      }
+      // If we build a packet, we updateConnection(), even if write might have
+      // been failed. Because if it builds, a lot of states need to be updated
+      // no matter the write result. We are basically treating this case as if
+      // we pretend write was also successful but packet is lost somewhere in
+      // the network.
+      written = ret.value();
+      auto& result = scheduled.value();
+      if (result.shortHeaderPadding > 0) {
+        shortHeaderPaddingCount++;
+        shortHeaderPadding += result.shortHeaderPadding;
+      }
+
+      // This call to updateConnection will attempt to erase streams from the
+      // write queue that have already been removed in QuicPacketScheduler.
+      // Removing non-existent streams can be O(N), consider passing the
+      // transaction set to skip this step
+      auto updateConnResult = updateConnection(
+          connection,
+          *pathInfo,
+          std::move(result.clonedPacketIdentifier),
+          std::move(result.packet->packet),
+          sentTime,
+          static_cast<uint32_t>(written.encodedSize),
+          static_cast<uint32_t>(written.encodedBodySize),
+          result.transmissionReason,
+          result.isPtoRetransmission);
+      if (!updateConnResult.has_value()) {
+        return quic::make_unexpected(updateConnResult.error());
+      }
     }
+    bytesWritten += written.encodedSize;
     guard.dismiss();
     connection.streamManager->writeQueue().commitTransaction(
         std::move(writeQueueTransaction));
 
     // if ioBufBatch.write returns false
     // it is because a flush() call failed
-    if (!ret->writeSuccess) {
+    if (!written.writeSuccess) {
       if (connection.loopDetectorCallback) {
         connection.writeDebugState.noWriteReason =
             NoWriteReason::SOCKET_FAILURE;
