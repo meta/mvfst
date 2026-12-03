@@ -48,6 +48,15 @@ impl KeyMaterial {
     }
 
     fn expand(alg: &QuicAlgorithm, hash: SecretHash, secret: &[u8]) -> KeyMaterial {
+        let mut material = KeyMaterial::expand_packet(alg, hash, secret);
+        let key_len = material.key_len;
+        expand_quic_label(hash, secret, b"quic hp", &mut material.hp[..key_len]);
+        material
+    }
+
+    /// Derives the AEAD key and IV, and leaves the header-protection key zero: the keys of a later
+    /// key phase keep the header-protection key of the first 1-RTT keys (RFC 9001).
+    fn expand_packet(alg: &QuicAlgorithm, hash: SecretHash, secret: &[u8]) -> KeyMaterial {
         let key_len = alg.key_len();
         let mut material = KeyMaterial {
             key: [0; MAX_KEY_LEN],
@@ -55,14 +64,8 @@ impl KeyMaterial {
             iv: [0; NONCE_LEN],
             hp: [0; MAX_KEY_LEN],
         };
-        // A secret of at most 48 bytes, fixed short labels and outputs of at most 32 bytes always
-        // fit HKDF-Expand-Label.
-        let expand = |label: &[u8], out: &mut [u8]| {
-            expand_label(hash, secret, label, &[], out).expect("fixed QUIC labels fit")
-        };
-        expand(b"quic key", &mut material.key[..key_len]);
-        expand(b"quic iv", &mut material.iv);
-        expand(b"quic hp", &mut material.hp[..key_len]);
+        expand_quic_label(hash, secret, b"quic key", &mut material.key[..key_len]);
+        expand_quic_label(hash, secret, b"quic iv", &mut material.iv);
         material
     }
 
@@ -80,6 +83,13 @@ impl KeyMaterial {
     pub fn hp(&self) -> &[u8] {
         &self.hp[..self.key_len]
     }
+}
+
+/// Fills `out` with HKDF-Expand-Label of a traffic secret with a QUIC key label and no context.
+fn expand_quic_label(hash: SecretHash, secret: &[u8], label: &[u8], out: &mut [u8]) {
+    // A secret of at most 48 bytes, fixed short labels and outputs of at most 32 bytes always fit
+    // HKDF-Expand-Label.
+    expand_label(hash, secret, label, &[], out).expect("fixed QUIC labels fit");
 }
 
 impl fmt::Debug for KeyMaterial {
@@ -251,10 +261,15 @@ impl KeySet {
 
 /// A 1-RTT key updater: it derives the keys of later key phases (RFC 9001).
 ///
-/// Each call to [`next_keys`](Self::next_keys) advances the secrets of both directions one
-/// generation with the "quic ku" derivation and builds their packet keys with the mvfstr
-/// algorithm; the header-protection keys stay those of the first 1-RTT keys. The secrets are
-/// either the `Secrets` rustls returns with the 1-RTT keys or raw traffic secrets.
+/// Each key phase advances the secrets one generation with the "quic ku" derivation and builds
+/// their packet keys with the mvfstr algorithm; the header-protection keys stay those of the first
+/// 1-RTT keys. The secrets are either the `Secrets` rustls returns with the 1-RTT keys, which
+/// advance both directions together, or raw traffic secrets, which advance one direction at a
+/// time, so that the write keys of a phase need not be derived before the endpoint moves to it.
+///
+/// Per key phase, call either [`next_keys`](KeyUpdater::next_keys), or one
+/// [`next_remote`](KeyUpdater::next_remote) plus one [`next_local`](KeyUpdater::next_local),
+/// exactly once.
 pub struct KeyUpdater {
     // Boxed because the secrets are about 200 bytes and every key change from TLS would otherwise
     // be as large as the 1-RTT one, which carries the updater.
@@ -304,31 +319,64 @@ impl KeyUpdater {
 
     /// Derives the keys of the next key phase, in both directions, and moves the updater to it.
     pub fn next_keys(&mut self) -> KeySet {
-        let (local, remote) = match &mut *self.secrets {
+        let (remote, local) = self.next_remote();
+        let local = local
+            .or_else(|| self.next_local())
+            .expect("raw secrets derive the write keys that rustls's give with the read keys");
+        KeySet { local, remote }
+    }
+
+    /// Derives the read keys of the next key phase, which an endpoint holds before the peer's key
+    /// update (RFC 9001), and moves the read side to that phase. rustls's secrets give the phase's
+    /// write keys with them; for raw secrets, [`next_local`](Self::next_local) derives those.
+    pub fn next_remote(&mut self) -> (PacketKeys, Option<PacketKeys>) {
+        match &mut *self.secrets {
             UpdateSecrets::Rustls(secrets) => {
                 let next = secrets.next_packet_keys();
-                (next.local, next.remote)
+                (
+                    updated_keys(next.remote, &self.remote_header),
+                    Some(updated_keys(next.local, &self.local_header)),
+                )
             }
-            UpdateSecrets::Raw { alg, local, remote } => {
-                *local = local.next();
+            UpdateSecrets::Raw { alg, remote, .. } => {
                 *remote = remote.next();
-                let key = |secret| -> Box<dyn PacketKey> {
-                    let material = KeyMaterial::from_traffic_secret(alg, secret);
-                    Box::new(aead_packet_key(alg, &material))
-                };
-                (key(local), key(remote))
+                let packet = update_packet_key(alg, remote);
+                (updated_keys(packet, &self.remote_header), None)
             }
-        };
-        let next = KeySet {
-            local: PacketKeys::with_shared_header(local, self.local_header.clone()),
-            remote: PacketKeys::with_shared_header(remote, self.remote_header.clone()),
-        };
-        debug_assert!(
-            next.local.has_quic_lengths() && next.remote.has_quic_lengths(),
-            "a key update keeps the 16-byte tag and sample of the first 1-RTT keys"
-        );
-        next
+        }
     }
+
+    /// Derives the write keys of the next key phase from raw secrets, and moves the write side to
+    /// that phase. Returns `None` for rustls's secrets, which cannot advance one direction alone,
+    /// and leaves them as they were.
+    pub fn next_local(&mut self) -> Option<PacketKeys> {
+        match &mut *self.secrets {
+            UpdateSecrets::Rustls(_) => None,
+            UpdateSecrets::Raw { alg, local, .. } => {
+                *local = local.next();
+                Some(updated_keys(
+                    update_packet_key(alg, local),
+                    &self.local_header,
+                ))
+            }
+        }
+    }
+}
+
+/// Builds the packet key of a later key phase from its raw traffic secret.
+fn update_packet_key(alg: &QuicAlgorithm, secret: &TrafficSecret) -> Box<dyn PacketKey> {
+    let material = KeyMaterial::expand_packet(alg, secret.hash(), secret.as_bytes());
+    Box::new(aead_packet_key(alg, &material))
+}
+
+/// Pairs the packet key of a later key phase with the header-protection key of the first.
+fn updated_keys(packet: Box<dyn PacketKey>, header: &Arc<dyn HeaderProtectionKey>) -> PacketKeys {
+    let keys = PacketKeys::with_shared_header(packet, header.clone());
+    debug_assert!(
+        keys.has_quic_lengths(),
+        "a key update keeps the 16-byte tag and sample of the first 1-RTT keys"
+    );
+    keys
 }
 
 impl fmt::Debug for KeyUpdater {
@@ -339,6 +387,7 @@ impl fmt::Debug for KeyUpdater {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -360,6 +409,7 @@ mod tests {
     use crate::header::SAMPLE_LEN;
     use crate::header::protect_header;
     use crate::header::unprotect_header;
+    use crate::hkdf::take_labels;
     use crate::packet::TAG_LEN;
     use crate::seal::InlineSealer;
     use crate::seal::SealJob;
@@ -800,6 +850,63 @@ mod tests {
         hex(&seal(keys, 5, &header, &[0x42; 32]))
     }
 
+    /// Returns how many times each label was expanded on this thread since the last call.
+    fn label_counts() -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for label in take_labels() {
+            *counts.entry(label).or_default() += 1;
+        }
+        counts
+    }
+
+    /// Returns `expected`, pairs of a label and a count, as [`label_counts`] returns them.
+    fn counts(expected: &[(&str, usize)]) -> BTreeMap<String, usize> {
+        let counts = expected.iter().map(|&(label, n)| (label.to_owned(), n));
+        counts.collect()
+    }
+
+    /// Derives what a connection on raw secrets derives at its handshake before the next key
+    /// phase: its Handshake and 1-RTT key sets. Returns the updater of the 1-RTT keys.
+    fn raw_handshake() -> KeyUpdater {
+        let secret = |byte| TrafficSecret::new(&[byte; SHA256_LEN]).unwrap();
+        drop(KeySet::from_secrets(&AES_128_GCM, &secret(1), &secret(2)));
+        let (local, remote) = (secret(3), secret(4));
+        let one_rtt = KeySet::from_secrets(&AES_128_GCM, &local, &remote);
+        KeyUpdater::from_secrets(&AES_128_GCM, local, remote, &one_rtt)
+    }
+
+    #[test]
+    fn a_raw_secret_handshake_derives_no_header_protection_key_for_the_next_key_phase() {
+        take_labels();
+        let mut updater = raw_handshake();
+        drop(updater.next_keys());
+        // A key update keeps the header-protection keys of the first 1-RTT keys, so only the two
+        // key sets derive them.
+        let expected = [
+            ("quic hp", 4),
+            ("quic iv", 6),
+            ("quic key", 6),
+            ("quic ku", 2),
+        ];
+        assert_eq!(label_counts(), counts(&expected));
+    }
+
+    #[test]
+    fn a_raw_secret_handshake_derives_only_the_next_key_phases_read_keys() {
+        take_labels();
+        let mut updater = raw_handshake();
+        let (_, local) = updater.next_remote();
+        // The next phase's read secret, key and IV, and none of its write side.
+        let expected = [
+            ("quic hp", 4),
+            ("quic iv", 5),
+            ("quic key", 5),
+            ("quic ku", 1),
+        ];
+        assert_eq!(label_counts(), counts(&expected));
+        assert!(local.is_none(), "write keys derived with the read keys");
+    }
+
     #[test]
     fn raw_secrets_seal_as_rustls_keys_do_over_three_key_updates() {
         let suites = [
@@ -826,6 +933,28 @@ mod tests {
                 assert_eq!(sealed(&ours.local), sealed(&theirs.local), "{context}");
                 assert_eq!(sealed(&ours.remote), sealed(&theirs.remote), "{context}");
             }
+        }
+    }
+
+    #[test]
+    fn rustls_secrets_give_the_next_write_keys_with_the_read_keys_and_none_alone() {
+        let handshake = rustls_handshake(CipherSuite::TLS13_AES_128_GCM_SHA256);
+        let theirs = KeySet::from_rustls(handshake.keys).unwrap();
+        let ours = KeySet::from_secrets(&AES_128_GCM, &handshake.local, &handshake.remote);
+        let mut their_updater = KeyUpdater::new(handshake.next, &theirs);
+        let mut our_updater =
+            KeyUpdater::from_secrets(&AES_128_GCM, handshake.local, handshake.remote, &ours);
+        for generation in 1..=2 {
+            assert!(
+                their_updater.next_local().is_none(),
+                "rustls's write keys alone, before key phase {generation}"
+            );
+            let (remote, local) = their_updater.next_remote();
+            let local = local.expect("rustls's write keys come with the read keys");
+            let ours = our_updater.next_keys();
+            let context = format!("key phase {generation}");
+            assert_eq!(sealed(&local), sealed(&ours.local), "{context}");
+            assert_eq!(sealed(&remote), sealed(&ours.remote), "{context}");
         }
     }
 }

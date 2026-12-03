@@ -72,6 +72,20 @@ pub fn hkdf_expand_label(
     expand_label(SecretHash::Sha256, secret, label, context, out)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The labels [`expand_label`] was called with on this thread, for tests that count
+    /// derivations.
+    static LABELS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Returns the labels [`expand_label`] was called with on this thread since the last call, in
+/// order.
+#[cfg(test)]
+pub(crate) fn take_labels() -> Vec<String> {
+    LABELS.with(|labels| labels.take())
+}
+
 /// Fills `out` with HKDF-Expand-Label over `hash`, as [`hkdf_expand_label`] does over SHA-256.
 pub(crate) fn expand_label(
     hash: SecretHash,
@@ -81,6 +95,11 @@ pub(crate) fn expand_label(
     out: &mut [u8],
 ) -> Result<(), ExpandLabelError> {
     const PREFIX: &[u8] = b"tls13 ";
+    #[cfg(test)]
+    LABELS.with(|labels| {
+        let label = String::from_utf8_lossy(label).into_owned();
+        labels.borrow_mut().push(label);
+    });
     let full_label_len =
         u8::try_from(PREFIX.len() + label.len()).map_err(|_| ExpandLabelError::TooLong)?;
     let context_len = u8::try_from(context.len()).map_err(|_| ExpandLabelError::TooLong)?;
