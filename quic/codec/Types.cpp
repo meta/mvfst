@@ -279,51 +279,8 @@ ShortHeader::ShortHeader(ProtectionType protectionType, ConnectionId connId)
       "bad short header protection type");
 }
 
-ProtectionType ShortHeader::getProtectionType() const {
-  return protectionType_;
-}
-
-const ConnectionId& ShortHeader::getConnectionId() const {
-  return connectionId_;
-}
-
 void ShortHeader::setPacketNumber(PacketNum packetNum) {
   packetSequenceNum_ = packetNum;
-}
-
-bool StreamTypeField::hasDataLength() const {
-  return field_ & kDataLengthBit;
-}
-
-bool StreamTypeField::hasFin() const {
-  return field_ & kFinBit;
-}
-
-bool StreamTypeField::hasOffset() const {
-  return field_ & kOffsetBit;
-}
-
-uint8_t StreamTypeField::fieldValue() const {
-  return field_;
-}
-
-StreamTypeField::Builder& StreamTypeField::Builder::setFin() {
-  field_ |= StreamTypeField::kFinBit;
-  return *this;
-}
-
-StreamTypeField::Builder& StreamTypeField::Builder::setOffset() {
-  field_ |= StreamTypeField::kOffsetBit;
-  return *this;
-}
-
-StreamTypeField::Builder& StreamTypeField::Builder::setLength() {
-  field_ |= StreamTypeField::kDataLengthBit;
-  return *this;
-}
-
-StreamTypeField StreamTypeField::Builder::build() {
-  return StreamTypeField(field_);
 }
 
 /**

@@ -15,18 +15,6 @@
 
 namespace quic {
 
-uint8_t* ConnectionId::data() {
-  return connid.data();
-}
-
-const uint8_t* ConnectionId::data() const {
-  return connid.data();
-}
-
-uint8_t ConnectionId::size() const {
-  return connidLen;
-}
-
 std::string ConnectionId::hex() const {
   return quic::hexlify(
       std::string(reinterpret_cast<const char*>(connid.data()), connidLen));

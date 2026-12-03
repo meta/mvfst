@@ -37,11 +37,17 @@ enum class ConnectionIdVersion : uint8_t { V0 = 0, V1 = 1, V2 = 2, V3 = 3 };
 class ContiguousReadCursor;
 
 struct ConnectionId {
-  uint8_t* data();
+  uint8_t* data() {
+    return connid.data();
+  }
 
-  [[nodiscard]] const uint8_t* data() const;
+  [[nodiscard]] const uint8_t* data() const {
+    return connid.data();
+  }
 
-  [[nodiscard]] uint8_t size() const;
+  [[nodiscard]] uint8_t size() const {
+    return connidLen;
+  }
 
   bool operator==(const ConnectionId& other) const;
   bool operator!=(const ConnectionId& other) const;

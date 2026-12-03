@@ -1122,7 +1122,9 @@ struct ShortHeader {
       const ConnectionId& connId,
       PacketNum packetNum);
 
-  [[nodiscard]] ProtectionType getProtectionType() const;
+  [[nodiscard]] ProtectionType getProtectionType() const {
+    return protectionType_;
+  }
 
   [[nodiscard]] PacketNumberSpace getPacketNumberSpace() const {
     return PacketNumberSpace::AppData;
@@ -1132,7 +1134,9 @@ struct ShortHeader {
     return packetSequenceNum_;
   }
 
-  [[nodiscard]] const ConnectionId& getConnectionId() const;
+  [[nodiscard]] const ConnectionId& getConnectionId() const {
+    return connectionId_;
+  }
 
   void setPacketNumber(PacketNum packetNum);
 
@@ -1214,20 +1218,44 @@ struct StreamTypeField {
  public:
   explicit StreamTypeField(uint8_t field) : field_(field) {}
 
-  [[nodiscard]] bool hasFin() const;
-  [[nodiscard]] bool hasDataLength() const;
-  [[nodiscard]] bool hasOffset() const;
-  [[nodiscard]] uint8_t fieldValue() const;
+  [[nodiscard]] bool hasFin() const {
+    return field_ & kFinBit;
+  }
+
+  [[nodiscard]] bool hasDataLength() const {
+    return field_ & kDataLengthBit;
+  }
+
+  [[nodiscard]] bool hasOffset() const {
+    return field_ & kOffsetBit;
+  }
+
+  [[nodiscard]] uint8_t fieldValue() const {
+    return field_;
+  }
 
   struct Builder {
    public:
     Builder() = default;
 
-    Builder& setFin();
-    Builder& setOffset();
-    Builder& setLength();
+    Builder& setFin() {
+      field_ |= StreamTypeField::kFinBit;
+      return *this;
+    }
 
-    StreamTypeField build();
+    Builder& setOffset() {
+      field_ |= StreamTypeField::kOffsetBit;
+      return *this;
+    }
+
+    Builder& setLength() {
+      field_ |= StreamTypeField::kDataLengthBit;
+      return *this;
+    }
+
+    StreamTypeField build() {
+      return StreamTypeField(field_);
+    }
 
    private:
     uint8_t field_{static_cast<uint8_t>(FrameType::STREAM)};
