@@ -436,6 +436,9 @@ struct TransportSettings {
   uint64_t timestampFrameTimestampExponent{
       kDefaultTimestampFrameTimestampExponent};
   Optional<uint16_t> quicExperimentId;
+  // Bitset of priority queue features to request from the peer, sent in the
+  // priority_queue_config transport parameter. 0 omits the parameter.
+  uint64_t priorityQueueConfig{0};
 
   // Extended ACK support to advertise to the peer. This is what we expect to
   // receive from the peer inside ACK_EXTENDED frames.

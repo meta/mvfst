@@ -231,6 +231,14 @@ std::vector<TransportParameter> getSupportedExtTransportParams(
     }
   }
 
+  if (ts.priorityQueueConfig) {
+    auto priorityQueueConfigResult = encodeIntegerParameter(
+        TpId::priority_queue_config, ts.priorityQueueConfig);
+    if (priorityQueueConfigResult.has_value()) {
+      customTps.push_back(priorityQueueConfigResult.value());
+    }
+  }
+
   return customTps;
 }
 

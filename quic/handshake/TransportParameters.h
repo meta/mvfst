@@ -47,6 +47,7 @@ enum class TransportParameterId : uint64_t {
   extended_ack_features = 0xff0a004,
   timestamp_frame_supported = 0xff0a005,
   timestamp_frame_timestamp_exponent = 0xff0a006,
+  priority_queue_config = 0xff0a007,
   // draft-ietf-quic-receive-ts-02 transport parameter IDs. Underlying
   // values live in QuicConstants.h. The draft has no `_enabled` boolean;
   // support is implied by the presence of

@@ -869,4 +869,28 @@ TEST_F(TransportParametersTest, LegacyReceiveTimestampsTpsWireBytes) {
       expectedExtendedAckFeatures);
 }
 
+TEST_F(TransportParametersTest, PriorityQueueConfigEncodedWhenNonZero) {
+  QuicClientConnectionState clientConn(
+      FizzClientQuicHandshakeContext::Builder().build());
+  clientConn.transportSettings.priorityQueueConfig = 0b101;
+
+  auto customTransportParams = getSupportedExtTransportParams(clientConn);
+  auto paramResult = getIntegerParameter(
+      TransportParameterId::priority_queue_config, customTransportParams);
+  ASSERT_FALSE(paramResult.hasError());
+  EXPECT_EQ(paramResult.value(), Optional<uint64_t>(0b101));
+}
+
+TEST_F(TransportParametersTest, PriorityQueueConfigOmittedWhenZero) {
+  QuicClientConnectionState clientConn(
+      FizzClientQuicHandshakeContext::Builder().build());
+
+  auto customTransportParams = getSupportedExtTransportParams(clientConn);
+  EXPECT_THAT(
+      customTransportParams,
+      Not(Contains(Field(
+          &TransportParameter::parameter,
+          Eq(TransportParameterId::priority_queue_config)))));
+}
+
 } // namespace quic::test
