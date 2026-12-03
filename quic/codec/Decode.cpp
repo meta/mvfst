@@ -86,7 +86,7 @@ quic::Expected<quic::QuicFrame, quic::QuicError> decodeFrameAndTrimBufQueue(
     return quic::make_unexpected(res.error());
   }
   queue.trimStart(cursor.getCurrentPosition());
-  return quic::QuicFrame(*res);
+  return quic::QuicFrame(std::move(*res));
 }
 
 } // namespace
@@ -1028,7 +1028,7 @@ quic::Expected<QuicFrame, QuicError> parseFrame(
       if (!streamRes.has_value()) {
         return quic::make_unexpected(streamRes.error());
       }
-      return QuicFrame(*streamRes);
+      return QuicFrame(std::move(*streamRes));
     }
     case FrameType::MAX_DATA:
       return decodeFrameAndTrimBufQueue(
@@ -1081,7 +1081,7 @@ quic::Expected<QuicFrame, QuicError> parseFrame(
       if (!datagramRes.has_value()) {
         return quic::make_unexpected(datagramRes.error());
       }
-      return QuicFrame(*datagramRes);
+      return QuicFrame(std::move(*datagramRes));
     }
     case FrameType::DATAGRAM_LEN: {
       auto datagramRes = decodeDatagramFrameWithTypeSize(
@@ -1089,7 +1089,7 @@ quic::Expected<QuicFrame, QuicError> parseFrame(
       if (!datagramRes.has_value()) {
         return quic::make_unexpected(datagramRes.error());
       }
-      return QuicFrame(*datagramRes);
+      return QuicFrame(std::move(*datagramRes));
     }
     case FrameType::KNOB:
       return decodeFrameAndTrimBufQueue(
