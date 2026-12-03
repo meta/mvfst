@@ -259,6 +259,37 @@ TEST_F(AckedPacketIteratorTest, IterationTwoOpIntervals) {
   EXPECT_THAT(iteratedPackets, ContainerEq(expectedIteratedPackets));
 }
 
+// Outstanding AppData packets: [0, 19], with Handshake packets 100 and 101
+// sent after AppData packets 4 and 15
+// Acked blocks: [12, 18], [2, 9]
+TEST_F(AckedPacketIteratorTest, IterationLongRunsAcrossOtherSpace) {
+  std::vector<PacketNumAndSpace> packets;
+  for (size_t i = 0; i < 20; i++) {
+    packets.emplace_back(i, PacketNumberSpace::AppData);
+    if (i == 4) {
+      packets.emplace_back(100, PacketNumberSpace::Handshake);
+    } else if (i == 15) {
+      packets.emplace_back(101, PacketNumberSpace::Handshake);
+    }
+  }
+  addPackets(packets);
+
+  quic::ReadAckFrame::Vec ackBlocks = {{12, 18}, {2, 9}};
+  initializeAckedPacketIterator(ackBlocks, PacketNumberSpace::AppData);
+
+  std::vector<PacketNum> iteratedPackets;
+  while (ackedPacketIterator_->valid()) {
+    auto& packetHeader = (*ackedPacketIterator_)->packet.header;
+    EXPECT_EQ(packetHeader.getPacketNumberSpace(), PacketNumberSpace::AppData);
+    iteratedPackets.push_back(packetHeader.getPacketSequenceNum());
+    ackedPacketIterator_->next();
+  }
+
+  std::vector<PacketNum> expectedIteratedPackets = {
+      18, 17, 16, 15, 14, 13, 12, 9, 8, 7, 6, 5, 4, 3, 2};
+  EXPECT_EQ(iteratedPackets, expectedIteratedPackets);
+}
+
 // Outstanding packets: [0, 5]
 // Acked blocks: [2, 4]
 TEST_F(AckedPacketIteratorTest, BasicErasure) {

@@ -5,11 +5,30 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <folly/lang/Builtin.h>
 #include <quic/common/MvfstLogging.h>
 #include <quic/state/AckedPacketIterator.h>
 #include <quic/state/QuicStateFunctions.h>
 
 namespace quic {
+
+namespace {
+
+// How many packets ahead of the current one next() prefetches. An ACK usually
+// covers a run of consecutive outstanding packets. With many connections on a
+// core, they are cold by the time the ACK arrives.
+constexpr size_t kPrefetchDistance = 4;
+constexpr size_t kCacheLineSize = 64;
+
+void prefetchPacket(const OutstandingPacketWrapper& packet) {
+  const auto* bytes = reinterpret_cast<const char*>(&packet);
+  for (size_t offset = 0; offset < sizeof(OutstandingPacketWrapper);
+       offset += kCacheLineSize) {
+    FOLLY_BUILTIN_PREFETCH(bytes + offset, 0, 3);
+  }
+}
+
+} // namespace
 
 AckedPacketIterator::AckedPacketIterator(
     const quic::ReadAckFrame::Vec& ackBlocks,
@@ -24,6 +43,13 @@ AckedPacketIterator::AckedPacketIterator(
   ackBlockIter_ = ackBlocks.cbegin();
   auto moveResult = moveToNextValid();
   valid_ = (moveResult == MoveResult::SUCCESS);
+  if (valid_) {
+    const auto remaining = static_cast<size_t>(
+        conn_.outstandings.packets.rend() - outstandingsIter_);
+    for (size_t i = 1; i < std::min(remaining, kPrefetchDistance + 1); ++i) {
+      prefetchPacket(*(outstandingsIter_ + i));
+    }
+  }
 }
 
 OutstandingPacketWrapper& AckedPacketIterator::operator*() {
@@ -66,9 +92,14 @@ bool AckedPacketIterator::valid() {
 
 void AckedPacketIterator::next() {
   outstandingsIter_++;
-  if (outstandingsIter_ == conn_.outstandings.packets.rend()) {
+  const auto remaining = static_cast<size_t>(
+      conn_.outstandings.packets.rend() - outstandingsIter_);
+  if (remaining == 0) {
     valid_ = false;
     return;
+  }
+  if (remaining > kPrefetchDistance) {
+    prefetchPacket(*(outstandingsIter_ + kPrefetchDistance));
   }
   moveToNextValid();
 }
@@ -97,13 +128,21 @@ AckedPacketIterator::MoveResult AckedPacketIterator::moveToNextValid() {
 
 AckedPacketIterator::MoveResult AckedPacketIterator::moveToNextValidInAckBlock(
     const AckBlock& ackBlock) {
-  outstandingsIter_ = std::lower_bound(
-      outstandingsIter_,
-      conn_.outstandings.packets.rend(),
-      ackBlock.endPacket,
-      [&](const auto& packetWithTime, const auto& val) {
-        return packetWithTime.packet.header.getPacketSequenceNum() > val;
-      });
+  // Within a run of acked packets the current packet is already in this space
+  // at or below the block's end. Searching would return it unchanged after
+  // probing cold packets across the whole outstanding list.
+  if (outstandingsIter_ == conn_.outstandings.packets.rend() ||
+      outstandingsIter_->packet.header.getPacketNumberSpace() != pnSpace_ ||
+      outstandingsIter_->packet.header.getPacketSequenceNum() >
+          ackBlock.endPacket) {
+    outstandingsIter_ = std::lower_bound(
+        outstandingsIter_,
+        conn_.outstandings.packets.rend(),
+        ackBlock.endPacket,
+        [&](const auto& packetWithTime, const auto& val) {
+          return packetWithTime.packet.header.getPacketSequenceNum() > val;
+        });
+  }
 
   while (
       (outstandingsIter_ != conn_.outstandings.packets.rend()) &&

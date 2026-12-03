@@ -137,6 +137,7 @@ mvfst_add_library(mvfst_state_ack_handler
     mvfst_state_connection_oops_fields
     mvfst_state_state_functions
     mvfst_state_stream_functions
+    Folly::folly_lang_builtin
     Folly::folly_map_util
     Folly::folly_tracing_static_tracepoint
   EXPORTED_DEPS

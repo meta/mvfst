@@ -199,6 +199,7 @@ mvfst_cpp_library(
     ],
     deps = [
         "fbsource//xplat/folly:map_util",
+        "fbsource//xplat/folly/lang:builtin",
         "fbsource//xplat/folly/tracing:static_tracepoint",
         "fbsource//xplat/quic/common:mvfst_logging",
         "fbsource//xplat/quic/congestion_control:congestion_control_functions",
