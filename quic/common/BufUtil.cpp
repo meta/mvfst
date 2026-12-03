@@ -162,10 +162,11 @@ void BufAppender::insert(BufPtr data) {
 BufWriter::BufWriter(uint8_t* buffer, size_t most)
     : buffer_(buffer), writableTail_(buffer), most_(most) {}
 
-void BufWriter::push(const uint8_t* data, size_t len) {
-  sizeCheck(len);
-  memcpy(writableTail_, data, len);
-  append(len);
+void BufWriter::failSizeCheck(size_t dataSize) const {
+  MVCHECK(
+      written_ + dataSize <= most_,
+      "BufWriter overflow: written=" << written_ << " attempting=" << dataSize
+                                     << " limit=" << most_);
 }
 
 void BufWriter::insert(const Buf* data) {
@@ -183,12 +184,6 @@ void BufWriter::insert(const ChainedByteRangeHead* data) {
 
 void BufWriter::insert(const ChainedByteRangeHead* data, size_t limit) {
   copy(data, limit);
-}
-
-void BufWriter::append(size_t len) {
-  writableTail_ += len;
-  written_ += len;
-  appendCount_ += len;
 }
 
 void BufWriter::copy(const Buf* data, size_t limit) {

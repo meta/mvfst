@@ -6,11 +6,13 @@
  */
 
 #pragma once
+#include <folly/Likely.h>
 #include <folly/Range.h>
 #include <folly/io/IOBuf.h>
 #include <quic/QuicConstants.h>
 #include <quic/common/ChainedByteRange.h>
 #include <quic/common/MvfstLogging.h>
+#include <cstring>
 
 namespace quic {
 
@@ -110,13 +112,16 @@ class BufWriter {
 
   template <class T>
   void writeBE(T data) {
-    auto dataSize = sizeof(T);
-    sizeCheck(dataSize);
     auto bigEndian = folly::Endian::big(data);
-    push((uint8_t*)&bigEndian, dataSize);
+    push((uint8_t*)&bigEndian, sizeof(T));
   }
 
-  void push(const uint8_t* data, size_t len);
+  // Inline, so that fixed-size writes compile to plain stores.
+  void push(const uint8_t* data, size_t len) {
+    sizeCheck(len);
+    memcpy(writableTail_, data, len);
+    append(len);
+  }
 
   /**
    * Push len amount from data into the IOBuf, starting at IOBuf's destOffset
@@ -142,7 +147,11 @@ class BufWriter {
     return written_;
   }
 
-  void append(size_t len);
+  void append(size_t len) {
+    writableTail_ += len;
+    written_ += len;
+    appendCount_ += len;
+  }
 
  private:
   // TODO: This is caller responsibility for now so the BufWriter conform with
@@ -150,11 +159,12 @@ class BufWriter {
   // should let BufWriter check the size and return error code if it fails to
   // write.
   void sizeCheck(size_t dataSize) {
-    MVCHECK(
-        written_ + dataSize <= most_,
-        "BufWriter overflow: written=" << written_ << " attempting=" << dataSize
-                                       << " limit=" << most_);
+    if (FOLLY_UNLIKELY(written_ + dataSize > most_)) {
+      failSizeCheck(dataSize);
+    }
   }
+
+  void failSizeCheck(size_t dataSize) const;
 
   void copy(const Buf* data, size_t limit);
   void copy(const ChainedByteRangeHead* data, size_t limit);

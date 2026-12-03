@@ -126,6 +126,7 @@ mvfst_cpp_library(
         "fbsource//xplat/folly/io:iobuf",
         "fbsource//xplat/quic:constants",
         ":mvfst_logging",
+        "//xplat/folly:likely",
     ],
 )
 
