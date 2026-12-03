@@ -7094,4 +7094,123 @@ TEST_F(QuicTransportFunctionsTest, StreamOnlyPacketsMatchScheduledPackets) {
       genericConn.streamManager->hasWritable());
 }
 
+// A paced sender writes one object at a time, and each packet also
+// acknowledges the peer's newest packet. The packets on the wire and the ACK
+// state they leave must not depend on whether the write loop writes them
+// directly.
+TEST_F(
+    QuicTransportFunctionsTest,
+    AckAndShortStreamPacketsMatchScheduledPackets) {
+  FizzCryptoFactory cryptoFactory;
+  auto realAead =
+      cryptoFactory
+          .getServerInitialCipher(getTestConnectionId(), QuicVersion::MVFST)
+          .value();
+  auto realHeaderCipher = cryptoFactory
+                              .makeServerInitialHeaderCipher(
+                                  getTestConnectionId(), QuicVersion::MVFST)
+                              .value();
+  std::vector<BufPtr> objects;
+  for (size_t i = 0; i < 20; ++i) {
+    objects.push_back(buildRandomInputData(1000 + 97 * i));
+  }
+  // In the future, so that the ACK delay is zero on both connections.
+  const auto receiveTime = Clock::now() + 1h;
+
+  struct WriteOutcome {
+    std::unique_ptr<QuicServerConnectionState> conn;
+    std::vector<std::vector<uint8_t>> packets;
+    size_t streamOnlyPackets{0};
+  };
+
+  auto writeAll = [&](bool allowStreamOnly) {
+    WriteOutcome outcome;
+    outcome.conn = createConn();
+    auto& conn = *outcome.conn;
+    conn.ackStates.appDataAckState.nextPacketNum = 100;
+    auto stream = conn.streamManager->createNextBidirectionalStream().value();
+
+    EventBase evb;
+    auto qEvb = std::make_shared<FollyQuicEventBase>(&evb);
+    NiceMock<quic::test::MockAsyncUDPSocket> socket(qEvb);
+    ON_CALL(socket, getGSO).WillByDefault(Return(0));
+    ON_CALL(socket, write(_, _, _))
+        .WillByDefault(Invoke(
+            [&](const SocketAddress&, const struct iovec* vec, size_t len) {
+              std::vector<uint8_t> packet;
+              for (size_t i = 0; i < len; ++i) {
+                auto* bytes = static_cast<uint8_t*>(vec[i].iov_base);
+                packet.insert(packet.end(), bytes, bytes + vec[i].iov_len);
+              }
+              outcome.packets.push_back(std::move(packet));
+              return getTotalIovecLen(vec, len);
+            }));
+
+    auto frameScheduler = std::move(
+                              FrameScheduler::Builder(
+                                  conn,
+                                  EncryptionLevel::AppData,
+                                  PacketNumberSpace::AppData,
+                                  "test")
+                                  .streamFrames()
+                                  .resetFrames()
+                                  .windowUpdateFrames()
+                                  .blockedFrames()
+                                  .simpleFrames()
+                                  .pathValidationFrames(conn.currentPathId)
+                                  .pingFrames()
+                                  .datagramFrames()
+                                  .immediateAckFrames()
+                                  .timestampFrames()
+                                  .ackFrames()
+                                  .cryptoFrames())
+                              .build();
+    ForwardingScheduler scheduler(frameScheduler, allowStreamOnly);
+    auto writableBytesFunc = [](QuicConnectionStateBase&) -> uint64_t {
+      return 10 * kDefaultUDPSendPacketLen;
+    };
+    for (size_t i = 0; i < objects.size(); ++i) {
+      // Gaps between the received packets give the ACK frames more blocks.
+      auto& ackState = conn.ackStates.appDataAckState;
+      ackState.acks.insert(10 + 2 * i);
+      ackState.largestRecvdPacketNum = 10 + 2 * i;
+      ackState.largestRecvdPacketTime = receiveTime;
+      EXPECT_FALSE(writeDataToQuicStream(
+                       *stream, objects[i]->clone(), i + 1 == objects.size())
+                       .hasError());
+      auto result = writeConnectionDataToSocket(
+          socket,
+          conn,
+          conn.currentPathId,
+          *conn.serverConnectionId,
+          *conn.clientConnectionId,
+          ShortHeaderBuilder(conn.oneRttWritePhase),
+          PacketNumberSpace::AppData,
+          scheduler,
+          writableBytesFunc,
+          10,
+          *realAead,
+          *realHeaderCipher,
+          QuicVersion::MVFST,
+          Clock::now());
+      EXPECT_FALSE(result.hasError());
+    }
+    outcome.streamOnlyPackets = scheduler.streamOnlyPackets;
+    return outcome;
+  };
+
+  auto fast = writeAll(true);
+  auto generic = writeAll(false);
+  EXPECT_GE(fast.streamOnlyPackets, objects.size());
+  EXPECT_EQ(fast.packets, generic.packets);
+  const auto& fastAckState = fast.conn->ackStates.appDataAckState;
+  const auto& genericAckState = generic.conn->ackStates.appDataAckState;
+  EXPECT_EQ(
+      fastAckState.largestAckScheduled, genericAckState.largestAckScheduled);
+  EXPECT_EQ(fast.conn->numAckFramesSent, generic.conn->numAckFramesSent);
+  EXPECT_EQ(
+      fast.conn->outstandings.packets.size(),
+      generic.conn->outstandings.packets.size());
+}
+
 } // namespace quic::test

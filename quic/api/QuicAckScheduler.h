@@ -19,9 +19,26 @@ class AckScheduler {
   [[nodiscard]] quic::Expected<Optional<PacketNum>, QuicError> writeNextAcks(
       PacketBuilderInterface& builder);
 
+  /**
+   * Whether writeNextAcks() writes a frame of type ACK in a short header
+   * packet. ECN counts, extended ACKs and receive timestamps need other types.
+   */
+  [[nodiscard]] bool writesPlainAcks() const;
+
+  /**
+   * Writes the frame writeNextAcks() writes in a short header packet with
+   * space bytes left, if writesPlainAcks(), straight to the writer.
+   */
+  [[nodiscard]] quic::Expected<Optional<WriteAckFrame>, QuicError>
+  writeNextPlainAck(BufWriter& writer, uint64_t space);
+
   [[nodiscard]] bool hasPendingAcks() const;
 
  private:
+  [[nodiscard]] std::chrono::microseconds ackDelay() const;
+
+  [[nodiscard]] bool ecnRequiresReporting() const;
+
   const QuicConnectionStateBase& conn_;
   const AckState& ackState_;
 };

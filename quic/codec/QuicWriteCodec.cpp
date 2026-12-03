@@ -235,6 +235,49 @@ uint64_t writeStreamFrameToPacketEnd(
   return dataLen;
 }
 
+bool writeStreamFrameWithLength(
+    BufWriter& writer,
+    uint32_t space,
+    StreamId id,
+    uint64_t offset,
+    const ChainedByteRangeHead& writeBuffer,
+    uint64_t dataLen,
+    bool fin) {
+  auto idSize = getQuicIntegerSize(id);
+  auto offsetSize = getQuicIntegerSize(offset);
+  if (idSize.hasError() || offsetSize.hasError()) {
+    return false;
+  }
+  const uint64_t headerSize =
+      sizeof(uint8_t) + idSize.value() + (offset != 0 ? offsetSize.value() : 0);
+  // writeStreamFrameHeader() drops the length field when the data reaches the
+  // end of the space, and accounts for the length field's size before it
+  // shortens the data to fit.
+  if (dataLen == 0 || space <= headerSize || dataLen >= space - headerSize) {
+    return false;
+  }
+  const auto lengthFieldSize = getStreamFrameDataLengthSize(dataLen);
+  if (!lengthFieldSize || headerSize + *lengthFieldSize + dataLen >= space) {
+    return false;
+  }
+  StreamTypeField::Builder streamTypeBuilder;
+  if (offset != 0) {
+    streamTypeBuilder.setOffset();
+  }
+  streamTypeBuilder.setLength();
+  if (fin) {
+    streamTypeBuilder.setFin();
+  }
+  writer.writeBE(streamTypeBuilder.build().fieldValue());
+  QuicInteger(id).encode([&](auto val) { writer.writeBE(val); });
+  if (offset != 0) {
+    QuicInteger(offset).encode([&](auto val) { writer.writeBE(val); });
+  }
+  QuicInteger(dataLen).encode([&](auto val) { writer.writeBE(val); });
+  writer.insert(&writeBuffer, dataLen);
+  return true;
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 quic::Expected<Optional<WriteCryptoFrame>, QuicError> writeCryptoFrameHeader(
     uint64_t offsetIn,
@@ -567,10 +610,27 @@ fillFrameWithPacketReceiveTimestamps(
   return ackFrame.recvdPacketsTimestampRanges.size();
 }
 
+namespace {
+// Gives a BufWriter the integer write of a PacketBuilderInterface.
+class QuicIntegerBufWriter {
+ public:
+  explicit QuicIntegerBufWriter(BufWriter& writer) : writer_(writer) {}
+
+  void write(const QuicInteger& value) {
+    value.encode([&](auto val) { writer_.writeBE(val); });
+  }
+
+ private:
+  BufWriter& writer_;
+};
+} // namespace
+
+// Writer is a PacketBuilderInterface or a QuicIntegerBufWriter.
+template <typename Writer>
 [[nodiscard]] static quic::Expected<Optional<WriteAckFrame>, QuicError>
 maybeWriteAckBaseFields(
     const quic::WriteAckFrameMetaData& ackFrameMetaData,
-    PacketBuilderInterface& builder,
+    Writer& builder,
     FrameType frameType,
     uint64_t maxSpaceToUse) {
   auto spaceLeft = maxSpaceToUse;
@@ -942,6 +1002,18 @@ quic::Expected<Optional<WriteAckFrameResult>, QuicError> writeAckFrame(
 
   builder.appendFrame(std::move(ackFrame));
   return Optional<WriteAckFrameResult>(std::move(ackFrameWriteResult));
+}
+
+quic::Expected<Optional<WriteAckFrame>, QuicError> writePlainAckFrame(
+    const WriteAckFrameMetaData& ackFrameMetaData,
+    BufWriter& writer,
+    uint64_t space) {
+  if (ackFrameMetaData.ackState.acks.empty()) {
+    return Optional<WriteAckFrame>(std::nullopt);
+  }
+  QuicIntegerBufWriter integerWriter(writer);
+  return maybeWriteAckBaseFields(
+      ackFrameMetaData, integerWriter, FrameType::ACK, space);
 }
 
 // === draft-ietf-quic-receive-ts-02 encoder helpers ===

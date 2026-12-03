@@ -88,6 +88,22 @@ void writeStreamFrameData(
     bool fin);
 
 /**
+ * Writes a STREAM frame with a length field that carries the first dataLen
+ * bytes of writeBuffer, followed by those bytes. The bytes are the ones
+ * writeStreamFrameHeader() and writeStreamFrameData() write when the frame
+ * takes all dataLen bytes and leaves part of the space unused. Returns false
+ * without writing anything if the frame would not leave space unused.
+ */
+[[nodiscard]] bool writeStreamFrameWithLength(
+    BufWriter& writer,
+    uint32_t space,
+    StreamId id,
+    uint64_t offset,
+    const ChainedByteRangeHead& writeBuffer,
+    uint64_t dataLen,
+    bool fin);
+
+/**
  * Write a CryptoFrame header for up to dataLen bytes. The caller writes the
  * returned number of bytes to the builder after this function returns.
  */
@@ -139,6 +155,18 @@ writeAckFrame(
         AckReceiveTimestampsConfig(),
     uint64_t maxRecvTimestampsToSend = 0,
     ExtendedAckFeatureMaskType extendedAckSupport = 0);
+
+/**
+ * Writes an ACK frame of type ACK straight to the writer, with as many ACK
+ * blocks as fit in space. The bytes and the returned frame are the ones
+ * writeAckFrame() writes and appends with FrameType::ACK and a builder that
+ * has space bytes left. Returns std::nullopt if the frame does not fit.
+ */
+[[nodiscard]] quic::Expected<Optional<WriteAckFrame>, QuicError>
+writePlainAckFrame(
+    const WriteAckFrameMetaData& ackFrameMetaData,
+    BufWriter& writer,
+    uint64_t space);
 
 /**
  * Helper functions to write the fields for ACK_RECEIVE_TIMESTAMPS frame

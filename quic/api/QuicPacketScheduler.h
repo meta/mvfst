@@ -63,29 +63,67 @@ struct SchedulingResult {
 };
 
 /**
- * A short header packet with one STREAM frame of new data that runs to the end
- * of the packet. The scheduler writes it straight into the write buffer.
+ * A short header packet with one STREAM frame of new data, which may follow an
+ * ACK frame, or with only an ACK frame. A packet whose last frame ends before
+ * the packet does is followed by the modulo padding. The scheduler writes it
+ * straight into the write buffer.
  */
 struct StreamOnlyPacket {
   RegularQuicWritePacket packet;
   // The first headerLength bytes of the packet in the write buffer.
   uint32_t headerLength;
+  uint16_t paddingBytes;
   PacketTransmissionReason transmissionReason;
 
-  // Takes the frame's fields so that the frame is built in place. Copying a
-  // WriteStreamFrame right after writing it stalls on store forwarding.
+  // Takes the STREAM frame's fields so that the frame is built in place.
+  // Copying a WriteStreamFrame right after writing it stalls on store
+  // forwarding.
   StreamOnlyPacket(
       PacketHeader&& header,
+      Optional<WriteAckFrame>&& ackFrame,
       StreamId streamId,
       uint64_t offset,
       uint64_t len,
       bool fin,
+      uint16_t paddingBytesIn,
       uint32_t headerLengthIn,
       PacketTransmissionReason transmissionReasonIn)
       : packet(std::move(header)),
         headerLength(headerLengthIn),
+        paddingBytes(paddingBytesIn),
         transmissionReason(transmissionReasonIn) {
+    packet.frames.reserve(
+        1 + (ackFrame.has_value() ? 1 : 0) + (paddingBytes > 0 ? 1 : 0));
+    if (ackFrame) {
+      packet.frames.emplace_back(std::move(*ackFrame));
+    }
     packet.frames.emplace_back(WriteStreamFrame(streamId, offset, len, fin));
+    if (paddingBytes > 0) {
+      // One PADDING frame per byte, as the packet builder records them.
+      PaddingFrame padding;
+      padding.numFrames = paddingBytes;
+      packet.frames.emplace_back(padding);
+    }
+    packet.empty = false;
+  }
+
+  StreamOnlyPacket(
+      PacketHeader&& header,
+      WriteAckFrame&& ackFrame,
+      uint16_t paddingBytesIn,
+      uint32_t headerLengthIn,
+      PacketTransmissionReason transmissionReasonIn)
+      : packet(std::move(header)),
+        headerLength(headerLengthIn),
+        paddingBytes(paddingBytesIn),
+        transmissionReason(transmissionReasonIn) {
+    packet.frames.reserve(paddingBytes > 0 ? 2 : 1);
+    packet.frames.emplace_back(std::move(ackFrame));
+    if (paddingBytes > 0) {
+      PaddingFrame padding;
+      padding.numFrames = paddingBytes;
+      packet.frames.emplace_back(padding);
+    }
     packet.empty = false;
   }
 };
@@ -100,8 +138,10 @@ class QuicPacketScheduler {
 
   /**
    * Writes the next packet at the tail of the write buffer if it is a short
-   * header packet that needs nothing but a STREAM frame of new data, which
-   * fills it. The arguments are the ones the caller would give the
+   * header packet that needs nothing but a STREAM frame of new data and an ACK
+   * frame of type ACK, or only that ACK frame. The STREAM frame fills the
+   * packet, or carries all of the stream's data when no other stream exists.
+   * The arguments are the ones the caller would give the
    * InplaceQuicPacketBuilder and scheduleFramesForPacket(), and the bytes are
    * the ones they would write. On success the header moves into the returned
    * packet. Otherwise this returns std::nullopt without writing anything.
@@ -442,9 +482,17 @@ class FrameScheduler : public QuicPacketScheduler {
   [[nodiscard]] folly::StringPiece name() const override;
 
  private:
-  // Whether scheduleFramesForPacket() would write anything other than STREAM
-  // frames into a short header packet.
-  [[nodiscard]] bool hasNonStreamFrames() const;
+  // Whether scheduleFramesForPacket() would write anything other than ACK,
+  // STREAM and modulo PADDING frames into a short header packet.
+  [[nodiscard]] bool hasFramesBesidesAcksAndStreams() const;
+
+  [[nodiscard]] Optional<StreamOnlyPacket> writeAckOnlyPacket(
+      BufAccessor& bufAccessor,
+      uint32_t remainingBytes,
+      PacketHeader& header,
+      PacketNum largestAckedPacketNum,
+      uint8_t cipherOverhead,
+      uint32_t writableBytes);
 
   Optional<StreamFrameScheduler> streamFrameScheduler_;
   Optional<AckScheduler> ackScheduler_;

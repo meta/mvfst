@@ -6435,8 +6435,27 @@ class StreamOnlyPacketTest : public Test {
         EXPECT_EQ(*streamFrame, *expectedFrame.asWriteStreamFrame());
       } else if (const auto* padding = actualFrame.asPaddingFrame()) {
         EXPECT_EQ(*padding, *expectedFrame.asPaddingFrame());
+      } else if (const auto* ackFrame = actualFrame.asWriteAckFrame()) {
+        const auto* expectedAck = expectedFrame.asWriteAckFrame();
+        EXPECT_EQ(ackFrame->frameType, expectedAck->frameType);
+        EXPECT_EQ(ackFrame->ackDelay, expectedAck->ackDelay);
+        EXPECT_EQ(ackFrame->ackBlocks, expectedAck->ackBlocks);
       }
     }
+  }
+
+  // Gives the connection packets to acknowledge. Both connections of a test
+  // get the same receive time, in the future so that the ACK delay is zero.
+  static void receivePackets(
+      QuicClientConnectionState& conn,
+      const std::vector<PacketNum>& packetNums,
+      TimePoint receiveTime) {
+    auto& ackState = getAckState(conn, PacketNumberSpace::AppData);
+    for (auto packetNum : packetNums) {
+      ackState.acks.insert(packetNum);
+      ackState.largestRecvdPacketNum = packetNum;
+    }
+    ackState.largestRecvdPacketTime = receiveTime;
   }
 
   static void expectSameWriteQueue(
@@ -6657,7 +6676,33 @@ TEST_F(StreamOnlyPacketTest, OtherPendingFramesUseScheduledPackets) {
   const std::vector<
       std::pair<const char*, std::function<void(QuicClientConnectionState&)>>>
       setups = {
-          {"ack", [](auto& conn) { addPlainAckState(conn); }},
+          {"ack with ECN counts",
+           [](auto& conn) {
+             addPlainAckState(conn);
+             conn.transportSettings.readEcnOnIngress = true;
+             conn.ackStates.appDataAckState.ecnECT0CountReceived = 1;
+           }},
+          {"ack receive timestamps",
+           [](auto& conn) {
+             addPlainAckState(conn);
+             conn.negotiatedAckReceiveTimestampSupport = true;
+           }},
+          {"extended ack",
+           [](auto& conn) {
+             addPlainAckState(conn);
+             conn.negotiatedExtendedAckFeatures = 1;
+           }},
+          {"draft-02 ack receive timestamps",
+           [](auto& conn) {
+             addPlainAckState(conn);
+             conn.negotiatedOutgoingAckReceiveTimestampsVersion =
+                 AckReceiveTimestampsVersion::DraftIetf02;
+             conn.maybePeerReceiveTimestampsConfig =
+                 PeerReceiveTimestampsConfig{
+                     .version = AckReceiveTimestampsVersion::DraftIetf02,
+                     .maxReceiveTimestampsPerAck = 8,
+                     .exponent = 0};
+           }},
           {"conn window update",
            [](auto& conn) { conn.pendingEvents.connWindowUpdate = true; }},
           {"stream window update",
@@ -6728,6 +6773,8 @@ TEST_F(StreamOnlyPacketTest, OtherPendingFramesUseScheduledPackets) {
 TEST_F(StreamOnlyPacketTest, PacketsThatDoNotFillUseScheduledPackets) {
   auto conn = createConn();
   writeToStream(*conn, 0, 100, false);
+  // writeStreams() would add the second stream's data to the packet.
+  writeToStream(*conn, 4, 100, false);
   PacketHeader header =
       ShortHeader(ProtectionType::KeyPhaseZero, getTestConnectionId(), 0);
   expectDeclined(*conn, header);
@@ -6744,6 +6791,253 @@ TEST_F(StreamOnlyPacketTest, PacketsThatDoNotFillUseScheduledPackets) {
   auto limited = createConn(500);
   writeToStream(*limited, 0, 5000, false);
   expectDeclined(*limited, header);
+}
+
+TEST_F(StreamOnlyPacketTest, AckFramesMatchScheduledPackets) {
+  for (size_t length : {40000, 3000, 1000}) {
+    SCOPED_TRACE(fmt::format("length {}", length));
+    auto fast = createConn();
+    auto generic = createConn();
+    const auto receiveTime = Clock::now() + 1h;
+    for (auto* conn : {fast.get(), generic.get()}) {
+      writeToStream(*conn, 0, length, true);
+    }
+    // Every packet acknowledges one more received packet. The gaps give the
+    // ACK frames more and more blocks.
+    StreamOnlyPacketParams params;
+    auto streamOnly = writeAndCompare(*fast, *generic, [&](size_t i) {
+      for (auto* conn : {fast.get(), generic.get()}) {
+        receivePackets(
+            *conn, {static_cast<PacketNum>(10 + 2 * i)}, receiveTime);
+      }
+      return params;
+    });
+    EXPECT_GT(streamOnly, 0);
+  }
+}
+
+TEST_F(StreamOnlyPacketTest, ManyAckBlocksMatchScheduledPackets) {
+  auto fast = createConn();
+  auto generic = createConn();
+  const auto receiveTime = Clock::now() + 1h;
+  std::vector<PacketNum> received;
+  for (PacketNum packetNum = 0; packetNum < 1000; packetNum += 3) {
+    received.push_back(packetNum);
+  }
+  for (auto* conn : {fast.get(), generic.get()}) {
+    writeToStream(*conn, 0, 5000, false);
+    receivePackets(*conn, received, receiveTime);
+  }
+  StreamOnlyPacketParams params;
+  writeAndCompare(*fast, *generic, [&](size_t) { return params; });
+}
+
+TEST_F(StreamOnlyPacketTest, ShortPacketsMatchScheduledPackets) {
+  const std::vector<size_t> paddingModulos = {0, kShortHeaderPaddingModulo, 7};
+  const std::vector<size_t> lengths = {1, 61, 62, 63, 1000, 1150, 1180, 1300};
+  for (auto paddingModulo : paddingModulos) {
+    for (bool ack : {false, true}) {
+      SCOPED_TRACE(fmt::format("padding modulo {} ack {}", paddingModulo, ack));
+      auto fast = createConn();
+      auto generic = createConn();
+      const auto receiveTime = Clock::now() + 1h;
+      for (auto* conn : {fast.get(), generic.get()}) {
+        conn->transportSettings.paddingModulo = paddingModulo;
+      }
+      size_t streamOnly = 0;
+      PacketNum nextReceived = 10;
+      // Each write is sent before the next one, as a paced sender does.
+      for (size_t i = 0; i < lengths.size(); ++i) {
+        for (auto* conn : {fast.get(), generic.get()}) {
+          writeToStream(*conn, 0, lengths[i], i + 1 == lengths.size());
+        }
+        StreamOnlyPacketParams params;
+        streamOnly += writeAndCompare(*fast, *generic, [&](size_t) {
+          if (ack) {
+            for (auto* conn : {fast.get(), generic.get()}) {
+              receivePackets(*conn, {nextReceived}, receiveTime);
+            }
+            ++nextReceived;
+          }
+          return params;
+        });
+      }
+      EXPECT_GE(streamOnly, lengths.size());
+      EXPECT_FALSE(fast->streamManager->hasWritable());
+    }
+  }
+}
+
+TEST_F(StreamOnlyPacketTest, ShortPacketsWithWritableBytesLimitMatch) {
+  auto fast = createConn();
+  auto generic = createConn();
+  const auto receiveTime = Clock::now() + 1h;
+  const std::vector<uint32_t> writableBytes = {1200, 700, 300, 40, 25, 20};
+  size_t streamOnly = 0;
+  for (size_t i = 0; i < 12; ++i) {
+    for (auto* conn : {fast.get(), generic.get()}) {
+      writeToStream(*conn, 0, 200 + 100 * i, false);
+      receivePackets(*conn, {static_cast<PacketNum>(10 + i)}, receiveTime);
+    }
+    streamOnly += writeAndCompare(*fast, *generic, [&](size_t j) {
+      StreamOnlyPacketParams params;
+      params.writableBytes = writableBytes[(i + j) % writableBytes.size()];
+      return params;
+    });
+  }
+  EXPECT_GT(streamOnly, 6);
+}
+
+// The packet a paced server sends: an ACK frame, a STREAM frame that ends
+// before the packet does, and the modulo padding. The direct path must write
+// the scheduler's bytes and frames, and the peer must read back the ACK ranges
+// and the data.
+TEST_F(StreamOnlyPacketTest, AckStreamAndPaddingPacketsMatchScheduledPackets) {
+  size_t paddedPackets = 0;
+  for (size_t length = 1000; length < 1000 + kShortHeaderPaddingModulo;
+       ++length) {
+    SCOPED_TRACE(fmt::format("length {}", length));
+    auto fast = createConn();
+    auto generic = createConn();
+    const auto receiveTime = Clock::now() + 1h;
+    for (auto* conn : {fast.get(), generic.get()}) {
+      writeToStream(*conn, 0, length, false);
+      receivePackets(*conn, {3, 4, 5, 8, 9}, receiveTime);
+    }
+    StreamOnlyPacketParams params;
+    auto actual = writeNextPacket(*fast, true, params);
+    auto expected = writeNextPacket(*generic, false, params);
+    ASSERT_TRUE(actual.streamOnly);
+    expectSamePacket(actual, expected);
+    // The space left after the padding is a multiple of the modulo.
+    EXPECT_EQ(
+        (params.remainingBytes - params.cipherOverhead - actual.bytes.size()) %
+            kShortHeaderPaddingModulo,
+        0);
+
+    const auto& frames = actual.packet->frames;
+    ASSERT_GE(frames.size(), 2);
+    const auto* ackFrame = frames[0].asWriteAckFrame();
+    ASSERT_NE(ackFrame, nullptr);
+    EXPECT_EQ(ackFrame->frameType, FrameType::ACK);
+    const WriteAckFrame::AckBlockVec expectedBlocks = {{8, 9}, {3, 5}};
+    EXPECT_EQ(ackFrame->ackBlocks, expectedBlocks);
+    EXPECT_EQ(ackFrame->ackDelay, 0us);
+    EXPECT_EQ(
+        *frames[1].asWriteStreamFrame(), WriteStreamFrame(0, 0, length, false));
+    if (frames.size() == 3) {
+      ASSERT_NE(frames[2].asPaddingFrame(), nullptr);
+      ++paddedPackets;
+    }
+
+    PacketBuilderInterface::Packet packet(
+        std::move(*actual.packet),
+        BufHelpers::wrapBufferAsValue(actual.bytes.data(), actual.headerLength),
+        BufHelpers::wrapBufferAsValue(
+            actual.bytes.data() + actual.headerLength,
+            actual.bytes.size() - actual.headerLength));
+    expectPeerDecodesRecordedFrames(packet);
+    const auto decoded = decodeWireFrames(packet);
+    ASSERT_FALSE(decoded.empty());
+    const auto* readAck = decoded[0].asReadAckFrame();
+    ASSERT_NE(readAck, nullptr);
+    EXPECT_EQ(readAck->largestAcked, 9);
+    ASSERT_EQ(readAck->ackBlocks.size(), 2);
+    EXPECT_EQ(readAck->ackBlocks[0].startPacket, 8);
+    EXPECT_EQ(readAck->ackBlocks[0].endPacket, 9);
+    EXPECT_EQ(readAck->ackBlocks[1].startPacket, 3);
+    EXPECT_EQ(readAck->ackBlocks[1].endPacket, 5);
+  }
+  EXPECT_GT(paddedPackets, 0);
+}
+
+// Both paths read the clock for the ACK delay when they write the ACK frame.
+// The exponent makes each encoded unit about a second, and the receive time
+// sits in the middle of a unit, so both packets encode the same delay.
+TEST_F(StreamOnlyPacketTest, AckDelayMatchesScheduledPackets) {
+  constexpr uint64_t kExponent = 20;
+  const auto unit = std::chrono::microseconds(1ULL << kExponent);
+  auto fast = createConn();
+  auto generic = createConn();
+  const auto receiveTime = Clock::now() - unit * 5 - unit / 2;
+  for (auto* conn : {fast.get(), generic.get()}) {
+    conn->transportSettings.ackDelayExponent = kExponent;
+    writeToStream(*conn, 0, 1000, false);
+    receivePackets(*conn, {7}, receiveTime);
+  }
+  StreamOnlyPacketParams params;
+  const auto delayBefore =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          Clock::now() - receiveTime);
+  auto actual = writeNextPacket(*fast, true, params);
+  auto expected = writeNextPacket(*generic, false, params);
+  const auto delayAfter = std::chrono::duration_cast<std::chrono::microseconds>(
+      Clock::now() - receiveTime);
+  ASSERT_TRUE(actual.streamOnly);
+  EXPECT_EQ(actual.bytes, expected.bytes);
+  for (const auto* written : {&actual, &expected}) {
+    const auto* ackFrame = written->packet->frames[0].asWriteAckFrame();
+    ASSERT_NE(ackFrame, nullptr);
+    EXPECT_GE(ackFrame->ackDelay, delayBefore);
+    EXPECT_LE(ackFrame->ackDelay, delayAfter);
+    EXPECT_EQ(ackFrame->ackDelay.count() >> kExponent, 5);
+  }
+}
+
+// The packet a receive-only peer sends: an ACK frame, then the modulo padding
+// of the space that the writable bytes leave. The direct path must write the
+// scheduler's bytes and frames, and the peer must read back the ACK ranges.
+TEST_F(StreamOnlyPacketTest, AckOnlyPacketsMatchScheduledPackets) {
+  std::vector<PacketNum> manyBlocks;
+  for (PacketNum packetNum = 0; packetNum < 900; packetNum += 3) {
+    manyBlocks.push_back(packetNum);
+  }
+  const std::vector<std::vector<PacketNum>> receivedSets = {
+      {7}, {3, 4, 5, 8, 9}, manyBlocks};
+  const std::vector<size_t> paddingModulos = {0, kShortHeaderPaddingModulo, 7};
+  const std::vector<uint32_t> writableBytes = {
+      kDefaultUDPSendPacketLen - 16, 700, 30, 0};
+  for (const auto& received : receivedSets) {
+    for (auto paddingModulo : paddingModulos) {
+      for (auto writable : writableBytes) {
+        SCOPED_TRACE(
+            fmt::format(
+                "acks {} padding modulo {} writable {}",
+                received.size(),
+                paddingModulo,
+                writable));
+        auto fast = createConn();
+        auto generic = createConn();
+        const auto receiveTime = Clock::now() + 1h;
+        for (auto* conn : {fast.get(), generic.get()}) {
+          conn->transportSettings.paddingModulo = paddingModulo;
+          receivePackets(*conn, received, receiveTime);
+        }
+        StreamOnlyPacketParams params;
+        params.writableBytes = writable;
+        auto actual = writeNextPacket(*fast, true, params);
+        auto expected = writeNextPacket(*generic, false, params);
+        EXPECT_TRUE(actual.streamOnly);
+        expectSamePacket(actual, expected);
+        ASSERT_TRUE(actual.packet.has_value());
+        ASSERT_NE(actual.packet->frames[0].asWriteAckFrame(), nullptr);
+
+        PacketBuilderInterface::Packet packet(
+            std::move(*actual.packet),
+            BufHelpers::wrapBufferAsValue(
+                actual.bytes.data(), actual.headerLength),
+            BufHelpers::wrapBufferAsValue(
+                actual.bytes.data() + actual.headerLength,
+                actual.bytes.size() - actual.headerLength));
+        expectPeerDecodesRecordedFrames(packet);
+        const auto decoded = decodeWireFrames(packet);
+        ASSERT_FALSE(decoded.empty());
+        const auto* readAck = decoded[0].asReadAckFrame();
+        ASSERT_NE(readAck, nullptr);
+        EXPECT_EQ(readAck->largestAcked, received.back());
+      }
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(

@@ -47,29 +47,10 @@ quic::Expected<Optional<PacketNum>, QuicError> AckScheduler::writeNextAcks(
       ? kDefaultAckDelayExponent
       : conn_.transportSettings.ackDelayExponent;
   auto largestAckedPacketNum = *largestAckToSend(ackState_);
-  auto ackingTime = Clock::now();
-  PROTO_OOPS_LOG_BUILDER_IF(
-      conn_.nodeType == QuicNodeType::Server &&
-          !ackState_.largestRecvdPacketTime.has_value(),
-      conn_.oopsLogger,
-      proto_oops::makeConnectionSpecificOopsFieldsBuilder(conn_),
-      "quic_ack_scheduler",
-      "invariant_violation: ACK scheduler missing largest received packet "
-      "time");
-  MVDCHECK(
-      ackState_.largestRecvdPacketTime.has_value(),
-      "Missing received time for the largest acked packet");
-  // assuming that we're going to ack the largest received with highest pri
-  auto receivedTime = *ackState_.largestRecvdPacketTime;
-  std::chrono::microseconds ackDelay =
-      (ackingTime > receivedTime
-           ? std::chrono::duration_cast<std::chrono::microseconds>(
-                 ackingTime - receivedTime)
-           : 0us);
 
   WriteAckFrameMetaData meta = {
       ackState_, /* ackState*/
-      ackDelay, /* ackDelay */
+      ackDelay(), /* ackDelay */
       static_cast<uint8_t>(ackDelayExponentToUse), /* ackDelayExponent */
       conn_.connectionTime, /* timestamp epoch */
   };
@@ -80,11 +61,7 @@ quic::Expected<Optional<PacketNum>, QuicError> AckScheduler::writeNextAcks(
         conn_.maybePeerReceiveTimestampsConfig.has_value()
         ? conn_.maybePeerReceiveTimestampsConfig->maxReceiveTimestampsPerAck
         : 0;
-    const bool ecnRequiresReporting =
-        conn_.transportSettings.readEcnOnIngress &&
-        (meta.ackState.ecnECT0CountReceived ||
-         meta.ackState.ecnECT1CountReceived ||
-         meta.ackState.ecnCECountReceived);
+    const bool reportEcn = ecnRequiresReporting();
     // ACK_RECEIVE_TIMESTAMPS (both draft-02 and legacy mvfst) is 1-RTT only
     // per spec. Initial/Handshake spaces fall through to plain
     // `ACK`/`ACK_ECN`.
@@ -101,7 +78,7 @@ quic::Expected<Optional<PacketNum>, QuicError> AckScheduler::writeNextAcks(
         conn_.negotiatedOutgoingAckReceiveTimestampsVersion ==
             AckReceiveTimestampsVersion::DraftIetf02 &&
         conn_.maybePeerReceiveTimestampsConfig.has_value()) {
-      const FrameType ft = ecnRequiresReporting
+      const FrameType ft = reportEcn
           ? FrameType::ACK_RECEIVE_TIMESTAMPS_DRAFT_02_ECN
           : FrameType::ACK_RECEIVE_TIMESTAMPS_DRAFT_02;
       return writeAckFrameDraft02(
@@ -121,7 +98,7 @@ quic::Expected<Optional<PacketNum>, QuicError> AckScheduler::writeNextAcks(
               .value_or(AckReceiveTimestampsConfig()),
           peerRequestedTimestampsCount,
           conn_.negotiatedExtendedAckFeatures);
-    } else if (ecnRequiresReporting) {
+    } else if (reportEcn) {
       // Legacy mvfst format can't carry ECN counts, so prefer ACK_ECN over
       // ACK_RECEIVE_TIMESTAMPS when both apply (draft-02 case above already
       // handles the combined form).
@@ -148,6 +125,56 @@ quic::Expected<Optional<PacketNum>, QuicError> AckScheduler::writeNextAcks(
   }
 
   return largestAckedPacketNum;
+}
+
+bool AckScheduler::writesPlainAcks() const {
+  // The order of writeNextAcks()'s frame type checks for AppData.
+  if (conn_.negotiatedOutgoingAckReceiveTimestampsVersion ==
+          AckReceiveTimestampsVersion::DraftIetf02 &&
+      conn_.maybePeerReceiveTimestampsConfig.has_value()) {
+    return false;
+  }
+  return conn_.negotiatedExtendedAckFeatures == 0 && !ecnRequiresReporting() &&
+      !conn_.negotiatedAckReceiveTimestampSupport;
+}
+
+quic::Expected<Optional<WriteAckFrame>, QuicError>
+AckScheduler::writeNextPlainAck(BufWriter& writer, uint64_t space) {
+  MVDCHECK(writesPlainAcks());
+  WriteAckFrameMetaData meta = {
+      ackState_,
+      ackDelay(),
+      static_cast<uint8_t>(conn_.transportSettings.ackDelayExponent),
+      conn_.connectionTime,
+  };
+  return writePlainAckFrame(meta, writer, space);
+}
+
+std::chrono::microseconds AckScheduler::ackDelay() const {
+  auto ackingTime = Clock::now();
+  PROTO_OOPS_LOG_BUILDER_IF(
+      conn_.nodeType == QuicNodeType::Server &&
+          !ackState_.largestRecvdPacketTime.has_value(),
+      conn_.oopsLogger,
+      proto_oops::makeConnectionSpecificOopsFieldsBuilder(conn_),
+      "quic_ack_scheduler",
+      "invariant_violation: ACK scheduler missing largest received packet "
+      "time");
+  MVDCHECK(
+      ackState_.largestRecvdPacketTime.has_value(),
+      "Missing received time for the largest acked packet");
+  // assuming that we're going to ack the largest received with highest pri
+  auto receivedTime = *ackState_.largestRecvdPacketTime;
+  return ackingTime > receivedTime
+      ? std::chrono::duration_cast<std::chrono::microseconds>(
+            ackingTime - receivedTime)
+      : 0us;
+}
+
+bool AckScheduler::ecnRequiresReporting() const {
+  return conn_.transportSettings.readEcnOnIngress &&
+      (ackState_.ecnECT0CountReceived || ackState_.ecnECT1CountReceived ||
+       ackState_.ecnCECountReceived);
 }
 
 bool AckScheduler::hasPendingAcks() const {

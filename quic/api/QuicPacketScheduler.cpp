@@ -15,11 +15,23 @@
 #include <quic/state/QuicStateFunctions.h>
 #include <quic/state/SimpleFrameFunctions.h>
 #include <quic/state/TimestampFrameFunctions.h>
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 
 namespace {
 using namespace quic;
+
+// Writes numBytes PADDING frames straight into the writer.
+void writePaddingBytes(BufWriter& writer, size_t numBytes) {
+  static constexpr std::array<uint8_t, 128> kZeros{};
+  for (size_t left = numBytes; left > 0;) {
+    const size_t len = std::min(left, kZeros.size());
+    writer.push(kZeros.data(), len);
+    left -= len;
+  }
+}
 
 quic::Expected<void, QuicError> writeUnifiedStreamData(
     PacketBuilderInterface& builder,
@@ -607,11 +619,24 @@ Optional<StreamOnlyPacket> FrameScheduler::writeStreamOnlyPacket(
     uint32_t writableBytes) {
   const ShortHeader* shortHeader = header.asShort();
   if (!shortHeader || !streamFrameScheduler_ ||
-      remainingBytes <= cipherOverhead || hasNonStreamFrames()) {
+      remainingBytes <= cipherOverhead || hasFramesBesidesAcksAndStreams()) {
+    return std::nullopt;
+  }
+  const bool writeAck = hasPendingAcks();
+  if (writeAck && !ackScheduler_->writesPlainAcks()) {
     return std::nullopt;
   }
   auto* stream = streamFrameScheduler_->nextStreamWithOnlyNewData();
   if (!stream) {
+    if (writeAck && !streamFrameScheduler_->hasPendingData()) {
+      return writeAckOnlyPacket(
+          bufAccessor,
+          remainingBytes,
+          header,
+          largestAckedPacketNum,
+          cipherOverhead,
+          writableBytes);
+    }
     return std::nullopt;
   }
   // The buffer only grows once the packet is complete, so returning early
@@ -624,51 +649,163 @@ Optional<StreamOnlyPacket> FrameScheduler::writeStreamOnlyPacket(
     return std::nullopt;
   }
   const auto headerLength = static_cast<uint32_t>(writer.getBytesWritten());
-  // scheduleFramesForPacket() also limits the frames to the writable bytes
-  // left after the header.
-  const uint32_t frameSpace = std::min(
-      spaceLeft,
-      writableBytes > headerLength ? writableBytes - headerLength : 0);
-  // The builder would pad a shorter body, and padding cannot follow a frame
-  // that runs to the end of the packet.
-  if (frameSpace + cipherOverhead <
-      minPacketBodySize(packetNumEncoding->length)) {
-    return std::nullopt;
+  // scheduleFramesForPacket() limits the frames after the ACK frame to the
+  // writable bytes left after the header, and counts the ACK frame against
+  // them.
+  const uint32_t writableAfterHeader =
+      writableBytes > headerLength ? writableBytes - headerLength : 0;
+  const uint32_t unwritableSpace =
+      spaceLeft > writableAfterHeader ? spaceLeft - writableAfterHeader : 0;
+  Optional<WriteAckFrame> ackFrame;
+  if (writeAck) {
+    auto ackResult = ackScheduler_->writeNextPlainAck(writer, spaceLeft);
+    if (ackResult.hasError() || !ackResult.value()) {
+      return std::nullopt;
+    }
+    ackFrame = std::move(ackResult.value());
+    spaceLeft = remainingBytes - cipherOverhead -
+        static_cast<uint32_t>(writer.getBytesWritten());
   }
+  const uint32_t bodyStart = static_cast<uint32_t>(writer.getBytesWritten());
+  const uint32_t frameSpace =
+      spaceLeft > unwritableSpace ? spaceLeft - unwritableSpace : 0;
+  const auto minBodySize = minPacketBodySize(packetNumEncoding->length);
   const uint64_t bufferLen = stream->pendingWrites.chainLength();
-  const uint64_t flowControlLen = std::min(
-      getSendStreamFlowControlBytesWire(*stream),
-      getSendConnFlowControlBytesWire(conn_));
+  const uint64_t connWritableBytes = getSendConnFlowControlBytesWire(conn_);
+  const uint64_t flowControlLen =
+      std::min(getSendStreamFlowControlBytesWire(*stream), connWritableBytes);
   const bool canWriteFin =
       stream->finalWriteOffset.has_value() && bufferLen <= flowControlLen;
   const auto offset = stream->currentWriteOffset;
-  const auto dataLen = writeStreamFrameToPacketEnd(
-      writer,
-      frameSpace,
-      stream->id,
-      offset,
-      stream->pendingWrites,
-      flowControlLen,
-      canWriteFin);
-  if (!dataLen) {
+  auto& writeQueue = conn_.streamManager->writeQueue();
+
+  // The builder would pad a shorter body, and padding cannot follow a frame
+  // that runs to the end of the packet.
+  if ((bodyStart - headerLength) + frameSpace + cipherOverhead >= minBodySize) {
+    const auto dataLen = writeStreamFrameToPacketEnd(
+        writer,
+        frameSpace,
+        stream->id,
+        offset,
+        stream->pendingWrites,
+        flowControlLen,
+        canWriteFin);
+    if (dataLen) {
+      bufAccessor.append(writer.getBytesWritten());
+      writeQueue.consume(frameSpace);
+      return Optional<StreamOnlyPacket>(
+          std::in_place,
+          std::move(header),
+          std::move(ackFrame),
+          stream->id,
+          offset,
+          dataLen,
+          canWriteFin && dataLen == bufferLen,
+          0,
+          headerLength,
+          transmissionReason_);
+    }
+  }
+
+  // A frame that carries all of the data and leaves room in the packet ends
+  // the stream's turn, and writeStreams() moves on to the next stream. With
+  // no other stream, the packet ends with the modulo padding. A frame that
+  // takes all of the connection's flow control also marks the stream blocked.
+  if (conn_.streamManager->streams().size() != 1 ||
+      bufferLen > flowControlLen || bufferLen == connWritableBytes ||
+      !writeStreamFrameWithLength(
+          writer,
+          frameSpace,
+          stream->id,
+          offset,
+          stream->pendingWrites,
+          bufferLen,
+          canWriteFin)) {
     return std::nullopt;
   }
+  const auto frameLength =
+      static_cast<uint32_t>(writer.getBytesWritten()) - bodyStart;
+  const size_t paddingModulo = conn_.transportSettings.paddingModulo;
+  const size_t paddingBytes =
+      paddingModulo > 0 ? (frameSpace - frameLength) % paddingModulo : 0;
+  if (paddingBytes > std::numeric_limits<uint16_t>::max() ||
+      (bodyStart - headerLength) + frameLength + paddingBytes + cipherOverhead <
+          minBodySize) {
+    return std::nullopt;
+  }
+  static constexpr std::array<uint8_t, 128> kZeros{};
+  for (size_t left = paddingBytes; left > 0;) {
+    const size_t len = std::min(left, kZeros.size());
+    writer.push(kZeros.data(), len);
+    left -= len;
+  }
   bufAccessor.append(writer.getBytesWritten());
-  conn_.streamManager->writeQueue().consume(frameSpace);
+  writeQueue.erase(PriorityQueue::Identifier::fromStreamID(stream->id));
   return Optional<StreamOnlyPacket>(
       std::in_place,
       std::move(header),
+      std::move(ackFrame),
       stream->id,
       offset,
-      dataLen,
-      canWriteFin && dataLen == bufferLen,
+      bufferLen,
+      canWriteFin,
+      static_cast<uint16_t>(paddingBytes),
       headerLength,
       transmissionReason_);
 }
 
-bool FrameScheduler::hasNonStreamFrames() const {
-  return hasPendingAcks() ||
-      (cryptoStreamScheduler_ && cryptoStreamScheduler_->hasData()) ||
+// scheduleFramesForPacket() writes a packet with nothing but acks as the ACK
+// frame, with the whole packet as its space, then the modulo padding of the
+// space that the writable bytes leave.
+Optional<StreamOnlyPacket> FrameScheduler::writeAckOnlyPacket(
+    BufAccessor& bufAccessor,
+    uint32_t remainingBytes,
+    PacketHeader& header,
+    PacketNum largestAckedPacketNum,
+    uint8_t cipherOverhead,
+    uint32_t writableBytes) {
+  BufWriter writer(bufAccessor.writableTail(), remainingBytes);
+  uint32_t spaceLeft = remainingBytes - cipherOverhead;
+  const auto packetNumEncoding = encodeShortHeader(
+      *header.asShort(), writer, spaceLeft, largestAckedPacketNum);
+  if (!packetNumEncoding) {
+    return std::nullopt;
+  }
+  const auto headerLength = static_cast<uint32_t>(writer.getBytesWritten());
+  const uint32_t writableAfterHeader =
+      writableBytes > headerLength ? writableBytes - headerLength : 0;
+  const uint32_t unwritableSpace =
+      spaceLeft > writableAfterHeader ? spaceLeft - writableAfterHeader : 0;
+  auto ackResult = ackScheduler_->writeNextPlainAck(writer, spaceLeft);
+  if (ackResult.hasError() || !ackResult.value()) {
+    return std::nullopt;
+  }
+  const auto packetLength = static_cast<uint32_t>(writer.getBytesWritten());
+  spaceLeft = remainingBytes - cipherOverhead - packetLength;
+  const uint32_t paddableSpace =
+      spaceLeft > unwritableSpace ? spaceLeft - unwritableSpace : 0;
+  const size_t paddingModulo = conn_.transportSettings.paddingModulo;
+  const size_t paddingBytes =
+      paddingModulo > 0 ? paddableSpace % paddingModulo : 0;
+  // The builder would pad a shorter body further without recording it.
+  if (paddingBytes > std::numeric_limits<uint16_t>::max() ||
+      (packetLength - headerLength) + paddingBytes + cipherOverhead <
+          minPacketBodySize(packetNumEncoding->length)) {
+    return std::nullopt;
+  }
+  writePaddingBytes(writer, paddingBytes);
+  bufAccessor.append(writer.getBytesWritten());
+  return Optional<StreamOnlyPacket>(
+      std::in_place,
+      std::move(header),
+      std::move(*ackResult.value()),
+      static_cast<uint16_t>(paddingBytes),
+      headerLength,
+      transmissionReason_);
+}
+
+bool FrameScheduler::hasFramesBesidesAcksAndStreams() const {
+  return (cryptoStreamScheduler_ && cryptoStreamScheduler_->hasData()) ||
       (rstScheduler_ && rstScheduler_->hasPendingRsts()) ||
       (windowUpdateScheduler_ &&
        windowUpdateScheduler_->hasPendingWindowUpdates()) ||

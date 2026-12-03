@@ -2115,6 +2115,10 @@ quic::Expected<WriteQuicDataResult, QuicError> writeConnectionDataToSocket(
         return quic::make_unexpected(ret.error());
       }
       written = ret.value();
+      if (streamPacket->paddingBytes > 0) {
+        shortHeaderPaddingCount++;
+        shortHeaderPadding += streamPacket->paddingBytes;
+      }
       auto updateConnResult = updateConnection(
           connection,
           *pathInfo,
