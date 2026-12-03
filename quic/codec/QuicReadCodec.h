@@ -76,6 +76,8 @@ struct CodecResult {
   CodecResult& operator=(CodecResult&& other) noexcept;
 
   /* implicit */ CodecResult(RegularQuicPacket&& regularPacketIn);
+  // A regular packet with this header and no frames yet.
+  explicit CodecResult(PacketHeader&& header);
   /* implicit */ CodecResult(CipherUnavailable&& cipherUnavailableIn);
   /* implicit */ CodecResult(StatelessReset&& statelessReset);
   /* implicit */ CodecResult(RetryPacket&& retryPacket);
@@ -217,7 +219,7 @@ class QuicReadCodec {
   Optional<TimePoint> getHandshakeDoneTime();
 
  private:
-  quic::Expected<CodecResult, QuicError> tryParseShortHeaderPacket(
+  CodecResult tryParseShortHeaderPacket(
       BufPtr data,
       const AckStates& ackStates,
       size_t dstConnIdSize,

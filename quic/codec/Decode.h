@@ -78,6 +78,15 @@ Optional<VersionNegotiationPacket> decodeVersionNegotiation(
     BufPtr packetData);
 
 /**
+ * Same as decodeRegularPacket(), but appends the frames to a packet that
+ * already holds its header.
+ */
+[[nodiscard]] quic::Expected<void, QuicError> decodeRegularPacketFrames(
+    RegularQuicPacket& packet,
+    const CodecParameters& params,
+    BufPtr packetData);
+
+/**
  * Parses a single frame from the queue. Throws a QuicException if the frame
  * could not be parsed.
  */

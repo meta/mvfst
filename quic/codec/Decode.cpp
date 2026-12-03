@@ -1139,10 +1139,21 @@ quic::Expected<RegularQuicPacket, QuicError> decodeRegularPacket(
     const CodecParameters& params,
     BufPtr packetData) {
   RegularQuicPacket packet(std::move(header));
+  auto res = decodeRegularPacketFrames(packet, params, std::move(packetData));
+  if (!res.has_value()) {
+    return quic::make_unexpected(std::move(res.error()));
+  }
+  return packet;
+}
+
+quic::Expected<void, QuicError> decodeRegularPacketFrames(
+    RegularQuicPacket& packet,
+    const CodecParameters& params,
+    BufPtr packetData) {
   BufQueue queue;
   queue.append(std::move(packetData));
   if (UNLIKELY(queue.chainLength() == 0)) {
-    return packet;
+    return {};
   }
   // Parse out one packet before any conditionals.
   auto frameRes = parseFrame(queue, packet.header, params);
@@ -1164,7 +1175,7 @@ quic::Expected<RegularQuicPacket, QuicError> decodeRegularPacket(
       packet.frames.push_back(std::move(*fRes));
     }
   }
-  return packet;
+  return {};
 }
 
 Optional<VersionNegotiationPacket> decodeVersionNegotiation(

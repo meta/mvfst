@@ -277,7 +277,7 @@ quic::Expected<CodecResult, QuicError> QuicReadCodec::parseLongHeaderPacket(
   return CodecResult(std::move(*packetRes));
 }
 
-quic::Expected<CodecResult, QuicError> QuicReadCodec::tryParseShortHeaderPacket(
+CodecResult QuicReadCodec::tryParseShortHeaderPacket(
     BufPtr data,
     const AckStates& ackStates,
     size_t dstConnIdSize,
@@ -305,7 +305,7 @@ quic::Expected<CodecResult, QuicError> QuicReadCodec::tryParseShortHeaderPacket(
       sampleByteRange, initialByteRange, packetNumberByteRange);
   if (decryptResult.hasError()) {
     MVVLOG(4) << "Failed to decrypt short header " << connIdToHex();
-    return quic::make_unexpected(decryptResult.error());
+    return CodecResult(CodecError(std::move(decryptResult.error())));
   }
   std::pair<PacketNum, size_t> packetNum = parsePacketNumber(
       initialByteRange.data()[0], packetNumberByteRange, expectedNextPacketNum);
@@ -408,13 +408,13 @@ quic::Expected<CodecResult, QuicError> QuicReadCodec::tryParseShortHeaderPacket(
   // around avoids the timing signals mentioned in the spec, but we could also
   // drop it after 3 * PTO.
 
-  auto packetRes = decodeRegularPacket(
-      std::move(*shortHeader), params_, std::move(decrypted));
-
-  if (!packetRes.has_value()) {
-    return CodecResult(CodecError(std::move(packetRes.error())));
+  CodecResult result(PacketHeader(std::move(*shortHeader)));
+  auto decodeRes = decodeRegularPacketFrames(
+      *result.regularPacket(), params_, std::move(decrypted));
+  if (!decodeRes.has_value()) {
+    result = CodecResult(CodecError(std::move(decodeRes.error())));
   }
-  return CodecResult(std::move(*packetRes));
+  return result;
 }
 
 CodecResult QuicReadCodec::parsePacket(
@@ -483,12 +483,8 @@ CodecResult QuicReadCodec::parsePacket(
       }
     }
   }
-  auto result = tryParseShortHeaderPacket(
+  return tryParseShortHeaderPacket(
       std::move(data), ackStates, dstConnIdSize, cursor);
-  if (result.hasError()) {
-    return CodecResult(CodecError(std::move(result.error())));
-  }
-  return std::move(result.value());
 }
 
 bool QuicReadCodec::canInitiateKeyUpdate() const {
@@ -662,6 +658,11 @@ std::string QuicReadCodec::connIdToHex() const {
 CodecResult::CodecResult(RegularQuicPacket&& regularPacketIn)
     : type_(CodecResult::Type::REGULAR_PACKET) {
   new (&packet) RegularQuicPacket(std::move(regularPacketIn));
+}
+
+CodecResult::CodecResult(PacketHeader&& header)
+    : type_(CodecResult::Type::REGULAR_PACKET) {
+  new (&packet) RegularQuicPacket(std::move(header));
 }
 
 CodecResult::CodecResult(CipherUnavailable&& cipherUnavailableIn)
