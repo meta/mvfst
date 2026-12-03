@@ -562,7 +562,9 @@ impl<P: Prioritizer> Connection<P> {
             (ServerTls::Rustls(tls), None) => {
                 TlsSession::server(tls.clone(), setup.version, params)?
             }
-            (ServerTls::External, _) => TlsSession::external_server(setup.version, params)?,
+            (ServerTls::External, _) => {
+                TlsSession::external_server(setup.version, params, setup.remote.ip())?
+            }
         };
         let peer_scid = setup.remote_cid;
         let mut conn = Self::new(token, setup, session)?;
@@ -712,9 +714,18 @@ impl<P: Prioritizer> Connection<P> {
             return Err(TlsDeliverError::NotPending);
         }
         self.now = self.now.max(now);
+        // A resumed ticket whose source addresses list the client's address validates it, as
+        // mvfst's isClientAddrVerified does.
+        let verified = step
+            .app_token
+            .as_ref()
+            .is_some_and(|verdict| verdict.client_address_verified);
         match self.tls.deliver(step) {
             Err(error) => self.close_on_error(now, recv::tls_failure(&error)),
             Ok(()) => {
+                if verified && self.side == Side::Server {
+                    self.path.validated = true;
+                }
                 if self.tls_host == HostState::Finishing {
                     self.tls_host = HostState::Idle;
                 }

@@ -18,7 +18,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
-use mvfstr_tls::AppTokenVerdict;
+use mvfstr_tls::app_token::Rejection;
+use mvfstr_tls::app_token::Verdict;
 use mvfstr_tls::testing::RustlsHost;
 use mvfstr_wire::Dir;
 use mvfstr_wire::Frame;
@@ -172,9 +173,13 @@ impl Resumable {
                     RustlsHost::server(self.plain.clone()),
                     |step: &mut TlsStep| {
                         if step.handshake.is_some() {
-                            step.app_token = Some(AppTokenVerdict {
-                                present: true,
-                                accepted: false,
+                            step.app_token = Some(Verdict {
+                                rejection: Some(Rejection::IdleTimeoutChanged),
+                                transport_params_matching: false,
+                                source_token_matching: false,
+                                client_address_verified: false,
+                                limit_writable_bytes: false,
+                                source_addresses: Vec::new(),
                             });
                         }
                     },
@@ -680,6 +685,50 @@ fn a_rustls_servers_ticket_takes_0rtt_once() {
         1,
         "the replayed 0-RTT is dropped"
     );
+}
+
+#[test]
+fn an_external_server_counts_only_what_its_hosts_token_check_decided() {
+    let resumable = Resumable::new(Backend::External, &Setup::default());
+    let accepting = Verdict {
+        rejection: None,
+        transport_params_matching: true,
+        source_token_matching: true,
+        client_address_verified: true,
+        limit_writable_bytes: false,
+        source_addresses: vec![client_addr().ip()],
+    };
+    let with_verdict = move |step: &mut TlsStep| {
+        if step.handshake.is_some() {
+            step.app_token = Some(accepting.clone());
+        }
+    };
+    let cases: [(&str, Box<dyn TlsHost>, (u32, u32)); 2] = [
+        (
+            "a resumption whose token check accepts",
+            Box::new(Rewriting(
+                RustlsHost::server(resumable.early.clone()),
+                with_verdict,
+            )),
+            (1, 0),
+        ),
+        (
+            "a refusal before the token check, as of a possible replay",
+            Box::new(RustlsHost::server(resumable.plain.clone())),
+            (0, 0),
+        ),
+    ];
+    for (case, host, expected) in cases {
+        let (epoch, mut pair) = resumable.start_with(host);
+        request(pair.client.conn_mut(), b"GET /");
+        assert!(pair.handshake(epoch + LIMIT), "{case}");
+        let counters = pair.server.conn_mut().take_counters();
+        assert_eq!(
+            (counters.zero_rtt_accepted, counters.zero_rtt_rejected),
+            expected,
+            "{case}"
+        );
+    }
 }
 
 #[test]

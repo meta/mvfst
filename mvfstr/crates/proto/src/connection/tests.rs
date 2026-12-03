@@ -21,6 +21,8 @@ use mvfstr_crypto::PacketKeys;
 use mvfstr_crypto::TAG_LEN;
 use mvfstr_crypto::unprotect_header;
 use mvfstr_tls::Level;
+use mvfstr_tls::app_token::Verdict;
+use mvfstr_tls::testing::RustlsHost;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Dir;
 use mvfstr_wire::Frame;
@@ -49,10 +51,12 @@ use super::stream_tests::ORDER;
 use super::stream_tests::config;
 use super::stream_tests::pattern;
 use super::stream_tests::run_apps;
+use super::tls_tests::Rewriting;
 use crate::AckPolicy;
 use crate::AlpnPolicy;
 use crate::AmplificationCredit;
 use crate::AppCode;
+use crate::ClientTls;
 use crate::CloseReason;
 use crate::CongestionControl;
 use crate::ConnEvent;
@@ -79,9 +83,11 @@ use crate::SealJob;
 use crate::Sealer;
 use crate::SendOrder;
 use crate::ServerConfig;
+use crate::ServerTls;
 use crate::SlotId;
 use crate::Stop;
 use crate::StreamReady;
+use crate::TlsStep;
 use crate::TransportConfig;
 use crate::TxLimits;
 use crate::TxOutcome;
@@ -1279,6 +1285,96 @@ fn a_server_sends_at_most_three_times_what_it_received_before_validation() {
             .any(|outcome| outcome.stop == Stop::Amplification)
     );
     assert!(!pair.server.has_event(&ConnEvent::Connected));
+}
+
+/// The server transport configs whose credit for an unvalidated address the verdict tests run
+/// under: RFC 9000's three times the bytes received.
+fn credit_settings() -> [(&'static str, Arc<TransportConfig>); 1] {
+    [("RFC 9000's 3x credit", Arc::new(TransportConfig::default()))]
+}
+
+/// Returns a token check's verdict that accepts early data, with the client's address verified or
+/// with its writable bytes limited.
+fn accepting_verdict(client_address_verified: bool) -> Verdict {
+    Verdict {
+        rejection: None,
+        transport_params_matching: true,
+        source_token_matching: client_address_verified,
+        client_address_verified,
+        limit_writable_bytes: !client_address_verified,
+        source_addresses: vec![client_addr().ip()],
+    }
+}
+
+/// Runs a server with `server_transport` on a host that attaches `verdict` to its step for the
+/// ClientHello, with a certificate of `cert_names` names that makes its flight larger than its
+/// credit, to a client of which only the first datagram arrives. Returns the bytes the server
+/// received and sent, and the pair.
+fn sends_with_verdict(
+    server_transport: Arc<TransportConfig>,
+    cert_names: usize,
+    verdict: Verdict,
+) -> (u64, u64, Pair) {
+    let setup = Setup {
+        cert_names,
+        server_transport,
+        ..Setup::default()
+    };
+    let (server_tls, client_tls) = setup.rustls();
+    let mut config = setup.pair_with(ServerTls::External, ClientTls::Rustls(client_tls));
+    config.to_server.loss = Loss::Drop((1..1000).collect());
+    let (epoch, mut pair) = start(config);
+    let host = Rewriting(RustlsHost::server(server_tls), move |step: &mut TlsStep| {
+        if step.handshake.is_some() {
+            step.app_token = Some(verdict.clone());
+        }
+    });
+    pair.set_tls_host(Side::Server, Box::new(host), Duration::ZERO);
+    pair.run(epoch + LIMIT);
+    let received = pair.server.conn().stats().recv_bytes;
+    let sent: usize = pair.server.sent.iter().map(|(_, d)| d.data.len()).sum();
+    (received, sent as u64, pair)
+}
+
+#[test]
+fn a_verdict_that_verifies_the_clients_address_lifts_the_credit() {
+    for (credit, transport) in credit_settings() {
+        let (received, sent, pair) = sends_with_verdict(transport, 120, accepting_verdict(true));
+        assert_eq!(received, 1200, "{credit}");
+        assert!(sent > 3 * received, "{credit}: sent {sent}");
+        assert!(
+            pair.server
+                .outcomes
+                .iter()
+                .all(|outcome| outcome.stop != Stop::Amplification),
+            "{credit}"
+        );
+    }
+}
+
+#[test]
+fn a_verdict_that_limits_the_writable_bytes_leaves_the_credit() {
+    let rfc = credit_settings().map(|(credit, transport)| (credit, transport, 120, 3 * 1200));
+    // A ClientHello in one Initial earns one grant, the limit mvfst assigns for this verdict.
+    let per_packet = (
+        "mvfst's per-packet credit",
+        credit_of(AmplificationCredit::PerPacket { datagrams: 5 }),
+        LARGE_CERT,
+        GRANT,
+    );
+    for (credit, transport, cert_names, limit) in rfc.into_iter().chain([per_packet]) {
+        let (received, sent, pair) =
+            sends_with_verdict(transport, cert_names, accepting_verdict(false));
+        assert_eq!(received, 1200, "{credit}");
+        assert!(sent <= limit, "{credit}: sent {sent}");
+        assert!(
+            pair.server
+                .outcomes
+                .iter()
+                .any(|outcome| outcome.stop == Stop::Amplification),
+            "{credit}"
+        );
+    }
 }
 
 #[test]

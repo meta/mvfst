@@ -1337,10 +1337,13 @@ pub enum ServerTls {
     /// On a [`TlsHost`](mvfstr_tls::TlsHost) outside the connection, which the caller drives
     /// through [`Connection::tls_input`](crate::Connection::tls_input) and
     /// [`Connection::tls_deliver`](crate::Connection::tls_deliver). The host chooses the
-    /// certificates, cipher suites, key exchange groups and ALPN protocol. A host that accepts
-    /// 0-RTT applies RFC 9221's rule itself: it accepts early data only when the transport
-    /// parameters of [`TlsInput::Start`](mvfstr_tls::TlsInput::Start) advertise at least the
-    /// max_datagram_frame_size of the connection that issued the ticket.
+    /// certificates, cipher suites, key exchange groups and ALPN protocol, and whether a resumed
+    /// ticket's 0-RTT is accepted under the transport parameters of
+    /// [`TlsInput::Start`](mvfstr_tls::TlsInput::Start). RFC 9221 lets a server accept it only
+    /// when those advertise at least the max_datagram_frame_size of the connection that issued
+    /// the ticket. A host whose tickets record that value applies the rule. One whose tickets do
+    /// not, such as a host on mvfst's app token, decides as mvfst does, and the server must then
+    /// not lower max_datagram_frame_size while its tickets can still be resumed.
     External,
 }
 

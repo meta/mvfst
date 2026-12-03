@@ -26,6 +26,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use mvfstr_wire::TransportParameters;
 use mvfstr_wire::VarInt;
 use mvfstr_wire::Version;
 
@@ -83,6 +84,37 @@ pub struct TicketParams {
 }
 
 impl TicketParams {
+    /// Reads the parameters a ticket remembers from a server's encoded transport parameters
+    /// extension, with no hints. Returns `None` for bytes that do not decode.
+    pub fn from_transport_params(encoded: &[u8]) -> Option<TicketParams> {
+        let mask_id = VarInt::from_u64(EXTENDED_ACK_FEATURES).ok()?;
+        let params = TransportParameters::decode(encoded, &[mask_id]).ok()?;
+        let extended_ack_features = match params.extra.iter().find(|(id, _)| *id == mask_id) {
+            Some((_, value)) => {
+                let (mask, _) = VarInt::decode(value).ok()?;
+                u8::try_from(mask.into_inner()).ok()?
+            }
+            None => 0,
+        };
+        Some(TicketParams {
+            idle_timeout_ms: params.max_idle_timeout.into_inner(),
+            max_udp_payload_size: params.max_udp_payload_size.into_inner(),
+            initial_max_data: params.initial_max_data.into_inner(),
+            initial_max_stream_data_bidi_local: params
+                .initial_max_stream_data_bidi_local
+                .into_inner(),
+            initial_max_stream_data_bidi_remote: params
+                .initial_max_stream_data_bidi_remote
+                .into_inner(),
+            initial_max_stream_data_uni: params.initial_max_stream_data_uni.into_inner(),
+            initial_max_streams_bidi: params.initial_max_streams_bidi.into_inner(),
+            initial_max_streams_uni: params.initial_max_streams_uni.into_inner(),
+            extended_ack_features,
+            cwnd_hint_bytes: None,
+            rtt_hint_ms: None,
+        })
+    }
+
     /// Returns the integer parameters in the order mvfst writes them.
     fn integers(&self) -> impl Iterator<Item = (u64, u64)> {
         [
@@ -229,6 +261,72 @@ impl fmt::Display for EncodeError {
 }
 
 impl std::error::Error for EncodeError {}
+
+/// What a server's session ticket remembers of its connection at handshake done.
+#[derive(Clone, Copy, Debug)]
+pub struct TicketInputs<'a> {
+    /// The transport parameters the server advertised, encoded.
+    pub server_params: &'a [u8],
+    /// The connection's QUIC version.
+    pub version: Version,
+    /// The source addresses of the ticket the connection resumed, as its token check left them;
+    /// empty for a connection that resumed none.
+    pub sources: &'a [IpAddr],
+    /// The client's address.
+    pub peer: IpAddr,
+    /// The congestion controller's bandwidth-delay product, in bytes.
+    pub bdp: u64,
+    /// The size of the datagrams the connection sends, in bytes.
+    pub udp_send_packet_len: u64,
+    /// The initial congestion window, in datagrams.
+    pub init_cwnd_packets: u64,
+    /// The smoothed RTT, zero before the first sample.
+    pub srtt: Duration,
+}
+
+/// Returns the app token mvfst's server writes into the session ticket of a connection with
+/// `inputs`, with empty application parameters, which [`with_app_params`] fills: the server's
+/// parameters, the congestion window hint on the versions [`writes_cwnd_hint`] names, the RTT
+/// hint, the source addresses with the client's last, and the version. Returns `None` if the
+/// server's parameters do not decode.
+pub fn server_app_token(inputs: &TicketInputs<'_>) -> Option<Vec<u8>> {
+    let mut params = TicketParams::from_transport_params(inputs.server_params)?;
+    if writes_cwnd_hint(inputs.version) {
+        params.cwnd_hint_bytes = Some(cwnd_hint_bytes(
+            inputs.bdp,
+            inputs.udp_send_packet_len,
+            inputs.init_cwnd_packets,
+        ));
+    }
+    params.rtt_hint_ms = rtt_hint_ms(inputs.srtt);
+    let mut source_addresses = inputs.sources.to_vec();
+    note_peer_address(&mut source_addresses, inputs.peer);
+    let token = AppToken {
+        params,
+        source_addresses,
+        version: inputs.version,
+        app_params: Vec::new(),
+    };
+    let mut out = Vec::new();
+    token.encode(&mut out).ok()?;
+    Some(out)
+}
+
+/// Returns `token` with its application parameters replaced by `app_params`, or `None` when
+/// `token` does not decode, ends before its application parameters, or `app_params` do not fit.
+/// A host uses it to put the application's parameters into a token the transport wrote without
+/// them.
+pub fn with_app_params(token: &[u8], app_params: &[u8]) -> Option<Vec<u8>> {
+    let old = DecodedAppToken::decode(token)?.app_params?;
+    // The 2-byte length of the application parameters comes right before them.
+    let at = (old.as_ptr().addr() - token.as_ptr().addr()).checked_sub(2)?;
+    let len = u16::try_from(app_params.len()).ok()?;
+    let mut out = Vec::with_capacity(at + 2 + app_params.len());
+    out.extend_from_slice(&token[..at]);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(app_params);
+    Some(out)
+}
 
 /// An app token read from a ticket.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -829,6 +927,149 @@ mod tests {
             ("an empty address", corrupt(addresses_at + 1, 0)),
         ] {
             assert_eq!(DecodedAppToken::decode(&bytes), None, "{what}");
+        }
+    }
+
+    /// Encodes `params`, without hints, as a server's transport parameters extension.
+    fn server_params(params: &TicketParams) -> Vec<u8> {
+        let varint = |value| VarInt::from_u64(value).expect("test parameters fit a varint");
+        let mut extra = Vec::new();
+        if params.extended_ack_features != 0 {
+            extra.push((
+                varint(EXTENDED_ACK_FEATURES),
+                bytes::Bytes::copy_from_slice(&[params.extended_ack_features]),
+            ));
+        }
+        let encoded = TransportParameters {
+            max_idle_timeout: varint(params.idle_timeout_ms),
+            max_udp_payload_size: varint(params.max_udp_payload_size),
+            initial_max_data: varint(params.initial_max_data),
+            initial_max_stream_data_bidi_local: varint(params.initial_max_stream_data_bidi_local),
+            initial_max_stream_data_bidi_remote: varint(params.initial_max_stream_data_bidi_remote),
+            initial_max_stream_data_uni: varint(params.initial_max_stream_data_uni),
+            initial_max_streams_bidi: varint(params.initial_max_streams_bidi),
+            initial_max_streams_uni: varint(params.initial_max_streams_uni),
+            extra,
+            ..TransportParameters::default()
+        };
+        let mut out = Vec::new();
+        encoded.encode(&mut out).expect("test parameters encode");
+        out
+    }
+
+    #[test]
+    fn from_transport_params_reads_back_the_parameters_a_server_advertises() {
+        for (token, _) in golden() {
+            let params = TicketParams {
+                cwnd_hint_bytes: None,
+                rtt_hint_ms: None,
+                ..token.params
+            };
+            assert_eq!(
+                TicketParams::from_transport_params(&server_params(&params)),
+                Some(params)
+            );
+        }
+        assert_eq!(
+            TicketParams::from_transport_params(&[0x04, 0x01, 0x40]),
+            None
+        );
+    }
+
+    #[test]
+    fn server_app_token_writes_the_tokens_mvfst_writes_for_the_same_connection() {
+        let golden = golden();
+
+        // An alias version, which takes both hints, for a client whose resumed ticket listed two
+        // addresses and which now comes from a third.
+        let (token, bytes) = &golden[1];
+        let written = server_app_token(&TicketInputs {
+            server_params: &server_params(&token.params),
+            version: token.version,
+            sources: &token.source_addresses[..2],
+            peer: token.source_addresses[2],
+            bdp: 1 << 40,
+            udp_send_packet_len: 1452,
+            init_cwnd_packets: 10,
+            srtt: Duration::from_micros(25_900),
+        })
+        .expect("the parameters decode");
+        assert_eq!(
+            with_app_params(&written, &token.app_params),
+            Some(bytes.clone())
+        );
+
+        // Version 1, which takes the RTT hint only, here under a millisecond.
+        let (token, bytes) = &golden[2];
+        let written = server_app_token(&TicketInputs {
+            server_params: &server_params(&token.params),
+            version: token.version,
+            sources: &[],
+            peer: token.source_addresses[0],
+            bdp: 1 << 40,
+            udp_send_packet_len: 1452,
+            init_cwnd_packets: 10,
+            srtt: Duration::from_micros(500),
+        });
+        assert_eq!(written.as_ref(), Some(bytes));
+
+        // MVFST_EXPERIMENTAL with a bandwidth-delay product below the initial window, before the
+        // first RTT sample.
+        let (token, bytes) = &golden[3];
+        let written = server_app_token(&TicketInputs {
+            server_params: &server_params(&token.params),
+            version: token.version,
+            sources: &[],
+            peer: token.source_addresses[0],
+            bdp: 10_000,
+            udp_send_packet_len: 1452,
+            init_cwnd_packets: 10,
+            srtt: Duration::ZERO,
+        })
+        .expect("the parameters decode");
+        assert_eq!(
+            with_app_params(&written, &token.app_params),
+            Some(bytes.clone())
+        );
+
+        assert_eq!(
+            server_app_token(&TicketInputs {
+                server_params: &[0x04, 0x01, 0x40],
+                version: Version::V1,
+                sources: &[],
+                peer: ip("127.0.0.1"),
+                bdp: 0,
+                udp_send_packet_len: 1452,
+                init_cwnd_packets: 10,
+                srtt: Duration::ZERO,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn with_app_params_replaces_the_application_parameters_of_a_token() {
+        for (token, bytes) in golden() {
+            let replaced = AppToken {
+                app_params: b"h3 settings".to_vec(),
+                ..token.clone()
+            };
+            let mut expected = Vec::new();
+            replaced.encode(&mut expected).expect("the token encodes");
+            assert_eq!(
+                with_app_params(&bytes, b"h3 settings"),
+                Some(expected),
+                "{token:?}"
+            );
+            assert_eq!(
+                with_app_params(&bytes, &token.app_params),
+                Some(bytes.clone())
+            );
+
+            let addresses_end = bytes.len() - 4 - 2 - token.app_params.len();
+            assert_eq!(with_app_params(&bytes[..addresses_end], b"h3"), None);
+            assert_eq!(with_app_params(&bytes[1..], b"h3"), None);
+            assert_eq!(with_app_params(&bytes, &[0; 65_536]), None);
         }
     }
 

@@ -10,12 +10,20 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::net::IpAddr;
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
 use mvfstr_tls::Level;
+use mvfstr_tls::app_token;
+use mvfstr_tls::app_token::AppToken;
+use mvfstr_tls::app_token::DecodedAppToken;
+use mvfstr_tls::app_token::TicketParams;
+use mvfstr_tls::app_token::Verdict;
 use mvfstr_tls::testing::RustlsHost;
 use mvfstr_wire::Dir;
 use mvfstr_wire::Frame;
@@ -23,6 +31,7 @@ use mvfstr_wire::Side;
 use mvfstr_wire::StreamId;
 use mvfstr_wire::TransportErrorCode;
 use mvfstr_wire::VarInt;
+use mvfstr_wire::Version;
 
 use super::stream_tests::App;
 use super::stream_tests::ORDER;
@@ -32,6 +41,7 @@ use super::stream_tests::pattern;
 use super::stream_tests::run_apps;
 use super::tests::Forge;
 use super::tests::LIMIT;
+use super::tests::client_addr;
 use super::tests::deliver;
 use crate::AppCode;
 use crate::ClientTls;
@@ -1201,5 +1211,167 @@ fn a_hosts_tickets_after_the_handshake_leave_no_tls_output_buffer() {
     assert_eq!(
         held, none,
         "the capacity of the TLS output buffer, by whether the client runs on a host"
+    );
+}
+
+/// What a [`TicketTokens`] host saw of its connection: the transport parameters and client
+/// address of its start, and the app token of each `WriteTicket` input.
+#[derive(Debug, Default)]
+struct Tickets {
+    params: Vec<u8>,
+    peer: Option<IpAddr>,
+    tokens: Vec<Vec<u8>>,
+}
+
+/// A server's [`RustlsHost`] that keeps what [`Tickets`] lists, and attaches `verdict`, if any, to
+/// its step for the ClientHello, as a host whose token check ran on a resumed ticket does.
+struct TicketTokens {
+    inner: RustlsHost,
+    verdict: Option<Verdict>,
+    seen: Rc<RefCell<Tickets>>,
+}
+
+impl TlsHost for TicketTokens {
+    fn handle(&mut self, conn: TlsConnId, input: TlsInput<'_>) -> TlsPoll {
+        match &input {
+            TlsInput::Start {
+                transport_params,
+                peer,
+                ..
+            } => {
+                let mut seen = self.seen.borrow_mut();
+                seen.params = transport_params.to_vec();
+                seen.peer = *peer;
+            }
+            TlsInput::WriteTicket { app_token } => {
+                self.seen.borrow_mut().tokens.push(app_token.to_vec());
+            }
+            _ => {}
+        }
+        match self.inner.handle(conn, input) {
+            TlsPoll::Ready(mut step) => {
+                if step.handshake.is_some() {
+                    step.app_token = self.verdict.clone();
+                }
+                TlsPoll::Ready(step)
+            }
+            TlsPoll::Pending => TlsPoll::Pending,
+        }
+    }
+
+    fn poll_ready(&mut self) -> Option<(TlsConnId, TlsStep)> {
+        self.inner.poll_ready()
+    }
+
+    fn cancel(&mut self, conn: TlsConnId) {
+        self.inner.cancel(conn);
+    }
+}
+
+/// Starts a pair from `setup` whose server runs its handshakes on a [`TicketTokens`] host with
+/// `verdict`, and returns what the host sees.
+fn ticket_pair(setup: &Setup, verdict: Option<Verdict>) -> (Instant, Pair, Rc<RefCell<Tickets>>) {
+    let (server_tls, client_tls) = setup.rustls();
+    let epoch = crate::recovery::test_epoch();
+    let config = setup.pair_with(ServerTls::External, ClientTls::Rustls(client_tls));
+    let mut pair = Pair::new(epoch, unix_now(), config);
+    let seen = Rc::new(RefCell::new(Tickets::default()));
+    let host = TicketTokens {
+        inner: RustlsHost::server(server_tls),
+        verdict,
+        seen: seen.clone(),
+    };
+    pair.set_tls_host(Side::Server, Box::new(host), Duration::ZERO);
+    (epoch, pair, seen)
+}
+
+#[test]
+fn an_external_servers_ticket_carries_the_app_token_mvfst_writes() {
+    for version in [Version::V1, Version::QUIC_V1_ALIAS] {
+        let mut server_versions = vec![Version::V1, version];
+        server_versions.dedup();
+        let setup = Setup {
+            client_versions: vec![version],
+            server_versions,
+            ..Setup::default()
+        };
+        let (epoch, mut pair, seen) = ticket_pair(&setup, None);
+        assert!(
+            pair.run_until(epoch + LIMIT, |_| !seen.borrow().tokens.is_empty()),
+            "{version:?}"
+        );
+        let client = pair.client.addr.ip();
+        let server = pair.server.conn();
+        let seen = seen.borrow();
+        assert_eq!(seen.peer, Some(client), "{version:?}");
+        let rtt = server.recovery.rtt();
+        assert!(rtt.first_sample_time().is_some(), "{version:?}");
+        let expected = AppToken {
+            params: TicketParams {
+                cwnd_hint_bytes: app_token::writes_cwnd_hint(version).then(|| {
+                    app_token::cwnd_hint_bytes(
+                        server.cc.bdp(),
+                        u64::from(server.mtu),
+                        u64::from(server.config.initial_window()),
+                    )
+                }),
+                rtt_hint_ms: app_token::rtt_hint_ms(rtt.smoothed()),
+                ..TicketParams::from_transport_params(&seen.params).expect("proto's parameters")
+            },
+            source_addresses: vec![client],
+            version,
+            app_params: Vec::new(),
+        };
+        let mut bytes = Vec::new();
+        expected.encode(&mut bytes).expect("the token encodes");
+        assert_eq!(seen.tokens, [bytes], "{version:?}");
+    }
+}
+
+#[test]
+fn a_resumed_connections_ticket_starts_from_the_source_addresses_of_its_verdict() {
+    let earlier: IpAddr = Ipv4Addr::new(192, 0, 2, 7).into();
+    let setup = Setup::default();
+    let client = client_addr().ip();
+    let verdict = Verdict {
+        rejection: None,
+        transport_params_matching: true,
+        source_token_matching: true,
+        client_address_verified: true,
+        limit_writable_bytes: false,
+        // The client's address is not last, so the ticket's list differs from the verdict's.
+        source_addresses: vec![client, earlier],
+    };
+    let (epoch, mut pair, seen) = ticket_pair(&setup, Some(verdict));
+    assert!(pair.run_until(epoch + LIMIT, |_| !seen.borrow().tokens.is_empty()));
+    assert_eq!(pair.client.addr.ip(), client);
+    let seen = seen.borrow();
+    let token = DecodedAppToken::decode(&seen.tokens[0]).expect("the token decodes");
+    assert_eq!(
+        token.source_addresses,
+        [earlier, client],
+        "the verdict's addresses with the client's moved last"
+    );
+}
+
+#[test]
+fn a_server_sends_no_second_ticket_after_the_client_moves() {
+    let (epoch, mut pair, seen) = ticket_pair(&Setup::default(), None);
+    assert!(pair.handshake(epoch + LIMIT));
+    pair.run(pair.now + Duration::from_millis(200));
+    assert_eq!(seen.borrow().tokens.len(), 1);
+
+    pair.client.addr = SocketAddr::new(Ipv4Addr::new(192, 0, 2, 7).into(), 50_000);
+    pair.client.conn_mut().ping();
+    pair.run(pair.now + Duration::from_millis(200));
+    assert_eq!(
+        pair.server.conn().remote_address(),
+        pair.client.addr,
+        "the server follows the client"
+    );
+    assert_eq!(
+        seen.borrow().tokens.len(),
+        1,
+        "no ticket for the new address"
     );
 }

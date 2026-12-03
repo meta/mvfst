@@ -17,6 +17,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::net::IpAddr;
 
 use bytes::Bytes;
 use mvfstr_crypto::AES_128_GCM;
@@ -34,6 +35,7 @@ use mvfstr_wire::Version;
 use rustls::AlertDescription;
 use rustls::PeerMisbehaved;
 
+use crate::app_token::Verdict;
 use crate::session::ClientHello;
 use crate::session::CryptoOutput;
 use crate::session::KeyChange;
@@ -126,6 +128,9 @@ pub enum TlsInput<'a> {
         transport_params: &'a [u8],
         /// The name a client asks for (SNI); `None` for a server.
         server_name: Option<&'a str>,
+        /// The client's address, which a server's host checks a resumed ticket's app token
+        /// against; `None` for a client.
+        peer: Option<IpAddr>,
     },
     /// CRYPTO bytes received at `level`, in order, as chunks. A ClientHello comes whole, or only
     /// its start if it is longer than 0xffff bytes.
@@ -180,8 +185,8 @@ pub struct TlsStep {
     pub alert: Option<u8>,
     /// What the handshake negotiated, for logging and counters.
     pub summary: Option<Box<HandshakeSummary>>,
-    /// The host's verdict on the app token of a resumed ticket.
-    pub app_token: Option<AppTokenVerdict>,
+    /// A server host's verdict on the app token of a resumed ticket, when it checked one.
+    pub app_token: Option<Verdict>,
 }
 
 /// What a handshake negotiated, as a TLS host reports it.
@@ -269,15 +274,6 @@ pub enum EchOutcome {
     Rejected,
 }
 
-/// A server host's verdict on the app token of a resumed ticket.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AppTokenVerdict {
-    /// The ticket carried an app token and the host checked it.
-    pub present: bool,
-    /// The app token allows early data.
-    pub accepted: bool,
-}
-
 /// Whether a [`TlsHost`] produced a step at once.
 #[derive(Debug)]
 pub enum TlsPoll {
@@ -321,6 +317,8 @@ pub struct ExternalSession {
     /// This endpoint's transport parameters and, for a client, the server name, for the host.
     transport_params: Vec<u8>,
     server_name: Option<Box<str>>,
+    /// A server's client address, for the host.
+    peer: Option<IpAddr>,
     /// Whether the host has had the `Start` input.
     started: bool,
     /// Whether the host has an input whose step is not delivered.
@@ -353,7 +351,7 @@ pub struct ExternalSession {
     /// What the host reported about early data, the handshake, and a resumed ticket's app token.
     early_accepted: bool,
     summary: Option<Box<HandshakeSummary>>,
-    app_token: Option<AppTokenVerdict>,
+    app_token: Option<Verdict>,
     /// The fatal alert the handshake failed with.
     alert: Option<u8>,
 }
@@ -372,6 +370,7 @@ impl ExternalSession {
         version: Version,
         transport_params: Vec<u8>,
         server_name: Option<&str>,
+        peer: Option<IpAddr>,
     ) -> Box<ExternalSession> {
         Box::new(ExternalSession {
             side,
@@ -379,6 +378,7 @@ impl ExternalSession {
             write_level: Level::Initial,
             transport_params,
             server_name: server_name.map(Box::from),
+            peer,
             started: false,
             pending: false,
             ticket: None,
@@ -529,8 +529,12 @@ impl ExternalSession {
         self.summary.as_deref()
     }
 
-    pub(crate) fn app_token_verdict(&self) -> Option<AppTokenVerdict> {
-        self.app_token
+    pub(crate) fn app_token_verdict(&self) -> Option<&Verdict> {
+        self.app_token.as_ref()
+    }
+
+    pub(crate) fn local_transport_params(&self) -> Option<&[u8]> {
+        (!self.finishing).then_some(&self.transport_params[..])
     }
 
     pub(crate) fn is_handshake_complete(&self) -> bool {
@@ -578,6 +582,7 @@ impl ExternalSession {
                 version: self.version,
                 transport_params: &self.transport_params,
                 server_name: self.server_name.as_deref(),
+                peer: self.peer,
             });
         }
         if !self.started || self.waiting.is_empty() {
@@ -796,7 +801,8 @@ mod tests {
     use mvfstr_wire::Version;
 
     use crate::ServerVerification;
-    use crate::external::AppTokenVerdict;
+    use crate::app_token::Rejection;
+    use crate::app_token::Verdict;
     use crate::external::HandshakeSummary;
     use crate::external::MAX_WAITING_BYTES;
     use crate::external::MAX_WAITING_CHUNKS;
@@ -1698,30 +1704,35 @@ mod tests {
             sni: Some("localhost".to_string()),
             ..HandshakeSummary::default()
         };
-        let verdict = AppTokenVerdict {
-            present: true,
-            accepted: false,
+        let verdict = Verdict {
+            rejection: Some(Rejection::SourceToken),
+            transport_params_matching: true,
+            source_token_matching: false,
+            client_address_verified: false,
+            limit_writable_bytes: false,
+            source_addresses: vec!["192.0.2.1".parse().unwrap()],
         };
         let mut tls = TlsSession::external_client(Version::V1, "localhost", Vec::new()).unwrap();
         assert!(tls.tls_input().is_some());
         let step = TlsStep {
             summary: Some(Box::new(summary.clone())),
-            app_token: Some(verdict),
+            app_token: Some(verdict.clone()),
             ..TlsStep::default()
         };
         tls.deliver(step).unwrap();
         assert_eq!(tls.handshake_summary(), Some(&summary));
-        assert_eq!(tls.app_token_verdict(), Some(verdict));
+        assert_eq!(tls.app_token_verdict(), Some(&verdict));
     }
 
     #[test]
     fn external_sessions_exist_for_v1_and_mvfst_only() {
+        let peer = std::net::Ipv4Addr::LOCALHOST.into();
         for version in [Version::V1, Version::MVFST] {
-            TlsSession::external_server(version, Vec::new()).unwrap();
+            TlsSession::external_server(version, Vec::new(), peer).unwrap();
             TlsSession::external_client(version, "localhost", Vec::new()).unwrap();
         }
         let draft_29 = Version(0xff00_001d);
-        let server = TlsSession::external_server(draft_29, Vec::new());
+        let server = TlsSession::external_server(draft_29, Vec::new(), peer);
         assert!(matches!(server, Err(TlsError::UnsupportedVersion(v)) if v == draft_29));
         let client = TlsSession::external_client(draft_29, "localhost", Vec::new());
         assert!(matches!(client, Err(TlsError::UnsupportedVersion(v)) if v == draft_29));

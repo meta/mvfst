@@ -498,6 +498,15 @@ impl Cc {
         }
     }
 
+    /// Returns the bandwidth-delay product in bytes as mvfst's getBDP() gives it: BBR3's own
+    /// estimate, and the congestion window for the controllers that keep none.
+    pub fn bdp(&self) -> u64 {
+        match self {
+            Self::Bbr3(c) => c.bdp(),
+            _ => self.cwnd(),
+        }
+    }
+
     /// Returns BBR3's bandwidth estimate, BBR.bw in bytes per second, 0 before its first rate
     /// sample; `None` for the other controllers, which do not keep one.
     pub fn bandwidth(&self) -> Option<u64> {

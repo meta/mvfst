@@ -1201,6 +1201,12 @@ impl Bbr3 {
         self.bw
     }
 
+    /// Returns the BDP at BBR.bw, the draft's BDPMultiple(BBR.bw, 1), as mvfst's getBDP() gives
+    /// it.
+    pub(crate) fn bdp(&self) -> u64 {
+        self.bdp_multiple(self.bw, 100)
+    }
+
     /// Grows and bounds cwnd, the draft's SetCwnd().
     fn set_cwnd(&mut self, newly_acked: u64, delivered: u64) {
         let max_inflight = self.max_inflight();

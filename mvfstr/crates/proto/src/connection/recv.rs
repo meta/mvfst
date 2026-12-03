@@ -12,12 +12,15 @@
 //! legality. A packet whose keys have not arrived is buffered until they do. The TLS glue is here
 //! too: CRYPTO in and out, key installation and discard.
 
+use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
 use mvfstr_crypto::unprotect_header;
 use mvfstr_tls::KeyChange;
 use mvfstr_tls::TlsError;
+use mvfstr_tls::app_token;
+use mvfstr_tls::app_token::TicketInputs;
 use mvfstr_wire::AckFrame;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Dir;
@@ -1401,7 +1404,7 @@ impl<P: Prioritizer> Connection<P> {
         } else if self
             .tls
             .app_token_verdict()
-            .is_some_and(|verdict| !verdict.accepted)
+            .is_some_and(|verdict| !verdict.accepts_early_data())
         {
             bump(&mut self.counters.zero_rtt_rejected);
         }
@@ -1427,9 +1430,11 @@ impl<P: Prioritizer> Connection<P> {
         self.issue_cids();
         if self.side == Side::Server {
             self.sources.crypto[Space::Data.index()].send_handshake_done();
-            // A TLS host writes the session ticket that rustls sends by itself, here with an empty
-            // application token.
-            self.tls.request_ticket(Vec::new());
+            // A TLS host writes the session ticket that rustls sends by itself, with the app
+            // token mvfst writes; the TLS session frees its copy of the server's transport
+            // parameters at `finish`.
+            let token = self.ticket_app_token().unwrap_or_default();
+            self.tls.request_ticket(token);
             self.confirm();
             // Every CRYPTO byte TLS wrote is drained by now, so a rustls server's tickets go out.
             // A client keeps its TLS state to read tickets, which a server may send at any time
@@ -1438,6 +1443,35 @@ impl<P: Prioritizer> Connection<P> {
         }
         self.replay_due = true;
         Ok(())
+    }
+
+    /// Returns the app token of a server's session ticket, as mvfst's server writes it once its
+    /// handshake is done, for an External session; `None` on rustls, which writes its own
+    /// tickets. A resumed connection's ticket starts from the source addresses its token check
+    /// left.
+    #[cold]
+    fn ticket_app_token(&self) -> Option<Vec<u8>> {
+        let server_params = self.tls.local_transport_params()?;
+        let sources = self
+            .tls
+            .app_token_verdict()
+            .map_or(&[][..], |verdict| &verdict.source_addresses[..]);
+        let rtt = self.recovery.rtt();
+        // mvfst's smoothed RTT is zero until the first sample.
+        let srtt = match rtt.first_sample_time() {
+            Some(_) => rtt.smoothed(),
+            None => Duration::ZERO,
+        };
+        app_token::server_app_token(&TicketInputs {
+            server_params,
+            version: self.version,
+            sources,
+            peer: self.remote.ip(),
+            bdp: self.cc.bdp(),
+            udp_send_packet_len: u64::from(self.mtu),
+            init_cwnd_packets: u64::from(self.config.initial_window()),
+            srtt,
+        })
     }
 
     /// Handles HANDSHAKE_DONE, which confirms a client's handshake and which a client must not

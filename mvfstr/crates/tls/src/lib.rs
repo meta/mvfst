@@ -39,7 +39,6 @@ pub use config::client_config_with_cert;
 pub use config::early_data_server_config;
 pub use config::server_config;
 pub use config::server_config_with_client_auth;
-pub use external::AppTokenVerdict;
 pub use external::EarlyDataOutcome;
 pub use external::EchOutcome;
 pub use external::ExternalSession;

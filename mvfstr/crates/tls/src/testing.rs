@@ -291,6 +291,7 @@ impl TlsHost for RustlsHost {
                 version,
                 transport_params,
                 server_name,
+                ..
             } => {
                 let start = Start {
                     side,
@@ -599,7 +600,8 @@ pub(crate) mod fixtures {
         }
 
         pub(crate) fn external_server(config: Arc<rustls::ServerConfig>, version: Version) -> Peer {
-            let tls = TlsSession::external_server(version, SERVER_PARAMS.to_vec());
+            let peer = std::net::Ipv4Addr::LOCALHOST.into();
+            let tls = TlsSession::external_server(version, SERVER_PARAMS.to_vec(), peer);
             Peer::external(tls.unwrap(), RustlsHost::server(config))
         }
 
@@ -741,6 +743,7 @@ mod tests {
             version: Version::V1,
             transport_params: SERVER_PARAMS,
             server_name: None,
+            peer: None,
         };
         let started = ready(host.handle(CONN, start));
         assert!(started.crypto.iter().all(Vec::is_empty));
@@ -816,6 +819,7 @@ mod tests {
             version: Version::V1,
             transport_params: CLIENT_PARAMS,
             server_name: Some("localhost"),
+            peer: None,
         };
         let hello = ready(host.handle(CONN, start));
         assert_eq!(
@@ -883,6 +887,7 @@ mod tests {
                 version,
                 transport_params: CLIENT_PARAMS,
                 server_name,
+                peer: None,
             };
             ready(host.handle(TlsConnId(conn), start)).alert
         };
@@ -911,6 +916,7 @@ mod tests {
                 version: Version::V1,
                 transport_params: CLIENT_PARAMS,
                 server_name: Some("localhost"),
+                peer: None,
             };
             assert!(matches!(host.handle(conn, start), TlsPoll::Pending));
         };

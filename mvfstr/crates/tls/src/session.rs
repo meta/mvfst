@@ -8,6 +8,7 @@
 //! The TLS session of one QUIC connection (RFC 9001).
 
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use mvfstr_crypto::KeySet;
@@ -26,7 +27,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::ServerName;
 use rustls::quic;
 
-use crate::external::AppTokenVerdict;
+use crate::app_token::Verdict;
 use crate::external::ExternalSession;
 use crate::external::HandshakeSummary;
 use crate::external::TlsInput;
@@ -410,10 +411,12 @@ impl TlsSession {
     }
 
     /// Starts a server handshake run by a [`TlsHost`](crate::TlsHost), which waits for the
-    /// ClientHello. `transport_params` go to the host with the first [`TlsInput`].
+    /// ClientHello. `transport_params` and `peer`, the client's address, go to the host with the
+    /// first [`TlsInput`].
     pub fn external_server(
         version: Version,
         transport_params: Vec<u8>,
+        peer: IpAddr,
     ) -> Result<TlsSession, TlsError> {
         rustls_version(version)?;
         Ok(TlsSession::External(ExternalSession::new(
@@ -421,6 +424,7 @@ impl TlsSession {
             version,
             transport_params,
             None,
+            Some(peer),
         )))
     }
 
@@ -437,6 +441,7 @@ impl TlsSession {
             version,
             transport_params,
             Some(server_name),
+            None,
         )))
     }
 
@@ -643,10 +648,19 @@ impl TlsSession {
     }
 
     /// Returns the verdict of an External server's host on the app token of a resumed ticket.
-    pub fn app_token_verdict(&self) -> Option<AppTokenVerdict> {
+    pub fn app_token_verdict(&self) -> Option<&Verdict> {
         match self {
             Self::Rustls(_) => None,
             Self::External(session) => session.app_token_verdict(),
+        }
+    }
+
+    /// Returns the transport parameters an External session hands its host, until
+    /// [`finish`](Self::finish); `None` on rustls and once finished.
+    pub fn local_transport_params(&self) -> Option<&[u8]> {
+        match self {
+            Self::Rustls(_) => None,
+            Self::External(session) => session.local_transport_params(),
         }
     }
 
