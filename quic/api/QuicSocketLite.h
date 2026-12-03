@@ -631,9 +631,12 @@ class QuicSocketLite {
    * Application can invoke this function to signal the transport to
    * initiate migration.
    * @param socket The new socket that should be used by the transport.
-   * If this is null then do not replace the underlying socket.
+   * Returns an error and leaves the connection on its current socket if the
+   * migration cannot start, e.g. before the handshake is confirmed.
    */
-  virtual void onNetworkSwitch(std::unique_ptr<QuicAsyncUDPSocket> /*unused*/) {
+  virtual quic::Expected<void, QuicError> onNetworkSwitch(
+      std::unique_ptr<QuicAsyncUDPSocket> /*unused*/) {
+    return {};
   }
 
   /**

@@ -2029,22 +2029,22 @@ void QuicClientTransportLite::asyncClose(QuicError error) {
   runOnEvbAsyncOp({.type = AsyncOpType::AsyncClose, .error = std::move(error)});
 }
 
-void QuicClientTransportLite::onNetworkSwitch(
+quic::Expected<void, QuicError> QuicClientTransportLite::onNetworkSwitch(
     std::unique_ptr<QuicAsyncUDPSocket> newSock) {
   // Start a probe and immediately migrate to the new path.
   auto probePathId = startPathProbe(std::move(newSock));
   if (probePathId.hasError()) {
     MVVLOG(4) << "Failed to start path probe: " << probePathId.error();
-    asyncClose(probePathId.error());
-    return;
+    return quic::make_unexpected(probePathId.error());
   }
 
   auto migrateResult = migrateConnection(probePathId.value());
   if (migrateResult.hasError()) {
     MVVLOG(4) << "Failed to migrate connection: " << migrateResult.error();
-    asyncClose(migrateResult.error());
-    return;
+    (void)removePath(probePathId.value());
+    return quic::make_unexpected(migrateResult.error());
   }
+  return {};
 }
 
 quic::Expected<PathIdType, QuicError> QuicClientTransportLite::startPathProbe(

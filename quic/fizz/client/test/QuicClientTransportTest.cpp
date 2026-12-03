@@ -1793,7 +1793,9 @@ TEST_F(QuicClientTransportTest, onNetworkSwitchNoReplace) {
   client->setQLogger(mockQLogger);
 
   EXPECT_CALL(*mockQLogger, addConnectionMigrationUpdate(true)).Times(0);
-  client->onNetworkSwitch(nullptr);
+  EXPECT_TRUE(client->onNetworkSwitch(nullptr).hasError());
+  loopForWrites();
+  EXPECT_FALSE(client->error());
   client->closeNow(std::nullopt);
 }
 
@@ -1836,7 +1838,7 @@ TEST_F(QuicClientTransportTest, onNetworkSwitchReplaceAfterHandshake) {
 
   ASSERT_TRUE(conn.peerSupportsActiveConnectionMigration);
 
-  client->onNetworkSwitch(std::move(newSocket));
+  ASSERT_FALSE(client->onNetworkSwitch(std::move(newSocket)).hasError());
   ASSERT_NE(conn.currentPathId, validatedPathId.value());
 
   // The client doesn't have a fallback when migrating to unvalidated path.
@@ -1864,7 +1866,9 @@ TEST_F(QuicClientTransportTest, onNetworkSwitchReplaceNoHandshake) {
   auto mockQLogger = std::make_shared<MockQLogger>(VantagePoint::Client);
   EXPECT_CALL(*mockQLogger, addConnectionMigrationUpdate(true)).Times(0);
   EXPECT_CALL(*newSocketPtr, bind(_)).Times(0);
-  client->onNetworkSwitch(std::move(newSocket));
+  EXPECT_TRUE(client->onNetworkSwitch(std::move(newSocket)).hasError());
+  loopForWrites();
+  EXPECT_FALSE(client->error());
   client->closeNow(std::nullopt);
 }
 

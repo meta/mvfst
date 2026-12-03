@@ -214,7 +214,8 @@ class QuicClientTransportLite
    */
   void setSelfOwning();
 
-  void onNetworkSwitch(std::unique_ptr<QuicAsyncUDPSocket> newSock) override;
+  quic::Expected<void, QuicError> onNetworkSwitch(
+      std::unique_ptr<QuicAsyncUDPSocket> newSock) override;
 
   quic::Expected<PathIdType, QuicError> startPathProbe(
       std::unique_ptr<QuicAsyncUDPSocket> probeSocket,
