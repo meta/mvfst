@@ -42,6 +42,16 @@ struct WriteStreamBuffer {
       bool eofIn = false) noexcept
       : data(std::move(dataIn)), offset(offsetIn), eof(eofIn) {}
 
+  // Splits the first len bytes of source directly into data. Moving a chain
+  // head right after splitAtMost() wrote it reads the head back with a wide
+  // load that cannot be forwarded from the narrower stores, which stalls.
+  WriteStreamBuffer(
+      ChainedByteRangeHead& source,
+      size_t len,
+      uint64_t offsetIn,
+      bool eofIn) noexcept
+      : data(source.splitAtMost(len)), offset(offsetIn), eof(eofIn) {}
+
   WriteStreamBuffer(WriteStreamBuffer&& other) noexcept
       : data(std::move(other.data)), offset(other.offset), eof(other.eof) {}
 

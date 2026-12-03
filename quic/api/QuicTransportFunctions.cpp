@@ -635,9 +635,12 @@ void handleNewStreamDataWritten(
   // Idealy we should also check this data doesn't exist in either retx buffer
   // or loss buffer, but that's an expensive search.
   stream.currentWriteOffset += frameLen;
-  ChainedByteRangeHead bufWritten(
-      stream.pendingWrites.splitAtMost(static_cast<size_t>(frameLen)));
-  MVDCHECK_EQ(bufWritten.chainLength(), frameLen);
+  auto bufWritten = std::make_unique<WriteStreamBuffer>(
+      stream.pendingWrites,
+      static_cast<size_t>(frameLen),
+      originalOffset,
+      frameFin);
+  MVDCHECK_EQ(bufWritten->data.chainLength(), frameLen);
   // TODO: If we want to be able to write FIN out of order for DSR-ed streams,
   // this needs to be fixed:
   stream.currentWriteOffset += frameFin ? 1 : 0;
@@ -645,9 +648,7 @@ void handleNewStreamDataWritten(
               .emplace(
                   std::piecewise_construct,
                   std::forward_as_tuple(originalOffset),
-                  std::forward_as_tuple(
-                      std::make_unique<WriteStreamBuffer>(
-                          std::move(bufWritten), originalOffset, frameFin)))
+                  std::forward_as_tuple(std::move(bufWritten)))
               .second);
 }
 
@@ -672,14 +673,16 @@ void handleRetransmissionWritten(
                 .second);
   } else {
     lossBufferIter->offset += frameLen;
-    ChainedByteRangeHead bufWritten(lossBufferIter->data.splitAtMost(frameLen));
     MVCHECK(stream.retransmissionBuffer
                 .emplace(
                     std::piecewise_construct,
                     std::forward_as_tuple(frameOffset),
                     std::forward_as_tuple(
                         std::make_unique<WriteStreamBuffer>(
-                            std::move(bufWritten), frameOffset, frameFin)))
+                            lossBufferIter->data,
+                            static_cast<size_t>(frameLen),
+                            frameOffset,
+                            frameFin)))
                 .second);
   }
 }
