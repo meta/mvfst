@@ -1149,11 +1149,22 @@ mod tests {
 
     use mvfstr_proto::ConnStats;
     use mvfstr_proto::Dir;
+    use mvfstr_proto::Ecn;
+    use mvfstr_proto::InlineSealer;
+    use mvfstr_proto::ReceiveTimestamps;
+    use mvfstr_proto::RxDatagram;
+    use mvfstr_proto::RxMeta;
+    use mvfstr_proto::RxTime;
+    use mvfstr_proto::TimestampRequest;
     use mvfstr_proto::testing::Pair;
+    use mvfstr_proto::testing::VecSink;
+    use mvfstr_proto::testing::forge_one_rtt;
+    use mvfstr_proto::testing::next_one_rtt_pn;
 
     use super::*;
     use crate::test_support::ORDER;
     use crate::test_support::handshaken_pair;
+    use crate::test_support::handshaken_pair_with;
 
     /// Returns what `collector` counted, taken.
     fn take(collector: &mut Collector) -> StatsBlock {
@@ -1348,6 +1359,59 @@ mod tests {
         take(&mut collector);
         collector.sample(0, &mut marks, pair.server.conn_mut());
         assert_eq!(take(&mut collector).conn.streams_opened, 1);
+    }
+
+    #[test]
+    fn the_receive_timestamps_of_an_advertised_ack_reach_their_count() {
+        let mut pair = handshaken_pair_with(|transport| {
+            transport.receive_timestamps(ReceiveTimestamps {
+                legacy: true,
+                request: Some(TimestampRequest {
+                    max: 30,
+                    exponent: 0,
+                }),
+                ..ReceiveTimestamps::default()
+            })
+        });
+        let quiet = pair.now + Duration::from_secs(1);
+        pair.run(quiet);
+        let limits = pair.limits();
+        let server = pair.server.conn_mut();
+        let first = next_one_rtt_pn(server);
+        for _ in 0..3 {
+            server.ping();
+            server.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer);
+        }
+        assert_eq!(next_one_rtt_pn(server), first + 3, "three PINGs");
+        // An ACK_RECEIVE_TIMESTAMPS of the PINGs, with a timestamp for each.
+        let largest = first + 2;
+        let mut frame = Vec::new();
+        for field in [0xb0, largest, 0, 0, 2, largest, 0, 1, 0, 3, 1_000, 10, 10] {
+            let value = VarInt::from_u64(field).expect("a field that fits a varint");
+            let at = frame.len();
+            frame.resize(at + value.encoded_size(), 0);
+            value.encode(&mut frame[at..]).expect("room for the field");
+        }
+        let mut data = forge_one_rtt(pair.client.conn(), 0, &frame);
+        let meta = RxMeta {
+            src: pair.client.addr,
+            dst_ip: None,
+            ecn: Ecn::NotEct,
+            ttl: None,
+            stride: 0,
+            rx_time: RxTime::at(limits.now),
+        };
+        let server = pair.server.conn_mut();
+        let rx = &mut [RxDatagram {
+            meta: &meta,
+            data: &mut data,
+        }];
+        assert_eq!(server.recv_batch(limits.now, rx).packets, 1);
+        let mut collector = Collector::default();
+        collector.grow(0);
+        take(&mut collector);
+        collector.sample(0, &mut ConnMarks::default(), server);
+        assert_eq!(take(&mut collector).conn.ack_timestamps_legacy, 3);
     }
 
     #[test]

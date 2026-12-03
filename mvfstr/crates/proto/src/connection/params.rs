@@ -110,6 +110,7 @@ pub(crate) fn local_params(
         stateless_reset_token: ids.reset_token,
         retry_source_connection_id: ids.retry_scid,
         extra,
+        receive_timestamps: config.receive_timestamps().params(),
         ..TransportParameters::default()
     }
 }
@@ -152,6 +153,10 @@ pub(crate) struct PeerIds {
     pub(crate) retry_scid: Option<ConnectionId>,
 }
 
+/// The largest draft-02 receive timestamps exponent mvfst takes
+/// (`kDraft02MaxReceiveTimestampsExponent`).
+const MAX_DRAFT_02_EXPONENT: u64 = 20;
+
 /// Decodes and checks the peer's parameters.
 pub(crate) fn peer_params(raw: &[u8], ids: PeerIds) -> Result<TransportParameters, ConnError> {
     let params = TransportParameters::decode(raw, &[MAX_DATAGRAM_FRAME_SIZE])
@@ -193,6 +198,17 @@ pub(crate) fn peer_params(raw: &[u8], ids: PeerIds) -> Result<TransportParameter
     )
     .map_err(|()| error("initial_source_connection_id mismatch"))?;
     max_datagram_frame_size(&params).map_err(|()| error("malformed max_datagram_frame_size"))?;
+    // As mvfst's client and server state machines check them.
+    let timestamps = &params.receive_timestamps;
+    if timestamps
+        .draft02_max_per_ack
+        .is_some_and(|max| max.into_inner() > 0)
+        && timestamps
+            .draft02_exponent
+            .is_some_and(|exponent| exponent.into_inner() > MAX_DRAFT_02_EXPONENT)
+    {
+        return Err(error("draft-02 receive_timestamps_exponent above 20"));
+    }
     Ok(params)
 }
 
@@ -327,9 +343,12 @@ impl<'a> Iterator for RawTransportParamsIter<'a> {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use mvfstr_wire::ReceiveTimestampParameters;
 
     use super::*;
     use crate::config::ConfigError;
+    use crate::config::ReceiveTimestamps;
+    use crate::config::TimestampRequest;
 
     fn cid(byte: u8) -> ConnectionId {
         ConnectionId::new(&[byte; 8]).unwrap()
@@ -482,13 +501,10 @@ mod tests {
 
     #[test]
     fn a_configs_extra_params_follow_the_rfc_ones_and_must_not_be_rfc_ids_or_repeat() {
-        let legacy_receive_timestamps = (VarInt::from_u32(0xff0a001), Bytes::from_static(&[0]));
+        let undefined = (VarInt::from_u32(0x3a65dc), Bytes::from_static(&[0]));
         let quic_experiment = (VarInt::from_u32(0x3a65db), Bytes::from_static(&[7]));
         let config = TransportConfig::builder()
-            .extra_params(vec![
-                legacy_receive_timestamps.clone(),
-                quic_experiment.clone(),
-            ])
+            .extra_params(vec![undefined.clone(), quic_experiment.clone()])
             .build()
             .unwrap();
         let ids = LocalIds {
@@ -498,18 +514,12 @@ mod tests {
             retry_scid: None,
         };
         let params = local_params(&config, Duration::ZERO, ids);
-        assert_eq!(
-            params.extra,
-            vec![legacy_receive_timestamps.clone(), quic_experiment]
-        );
+        assert_eq!(params.extra, vec![undefined.clone(), quic_experiment]);
         let raw = encode(&params);
-        assert!(raw.ends_with(&[0x8f, 0xf0, 0xa0, 0x01, 1, 0, 0x80, 0x3a, 0x65, 0xdb, 1, 7]));
+        assert!(raw.ends_with(&[0x80, 0x3a, 0x65, 0xdc, 1, 0, 0x80, 0x3a, 0x65, 0xdb, 1, 7]));
         for refused in [
             vec![(VarInt::from_u32(0x0b), Bytes::from_static(&[1]))],
-            vec![
-                legacy_receive_timestamps.clone(),
-                legacy_receive_timestamps.clone(),
-            ],
+            vec![undefined.clone(), undefined.clone()],
         ] {
             assert_eq!(
                 TransportConfig::builder().extra_params(refused).build(),
@@ -518,6 +528,263 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// Returns the receive timestamp setting with every part set: legacy and draft-02 parameters,
+    /// 30 timestamps per ACK at exponent 0, and both extended ACK features.
+    fn every_receive_timestamp() -> ReceiveTimestamps {
+        ReceiveTimestamps {
+            legacy: true,
+            ietf: true,
+            request: Some(TimestampRequest {
+                max: 30,
+                exponent: 0,
+            }),
+            extended_ack_features: 3,
+        }
+    }
+
+    #[test]
+    fn a_servers_receive_timestamps_follow_max_datagram_frame_size_as_mvfst_writes_them() {
+        let ids = LocalIds {
+            initial_scid: cid(2),
+            original_dcid: None,
+            reset_token: None,
+            retry_scid: None,
+        };
+        let tail = |timestamps: ReceiveTimestamps| {
+            let config = TransportConfig::builder()
+                .params_layout(ParamsLayout::MvfstServer)
+                .max_datagram_frame_size(65535)
+                .receive_timestamps(timestamps)
+                .build()
+                .unwrap();
+            let params = local_params(&config, Duration::ZERO, ids);
+            let raw = encode_server_params(&config, Version::MVFST, params);
+            // What follows max_datagram_frame_size, the last parameter before them.
+            let datagram = [0x20, 0x04, 0x80, 0x00, 0xff, 0xff];
+            let at = raw
+                .windows(datagram.len())
+                .position(|window| window == datagram)
+                .expect("max_datagram_frame_size");
+            raw[at + datagram.len()..].to_vec()
+        };
+        let enabled_1 = [0x8f, 0xf0, 0xa0, 0x01, 1, 1];
+        let enabled_0 = [0x8f, 0xf0, 0xa0, 0x01, 1, 0];
+        let legacy = [0x8f, 0xf0, 0xa0, 0x02, 1, 30, 0x8f, 0xf0, 0xa0, 0x03, 1, 0];
+        let draft_02 = [0x80, 0x04, 0xac, 0x07, 1, 30, 0x80, 0x04, 0xac, 0x26, 1, 0];
+        let features = [0x8f, 0xf0, 0xa0, 0x04, 1, 3];
+        let cases: [(ReceiveTimestamps, Vec<u8>); 7] = [
+            (
+                every_receive_timestamp(),
+                [&enabled_1[..], &legacy, &draft_02, &features].concat(),
+            ),
+            (
+                ReceiveTimestamps {
+                    ietf: false,
+                    extended_ack_features: 0,
+                    ..every_receive_timestamp()
+                },
+                [&enabled_1[..], &legacy].concat(),
+            ),
+            (
+                ReceiveTimestamps {
+                    legacy: false,
+                    extended_ack_features: 0,
+                    ..every_receive_timestamp()
+                },
+                draft_02.to_vec(),
+            ),
+            (
+                ReceiveTimestamps {
+                    request: None,
+                    ..every_receive_timestamp()
+                },
+                [&enabled_0[..], &features].concat(),
+            ),
+            (
+                ReceiveTimestamps {
+                    legacy: true,
+                    ..ReceiveTimestamps::default()
+                },
+                enabled_0.to_vec(),
+            ),
+            (
+                ReceiveTimestamps {
+                    ietf: true,
+                    extended_ack_features: 1,
+                    ..ReceiveTimestamps::default()
+                },
+                vec![0x8f, 0xf0, 0xa0, 0x04, 1, 1],
+            ),
+            (
+                ReceiveTimestamps {
+                    request: Some(TimestampRequest {
+                        max: 300,
+                        exponent: 21,
+                    }),
+                    ..ReceiveTimestamps::default()
+                },
+                vec![],
+            ),
+        ];
+        for (timestamps, want) in cases {
+            assert_eq!(tail(timestamps), want, "{timestamps:?}");
+        }
+        // Values are written as given, each as its minimal integer.
+        let large = ReceiveTimestamps {
+            request: Some(TimestampRequest {
+                max: 300,
+                exponent: 21,
+            }),
+            ..every_receive_timestamp()
+        };
+        assert_eq!(
+            tail(large),
+            [
+                &enabled_1[..],
+                &[
+                    0x8f, 0xf0, 0xa0, 0x02, 2, 0x41, 0x2c, 0x8f, 0xf0, 0xa0, 0x03, 1, 21
+                ],
+                &[
+                    0x80, 0x04, 0xac, 0x07, 2, 0x41, 0x2c, 0x80, 0x04, 0xac, 0x26, 1, 21
+                ],
+                &features
+            ]
+            .concat()
+        );
+        // A value past a variable-length integer is left out, as mvfst leaves out a parameter it
+        // cannot encode. A VIP's negative values reach mvfst sign-extended to 64 bits.
+        let widened = |value: i16| i64::from(value) as u64;
+        let past = |max, exponent| ReceiveTimestamps {
+            request: Some(TimestampRequest { max, exponent }),
+            ..every_receive_timestamp()
+        };
+        let legacy_exponent = [0x8f, 0xf0, 0xa0, 0x03, 1, 0];
+        let draft_02_exponent = [0x80, 0x04, 0xac, 0x26, 1, 0];
+        let legacy_max = [0x8f, 0xf0, 0xa0, 0x02, 1, 30];
+        let draft_02_max = [0x80, 0x04, 0xac, 0x07, 1, 30];
+        let omitted = [
+            (
+                past(widened(-1), 0),
+                [
+                    &enabled_1[..],
+                    &legacy_exponent,
+                    &draft_02_exponent,
+                    &features,
+                ]
+                .concat(),
+            ),
+            (
+                past(30, widened(-253)),
+                [&enabled_1[..], &legacy_max, &draft_02_max, &features].concat(),
+            ),
+            (past(1 << 62, 1 << 62), [&enabled_1[..], &features].concat()),
+        ];
+        for (timestamps, want) in omitted {
+            assert_eq!(tail(timestamps), want, "{timestamps:?}");
+        }
+        // The RFC layout writes them after the extra parameters too.
+        let config = TransportConfig::builder()
+            .receive_timestamps(every_receive_timestamp())
+            .build()
+            .unwrap();
+        let raw = encode(&local_params(&config, Duration::ZERO, ids));
+        assert!(raw.ends_with(&[&enabled_1[..], &legacy, &draft_02, &features].concat()));
+    }
+
+    #[test]
+    fn the_receive_timestamp_setting_names_only_defined_features_and_takes_any_request() {
+        let refused = |timestamps| {
+            TransportConfig::builder()
+                .receive_timestamps(timestamps)
+                .build()
+        };
+        let out_of_range = Err(ConfigError::OutOfRange {
+            field: "receive_timestamps",
+        });
+        for features in [0x04, 0x07, 0x80] {
+            let timestamps = ReceiveTimestamps {
+                extended_ack_features: features,
+                ..every_receive_timestamp()
+            };
+            assert_eq!(refused(timestamps), out_of_range, "{features:#x}");
+        }
+        // Request values are kept as mvfst keeps them, those past a variable-length integer too.
+        for (max, exponent) in [
+            ((1 << 62) - 1, (1 << 62) - 1),
+            (1 << 62, 0),
+            (30, 1 << 62),
+            (u64::MAX, u64::MAX - 252),
+        ] {
+            let timestamps = ReceiveTimestamps {
+                request: Some(TimestampRequest { max, exponent }),
+                ..every_receive_timestamp()
+            };
+            assert_eq!(
+                refused(timestamps).map(|config| config.receive_timestamps()),
+                Ok(timestamps),
+                "{max} {exponent}"
+            );
+        }
+        // The setting is the only way to advertise these, and the TIMESTAMP parameters
+        // (0xff0a005 and 0xff0a006) cannot be advertised at all.
+        for id in [
+            0xff0a001, 0xff0a002, 0xff0a003, 0xff0a004, 0xff0a005, 0xff0a006, 0x4ac07, 0x4ac26,
+        ] {
+            assert_eq!(
+                TransportConfig::builder()
+                    .extra_params(vec![(VarInt::from_u32(id), Bytes::from_static(&[0]))])
+                    .build(),
+                Err(ConfigError::OutOfRange {
+                    field: "extra_params"
+                }),
+                "{id:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_draft_02_exponent_above_20_is_a_transport_parameter_error_when_its_max_is_not_0() {
+        let ids = PeerIds {
+            side: Side::Server,
+            version: Version::V1,
+            initial_scid: cid(2),
+            original_dcid: cid(1),
+            retry_scid: None,
+        };
+        let client = |max: Option<u64>, exponent: Option<u64>| {
+            let mut params = local_params(
+                &TransportConfig::default(),
+                Duration::ZERO,
+                LocalIds {
+                    initial_scid: cid(2),
+                    original_dcid: None,
+                    reset_token: None,
+                    retry_scid: None,
+                },
+            );
+            params.receive_timestamps = ReceiveTimestampParameters {
+                enabled: Some(VarInt::from_u32(1)),
+                draft02_max_per_ack: max.map(|max| VarInt::from_u64(max).unwrap()),
+                draft02_exponent: exponent.map(|e| VarInt::from_u64(e).unwrap()),
+                ..ReceiveTimestampParameters::default()
+            };
+            peer_params(&encode(&params), ids).map(|p| p.receive_timestamps)
+        };
+        for max in [1, 30, (1 << 62) - 1] {
+            let error = client(Some(max), Some(21)).unwrap_err();
+            assert_eq!(
+                error.code,
+                TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
+                "{max}"
+            );
+            assert!(client(Some(max), Some(20)).is_ok(), "{max}");
+        }
+        let accepted = client(Some(0), Some(21)).unwrap();
+        assert_eq!(accepted.draft02_exponent, Some(VarInt::from_u32(21)));
+        assert!(client(None, Some(1 << 40)).is_ok());
+        assert!(client(Some(30), None).is_ok());
     }
 
     #[test]

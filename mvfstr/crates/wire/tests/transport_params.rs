@@ -15,6 +15,7 @@ use std::net::SocketAddrV6;
 use bytes::Bytes;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::PreferredAddress;
+use mvfstr_wire::ReceiveTimestampParameters;
 use mvfstr_wire::ResetToken;
 use mvfstr_wire::TransportParameterError;
 use mvfstr_wire::TransportParameters;
@@ -126,6 +127,7 @@ fn every_parameter() -> TransportParameters {
         initial_source_connection_id: Some(cid(&[0x11, 0x12, 0x13, 0x14, 0x15])),
         retry_source_connection_id: Some(cid(&[0x21, 0x22, 0x23, 0x24])),
         extra: Vec::new(),
+        receive_timestamps: ReceiveTimestampParameters::default(),
     }
 }
 
@@ -163,7 +165,7 @@ const TPERF_CLIENT: &str = "
     09 02 4800  01 04 8000ea60  0a 01 03  03 02 45ac  0e 01 02  8ff0a001 01 00";
 
 #[test]
-fn decodes_the_tperf_client_parameters_ignoring_the_meta_one() {
+fn decodes_the_tperf_client_parameters_with_the_meta_one() {
     let params = TransportParameters::decode(&hex(TPERF_CLIENT), &[]).unwrap();
     assert_eq!(
         params,
@@ -176,6 +178,10 @@ fn decodes_the_tperf_client_parameters_ignoring_the_meta_one() {
             initial_max_stream_data_uni: v(u64::from(u32::MAX)),
             initial_max_streams_bidi: v(2048),
             initial_max_streams_uni: v(2048),
+            receive_timestamps: ReceiveTimestampParameters {
+                enabled: Some(v(0)),
+                ..ReceiveTimestampParameters::default()
+            },
             ..TransportParameters::default()
         }
     );
@@ -185,16 +191,16 @@ fn decodes_the_tperf_client_parameters_ignoring_the_meta_one() {
 fn keeps_the_raw_values_of_requested_ids_and_ignores_other_unknown_ones() {
     // RFC 9000 reserves the ids 31 * N + 27, and 0x20 is RFC 9221's max_datagram_frame_size.
     let input = hex(&format!(
-        "{RFC9001_CLIENT} 1b 03 616263 20 02 4400 c000000000000078 00 8ff0a001 01 00
+        "{RFC9001_CLIENT} 1b 03 616263 20 02 4400 c000000000000078 00 803a65dc 01 00
          5f3a 01 07"
     ));
-    let keep = [v(0xff0a001), v(0x20), v(0x1234)];
+    let keep = [v(0x3a65dc), v(0x20), v(0x1234)];
     let params = TransportParameters::decode(&input, &keep).unwrap();
     assert_eq!(
         params.extra,
         [
             (v(0x20), Bytes::from_static(&[0x44, 0x00])),
-            (v(0xff0a001), Bytes::from_static(&[0]))
+            (v(0x3a65dc), Bytes::from_static(&[0]))
         ]
     );
     let without_extra = TransportParameters {
@@ -333,7 +339,7 @@ fn mvfst_server_defaults() -> TransportParameters {
 fn mvfsts_server_order_writes_the_integers_even_at_their_defaults_then_the_token_and_ids() {
     let mut out = vec![0xee];
     let mut params = mvfst_server_defaults();
-    params.extra = vec![(v(0xff0a001), Bytes::from_static(&[0]))];
+    params.receive_timestamps.enabled = Some(v(0));
     params.encode_in_mvfst_server_order(&mut out).unwrap();
     assert_eq!(out[0], 0xee, "appends");
     // ack_delay_exponent and active_connection_id_limit are written at their defaults.
@@ -348,16 +354,13 @@ fn mvfsts_server_order_writes_the_integers_even_at_their_defaults_then_the_token
             0f 05 1112131415
             8ff0a001 01 00")
     );
-    assert_eq!(
-        TransportParameters::decode(&out[1..], &[v(0xff0a001)]),
-        Ok(params)
-    );
+    assert_eq!(TransportParameters::decode(&out[1..], &[]), Ok(params));
 }
 
 #[test]
 fn mvfsts_server_order_writes_every_parameter_with_the_retry_source_id_after_the_initial_one() {
     let mut params = every_parameter();
-    params.extra = vec![(v(0xff0a001), Bytes::from_static(&[0]))];
+    params.receive_timestamps.enabled = Some(v(0));
     let mut out = Vec::new();
     params.encode_in_mvfst_server_order(&mut out).unwrap();
     // mvfst never sends preferred_address; it follows disable_active_migration, as in id order.
@@ -375,10 +378,7 @@ fn mvfsts_server_order_writes_every_parameter_with_the_retry_source_id_after_the
             10 04 21222324
             8ff0a001 01 00")
     );
-    assert_eq!(
-        TransportParameters::decode(&out, &[v(0xff0a001)]),
-        Ok(params)
-    );
+    assert_eq!(TransportParameters::decode(&out, &[]), Ok(params));
 }
 
 #[test]
@@ -410,17 +410,156 @@ fn encoding_writes_extra_parameters_after_the_known_ones() {
         initial_max_data: v(1),
         extra: vec![
             (v(0x1b), Bytes::from_static(b"abc")),
-            (v(0xff0a001), Bytes::from_static(&[0])),
+            (v(0x3a65dc), Bytes::from_static(&[0])),
         ],
         ..TransportParameters::default()
     };
     let mut out = Vec::new();
     params.encode(&mut out).unwrap();
-    assert_eq!(out, hex("04 01 01  1b 03 616263  8ff0a001 01 00"));
+    assert_eq!(out, hex("04 01 01  1b 03 616263  803a65dc 01 00"));
     assert_eq!(
-        TransportParameters::decode(&out, &[v(0x1b), v(0xff0a001)]),
+        TransportParameters::decode(&out, &[v(0x1b), v(0x3a65dc)]),
         Ok(params)
     );
+}
+
+/// mvfst's receive timestamp and extended ACK parameters, in the order an mvfst server sends
+/// them: ack_receive_timestamps_enabled, max_receive_timestamps_per_ack and
+/// receive_timestamps_exponent; the draft-02 max and exponent; then extended_ack_features.
+const RECEIVE_TIMESTAMPS: &str = "
+    8ff0a001 01 01  8ff0a002 01 1e  8ff0a003 01 00  8004ac07 01 1e  8004ac26 01 00
+    8ff0a004 01 03";
+
+fn receive_timestamps() -> ReceiveTimestampParameters {
+    ReceiveTimestampParameters {
+        enabled: Some(v(1)),
+        max_per_ack: Some(v(30)),
+        exponent: Some(v(0)),
+        draft02_max_per_ack: Some(v(30)),
+        draft02_exponent: Some(v(0)),
+        extended_ack_features: Some(v(3)),
+    }
+}
+
+#[test]
+fn decodes_mvfsts_receive_timestamp_parameters_by_their_leading_integer() {
+    let params = TransportParameters::decode(&hex(RECEIVE_TIMESTAMPS), &[]).unwrap();
+    assert_eq!(params.receive_timestamps, receive_timestamps());
+    assert!(params.extra.is_empty());
+    // Each id alone, with bytes after its integer, which mvfst ignores too.
+    for (id, field) in [
+        ("8ff0a001", 0),
+        ("8ff0a002", 1),
+        ("8ff0a003", 2),
+        ("8004ac07", 3),
+        ("8004ac26", 4),
+        ("8ff0a004", 5),
+    ] {
+        let params = TransportParameters::decode(&hex(&format!("{id} 03 4123 ff")), &[]).unwrap();
+        let p = params.receive_timestamps;
+        let values = [
+            p.enabled,
+            p.max_per_ack,
+            p.exponent,
+            p.draft02_max_per_ack,
+            p.draft02_exponent,
+            p.extended_ack_features,
+        ];
+        for (i, value) in values.into_iter().enumerate() {
+            assert_eq!(value, (i == field).then(|| v(0x123)), "{id} field {i}");
+        }
+    }
+}
+
+#[test]
+fn a_receive_timestamp_parameter_that_does_not_begin_with_an_integer_is_malformed() {
+    for (id_hex, id) in [
+        ("8ff0a001", 0xff0a001),
+        ("8ff0a002", 0xff0a002),
+        ("8ff0a003", 0xff0a003),
+        ("8004ac07", 0x4ac07),
+        ("8004ac26", 0x4ac26),
+        ("8ff0a004", 0xff0a004),
+    ] {
+        // Empty, or a truncated integer of two, four or eight bytes.
+        for value in ["00", "01 40", "02 8000", "03 c00000"] {
+            let input = hex(&format!("{id_hex} {value}"));
+            let err = TransportParameters::decode(&input, &[]).unwrap_err();
+            assert_eq!(
+                err,
+                TransportParameterError::Malformed(v(id)),
+                "{id:#x} {value}"
+            );
+            assert_eq!(
+                err.code(),
+                mvfstr_wire::TransportErrorCode::TRANSPORT_PARAMETER_ERROR
+            );
+        }
+    }
+}
+
+#[test]
+fn encoding_writes_the_receive_timestamp_parameters_after_the_extra_ones_in_mvfsts_order() {
+    let mut params = mvfst_server_defaults();
+    params.original_destination_connection_id = None;
+    params.stateless_reset_token = None;
+    params.disable_active_migration = false;
+    params.initial_source_connection_id = None;
+    params.extra = vec![(v(0x20), Bytes::from_static(&[0x44, 0x00]))];
+    params.receive_timestamps = receive_timestamps();
+    let mut out = Vec::new();
+    params.encode_in_mvfst_server_order(&mut out).unwrap();
+    assert_eq!(
+        out,
+        hex(&format!(
+            "05 04 80010400  06 04 80010400  07 04 80010400  04 04 80100000  08 02 4800
+             09 02 4800  01 04 8000ea60  0a 01 03  03 02 45dc  0e 01 02
+             20 02 4400  {RECEIVE_TIMESTAMPS}"
+        ))
+    );
+    assert_eq!(
+        TransportParameters::decode(&out, &[v(0x20)]),
+        Ok(params.clone())
+    );
+    // In id order too, and only the parameters present, each as its minimal integer.
+    params.receive_timestamps = ReceiveTimestampParameters {
+        enabled: Some(v(0)),
+        draft02_max_per_ack: Some(v(300)),
+        ..ReceiveTimestampParameters::default()
+    };
+    let mut out = Vec::new();
+    params.encode(&mut out).unwrap();
+    assert_eq!(
+        out,
+        hex(
+            "01 04 8000ea60  03 02 45dc  04 04 80100000  05 04 80010400  06 04 80010400
+             07 04 80010400  08 02 4800  09 02 4800
+             20 02 4400  8ff0a001 01 00  8004ac07 02 412c"
+        )
+    );
+    assert_eq!(TransportParameters::decode(&out, &[v(0x20)]), Ok(params));
+}
+
+#[test]
+fn encoding_refuses_extra_parameters_with_the_receive_timestamp_ids() {
+    for id in [0xff0a001, 0xff0a002, 0xff0a003, 0x4ac07, 0x4ac26, 0xff0a004] {
+        let params = TransportParameters {
+            extra: vec![(v(id), Bytes::from_static(&[0]))],
+            ..TransportParameters::default()
+        };
+        let mut out = vec![0xee];
+        assert_eq!(
+            params.encode(&mut out),
+            Err(TransportParameterError::Duplicate(v(id))),
+            "{id:#x}"
+        );
+        assert_eq!(
+            params.encode_in_mvfst_server_order(&mut out),
+            Err(TransportParameterError::Duplicate(v(id))),
+            "{id:#x}"
+        );
+        assert_eq!(out, [0xee]);
+    }
 }
 
 #[test]
@@ -499,7 +638,7 @@ impl XorShift {
     }
 }
 
-const KEPT: [u64; 3] = [0x1b, 0x20, 0xff0a001];
+const KEPT: [u64; 3] = [0x1b, 0x20, 0x3a65dc];
 
 fn random_params(rng: &mut XorShift) -> TransportParameters {
     let max = VarInt::MAX.into_inner();
@@ -533,6 +672,14 @@ fn random_params(rng: &mut XorShift) -> TransportParameters {
         initial_source_connection_id: rng.maybe(|rng| rng.cid(0)),
         retry_source_connection_id: rng.maybe(|rng| rng.cid(0)),
         extra: Vec::new(),
+        receive_timestamps: ReceiveTimestampParameters {
+            enabled: rng.maybe(|rng| rng.int(0, max)),
+            max_per_ack: rng.maybe(|rng| rng.int(0, max)),
+            exponent: rng.maybe(|rng| rng.int(0, max)),
+            draft02_max_per_ack: rng.maybe(|rng| rng.int(0, max)),
+            draft02_exponent: rng.maybe(|rng| rng.int(0, max)),
+            extended_ack_features: rng.maybe(|rng| rng.int(0, max)),
+        },
     };
     for id in KEPT {
         if rng.below(2) == 0 {

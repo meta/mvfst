@@ -40,6 +40,7 @@ use crate::Endpoint;
 use crate::EndpointConfig;
 use crate::InlineSealer;
 use crate::Inputs;
+use crate::Prioritizer;
 use crate::Random;
 use crate::RecvSummary;
 use crate::Release;
@@ -1014,6 +1015,18 @@ fn recv(peer: &mut Peer, now: Instant, src: SocketAddr, mut batch: Vec<Vec<u8>>)
         .collect();
     let summary = conn.recv_batch(now, &mut datagrams);
     peer.recvs.push(summary);
+}
+
+/// Returns the packet number of `conn`'s next 1-RTT packet.
+pub fn next_one_rtt_pn<P: Prioritizer>(conn: &Connection<P>) -> u64 {
+    conn.next_one_rtt_pn()
+}
+
+/// Returns a 1-RTT packet that `sender` could send `ahead` packet numbers past its next one,
+/// holding `frames` as they are and sealed with its write keys: a way to hand its peer frames
+/// `sender` never writes, such as an ACK with receive timestamps.
+pub fn forge_one_rtt<P: Prioritizer>(sender: &Connection<P>, ahead: u64, frames: &[u8]) -> Vec<u8> {
+    sender.forge_one_rtt(ahead, frames)
 }
 
 /// Configs for tests: a self-signed certificate, rustls configs, and pair configs.

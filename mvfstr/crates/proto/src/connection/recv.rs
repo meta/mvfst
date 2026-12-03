@@ -21,10 +21,12 @@ use mvfstr_tls::KeyChange;
 use mvfstr_tls::TlsError;
 use mvfstr_tls::app_token;
 use mvfstr_tls::app_token::TicketInputs;
+use mvfstr_wire::AckForm;
 use mvfstr_wire::AckFrame;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Dir;
 use mvfstr_wire::Frame;
+use mvfstr_wire::FrameError;
 use mvfstr_wire::FrameKind;
 use mvfstr_wire::Frames;
 use mvfstr_wire::Header;
@@ -33,6 +35,7 @@ use mvfstr_wire::ResetToken;
 use mvfstr_wire::RetryHeader;
 use mvfstr_wire::Side;
 use mvfstr_wire::StreamId;
+use mvfstr_wire::TimestampRules;
 use mvfstr_wire::TransportErrorCode;
 use mvfstr_wire::TransportParameters;
 use mvfstr_wire::VarInt;
@@ -815,11 +818,7 @@ impl<P: Prioritizer> Connection<P> {
             empty = false;
             let kind = frame.kind();
             if !kind.allowed_in(ty) {
-                return Err(ConnError {
-                    code: TransportErrorCode::PROTOCOL_VIOLATION,
-                    frame_type: Some(frame_type(kind)),
-                    reason: "frame not allowed in this packet type",
-                });
+                return Err(not_allowed(kind, &payload[start..]));
             }
             received.ack_eliciting |= kind.is_ack_eliciting();
             received.probing &= kind.is_probing();
@@ -1032,8 +1031,43 @@ impl<P: Prioritizer> Connection<P> {
     /// Processes an ACK frame that arrived at `ack_time`: newly acknowledged and lost packets go
     /// back to the sources that sent their frames. Loss detection runs as of that time too; a
     /// loss that falls due before the batch is processed sets a loss time `next_deadline`
-    /// already reports.
+    /// already reports. It stays out of line, so that the loop over a packet's frames does not
+    /// carry its state.
+    #[inline(never)]
     fn recv_ack(
+        &mut self,
+        ack_time: Instant,
+        space: Space,
+        ack: &AckFrame<'_>,
+    ) -> Result<(), ConnError> {
+        if ack.form() != AckForm::Plain {
+            return self.recv_ack_form(ack_time, space, ack);
+        }
+        self.apply_ack(ack_time, space, ack)
+    }
+
+    /// Processes an ACK frame of one of mvfst's forms: checks it as [`check_ack_form`] says,
+    /// applies its ranges as a plain ACK's, and then counts its receive timestamps.
+    ///
+    /// [`check_ack_form`]: Self::check_ack_form
+    #[inline(never)]
+    fn recv_ack_form(
+        &mut self,
+        ack_time: Instant,
+        space: Space,
+        ack: &AckFrame<'_>,
+    ) -> Result<(), ConnError> {
+        let timestamps = self.check_ack_form(space, ack)?;
+        self.apply_ack(ack_time, space, ack)?;
+        if timestamps > 0 {
+            self.counters.add_ack_timestamps(ack.form(), timestamps);
+        }
+        Ok(())
+    }
+
+    /// Applies the ranges of an ACK frame of any form, as [`recv_ack`](Self::recv_ack) says.
+    #[inline]
+    fn apply_ack(
         &mut self,
         ack_time: Instant,
         space: Space,
@@ -1081,7 +1115,7 @@ impl<P: Prioritizer> Connection<P> {
         run.flush(&mut sources.streams);
         let outcome = outcome.map_err(|e| ConnError {
             code: e.code(),
-            frame_type: Some(frame_type(FrameKind::Ack)),
+            frame_type: Some(ack_close_type(ack)),
             reason: "ACK of a packet never sent",
         })?;
         stats.count_losses(&outcome.loss);
@@ -1132,6 +1166,95 @@ impl<P: Prioritizer> Connection<P> {
             self.push_event(ConnEvent::PingAcked);
         }
         Ok(())
+    }
+
+    /// Checks an ACK of one of mvfst's forms against what this connection's config advertised, as
+    /// mvfst checks it and in its order, and returns how many of its receive timestamps name
+    /// packets that were outstanding. Those are mapped only in the application data space and
+    /// with timestamps requested, as mvfst maps them (`AckHandlers.cpp`).
+    fn check_ack_form(&self, space: Space, ack: &AckFrame<'_>) -> Result<u32, ConnError> {
+        let form = ack.form();
+        let config = self.config.receive_timestamps();
+        let refuse = |code, reason| ConnError {
+            code,
+            frame_type: Some(ack.frame_type()),
+            reason,
+        };
+        let malformed = |e: FrameError| ConnError {
+            code: e.code(),
+            frame_type: Some(e.frame_type()),
+            reason: e.reason(),
+        };
+        let draft02 = matches!(form, AckForm::Draft02 | AckForm::Draft02Ecn);
+        // mvfst's decoder refuses these two before it reads anything (`Decode.cpp`).
+        if draft02 && space != Space::Data {
+            return Err(refuse(
+                TransportErrorCode::FRAME_ENCODING_ERROR,
+                "draft-02 receive timestamps outside 1-RTT",
+            ));
+        }
+        if let AckForm::Extended { features } = form
+            && features & !config.extended_ack_features != 0
+        {
+            return Err(refuse(
+                TransportErrorCode::FRAME_ENCODING_ERROR,
+                "extended ACK feature not advertised",
+            ));
+        }
+        // mvfst's server checks these after decoding (`ServerStateMachine.cpp`).
+        let advertised = match form {
+            AckForm::Plain => true,
+            AckForm::ReceiveTimestamps => config.legacy && config.request.is_some(),
+            AckForm::Extended { .. } => config.extended_ack_features != 0,
+            AckForm::Draft02 | AckForm::Draft02Ecn => {
+                config.ietf && config.request.is_some_and(|request| request.max > 0)
+            }
+        };
+        let (exponent, max) = match config.request {
+            Some(request) => (request.exponent, request.max),
+            None if draft02 => (0, MAX_UNREQUESTED_TIMESTAMPS),
+            None => (DEFAULT_LEGACY_EXPONENT, MAX_UNREQUESTED_TIMESTAMPS),
+        };
+        let mapped = advertised
+            && space == Space::Data
+            && config.request.is_some()
+            && ack.timestamps().is_some();
+        if !mapped {
+            ack.check_timestamps(exponent, max).map_err(malformed)?;
+            return match advertised {
+                true => Ok(0),
+                false => Err(refuse(
+                    TransportErrorCode::PROTOCOL_VIOLATION,
+                    "ACK form not advertised",
+                )),
+            };
+        }
+        // The walk that maps the timestamps makes the decoder's checks too.
+        let rules = TimestampRules {
+            exponent,
+            max,
+            first_outstanding: self
+                .recovery
+                .space(Space::Data)
+                .outstanding()
+                .next()
+                .map(|packet| packet.pn),
+        };
+        // The walk ends at its first error. Its fold runs the whole walk as one loop.
+        let mut error = None;
+        let count = ack
+            .receive_timestamps(rules)
+            .fold(0u32, |count, pair| match pair {
+                Ok(_) => count.saturating_add(1),
+                Err(e) => {
+                    error = Some(e);
+                    count
+                }
+            });
+        match error {
+            Some(e) => Err(malformed(e)),
+            None => Ok(count),
+        }
     }
 
     /// Takes CRYPTO bytes at `space`'s level (RFC 9001).
@@ -1571,6 +1694,39 @@ fn ack_time(rx_time: RxTime, now: Instant) -> Instant {
 /// Returns the connection error for a TLS failure outside any frame, such as a TLS host's alert.
 pub(super) fn tls_failure(error: &TlsError) -> ConnError {
     ConnError::new(error.transport_error_code(), "TLS handshake failed")
+}
+
+/// The exponent a peer scales legacy receive timestamp deltas by when none were requested
+/// (`kDefaultReceiveTimestampsExponent`).
+const DEFAULT_LEGACY_EXPONENT: u64 = 3;
+
+/// The most draft-02 receive timestamps an ACK holds when none were requested
+/// (`kMaxReceiveTimestampsHardLimit`).
+const MAX_UNREQUESTED_TIMESTAMPS: u64 = 256;
+
+/// Returns the PROTOCOL_VIOLATION for a frame of `kind`, whose bytes start `bytes`, in a packet
+/// type that does not allow it. An ACK is decoded again for its type, which keeps the receive path
+/// from taking the frame's address.
+#[cold]
+fn not_allowed(kind: FrameKind, bytes: &[u8]) -> ConnError {
+    let frame_type = match Frames::new(bytes).next() {
+        Some(Ok(Frame::Ack(ack))) => ack_close_type(&ack),
+        _ => frame_type(kind),
+    };
+    ConnError {
+        code: TransportErrorCode::PROTOCOL_VIOLATION,
+        frame_type: Some(frame_type),
+        reason: "frame not allowed in this packet type",
+    }
+}
+
+/// Returns the frame type a CONNECTION_CLOSE names for `ack`: 0x02, as for any ACK frame, but the
+/// frame's own type for one of mvfst's forms.
+fn ack_close_type(ack: &AckFrame<'_>) -> VarInt {
+    match ack.form() {
+        AckForm::Plain => frame_type(FrameKind::Ack),
+        _ => ack.frame_type(),
+    }
 }
 
 /// Returns the frame type of `kind` for the Frame Type field of a CONNECTION_CLOSE: the lowest

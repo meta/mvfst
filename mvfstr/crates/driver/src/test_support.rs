@@ -195,6 +195,17 @@ pub(crate) fn handshaken_pair() -> Pair {
     handshake(configs())
 }
 
+/// Returns a pair harness whose two sides have the transport settings `f` makes, with its
+/// handshake completed.
+pub(crate) fn handshaken_pair_with(
+    f: impl FnOnce(TransportConfigBuilder) -> TransportConfigBuilder,
+) -> Pair {
+    let transport = f(TransportConfig::builder())
+        .build()
+        .expect("a transport config");
+    handshake(configs_carrying(Some(transport)))
+}
+
 /// Returns a pair harness whose two sides take DATAGRAM frames, with its handshake completed.
 pub(crate) fn handshaken_datagram_pair() -> Pair {
     handshaken_datagram_pair_with(|transport| transport)

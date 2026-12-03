@@ -8,11 +8,11 @@
 //! QUIC transport parameters (RFC 9000).
 //!
 //! [`TransportParameters`] decodes and encodes the transport parameters TLS extension: every
-//! parameter RFC 9000 defines, with the value ranges it sets. Unknown and reserved ids are
-//! ignored, including mvfst's ack_receive_timestamps_enabled (0xff0a001), which a tperf client
-//! always sends; decoding keeps the raw values of any ids the caller names. The caller checks
-//! which parameters the sender's role and version allow, and that the connection IDs match the
-//! handshake.
+//! parameter RFC 9000 defines, with the value ranges it sets, and mvfst's receive timestamp and
+//! extended ACK parameters ([`ReceiveTimestampParameters`]), which a tperf client sends too.
+//! Other unknown and reserved ids are ignored; decoding keeps the raw values of any ids the caller
+//! names. The caller checks which parameters the sender's role and version allow, and that the
+//! connection IDs match the handshake.
 
 use std::fmt;
 use std::net::SocketAddrV4;
@@ -69,6 +69,29 @@ pub struct TransportParameters {
     /// Raw values of parameters RFC 9000 does not define. Decoding keeps those whose ids the
     /// caller names, in the order received; encoding writes them after the others.
     pub extra: Vec<(VarInt, Bytes)>,
+    /// mvfst's receive timestamp and extended ACK parameters.
+    pub receive_timestamps: ReceiveTimestampParameters,
+}
+
+/// mvfst's receive timestamp and extended ACK parameters, which RFC 9000 does not define, each
+/// `None` when absent. Decoding reads each value's leading variable-length integer and ignores any
+/// bytes after it, as mvfst's `getIntegerParameter` does; encoding writes each present one as one
+/// minimal integer, after the extra parameters, in the order of the fields, which is an mvfst
+/// server's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ReceiveTimestampParameters {
+    /// ack_receive_timestamps_enabled (0xff0a001).
+    pub enabled: Option<VarInt>,
+    /// max_receive_timestamps_per_ack (0xff0a002).
+    pub max_per_ack: Option<VarInt>,
+    /// receive_timestamps_exponent (0xff0a003).
+    pub exponent: Option<VarInt>,
+    /// draft-02 max_receive_timestamps_per_ack (0x4ac07).
+    pub draft02_max_per_ack: Option<VarInt>,
+    /// draft-02 receive_timestamps_exponent (0x4ac26).
+    pub draft02_exponent: Option<VarInt>,
+    /// extended_ack_features (0xff0a004).
+    pub extended_ack_features: Option<VarInt>,
 }
 
 impl Default for TransportParameters {
@@ -93,6 +116,7 @@ impl Default for TransportParameters {
             initial_source_connection_id: None,
             retry_source_connection_id: None,
             extra: Vec::new(),
+            receive_timestamps: ReceiveTimestampParameters::default(),
         }
     }
 }
@@ -146,6 +170,24 @@ impl TransportParameters {
                 }
                 RETRY_SOURCE_CONNECTION_ID => {
                     params.retry_source_connection_id = Some(field.cid()?);
+                }
+                ACK_RECEIVE_TIMESTAMPS_ENABLED => {
+                    params.receive_timestamps.enabled = Some(field.leading_int()?);
+                }
+                MAX_RECEIVE_TIMESTAMPS_PER_ACK => {
+                    params.receive_timestamps.max_per_ack = Some(field.leading_int()?);
+                }
+                RECEIVE_TIMESTAMPS_EXPONENT => {
+                    params.receive_timestamps.exponent = Some(field.leading_int()?);
+                }
+                DRAFT_02_MAX_RECEIVE_TIMESTAMPS_PER_ACK => {
+                    params.receive_timestamps.draft02_max_per_ack = Some(field.leading_int()?);
+                }
+                DRAFT_02_RECEIVE_TIMESTAMPS_EXPONENT => {
+                    params.receive_timestamps.draft02_exponent = Some(field.leading_int()?);
+                }
+                EXTENDED_ACK_FEATURES => {
+                    params.receive_timestamps.extended_ack_features = Some(field.leading_int()?);
                 }
                 _ if keep.contains(&id) => {
                     params.extra.push((id, Bytes::copy_from_slice(value)));
@@ -201,9 +243,10 @@ impl TransportParameters {
     }
 
     /// Appends the encoding of these parameters to `out`, in id order and leaving out those at
-    /// their defaults, then the extra ones. Fails, leaving `out` unchanged, on anything
-    /// [`decode`](Self::decode) would reject: a value out of range, or an extra parameter whose
-    /// id repeats or is one RFC 9000 defines.
+    /// their defaults, then the extra ones, then the receive timestamp ones. Fails, leaving `out`
+    /// unchanged, on anything [`decode`](Self::decode) would reject: a value out of range, or an
+    /// extra parameter whose id repeats or is one RFC 9000 or [`ReceiveTimestampParameters`]
+    /// defines.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), TransportParameterError> {
         self.check_encodable()?;
         // An absent parameter takes its default, so a parameter at its default is left out.
@@ -295,6 +338,7 @@ impl TransportParameters {
         for (id, value) in &self.extra {
             put_param(out, *id, value);
         }
+        self.receive_timestamps.encode(out);
         Ok(())
     }
 
@@ -304,8 +348,8 @@ impl TransportParameters {
     /// max_udp_payload_size and active_connection_id_limit, each written even at its default, with
     /// max_ack_delay after ack_delay_exponent when it is not the default; stateless_reset_token,
     /// disable_active_migration, then preferred_address, which mvfst never sends;
-    /// initial_source_connection_id and retry_source_connection_id; then the extra ones. Fails
-    /// as [`encode`](Self::encode) does.
+    /// initial_source_connection_id and retry_source_connection_id; then the extra ones, then the
+    /// receive timestamp ones. Fails as [`encode`](Self::encode) does.
     pub fn encode_in_mvfst_server_order(
         &self,
         out: &mut Vec<u8>,
@@ -367,20 +411,39 @@ impl TransportParameters {
         for (id, value) in &self.extra {
             put_param(out, *id, value);
         }
+        self.receive_timestamps.encode(out);
         Ok(())
     }
 
     /// Fails on anything [`decode`](Self::decode) would reject: a value out of range, or an extra
-    /// parameter whose id repeats or is one RFC 9000 defines.
+    /// parameter whose id repeats or is one RFC 9000 or [`ReceiveTimestampParameters`] defines.
     fn check_encodable(&self) -> Result<(), TransportParameterError> {
         self.check_ranges()?;
         for (i, (id, _)) in self.extra.iter().enumerate() {
             let repeated = self.extra[..i].iter().any(|(earlier, _)| earlier == id);
-            if *id <= LAST_RFC9000_ID || repeated {
+            if *id <= LAST_RFC9000_ID || RECEIVE_TIMESTAMP_IDS.contains(id) || repeated {
                 return Err(TransportParameterError::Duplicate(*id));
             }
         }
         Ok(())
+    }
+}
+
+impl ReceiveTimestampParameters {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let values = [
+            self.enabled,
+            self.max_per_ack,
+            self.exponent,
+            self.draft02_max_per_ack,
+            self.draft02_exponent,
+            self.extended_ack_features,
+        ];
+        for (id, value) in RECEIVE_TIMESTAMP_IDS.into_iter().zip(values) {
+            if let Some(value) = value {
+                put_int_always(out, id, value);
+            }
+        }
     }
 }
 
@@ -438,6 +501,13 @@ struct Field<'a> {
 impl Field<'_> {
     fn malformed(&self) -> TransportParameterError {
         TransportParameterError::Malformed(self.id)
+    }
+
+    /// Reads the variable-length integer the value begins with, ignoring any bytes after it.
+    fn leading_int(&self) -> Result<VarInt, TransportParameterError> {
+        VarInt::decode(self.value)
+            .map(|(value, _)| value)
+            .map_err(|_| self.malformed())
     }
 
     /// Reads the value as exactly one variable-length integer.
@@ -511,6 +581,22 @@ const INITIAL_SOURCE_CONNECTION_ID: VarInt = VarInt::from_u32(0x0f);
 const RETRY_SOURCE_CONNECTION_ID: VarInt = VarInt::from_u32(0x10);
 /// RFC 9000 defines ids 0x00 to 0x10.
 const LAST_RFC9000_ID: VarInt = RETRY_SOURCE_CONNECTION_ID;
+/// mvfst's receive timestamp and extended ACK parameters (`TransportParameters.h`).
+const ACK_RECEIVE_TIMESTAMPS_ENABLED: VarInt = VarInt::from_u32(0xff0a001);
+const MAX_RECEIVE_TIMESTAMPS_PER_ACK: VarInt = VarInt::from_u32(0xff0a002);
+const RECEIVE_TIMESTAMPS_EXPONENT: VarInt = VarInt::from_u32(0xff0a003);
+const DRAFT_02_MAX_RECEIVE_TIMESTAMPS_PER_ACK: VarInt = VarInt::from_u32(0x4ac07);
+const DRAFT_02_RECEIVE_TIMESTAMPS_EXPONENT: VarInt = VarInt::from_u32(0x4ac26);
+const EXTENDED_ACK_FEATURES: VarInt = VarInt::from_u32(0xff0a004);
+/// Their ids, in the order of [`ReceiveTimestampParameters`]' fields.
+const RECEIVE_TIMESTAMP_IDS: [VarInt; 6] = [
+    ACK_RECEIVE_TIMESTAMPS_ENABLED,
+    MAX_RECEIVE_TIMESTAMPS_PER_ACK,
+    RECEIVE_TIMESTAMPS_EXPONENT,
+    DRAFT_02_MAX_RECEIVE_TIMESTAMPS_PER_ACK,
+    DRAFT_02_RECEIVE_TIMESTAMPS_EXPONENT,
+    EXTENDED_ACK_FEATURES,
+];
 
 /// The preferred_address transport parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -531,7 +617,7 @@ pub enum TransportParameterError {
     /// The input ends inside a parameter.
     Truncated,
     /// The parameter with this id appears more than once. When encoding, also an extra
-    /// parameter with an id RFC 9000 defines.
+    /// parameter with an id RFC 9000 or [`ReceiveTimestampParameters`] defines.
     Duplicate(VarInt),
     /// The value of the parameter with this id is not encoded as RFC 9000 requires.
     Malformed(VarInt),

@@ -6,7 +6,7 @@
  */
 
 //! Writing and parsing packets does not allocate. A global allocator counts every allocation on
-//! the test's thread, and the binary holds only this test.
+//! each test's thread, and the binary holds only these tests.
 
 use std::alloc::GlobalAlloc;
 use std::alloc::Layout;
@@ -23,6 +23,7 @@ use mvfstr_wire::HeaderSpec;
 use mvfstr_wire::PacketWriter;
 use mvfstr_wire::Packets;
 use mvfstr_wire::StreamId;
+use mvfstr_wire::TimestampRules;
 use mvfstr_wire::VarInt;
 use mvfstr_wire::Version;
 
@@ -124,4 +125,54 @@ fn writing_and_parsing_coalesced_packets_does_not_allocate() {
 
     assert_eq!(ALLOCATIONS.with(Cell::get) - before, 0);
     assert!(frames > 3);
+}
+
+/// mvfst's ACK forms: ACK_RECEIVE_TIMESTAMPS; ACK_EXTENDED with ECN counts and timestamps; and
+/// the draft-02 form without and with ECN counts. Each is followed by a PING.
+const ACK_FORMS: [&[u8]; 4] = [
+    &[
+        0x40, 0xb0, 0x20, 0x0a, 0x01, 0x05, 0x00, 0x02, 0x1f, 0x43, 0xe8, 0x02, 0x01, 0x03, 0x41,
+        0x2c, 0x14, 0x1e, 0x00, 0x01, 0x07, 0x01,
+    ],
+    &[
+        0x40, 0xb1, 0x20, 0x0a, 0x00, 0x05, 0x03, 0x01, 0x02, 0x03, 0x1f, 0x43, 0xe8, 0x01, 0x01,
+        0x02, 0x05, 0x06, 0x01,
+    ],
+    &[
+        0x83, 0x17, 0x83, 0x07, 0x32, 0x04, 0x00, 0x0a, 0x02, 0x00, 0x02, 0x47, 0xd0, 0x0f, 0x07,
+        0x00, 0x01,
+    ],
+    &[
+        0x83, 0x17, 0x83, 0x08, 0x32, 0x04, 0x00, 0x0a, 0x05, 0x00, 0x01, 0x01, 0x01, 0x01, 0x40,
+        0x64, 0x01,
+    ],
+];
+
+#[test]
+fn decoding_mvfsts_ack_forms_and_walking_their_timestamps_does_not_allocate() {
+    let rules = TimestampRules {
+        exponent: 3,
+        max: 10,
+        first_outstanding: Some(0),
+    };
+    let before = ALLOCATIONS.with(Cell::get);
+    let mut seen = 0;
+    for payload in ACK_FORMS {
+        for frame in Frames::new(payload) {
+            let Frame::Ack(ack) = frame.unwrap() else {
+                continue;
+            };
+            seen += ack.ranges().count();
+            ack.check_timestamps(rules.exponent, rules.max).unwrap();
+            for pair in ack.receive_timestamps(rules) {
+                pair.unwrap();
+                seen += 1;
+            }
+            if let Some(section) = ack.timestamps() {
+                seen += section.ranges().flat_map(|range| range.deltas()).count();
+            }
+        }
+    }
+    assert_eq!(ALLOCATIONS.with(Cell::get) - before, 0);
+    assert!(seen > 20, "{seen}");
 }

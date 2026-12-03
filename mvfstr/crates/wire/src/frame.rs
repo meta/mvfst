@@ -17,6 +17,10 @@
 //!
 //! DATAGRAM frames (RFC 9221, types 0x30 and 0x31) decode and encode here too; whether a
 //! connection takes them is its max_datagram_frame_size transport parameter's business.
+//!
+//! mvfst's ACK forms that carry receive timestamps or extended ACK features (types 0xB0, 0xB1,
+//! 0x03178307 and 0x03178308) decode as [`Frame::Ack`] too, with their [`AckForm`]; whether a
+//! connection takes them is its transport parameters' business. They are never encoded.
 
 use std::fmt;
 use std::ops::RangeInclusive;
@@ -33,6 +37,16 @@ use crate::codec::Writer;
 use crate::codec::varint_from_len;
 use crate::codec::varint_len_of;
 
+mod timestamps;
+
+pub use timestamps::TimestampDeltas;
+pub use timestamps::TimestampLayout;
+pub use timestamps::TimestampRange;
+pub use timestamps::TimestampRanges;
+pub use timestamps::TimestampRules;
+pub use timestamps::TimestampSection;
+pub use timestamps::TimestampWalk;
+
 /// A frame type, without the frame's contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrameKind {
@@ -40,7 +54,7 @@ pub enum FrameKind {
     Padding,
     /// PING (0x01).
     Ping,
-    /// ACK (0x02) and ACK with ECN counts (0x03).
+    /// ACK (0x02), ACK with ECN counts (0x03), and mvfst's ACK forms (see [`AckForm`]).
     Ack,
     /// RESET_STREAM (0x04).
     ResetStream,
@@ -166,7 +180,8 @@ pub enum Frame<'a> {
     },
     /// PING.
     Ping,
-    /// ACK or ACK_ECN.
+    /// ACK or ACK_ECN, or one of mvfst's ACK forms that carry receive timestamps or extended ACK
+    /// features (see [`AckForm`]).
     Ack(AckFrame<'a>),
     /// RESET_STREAM.
     ResetStream {
@@ -297,7 +312,7 @@ impl Frame<'_> {
             varint_len_of(bytes.len()) + bytes.len()
         }
         let id_len = |id: &StreamId| vlen(VarInt::from(*id));
-        // Every frame type defined here encodes on one byte.
+        // Every frame type written here encodes on one byte.
         1 + match self {
             Frame::Padding { len } => return *len,
             Frame::Ping | Frame::HandshakeDone => 0,
@@ -308,7 +323,7 @@ impl Frame<'_> {
                     + vlen(ack.first_range)
                     + ack.ranges.len()
                     + ack
-                        .ecn
+                        .ecn()
                         .map_or(0, |e| vlen(e.ect0) + vlen(e.ect1) + vlen(e.ce))
             }
             Frame::ResetStream {
@@ -361,8 +376,10 @@ impl Frame<'_> {
     /// Writes the whole frame at the start of `out` and returns its length. STREAM frames always
     /// carry a Length field and carry an Offset field only when the offset is not zero. A DATAGRAM
     /// frame without a Length field takes the rest of the packet, so nothing, padding included,
-    /// may follow it. A frame that [`Frames`] would reject is refused whatever room `out` has (see
-    /// [`InvalidFrame`]). On error `out` is unchanged.
+    /// may follow it. An ACK of one of mvfst's forms is written as the ACK or ACK_ECN with its
+    /// ranges and ECN counts, since those forms are decoded only. A frame that [`Frames`] would
+    /// reject is refused whatever room `out` has (see [`InvalidFrame`]). On error `out` is
+    /// unchanged.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, FrameEncodeError> {
         self.check().map_err(FrameEncodeError::Invalid)?;
         let len = self.encoded_len();
@@ -371,13 +388,14 @@ impl Frame<'_> {
             Frame::Padding { len } => w.put_zeros(*len),
             Frame::Ping => w.put_varint(type_varint(PING)),
             Frame::Ack(ack) => {
-                w.put_varint(type_varint(if ack.ecn.is_some() { ACK_ECN } else { ACK }));
+                let ecn = ack.ecn();
+                w.put_varint(type_varint(if ecn.is_some() { ACK_ECN } else { ACK }));
                 w.put_varint(ack.largest);
                 w.put_varint(ack.delay);
                 w.put_varint(ack.range_count);
                 w.put_varint(ack.first_range);
                 w.put_slice(ack.ranges);
-                if let Some(ecn) = ack.ecn {
+                if let Some(ecn) = ecn {
                     w.put_varint(ecn.ect0);
                     w.put_varint(ecn.ect1);
                     w.put_varint(ecn.ce);
@@ -582,8 +600,40 @@ pub struct EcnCounts {
     pub ce: VarInt,
 }
 
-/// A decoded ACK or ACK_ECN frame. Decoding checked every range, so [`ranges`](Self::ranges)
-/// yields them without further errors.
+/// Which frame type carried an ACK, which sets what follows its ranges. Every form starts with
+/// the fields of an ACK frame as RFC 9000 lays them out: Largest Acknowledged, ACK Delay, ACK
+/// Range Count, First ACK Range and the ranges (mvfst's `decodeAckFrame`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AckForm {
+    /// ACK (0x02), or ACK_ECN (0x03) when the frame has ECN counts.
+    Plain,
+    /// mvfst's ACK_RECEIVE_TIMESTAMPS (0xB0): the ACK fields, then the legacy timestamp section
+    /// (mvfst's `decodeAckFrameWithReceivedTimestamps`).
+    ReceiveTimestamps,
+    /// mvfst's ACK_EXTENDED (0xB1): the ACK fields and Extended ACK Features, then the ECN counts
+    /// if bit [`ECN_COUNTS`](Self::ECN_COUNTS) is set, then the legacy timestamp section if bit
+    /// [`RECEIVE_TIMESTAMPS`](Self::RECEIVE_TIMESTAMPS) is set (mvfst's `decodeAckExtendedFrame`).
+    Extended {
+        /// The Extended ACK Features field. Decoding refuses any bit but the two defined.
+        features: u8,
+    },
+    /// ACK_RECEIVE_TIMESTAMPS (0x03178307) of draft-ietf-quic-receive-ts-02: the ACK fields, then
+    /// the draft-02 timestamp section (mvfst's `decodeAckFrameDraft02WithReceiveTimestamps`).
+    Draft02,
+    /// The draft-02 form with ECN counts (0x03178308): the ACK fields, the ECN counts, then the
+    /// draft-02 timestamp section.
+    Draft02Ecn,
+}
+
+impl AckForm {
+    /// The Extended ACK Features bit for ECN counts.
+    pub const ECN_COUNTS: u8 = 0x01;
+    /// The Extended ACK Features bit for receive timestamps.
+    pub const RECEIVE_TIMESTAMPS: u8 = 0x02;
+}
+
+/// A decoded ACK frame of any [`AckForm`]. Decoding checked every range and every field of the
+/// timestamp section, so [`ranges`](Self::ranges) yields them without further errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AckFrame<'a> {
     largest: VarInt,
@@ -591,10 +641,100 @@ pub struct AckFrame<'a> {
     range_count: VarInt,
     first_range: VarInt,
     ranges: &'a [u8],
-    ecn: Option<EcnCounts>,
+    tail: AckTail<'a>,
+}
+
+/// What follows the ranges of an ACK frame, which sets its form. The parts of mvfst's forms stay
+/// encoded, so that this is no larger than the ECN counts and `Frame` stays as small as RFC 9000's
+/// frames make it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckTail<'a> {
+    /// Nothing, in an ACK (0x02).
+    None,
+    /// The ECN counts of an ACK_ECN (0x03).
+    Ecn(EcnCounts),
+    /// The legacy timestamp section of an ACK_RECEIVE_TIMESTAMPS (0xB0).
+    ReceiveTimestamps(&'a [u8]),
+    /// The fields of an ACK_EXTENDED (0xB1) from its Extended ACK Features on.
+    Extended(&'a [u8]),
+    /// The draft-02 timestamp section of a 0x03178307.
+    Draft02(&'a [u8]),
+    /// The ECN counts and the draft-02 timestamp section of a 0x03178308.
+    Draft02Ecn(&'a [u8]),
 }
 
 impl<'a> AckFrame<'a> {
+    /// Returns the frame's form.
+    #[inline]
+    pub fn form(&self) -> AckForm {
+        match self.tail {
+            AckTail::None | AckTail::Ecn(_) => AckForm::Plain,
+            AckTail::ReceiveTimestamps(_) => AckForm::ReceiveTimestamps,
+            AckTail::Extended(fields) => AckForm::Extended {
+                features: extended_features(&mut Reader::new(fields)),
+            },
+            AckTail::Draft02(_) => AckForm::Draft02,
+            AckTail::Draft02Ecn(_) => AckForm::Draft02Ecn,
+        }
+    }
+
+    /// Returns the frame's type.
+    pub fn frame_type(&self) -> VarInt {
+        type_varint(match self.tail {
+            AckTail::None => ACK,
+            AckTail::Ecn(_) => ACK_ECN,
+            AckTail::ReceiveTimestamps(_) => ACK_RECEIVE_TIMESTAMPS,
+            AckTail::Extended(_) => ACK_EXTENDED,
+            AckTail::Draft02(_) => ACK_RECEIVE_TIMESTAMPS_DRAFT_02,
+            AckTail::Draft02Ecn(_) => ACK_RECEIVE_TIMESTAMPS_DRAFT_02_ECN,
+        })
+    }
+
+    /// Returns the receive timestamp section, for a form that carries one.
+    #[inline]
+    pub fn timestamps(&self) -> Option<TimestampSection<'a>> {
+        match self.tail {
+            AckTail::None | AckTail::Ecn(_) => None,
+            AckTail::ReceiveTimestamps(section) => {
+                Some(TimestampSection::new(TimestampLayout::Legacy, section))
+            }
+            AckTail::Extended(fields) => extended_timestamps(fields),
+            AckTail::Draft02(section) => {
+                Some(TimestampSection::new(TimestampLayout::Draft02, section))
+            }
+            AckTail::Draft02Ecn(fields) => {
+                // Decoding read the ECN counts, so this skip succeeds.
+                let mut r = Reader::new(fields);
+                r.skip_varints(3).ok()?;
+                Some(TimestampSection::new(
+                    TimestampLayout::Draft02,
+                    r.peek_rest(),
+                ))
+            }
+        }
+    }
+
+    /// Returns the walk of the receive timestamps under `rules`, which yields each timestamp that
+    /// names a packet still outstanding, as mvfst maps them (see [`TimestampWalk`]). It yields
+    /// nothing for a form without receive timestamps.
+    #[inline]
+    pub fn receive_timestamps(&self, rules: TimestampRules) -> TimestampWalk<'a> {
+        TimestampWalk::new(self, rules, true)
+    }
+
+    /// Checks what mvfst checks while it decodes the receive timestamps, with the exponent and
+    /// the most timestamps this endpoint advertised: that no delta overflows when scaled, and
+    /// that a draft-02 section holds at most `max` timestamps. Fails with FRAME_ENCODING_ERROR
+    /// naming the frame's type.
+    pub fn check_timestamps(&self, exponent: u64, max: u64) -> Result<(), FrameError> {
+        let rules = TimestampRules {
+            exponent,
+            max,
+            first_outstanding: None,
+        };
+        TimestampWalk::new(self, rules, false).try_for_each(|pair| pair.map(drop))
+    }
+
     /// Returns the Largest Acknowledged packet number.
     pub fn largest(&self) -> VarInt {
         self.largest
@@ -605,9 +745,22 @@ impl<'a> AckFrame<'a> {
         self.delay
     }
 
-    /// Returns the ECN counts of an ACK_ECN frame, or `None` for a plain ACK.
+    /// Returns the ECN counts of an ACK_ECN frame, of an ACK_EXTENDED frame (0xB1) with feature
+    /// bit 0x01, and of a draft-02 frame of type 0x03178308, or `None` for any other ACK frame.
     pub fn ecn(&self) -> Option<EcnCounts> {
-        self.ecn
+        // Decoding read every field, so these reads succeed.
+        match self.tail {
+            AckTail::Ecn(ecn) => Some(ecn),
+            AckTail::Extended(fields) => {
+                let mut r = Reader::new(fields);
+                if extended_features(&mut r) & AckForm::ECN_COUNTS == 0 {
+                    return None;
+                }
+                ecn_counts(&mut r)
+            }
+            AckTail::Draft02Ecn(fields) => ecn_counts(&mut Reader::new(fields)),
+            AckTail::None | AckTail::ReceiveTimestamps(_) | AckTail::Draft02(_) => None,
+        }
     }
 
     /// Returns the acknowledged ranges, largest first, each as `smallest..=largest`.
@@ -641,6 +794,41 @@ impl Iterator for AckRanges<'_> {
         }
         Some(current)
     }
+}
+
+/// Returns the timestamp section of an ACK_EXTENDED frame whose fields from its Extended ACK
+/// Features on are `fields`, if its features carry one.
+fn extended_timestamps(fields: &[u8]) -> Option<TimestampSection<'_>> {
+    // Decoding read every field, so these reads succeed.
+    let mut r = Reader::new(fields);
+    let features = extended_features(&mut r);
+    if features & AckForm::RECEIVE_TIMESTAMPS == 0 {
+        return None;
+    }
+    if features & AckForm::ECN_COUNTS != 0 {
+        r.skip_varints(3).ok()?;
+    }
+    Some(TimestampSection::new(
+        TimestampLayout::Legacy,
+        r.peek_rest(),
+    ))
+}
+
+/// Reads the Extended ACK Features that decoding checked.
+fn extended_features(r: &mut Reader<'_>) -> u8 {
+    r.varint()
+        .ok()
+        .and_then(|features| u8::try_from(features.into_inner()).ok())
+        .unwrap_or(0)
+}
+
+/// Reads ECN counts that decoding checked.
+fn ecn_counts(r: &mut Reader<'_>) -> Option<EcnCounts> {
+    Some(EcnCounts {
+        ect0: r.varint().ok()?,
+        ect1: r.varint().ok()?,
+        ce: r.varint().ok()?,
+    })
 }
 
 /// Returns the range after one whose smallest packet number is `smallest`, given the next Gap
@@ -919,33 +1107,10 @@ fn decode<'a>(r: &mut Reader<'a>) -> Result<Frame<'a>, FrameError> {
             Frame::Crypto { offset, data }
         }
         ACK | ACK_ECN => {
-            let negative = || FrameError::encoding(ty, "ACK range below packet number 0");
-            let largest = f.varint()?;
-            let delay = f.varint()?;
-            let range_count = f.varint()?;
-            let first_range = f.varint()?;
-            let mut smallest = largest
-                .into_inner()
-                .checked_sub(first_range.into_inner())
-                .ok_or_else(negative)?;
-            let ranges_start = f.r.peek_rest();
-            let before = f.r.remaining();
-            // Each range takes at least two bytes, so a huge count soon runs out of input.
-            for _ in 0..range_count.into_inner() {
-                let gap = f.varint()?;
-                let len = f.varint()?;
-                smallest = *next_ack_range(smallest, gap, len)
-                    .ok_or_else(negative)?
-                    .start();
-            }
-            let ranges = &ranges_start[..before - f.r.remaining()];
-            let ecn = match ty.into_inner() {
-                ACK_ECN => Some(EcnCounts {
-                    ect0: f.varint()?,
-                    ect1: f.varint()?,
-                    ce: f.varint()?,
-                }),
-                _ => None,
+            let (largest, delay, range_count, first_range, ranges) = f.ack_fields()?;
+            let tail = match ty.into_inner() {
+                ACK_ECN => AckTail::Ecn(f.ecn_counts()?),
+                _ => AckTail::None,
             };
             Frame::Ack(AckFrame {
                 largest,
@@ -953,9 +1118,13 @@ fn decode<'a>(r: &mut Reader<'a>) -> Result<Frame<'a>, FrameError> {
                 range_count,
                 first_range,
                 ranges,
-                ecn,
+                tail,
             })
         }
+        ACK_RECEIVE_TIMESTAMPS
+        | ACK_EXTENDED
+        | ACK_RECEIVE_TIMESTAMPS_DRAFT_02
+        | ACK_RECEIVE_TIMESTAMPS_DRAFT_02_ECN => Frame::Ack(f.ack_form()?),
         DATAGRAM => Frame::Datagram {
             data: f.r.rest(),
             with_length: false,
@@ -994,7 +1163,7 @@ fn dir_of(ty: VarInt, uni: u64) -> Dir {
 
 /// Converts a frame type value to the variable-length integer that encodes it.
 pub(crate) const fn type_varint(value: u64) -> VarInt {
-    // Every frame type defined here is below 0x40.
+    // Every frame type defined here is below 2^32.
     VarInt::from_u32(value as u32)
 }
 
@@ -1003,6 +1172,11 @@ const PADDING: u64 = 0x00;
 const PING: u64 = 0x01;
 pub(crate) const ACK: u64 = 0x02;
 pub(crate) const ACK_ECN: u64 = 0x03;
+/// mvfst's ACK forms (`QuicConstants.h`), which are decoded only.
+const ACK_RECEIVE_TIMESTAMPS: u64 = 0xb0;
+const ACK_EXTENDED: u64 = 0xb1;
+const ACK_RECEIVE_TIMESTAMPS_DRAFT_02: u64 = 0x0317_8307;
+const ACK_RECEIVE_TIMESTAMPS_DRAFT_02_ECN: u64 = 0x0317_8308;
 const RESET_STREAM: u64 = 0x04;
 const STOP_SENDING: u64 = 0x05;
 pub(crate) const CRYPTO: u64 = 0x06;
@@ -1075,6 +1249,118 @@ impl<'a> FieldReader<'_, 'a> {
 
     fn bytes_varint_len(&mut self, len: VarInt) -> Result<&'a [u8], FrameError> {
         self.r.bytes_varint_len(len).map_err(|_| self.truncated())
+    }
+
+    /// Reads the fields every ACK frame starts with, after its type: Largest Acknowledged, ACK
+    /// Delay, ACK Range Count, First ACK Range, and the ranges, which it returns as encoded.
+    #[inline(always)]
+    fn ack_fields(&mut self) -> Result<(VarInt, VarInt, VarInt, VarInt, &'a [u8]), FrameError> {
+        let ty = self.ty;
+        let negative = || FrameError::encoding(ty, "ACK range below packet number 0");
+        let largest = self.varint()?;
+        let delay = self.varint()?;
+        let range_count = self.varint()?;
+        let first_range = self.varint()?;
+        let mut smallest = largest
+            .into_inner()
+            .checked_sub(first_range.into_inner())
+            .ok_or_else(negative)?;
+        let ranges_start = self.r.peek_rest();
+        let before = self.r.remaining();
+        // Each range takes at least two bytes, so a huge count soon runs out of input.
+        for _ in 0..range_count.into_inner() {
+            let gap = self.varint()?;
+            let len = self.varint()?;
+            smallest = *next_ack_range(smallest, gap, len)
+                .ok_or_else(negative)?
+                .start();
+        }
+        let ranges = &ranges_start[..before - self.r.remaining()];
+        Ok((largest, delay, range_count, first_range, ranges))
+    }
+
+    fn ecn_counts(&mut self) -> Result<EcnCounts, FrameError> {
+        Ok(EcnCounts {
+            ect0: self.varint()?,
+            ect1: self.varint()?,
+            ce: self.varint()?,
+        })
+    }
+
+    /// Reads the fields of one of mvfst's ACK forms after its type: the ACK fields, then the
+    /// Extended ACK Features of an ACK_EXTENDED frame, then the ECN counts and the timestamp
+    /// section the form or its features carry. It stays out of line, so that decoding the frames
+    /// every packet carries does not grow with it.
+    #[inline(never)]
+    fn ack_form(&mut self) -> Result<AckFrame<'a>, FrameError> {
+        let (largest, delay, range_count, first_range, ranges) = self.ack_fields()?;
+        let start = self.r.pos();
+        let tail = match self.ty.into_inner() {
+            ACK_RECEIVE_TIMESTAMPS => {
+                self.skip_timestamp_section(TimestampLayout::Legacy)?;
+                AckTail::ReceiveTimestamps(self.r.since(start))
+            }
+            ACK_EXTENDED => {
+                let features = self.extended_ack_features()?;
+                if features & AckForm::ECN_COUNTS != 0 {
+                    self.skip_varints(3)?;
+                }
+                if features & AckForm::RECEIVE_TIMESTAMPS != 0 {
+                    self.skip_timestamp_section(TimestampLayout::Legacy)?;
+                }
+                AckTail::Extended(self.r.since(start))
+            }
+            ACK_RECEIVE_TIMESTAMPS_DRAFT_02 => {
+                self.skip_timestamp_section(TimestampLayout::Draft02)?;
+                AckTail::Draft02(self.r.since(start))
+            }
+            _ => {
+                self.skip_varints(3)?;
+                self.skip_timestamp_section(TimestampLayout::Draft02)?;
+                AckTail::Draft02Ecn(self.r.since(start))
+            }
+        };
+        Ok(AckFrame {
+            largest,
+            delay,
+            range_count,
+            first_range,
+            ranges,
+            tail,
+        })
+    }
+
+    /// Reads the Extended ACK Features of an ACK_EXTENDED frame, which may hold only the bits
+    /// mvfst defines.
+    fn extended_ack_features(&mut self) -> Result<u8, FrameError> {
+        u8::try_from(self.varint()?.into_inner())
+            .ok()
+            .filter(|bits| bits & !(AckForm::ECN_COUNTS | AckForm::RECEIVE_TIMESTAMPS) == 0)
+            .ok_or_else(|| FrameError::encoding(self.ty, "unknown extended ACK feature"))
+    }
+
+    fn skip_varints(&mut self, count: u64) -> Result<(), FrameError> {
+        self.r.skip_varints(count).map_err(|_| self.truncated())
+    }
+
+    /// Reads past a receive timestamp section of `layout`. A legacy section is Latest Received
+    /// Packet Number, Latest Received Packet Time Delta and Timestamp Range Count, then per range
+    /// a Gap, a Timestamp Delta Count and that many deltas (mvfst's
+    /// `decodeReceiveTimestampsInAck`). A draft-02 section is Timestamp Range Count, then per
+    /// range a Delta Largest Acknowledged, a Timestamp Delta Count and that many deltas (mvfst's
+    /// `decodeDraft02ReceiveTimestampsInAck`). Every field is a variable-length integer and takes
+    /// at least a byte, so a huge count soon runs out of input.
+    #[inline]
+    fn skip_timestamp_section(&mut self, layout: TimestampLayout) -> Result<(), FrameError> {
+        if layout == TimestampLayout::Legacy {
+            self.skip_varints(2)?;
+        }
+        for _ in 0..self.varint()?.into_inner() {
+            self.skip_varints(1)?;
+            let count = self.varint()?.into_inner();
+            self.skip_varints(count)?;
+        }
+        Ok(())
     }
 
     fn check_end(&self, offset: VarInt, data: &[u8]) -> Result<(), FrameError> {

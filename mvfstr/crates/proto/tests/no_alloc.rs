@@ -12,15 +12,15 @@
 //! datagrams for connection IDs it does not know yet without allocating. Census tests count what
 //! one side of a connected pair allocates on a steady path after a warm-up: bulk send with ACK
 //! processing, also with BBRv3 and pacing and on 64 incremental streams, bulk receive with consume,
-//! also under one percent loss, DATAGRAM receive, and a loss and retransmit cycle, plus a forged
-//! Initial through route and accept. Stream censuses count what a receive buffer allocates for
-//! in-order read cycles, published at each insert or once per batch, and for a short request, whose
-//! bytes the application either drops or holds, and what a send buffer allocates for in-order ACKs
-//! and for a first push after a reaped stream. Key censuses count what one level's key set and one
-//! key update built from raw traffic secrets allocate. The census of a path that is already clean
-//! asserts 0, the short-request and first-push censuses pin their count, and the other censuses
-//! assert their count as an upper bound. A global allocator counts every allocation on each test's
-//! thread, and the binary holds only these tests.
+//! also under one percent loss, DATAGRAM receive, ACKs with receive timestamps, and a loss and
+//! retransmit cycle, plus a forged Initial through route and accept. Stream censuses count what a
+//! receive buffer allocates for in-order read cycles, published at each insert or once per batch,
+//! and for a short request, whose bytes the application either drops or holds, and what a send
+//! buffer allocates for in-order ACKs and for a first push after a reaped stream. Key censuses
+//! count what one level's key set and one key update built from raw traffic secrets allocate. The
+//! census of a path that is already clean asserts 0, the short-request and first-push censuses pin
+//! their count, and the other censuses assert their count as an upper bound. A global allocator
+//! counts every allocation on each test's thread, and the binary holds only these tests.
 //!
 //! Bulk send is counted under the version 2 connection ID layout too, where route misses that
 //! drop allocate nothing.
@@ -56,6 +56,7 @@ use mvfstr_proto::InlineSealer;
 use mvfstr_proto::Inputs;
 use mvfstr_proto::PacketDrop;
 use mvfstr_proto::Random;
+use mvfstr_proto::ReceiveTimestamps;
 use mvfstr_proto::Route;
 use mvfstr_proto::RxDatagram;
 use mvfstr_proto::RxMeta;
@@ -68,6 +69,7 @@ use mvfstr_proto::Side;
 use mvfstr_proto::SlotId;
 use mvfstr_proto::Stop;
 use mvfstr_proto::StreamId;
+use mvfstr_proto::TimestampRequest;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::TxClass;
 use mvfstr_proto::TxLimits;
@@ -83,6 +85,8 @@ use mvfstr_proto::testing::Pair;
 use mvfstr_proto::testing::PairConfig;
 use mvfstr_proto::testing::TestRng;
 use mvfstr_proto::testing::VecSink;
+use mvfstr_proto::testing::forge_one_rtt;
+use mvfstr_proto::testing::next_one_rtt_pn;
 use mvfstr_tls::ManualTimeProvider;
 use mvfstr_tls::ServerVerification;
 use mvfstr_tls::TlsConnId;
@@ -91,6 +95,7 @@ use mvfstr_tls::TlsPoll;
 use mvfstr_tls::testing::RustlsHost;
 use mvfstr_wire::Header;
 use mvfstr_wire::PacketType;
+use mvfstr_wire::VarInt;
 use rustls::NamedGroup;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::PrivatePkcs8KeyDer;
@@ -1349,6 +1354,88 @@ fn a_host_id_change_allocates_nothing_at_the_endpoint_or_a_connection() {
     let allocations = ALLOCATIONS.with(Cell::get) - before;
     assert!(changed);
     assert_eq!(allocations, 0);
+}
+
+/// Returns `fields` as variable-length integers.
+fn varints(fields: &[u64]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &field in fields {
+        let value = VarInt::from_u64(field).expect("a field that fits a varint");
+        let at = out.len();
+        out.resize(at + value.encoded_size(), 0);
+        value.encode(&mut out[at..]).expect("room for the field");
+    }
+    out
+}
+
+#[test]
+fn census_an_advertised_ack_with_receive_timestamps_allocates_nothing() {
+    let timestamps = ReceiveTimestamps {
+        legacy: true,
+        ietf: true,
+        request: Some(TimestampRequest {
+            max: 30,
+            exponent: 0,
+        }),
+        extended_ack_features: 3,
+    };
+    let mut pair = connected(census_config_with(
+        TransportConfig::builder().receive_timestamps(timestamps),
+    ));
+    let mut census = Census {
+        side: Side::Server,
+        on: false,
+        allocations: 0,
+    };
+    let mut sink = SlotSink::new();
+    let src = pair.client.addr;
+    for round in 0..200 {
+        census.on = round >= 100;
+        pair.now += Duration::from_millis(1);
+        let now = pair.now;
+        let limits = TxLimits {
+            now,
+            max_segments: 1,
+            max_datagram: 1500,
+            max_bytes: u32::MAX,
+            epoch: None,
+        };
+        let server = pair.server.conn_mut();
+        let pn = next_one_rtt_pn(server);
+        server.ping();
+        server.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        assert_eq!(sink.lens.len(), 1, "the PING goes out");
+        sink.lens.clear();
+        // An ACK_RECEIVE_TIMESTAMPS of the PING, with a timestamp for it.
+        let frame = varints(&[0xb0, pn, 0, 0, 0, pn, 0, 1, 0, 1, 1_000]);
+        let mut data = forge_one_rtt(pair.client.conn(), round, &frame);
+        let meta = RxMeta {
+            src,
+            dst_ip: None,
+            ecn: Ecn::NotEct,
+            ttl: None,
+            stride: u16::try_from(data.len()).expect("a datagram fits a u16"),
+            rx_time: RxTime::at(now),
+        };
+        let server = pair.server.conn_mut();
+        let summary = census.count(Side::Server, || {
+            server.recv_batch(
+                now,
+                &mut [RxDatagram {
+                    meta: &meta,
+                    data: &mut data,
+                }],
+            )
+        });
+        assert_eq!(summary.packets, 1);
+    }
+    let server = pair.server.conn_mut();
+    assert_eq!(
+        server.take_counters().ack_timestamps_legacy,
+        200,
+        "each ACK maps its timestamp"
+    );
+    assert_eq!(census.allocations, 0, "an ACK with receive timestamps");
 }
 
 /// The STREAM frames of a census read cycle.

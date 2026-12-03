@@ -50,6 +50,8 @@ mod path;
 mod publish_tests;
 #[cfg(test)]
 mod rate_tests;
+#[cfg(test)]
+mod receive_timestamp_tests;
 mod recv;
 mod send;
 #[cfg(test)]
@@ -84,6 +86,7 @@ use mvfstr_tls::TlsError;
 use mvfstr_tls::TlsInput;
 use mvfstr_tls::TlsSession;
 use mvfstr_tls::TlsStep;
+use mvfstr_wire::AckForm;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Dir;
 use mvfstr_wire::ResetToken;
@@ -1495,6 +1498,49 @@ impl<P: Prioritizer> Connection<P> {
             .expect("a test of a current path with a peer ID")
     }
 
+    /// Returns the packet number of this connection's next 1-RTT packet. Behind
+    /// [`crate::testing::next_one_rtt_pn`].
+    pub(crate) fn next_one_rtt_pn(&self) -> u64 {
+        self.recovery.space(Space::Data).next_pn()
+    }
+
+    /// Returns a 1-RTT packet that this connection could send `ahead` packet numbers past its
+    /// next one on its first path, holding `frames` as they are and sealed with its write keys.
+    /// Behind [`crate::testing::forge_one_rtt`].
+    pub(crate) fn forge_one_rtt(&self, ahead: u64, frames: &[u8]) -> Vec<u8> {
+        let pn = self.next_one_rtt_pn() + ahead;
+        let header = mvfstr_wire::HeaderSpec::OneRtt {
+            dcid: self
+                .dcid_of(crate::PathId(0))
+                .expect("a peer connection ID"),
+            spin: false,
+            key_phase: false,
+        };
+        let mut buf = vec![0; 1500];
+        let tag_len = mvfstr_crypto::TAG_LEN;
+        let mut w = mvfstr_wire::PacketWriter::new(&mut buf, header, pn, 4, tag_len)
+            .expect("room for a short header");
+        w.put_ack_eliciting_bytes(frames)
+            .expect("room for the frames");
+        let layout = w.finish();
+        let job = crate::SealJob {
+            slot: crate::SlotId(0),
+            keys: &self.spaces[Space::Data.index()]
+                .keys
+                .as_ref()
+                .expect("1-RTT keys")
+                .local,
+            pn,
+            hdr_len: u16::try_from(layout.hdr_len).expect("a short header"),
+            len: u16::try_from(layout.len).expect("a packet within 1500 bytes"),
+        };
+        crate::InlineSealer
+            .seal(job, &mut buf)
+            .expect("a sealed packet");
+        buf.truncate(layout.len);
+        buf
+    }
+
     /// Returns whether `space` has its write key.
     fn has_keys(&self, space: Space) -> bool {
         self.spaces[space.index()].keys.is_some()
@@ -2363,14 +2409,13 @@ pub struct ConnCounters {
     pub buffered_zero_rtt: u32,
     /// NEW_TOKEN frames sent (`new_token_issued`). Not counted, as a server does not send them.
     pub new_tokens_issued: u32,
-    /// ACKs with legacy receive timestamps (`ack_receive_timestamps_received_legacy`). Not
-    /// counted, as ACK receive timestamps are not supported.
+    /// Receive timestamps of ACK_RECEIVE_TIMESTAMPS frames that named outstanding packets, mapped
+    /// in 1-RTT packets with timestamps requested, as mvfst passes them
+    /// (`ack_receive_timestamps_received_legacy`).
     pub ack_timestamps_legacy: u32,
-    /// Extended ACKs with receive timestamps (`ack_receive_timestamps_received_ack_extended`). Not
-    /// counted, as ACK receive timestamps are not supported.
+    /// Those of ACK_EXTENDED frames (`ack_receive_timestamps_received_ack_extended`).
     pub ack_timestamps_extended: u32,
-    /// ACKs with draft receive timestamps (`ack_receive_timestamps_received_draft`). Not counted,
-    /// as ACK receive timestamps are not supported.
+    /// Those of both draft-02 forms (`ack_receive_timestamps_received_draft`).
     pub ack_timestamps_draft: u32,
     /// Instrumentation records skipped because their buffer was full. Not counted, as a
     /// connection does not write instrumentation records.
@@ -2440,6 +2485,17 @@ impl ConnCounters {
     /// Returns the packets discarded for `reason` outside any receive batch's summary.
     pub fn dropped_for(&self, reason: PacketDrop) -> u16 {
         self.drops[reason.index()]
+    }
+
+    /// Adds `n` receive timestamps of an ACK of `form` to the count of its frame type.
+    fn add_ack_timestamps(&mut self, form: AckForm, n: u32) {
+        let count = match form {
+            AckForm::Plain => return,
+            AckForm::ReceiveTimestamps => &mut self.ack_timestamps_legacy,
+            AckForm::Extended { .. } => &mut self.ack_timestamps_extended,
+            AckForm::Draft02 | AckForm::Draft02Ecn => &mut self.ack_timestamps_draft,
+        };
+        add(count, n);
     }
 
     /// Counts the losses in `loss` and the `spurious` ones an acknowledgment revealed.

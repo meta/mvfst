@@ -87,13 +87,9 @@ impl TicketParams {
     /// Reads the parameters a ticket remembers from a server's encoded transport parameters
     /// extension, with no hints. Returns `None` for bytes that do not decode.
     pub fn from_transport_params(encoded: &[u8]) -> Option<TicketParams> {
-        let mask_id = VarInt::from_u64(EXTENDED_ACK_FEATURES).ok()?;
-        let params = TransportParameters::decode(encoded, &[mask_id]).ok()?;
-        let extended_ack_features = match params.extra.iter().find(|(id, _)| *id == mask_id) {
-            Some((_, value)) => {
-                let (mask, _) = VarInt::decode(value).ok()?;
-                u8::try_from(mask.into_inner()).ok()?
-            }
+        let params = TransportParameters::decode(encoded, &[]).ok()?;
+        let extended_ack_features = match params.receive_timestamps.extended_ack_features {
+            Some(mask) => u8::try_from(mask.into_inner()).ok()?,
             None => 0,
         };
         Some(TicketParams {
@@ -747,6 +743,8 @@ pub fn note_peer_address(addresses: &mut Vec<IpAddr>, peer: IpAddr) {
 
 #[cfg(test)]
 mod tests {
+    use mvfstr_wire::ReceiveTimestampParameters;
+
     use super::*;
 
     fn ip(text: &str) -> IpAddr {
@@ -933,13 +931,6 @@ mod tests {
     /// Encodes `params`, without hints, as a server's transport parameters extension.
     fn server_params(params: &TicketParams) -> Vec<u8> {
         let varint = |value| VarInt::from_u64(value).expect("test parameters fit a varint");
-        let mut extra = Vec::new();
-        if params.extended_ack_features != 0 {
-            extra.push((
-                varint(EXTENDED_ACK_FEATURES),
-                bytes::Bytes::copy_from_slice(&[params.extended_ack_features]),
-            ));
-        }
         let encoded = TransportParameters {
             max_idle_timeout: varint(params.idle_timeout_ms),
             max_udp_payload_size: varint(params.max_udp_payload_size),
@@ -949,7 +940,11 @@ mod tests {
             initial_max_stream_data_uni: varint(params.initial_max_stream_data_uni),
             initial_max_streams_bidi: varint(params.initial_max_streams_bidi),
             initial_max_streams_uni: varint(params.initial_max_streams_uni),
-            extra,
+            receive_timestamps: ReceiveTimestampParameters {
+                extended_ack_features: (params.extended_ack_features != 0)
+                    .then(|| varint(u64::from(params.extended_ack_features))),
+                ..ReceiveTimestampParameters::default()
+            },
             ..TransportParameters::default()
         };
         let mut out = Vec::new();
@@ -974,6 +969,35 @@ mod tests {
             TicketParams::from_transport_params(&[0x04, 0x01, 0x40]),
             None
         );
+    }
+
+    #[test]
+    fn from_transport_params_reads_the_extended_ack_mask_a_server_advertises_with_timestamps() {
+        let varint = |value| VarInt::from_u64(value).expect("test parameters fit a varint");
+        let advertised = |mask| {
+            let params = TransportParameters {
+                receive_timestamps: ReceiveTimestampParameters {
+                    enabled: Some(varint(1)),
+                    max_per_ack: Some(varint(5)),
+                    exponent: Some(varint(3)),
+                    extended_ack_features: Some(varint(mask)),
+                    ..ReceiveTimestampParameters::default()
+                },
+                ..TransportParameters::default()
+            };
+            let mut out = Vec::new();
+            params.encode(&mut out).expect("test parameters encode");
+            out
+        };
+        for mask in [1_u8, 3, 255] {
+            assert_eq!(
+                TicketParams::from_transport_params(&advertised(u64::from(mask)))
+                    .map(|params| params.extended_ack_features),
+                Some(mask),
+                "mask {mask}"
+            );
+        }
+        assert_eq!(TicketParams::from_transport_params(&advertised(256)), None);
     }
 
     #[test]

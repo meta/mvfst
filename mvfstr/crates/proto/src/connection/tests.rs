@@ -360,6 +360,19 @@ impl<'a> Forge<'a> {
         }
     }
 
+    /// Returns a 0-RTT packet `conn`, a client holding 0-RTT keys, could send with packet number
+    /// `pn` and `frames`.
+    pub(super) fn zero_rtt(conn: &Connection, pn: u64, frames: &'a [Frame<'a>]) -> Self {
+        Self {
+            header: HeaderSpec::ZeroRtt {
+                version: conn.version,
+                dcid: conn.remote_cid(),
+                scid: conn.local_cid,
+            },
+            ..Self::of(conn, Space::Data, pn, frames)
+        }
+    }
+
     /// Seals the packet with `conn`'s keys.
     pub(super) fn seal(&self, conn: &Connection) -> Vec<u8> {
         let mut buf = vec![0; 1500];
@@ -380,7 +393,10 @@ impl<'a> Forge<'a> {
             layout.len
         };
         buf[0] |= self.first_bits;
-        let keys = &conn.spaces[self.space.index()].keys.as_ref().unwrap().local;
+        let keys = match self.header {
+            HeaderSpec::ZeroRtt { .. } => conn.zero_rtt_write_keys().unwrap(),
+            _ => &conn.spaces[self.space.index()].keys.as_ref().unwrap().local,
+        };
         let job = SealJob {
             slot: SlotId(0),
             keys,

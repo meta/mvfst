@@ -83,6 +83,38 @@ impl<'a> Reader<'a> {
         Ok(self.varint_sized()?.0)
     }
 
+    /// Moves past `count` variable-length integers without decoding them, eight one-byte
+    /// encodings at a time where it finds them.
+    #[inline]
+    pub(crate) fn skip_varints(&mut self, count: u64) -> Result<(), UnexpectedEnd> {
+        let mut pos = self.pos;
+        let mut left = count;
+        while left > 0 {
+            if left >= 8
+                && let Some(&eight) = self.buf.get(pos..).and_then(|rest| rest.first_chunk::<8>())
+                && u64::from_ne_bytes(eight) & 0xc0c0_c0c0_c0c0_c0c0 == 0
+            {
+                pos += 8;
+                left -= 8;
+                continue;
+            }
+            let first = *self.buf.get(pos).ok_or(UnexpectedEnd)?;
+            pos += VarInt::size_from_first_byte(first);
+            left -= 1;
+        }
+        if pos > self.buf.len() {
+            return Err(UnexpectedEnd);
+        }
+        self.pos = pos;
+        Ok(())
+    }
+
+    /// Returns the bytes consumed since position `pos`.
+    #[inline]
+    pub(crate) fn since(&self, pos: usize) -> &'a [u8] {
+        &self.buf[pos..self.pos]
+    }
+
     /// Reads a variable-length integer and the length of its encoding.
     pub(crate) fn varint_sized(&mut self) -> Result<(VarInt, usize), UnexpectedEnd> {
         let (value, len) = VarInt::decode(self.peek_rest())?;

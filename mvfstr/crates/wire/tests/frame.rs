@@ -10,6 +10,8 @@
 // ACK ranges here are values, not sequences to collect.
 #![allow(clippy::single_range_in_vec_init)]
 
+use mvfstr_wire::AckForm;
+use mvfstr_wire::AckFrame;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Dir;
 use mvfstr_wire::EcnCounts;
@@ -22,6 +24,9 @@ use mvfstr_wire::InvalidFrame;
 use mvfstr_wire::PacketType;
 use mvfstr_wire::ResetToken;
 use mvfstr_wire::StreamId;
+use mvfstr_wire::TimestampLayout;
+use mvfstr_wire::TimestampRules;
+use mvfstr_wire::TimestampSection;
 use mvfstr_wire::TransportErrorCode;
 use mvfstr_wire::VarInt;
 
@@ -146,6 +151,580 @@ fn ack_ranges_below_zero_are_frame_encoding_errors() {
     }
     // The smallest valid case reaches packet number 0 exactly.
     assert!(decode_all(&[0x02, 5, 0, 1, 0, 3, 0]).is_ok());
+}
+
+/// Decodes `payload` as one ACK frame followed by a PING, and returns the ACK. The PING decoding
+/// shows that the ACK took exactly its own bytes.
+fn ack_then_ping(payload: &[u8]) -> AckFrame<'_> {
+    let frames = decode_all(payload).unwrap();
+    let [Frame::Ack(ack), Frame::Ping] = frames[..] else {
+        panic!("expected an ACK and a PING, got {frames:?}");
+    };
+    ack
+}
+
+/// Returns the ranges of a timestamp section as their Gap or Delta Largest Acknowledged and their
+/// deltas, unscaled.
+fn timestamp_ranges(section: TimestampSection<'_>) -> Vec<(u64, Vec<u64>)> {
+    section
+        .ranges()
+        .map(|range| {
+            let deltas = range.deltas().map(VarInt::into_inner).collect();
+            (range.offset.into_inner(), deltas)
+        })
+        .collect()
+}
+
+#[test]
+fn decodes_ack_receive_timestamps_with_one_and_two_timestamp_ranges() {
+    // mvfst's ACK_RECEIVE_TIMESTAMPS (0xB0): the ACK fields (Largest Acknowledged 32, ACK Delay
+    // 10, no more ranges, First ACK Range 5), then the legacy section: Latest Received Packet
+    // Number 31, Latest Received Packet Time Delta 1000, Timestamp Range Count 1, and the range's
+    // Gap 1, Timestamp Delta Count 3 and deltas 300, 20 and 30.
+    let payload = hex("40b0 20 0a 00 05  1f 43e8 01  01 03 412c 14 1e  01");
+    let ack = ack_then_ping(&payload);
+    assert_eq!(ack.form(), AckForm::ReceiveTimestamps);
+    assert_eq!(ack.frame_type(), v(0xb0));
+    assert_eq!(
+        (ack.largest(), ack.delay(), ack.ecn()),
+        (v(32), v(10), None)
+    );
+    assert!(ack.ranges().eq([27..=32]));
+    let section = ack.timestamps().unwrap();
+    assert_eq!(section.layout(), TimestampLayout::Legacy);
+    assert_eq!(section.latest_received(), Some((v(31), v(1000))));
+    assert_eq!(timestamp_ranges(section), [(1, vec![300, 20, 30])]);
+
+    // Two ACK ranges (98..=100 and 92..=95), then two timestamp ranges: Gap 0 with deltas 10
+    // and 3, and Gap 3 with delta 7.
+    let payload = hex("40b0 4064 00 01 02 01 03  4064 5388 02  00 02 0a 03  03 01 07  01");
+    let ack = ack_then_ping(&payload);
+    assert_eq!(ack.form(), AckForm::ReceiveTimestamps);
+    assert!(ack.ranges().eq([98..=100, 92..=95]));
+    let section = ack.timestamps().unwrap();
+    assert_eq!(section.latest_received(), Some((v(100), v(5000))));
+    assert_eq!(timestamp_ranges(section), [(0, vec![10, 3]), (3, vec![7])]);
+}
+
+#[test]
+fn decodes_ack_extended_with_each_set_of_features() {
+    // mvfst's ACK_EXTENDED (0xB1): the ACK fields, Extended ACK Features, then ECN counts if bit
+    // 0x01 is set, then the legacy section if bit 0x02 is set.
+    let ecn = Some(EcnCounts {
+        ect0: v(1),
+        ect1: v(2),
+        ce: v(3),
+    });
+    let legacy = [(1, vec![5, 6])];
+    for (payload, features, ecn, timestamps) in [
+        ("40b1 20 0a 01 05 00 02  00  01", 0, None, None),
+        ("40b1 20 0a 01 05 00 02  01  01 02 03  01", 1, ecn, None),
+        (
+            "40b1 20 0a 01 05 00 02  02  1f 43e8 01 01 02 05 06  01",
+            2,
+            None,
+            Some(&legacy),
+        ),
+        (
+            "40b1 20 0a 01 05 00 02  03  01 02 03  1f 43e8 01 01 02 05 06  01",
+            3,
+            ecn,
+            Some(&legacy),
+        ),
+    ] {
+        let payload = hex(payload);
+        let ack = ack_then_ping(&payload);
+        assert_eq!(ack.form(), AckForm::Extended { features }, "{features}");
+        assert_eq!(ack.frame_type(), v(0xb1));
+        assert_eq!((ack.largest(), ack.delay()), (v(32), v(10)));
+        assert!(ack.ranges().eq([27..=32, 23..=25]), "{features}");
+        assert_eq!(ack.ecn(), ecn, "{features}");
+        let section = ack.timestamps();
+        assert_eq!(section.is_some(), timestamps.is_some(), "{features}");
+        if let (Some(section), Some(want)) = (section, timestamps) {
+            assert_eq!(section.layout(), TimestampLayout::Legacy);
+            assert_eq!(section.latest_received(), Some((v(31), v(1000))));
+            assert_eq!(timestamp_ranges(section), want, "{features}");
+        }
+    }
+}
+
+#[test]
+fn decodes_the_draft_02_ack_receive_timestamps_forms() {
+    // ACK_RECEIVE_TIMESTAMPS of draft-ietf-quic-receive-ts-02 (0x03178307): the ACK fields
+    // (Largest Acknowledged 50, ACK Delay 4, First ACK Range 10), then the draft-02 section:
+    // Timestamp Range Count 2, and per range Delta Largest Acknowledged, Timestamp Delta Count
+    // and the deltas. The second range has no deltas.
+    let payload = hex("83178307 32 04 00 0a  02  00 02 47d0 0f  07 00  01");
+    let ack = ack_then_ping(&payload);
+    assert_eq!(ack.form(), AckForm::Draft02);
+    assert_eq!(ack.frame_type(), v(0x0317_8307));
+    assert_eq!((ack.largest(), ack.delay(), ack.ecn()), (v(50), v(4), None));
+    assert!(ack.ranges().eq([40..=50]));
+    let section = ack.timestamps().unwrap();
+    assert_eq!(section.layout(), TimestampLayout::Draft02);
+    assert_eq!(section.latest_received(), None);
+    assert_eq!(
+        timestamp_ranges(section),
+        [(0, vec![2000, 15]), (7, vec![])]
+    );
+
+    // 0x03178308 puts the ECN counts between the ACK fields and the draft-02 section.
+    let payload = hex("83178308 32 04 00 0a  05 00 4080  01  01 01 4064  01");
+    let ack = ack_then_ping(&payload);
+    assert_eq!(ack.form(), AckForm::Draft02Ecn);
+    assert_eq!(ack.frame_type(), v(0x0317_8308));
+    assert_eq!(
+        ack.ecn(),
+        Some(EcnCounts {
+            ect0: v(5),
+            ect1: v(0),
+            ce: v(128),
+        })
+    );
+    let section = ack.timestamps().unwrap();
+    assert_eq!(section.layout(), TimestampLayout::Draft02);
+    assert_eq!(timestamp_ranges(section), [(1, vec![100])]);
+}
+
+#[test]
+fn frames_stay_within_80_bytes() {
+    // The decoder returns every frame by value and the receive path copies it, so a larger
+    // `Frame` costs every packet, whatever it holds.
+    assert!(
+        size_of::<AckFrame<'_>>() <= 80,
+        "{}",
+        size_of::<AckFrame<'_>>()
+    );
+    assert!(size_of::<Frame<'_>>() <= 80, "{}", size_of::<Frame<'_>>());
+    let decoded = size_of::<Option<Result<Frame<'_>, FrameError>>>();
+    assert!(decoded <= 80, "{decoded}");
+}
+
+/// One complete encoding of each of mvfst's ACK forms, each with every optional part it can carry,
+/// and its frame type.
+fn ack_forms() -> Vec<(Vec<u8>, u64)> {
+    [
+        (
+            "40b0 20 0a 01 05 00 02  1f 43e8 02  01 03 412c 14 1e  00 01 07",
+            0xb0,
+        ),
+        ("40b1 20 0a 01 05 00 02  00", 0xb1),
+        ("40b1 20 0a 01 05 00 02  01  01 02 03", 0xb1),
+        ("40b1 20 0a 01 05 00 02  02  1f 43e8 01 01 02 05 06", 0xb1),
+        (
+            "40b1 20 0a 01 05 00 02  03  01 02 03  1f 43e8 01 01 02 05 06",
+            0xb1,
+        ),
+        (
+            "83178307 32 04 01 0a 00 02  02  00 02 47d0 0f  07 00",
+            0x0317_8307,
+        ),
+        (
+            "83178308 32 04 01 0a 00 02  05 00 4080  02  01 01 4064  03 02 05 06",
+            0x0317_8308,
+        ),
+        // Ranges of ten and seventeen deltas, which decoding skips eight at a time where each is
+        // one byte.
+        (
+            "40b0 20 0a 00 05  1f 43e8 01  00 0a 43e8 0a 0a 0a 0a 0a 0a 0a 0a 0a",
+            0xb0,
+        ),
+        (
+            "83178307 32 04 00 0a  01  00 11 0a 0a 0a 0a 0a 0a 0a 0a 0a 0a 0a 0a 0a 0a 0a 0a 0a",
+            0x0317_8307,
+        ),
+    ]
+    .into_iter()
+    .map(|(frame, ty)| (hex(frame), ty))
+    .collect()
+}
+
+#[test]
+fn truncated_ack_forms_are_frame_encoding_errors_that_name_their_type() {
+    for (frame, ty) in ack_forms() {
+        assert_eq!(decode_all(&frame).map(|f| f.len()), Ok(1), "{frame:02x?}");
+        // Cuts inside the frame type are reported as type 0 (see above), so cut after it.
+        for len in VarInt::size_from_first_byte(frame[0])..frame.len() {
+            let err = decode_all(&frame[..len]).unwrap_err();
+            assert_eq!(
+                err.code(),
+                TransportErrorCode::FRAME_ENCODING_ERROR,
+                "{frame:02x?} {len}"
+            );
+            assert_eq!(err.frame_type(), v(ty), "{frame:02x?} {len}");
+        }
+    }
+}
+
+#[test]
+fn extended_ack_features_beyond_the_two_defined_are_frame_encoding_errors() {
+    let twin = hex("40b1 20 0a 00 05  03  01 02 03  1f 43e8 01 01 02 05 06");
+    assert_eq!(decode_all(&twin).map(|f| f.len()), Ok(1));
+    for features in ["04", "07", "08", "3f", "4103", "80000103"] {
+        let payload = hex(&format!(
+            "40b1 20 0a 00 05  {features}  01 02 03  1f 43e8 01 01 02 05 06"
+        ));
+        let err = decode_all(&payload).unwrap_err();
+        assert_eq!(
+            err.code(),
+            TransportErrorCode::FRAME_ENCODING_ERROR,
+            "{features}"
+        );
+        assert_eq!(err.frame_type(), v(0xb1), "{features}");
+    }
+    // A longer encoding of a defined value is that value, as mvfst reads it.
+    let payload = hex("40b1 20 0a 00 05  4003  01 02 03  1f 43e8 01 01 02 05 06");
+    let [Frame::Ack(ack)] = decode_all(&payload).unwrap()[..] else {
+        panic!("expected one ACK_EXTENDED");
+    };
+    assert_eq!(ack.form(), AckForm::Extended { features: 3 });
+}
+
+#[test]
+fn timestamp_counts_past_the_payload_are_frame_encoding_errors() {
+    // Each pair is a frame whose count runs past the payload, then its twin with the count the
+    // payload holds; each is followed by a PING, which the long count reads as a delta or a range.
+    let huge = "ffffffffffffffff";
+    for (long, twin, ty) in [
+        (
+            format!("40b0 20 0a 00 05  1f 43e8 {huge}  01 02 05 06  01"),
+            "40b0 20 0a 00 05  1f 43e8 01  01 02 05 06  01".to_string(),
+            0xb0,
+        ),
+        (
+            "40b0 20 0a 00 05  1f 43e8 02  01 02 05 06  01".to_string(),
+            "40b0 20 0a 00 05  1f 43e8 01  01 02 05 06  01".to_string(),
+            0xb0,
+        ),
+        (
+            format!("40b0 20 0a 00 05  1f 43e8 01  01 {huge} 05 06  01"),
+            "40b0 20 0a 00 05  1f 43e8 01  01 02 05 06  01".to_string(),
+            0xb0,
+        ),
+        (
+            "40b1 20 0a 00 05  02  1f 43e8 01  01 04 05 06  01".to_string(),
+            "40b1 20 0a 00 05  02  1f 43e8 01  01 02 05 06  01".to_string(),
+            0xb1,
+        ),
+        (
+            format!("83178307 32 04 00 0a  {huge}  00 02 05 06  01"),
+            "83178307 32 04 00 0a  01  00 02 05 06  01".to_string(),
+            0x0317_8307,
+        ),
+        (
+            "83178308 32 04 00 0a  01 02 03  01  00 04 05 06  01".to_string(),
+            "83178308 32 04 00 0a  01 02 03  01  00 02 05 06  01".to_string(),
+            0x0317_8308,
+        ),
+    ] {
+        assert_eq!(decode_all(&hex(&twin)).map(|f| f.len()), Ok(2), "{twin}");
+        let err = decode_all(&hex(&long)).unwrap_err();
+        assert_eq!(
+            err.code(),
+            TransportErrorCode::FRAME_ENCODING_ERROR,
+            "{long}"
+        );
+        assert_eq!(err.frame_type(), v(ty), "{long}");
+    }
+}
+
+/// Decodes `payload` as one ACK frame and returns what the walk of its receive timestamps yields
+/// with the exponent `exponent`, at most `max` timestamps and the first outstanding packet
+/// `first`: the pairs, or the frame type and code of the first error. Stepping through the walk
+/// and folding it, as a connection consumes it, must give the same.
+fn walk(
+    payload: &str,
+    exponent: u64,
+    max: u64,
+    first: Option<u64>,
+) -> Result<Vec<(u64, u64)>, (u64, TransportErrorCode)> {
+    let payload = hex(payload);
+    let [Frame::Ack(ack)] = decode_all(&payload).unwrap()[..] else {
+        panic!("expected one ACK");
+    };
+    let rules = TimestampRules {
+        exponent,
+        max,
+        first_outstanding: first,
+    };
+    let stepped = ack.receive_timestamps(rules).collect::<Result<Vec<_>, _>>();
+    let mut folded = Vec::new();
+    let mut error = None;
+    ack.receive_timestamps(rules).for_each(|pair| match pair {
+        Ok(pair) => folded.push(pair),
+        Err(e) => error = Some(e),
+    });
+    let folded = match error {
+        Some(e) => Err(e),
+        None => Ok(folded),
+    };
+    assert_eq!(folded, stepped, "{payload:02x?}");
+    stepped.map_err(|e| (e.frame_type().into_inner(), e.code()))
+}
+
+/// An ACK_RECEIVE_TIMESTAMPS frame for packets 10 to 20: Latest Received Packet Number 18, which
+/// the walk does not use, then a range with Gap 0 and deltas 1000, 10 and 20, then a range with
+/// Gap 2 and deltas 30 and 5.
+const LEGACY: &str = "40b0 14 00 00 0a  12 43e7 02  00 03 43e8 0a 14  02 02 1e 05";
+
+#[test]
+fn legacy_timestamps_map_from_largest_acknowledged_by_gaps_with_a_step_between_ranges() {
+    // The walk starts at Largest Acknowledged (20), not 18. The first timestamp is the first
+    // delta, and each later one is the previous less its delta. After the first range's three
+    // packets (20, 19, 18) the packet number steps once more (16), then drops by the Gap (14).
+    assert_eq!(
+        walk(LEGACY, 0, 10, Some(0)),
+        Ok(vec![(20, 1000), (19, 990), (18, 970), (14, 940), (13, 935)])
+    );
+    // ACK_EXTENDED with bit 0x02 walks the same section.
+    let extended = "40b1 14 00 00 0a  02  12 43e7 02  00 03 43e8 0a 14  02 02 1e 05";
+    assert_eq!(walk(extended, 0, 10, Some(0)), walk(LEGACY, 0, 10, Some(0)));
+}
+
+#[test]
+fn legacy_deltas_scale_by_the_exponent_as_mvfst_narrows_it() {
+    let scaled = Ok(vec![
+        (20, 8000),
+        (19, 7920),
+        (18, 7760),
+        (14, 7520),
+        (13, 7480),
+    ]);
+    assert_eq!(walk(LEGACY, 3, 10, Some(0)), scaled);
+    // mvfst narrows the exponent to 8 bits, and an exponent of 64 or more scales nothing.
+    assert_eq!(walk(LEGACY, 256 + 3, 10, Some(0)), scaled);
+    assert_eq!(walk(LEGACY, 64, 10, Some(0)), walk(LEGACY, 0, 10, Some(0)));
+    assert_eq!(walk(LEGACY, 256, 10, Some(0)), walk(LEGACY, 0, 10, Some(0)));
+}
+
+#[test]
+fn legacy_walk_stops_at_the_first_outstanding_packet_and_at_the_max() {
+    assert_eq!(
+        walk(LEGACY, 0, 10, Some(19)),
+        Ok(vec![(20, 1000), (19, 990)])
+    );
+    assert_eq!(
+        walk(LEGACY, 0, 10, Some(14)),
+        Ok(vec![(20, 1000), (19, 990), (18, 970), (14, 940)])
+    );
+    assert_eq!(
+        walk(LEGACY, 0, 3, Some(0)),
+        Ok(vec![(20, 1000), (19, 990), (18, 970)])
+    );
+    assert_eq!(walk(LEGACY, 0, 0, Some(0)), Ok(vec![]));
+}
+
+#[test]
+fn legacy_walk_maps_nothing_without_an_outstanding_packet_at_or_below_largest_acknowledged() {
+    assert_eq!(walk(LEGACY, 0, 10, None), Ok(vec![]));
+    assert_eq!(walk(LEGACY, 0, 10, Some(21)), Ok(vec![]));
+    assert_eq!(walk(LEGACY, 0, 10, Some(20)), Ok(vec![(20, 1000)]));
+    // No ranges, or a first range without deltas, maps nothing either.
+    assert_eq!(
+        walk("40b0 14 00 00 0a  12 43e7 00", 0, 10, Some(0)),
+        Ok(vec![])
+    );
+    assert_eq!(
+        walk(
+            "40b0 14 00 00 0a  12 43e7 02  00 00  01 01 05",
+            0,
+            10,
+            Some(0)
+        ),
+        Ok(vec![])
+    );
+}
+
+#[test]
+fn legacy_timestamps_wrap_as_mvfst_computes_them() {
+    // Deltas larger than the first wrap below zero in mvfst's unsigned arithmetic.
+    assert_eq!(
+        walk("40b0 05 00 00 05  05 00 01  00 02 0a 0b", 0, 10, Some(0)),
+        Ok(vec![(5, 10), (4, u64::MAX)])
+    );
+}
+
+#[test]
+fn a_legacy_gap_below_packet_number_0_ends_the_walk() {
+    // Packets 2 and 1 map; the walk stays at 0 after the step between ranges, and a Gap of 5
+    // would go below 0, which ends it. mvfst wraps the packet number and keeps mapping.
+    assert_eq!(
+        walk(
+            "40b0 03 00 00 03  03 00 02  01 02 4064 01  05 01 01",
+            0,
+            10,
+            Some(0)
+        ),
+        Ok(vec![(2, 100), (1, 99)])
+    );
+}
+
+#[test]
+fn a_delta_that_overflows_when_scaled_is_a_frame_encoding_error_even_after_the_walk_stops() {
+    let encoding = Err((0xb0, TransportErrorCode::FRAME_ENCODING_ERROR));
+    // 2^61 shifted by 3 overflows 64 bits; 2^60 shifted by 3 exceeds 2^63 - 1.
+    for delta in ["e000000000000000", "d000000000000000"] {
+        let payload = format!("40b0 14 00 00 0a  12 43e7 01  00 02 0a {delta}");
+        assert_eq!(walk(&payload, 3, 10, Some(0)), encoding, "{delta}");
+        // The max stops the walk before the delta, which is still read and checked.
+        assert_eq!(walk(&payload, 3, 1, Some(0)), encoding, "{delta}");
+        assert_eq!(walk(&payload, 3, 10, None), encoding, "{delta}");
+        // Without scaling the same delta is a timestamp.
+        assert!(walk(&payload, 0, 10, Some(0)).is_ok(), "{delta}");
+    }
+    // The largest delta that scales by 3.
+    assert_eq!(
+        walk(
+            "40b0 14 00 00 0a  12 43e7 01  00 01 cfffffffffffffff",
+            3,
+            10,
+            Some(0)
+        ),
+        Ok(vec![(20, 0x7fff_ffff_ffff_fff8)])
+    );
+}
+
+/// A draft-02 frame for packets 40 to 50: a range at Largest Acknowledged with deltas 2000, 10
+/// and 20, then a range 3 below it with deltas 30 and 40.
+const DRAFT_02: &str = "83178307 32 00 00 0a  02  00 03 47d0 0a 14  03 02 1e 28";
+
+#[test]
+fn draft_02_timestamps_anchor_each_range_at_largest_acknowledged_without_a_step_between() {
+    // The second range starts at 50 - 3 = 47, right after the first range's 48, and its
+    // timestamps carry on from the first range's.
+    assert_eq!(
+        walk(DRAFT_02, 0, 10, Some(0)),
+        Ok(vec![
+            (50, 2000),
+            (49, 1990),
+            (48, 1970),
+            (47, 1940),
+            (46, 1900)
+        ])
+    );
+    // The form with ECN counts walks the same section.
+    let ecn = "83178308 32 00 00 0a  01 02 03  02  00 03 47d0 0a 14  03 02 1e 28";
+    assert_eq!(walk(ecn, 0, 10, Some(0)), walk(DRAFT_02, 0, 10, Some(0)));
+    // Ranges anchor on Largest Acknowledged, whatever the order of their packet numbers.
+    assert_eq!(
+        walk(
+            "83178307 32 00 00 0a  02  0a 01 47d0  00 01 0a",
+            0,
+            10,
+            Some(0)
+        ),
+        Ok(vec![(40, 2000), (50, 1990)])
+    );
+    // Deltas scale by the exponent, which mvfst narrows as for the legacy section.
+    assert_eq!(
+        walk("83178307 32 00 00 0a  01  00 02 47d0 0a", 3, 10, Some(0)),
+        Ok(vec![(50, 16000), (49, 15920)])
+    );
+}
+
+#[test]
+fn draft_02_entries_below_the_first_outstanding_packet_are_skipped_and_the_walk_goes_on() {
+    // The first range covers 48 to 46, of which 46 is below 47; the second covers 50 and 49.
+    assert_eq!(
+        walk(
+            "83178307 32 00 00 0a  02  02 03 47d0 0a 14  00 02 1e 28",
+            0,
+            10,
+            Some(47)
+        ),
+        Ok(vec![(48, 2000), (47, 1990), (50, 1940), (49, 1900)])
+    );
+    // Without an outstanding packet nothing maps, but the checks still run.
+    assert_eq!(walk(DRAFT_02, 0, 10, None), Ok(vec![]));
+}
+
+#[test]
+fn a_draft_02_range_without_deltas_is_skipped_unchecked() {
+    // Its Delta Largest Acknowledged of 200 exceeds Largest Acknowledged, which a range with
+    // deltas may not.
+    assert_eq!(
+        walk(
+            "83178307 32 00 00 0a  02  40c8 00  00 01 07",
+            0,
+            10,
+            Some(0)
+        ),
+        Ok(vec![(50, 7)])
+    );
+    assert_eq!(
+        walk(
+            "83178307 32 00 00 0a  02  40c8 01 07  00 01 07",
+            0,
+            10,
+            Some(0)
+        ),
+        Err((0x0317_8307, TransportErrorCode::FRAME_ENCODING_ERROR))
+    );
+}
+
+#[test]
+fn draft_02_walk_errors_are_frame_encoding_errors_that_name_the_frame_type() {
+    let encoding = |ty| Err((ty, TransportErrorCode::FRAME_ENCODING_ERROR));
+    // More timestamps than requested.
+    assert_eq!(walk(DRAFT_02, 0, 4, Some(0)), encoding(0x0317_8307));
+    assert!(walk(DRAFT_02, 0, 5, Some(0)).is_ok());
+    // A delta above the previous timestamp.
+    assert_eq!(
+        walk("83178307 32 00 00 0a  01  00 02 0a 0b", 0, 10, Some(0)),
+        encoding(0x0317_8307)
+    );
+    assert_eq!(
+        walk("83178307 32 00 00 0a  01  00 02 0a 0a", 0, 10, Some(0)),
+        Ok(vec![(50, 10), (49, 0)])
+    );
+    // A delta that overflows when scaled, with ECN counts.
+    assert_eq!(
+        walk(
+            "83178308 32 00 00 0a  01 02 03  01  00 01 e000000000000000",
+            3,
+            10,
+            Some(0)
+        ),
+        encoding(0x0317_8308)
+    );
+    // Delta Largest Acknowledged above Largest Acknowledged.
+    assert_eq!(
+        walk("83178307 32 00 00 0a  01  33 01 07", 0, 10, Some(0)),
+        encoding(0x0317_8307)
+    );
+    assert!(walk("83178307 32 00 00 0a  01  32 01 07", 0, 10, Some(0)).is_ok());
+}
+
+#[test]
+fn checking_timestamps_finds_what_mvfst_finds_while_decoding_them() {
+    let check = |payload: &str, exponent, max| {
+        let payload = hex(payload);
+        let [Frame::Ack(ack)] = decode_all(&payload).unwrap()[..] else {
+            panic!("expected one ACK");
+        };
+        ack.check_timestamps(exponent, max)
+            .map_err(|e| (e.frame_type().into_inner(), e.code()))
+    };
+    let encoding = |ty| Err((ty, TransportErrorCode::FRAME_ENCODING_ERROR));
+    // Scaling overflows in either section.
+    let overflow = "40b0 14 00 00 0a  12 43e7 01  00 02 0a e000000000000000";
+    assert_eq!(check(overflow, 3, 10), encoding(0xb0));
+    assert_eq!(check(overflow, 0, 10), Ok(()));
+    let overflow = "83178307 32 00 00 0a  01  00 02 0a e000000000000000";
+    assert_eq!(check(overflow, 3, 10), encoding(0x0317_8307));
+    // A draft-02 section above the max; a legacy one is only cut short by its walk.
+    assert_eq!(check(DRAFT_02, 0, 4), encoding(0x0317_8307));
+    assert_eq!(check(DRAFT_02, 0, 5), Ok(()));
+    assert_eq!(check(LEGACY, 0, 1), Ok(()));
+    // The draft-02 walk's own errors are left to the walk.
+    assert_eq!(check("83178307 32 00 00 0a  01  33 01 07", 0, 10), Ok(()));
+    assert_eq!(
+        check("83178307 32 00 00 0a  01  00 02 0a 0b", 0, 10),
+        Ok(())
+    );
+    // A form without timestamps has nothing to check.
+    assert_eq!(check("40b1 14 00 00 0a  01  01 02 03", 3, 0), Ok(()));
 }
 
 #[test]

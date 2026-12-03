@@ -17,7 +17,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use bytes::Bytes;
+use mvfstr_wire::AckForm;
 use mvfstr_wire::ConnectionId;
+use mvfstr_wire::ReceiveTimestampParameters;
 use mvfstr_wire::VarInt;
 use mvfstr_wire::Version;
 use rustls::crypto::SecureRandom;
@@ -547,6 +549,64 @@ pub enum ParamsLayout {
     MvfstServer,
 }
 
+/// The ACK receive timestamps and extended ACK features a connection advertises, as mvfst's
+/// transport settings of the same names have it advertise them. The connection parses the ACK
+/// forms they let the peer send and counts their timestamps, and never sends them itself. The
+/// default advertises nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReceiveTimestamps {
+    /// mvfst's legacy parameters (`advertiseLegacyAckReceiveTimestamps`):
+    /// ack_receive_timestamps_enabled, 1 with a request and 0 without, then with a request
+    /// max_receive_timestamps_per_ack and receive_timestamps_exponent. With a request the peer may
+    /// send ACK_RECEIVE_TIMESTAMPS (0xB0).
+    pub legacy: bool,
+    /// The parameters of draft-ietf-quic-receive-ts-02, max_receive_timestamps_per_ack and
+    /// receive_timestamps_exponent, sent with a request (`enableIetfAckReceiveTimestamps`). With a
+    /// request whose max is not 0 the peer may send the draft-02 forms.
+    pub ietf: bool,
+    /// The receive timestamps requested of the peer, if any
+    /// (`maybeAckReceiveTimestampsConfigSentToPeer`).
+    pub request: Option<TimestampRequest>,
+    /// extended_ack_features (`advertisedExtendedAckFeatures`): the bits of
+    /// [`AckForm::Extended`] the peer may set, within [`AckForm::ECN_COUNTS`] and
+    /// [`AckForm::RECEIVE_TIMESTAMPS`]. Advertised when it is not 0, when the peer may send
+    /// ACK_EXTENDED (0xB1).
+    pub extended_ack_features: u8,
+}
+
+impl ReceiveTimestamps {
+    /// Returns the parameters mvfst writes for these settings (`getSupportedExtTransportParams`),
+    /// which leaves out a request value that does not fit a variable-length integer.
+    pub fn params(&self) -> ReceiveTimestampParameters {
+        let int = |value: u64| VarInt::from_u64(value).ok();
+        let legacy = self.request.filter(|_| self.legacy);
+        let ietf = self.request.filter(|_| self.ietf);
+        ReceiveTimestampParameters {
+            enabled: self
+                .legacy
+                .then(|| VarInt::from_u32(u32::from(self.request.is_some()))),
+            max_per_ack: legacy.and_then(|request| int(request.max)),
+            exponent: legacy.and_then(|request| int(request.exponent)),
+            draft02_max_per_ack: ietf.and_then(|request| int(request.max)),
+            draft02_exponent: ietf.and_then(|request| int(request.exponent)),
+            extended_ack_features: (self.extended_ack_features != 0)
+                .then(|| VarInt::from_u32(u32::from(self.extended_ack_features))),
+        }
+    }
+}
+
+/// The receive timestamps a connection requests of its peer, with any values, as mvfst holds them.
+/// A value that does not fit a variable-length integer is left out of the parameters, as mvfst
+/// leaves it out, and the checks of the peer's ACKs still use it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimestampRequest {
+    /// The most timestamps per ACK (`maxReceiveTimestampsPerAck`).
+    pub max: u64,
+    /// The exponent the peer scales its deltas by (`receiveTimestampsExponent`), narrowed to 8
+    /// bits when deltas are scaled, as mvfst narrows it.
+    pub exponent: u64,
+}
+
 /// When a client that is not sending anything else keeps its connection alive with a PING, once
 /// the handshake is complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -603,6 +663,7 @@ pub struct TransportConfig {
     streams_available_on_every_rise: bool,
     reset_after_end: bool,
     hold_at_write_keys: bool,
+    receive_timestamps: ReceiveTimestamps,
 }
 
 /// The largest transport parameter id RFC 9000 defines, retry_source_connection_id.
@@ -610,6 +671,12 @@ const LAST_RFC9000_PARAM: u64 = 0x10;
 
 /// The id of max_datagram_frame_size (RFC 9221).
 const MAX_DATAGRAM_FRAME_SIZE_PARAM: u64 = 0x20;
+
+/// The ids of mvfst's receive timestamp, extended ACK and TIMESTAMP frame parameters:
+/// 0xff0a001-0xff0a006, then draft-02's two.
+const RECEIVE_TIMESTAMP_PARAMS: [u64; 8] = [
+    0xff0a001, 0xff0a002, 0xff0a003, 0xff0a004, 0xff0a005, 0xff0a006, 0x4ac07, 0x4ac26,
+];
 
 /// mvfst's default stream window, 65 KiB.
 const DEFAULT_STREAM_WINDOW: u64 = 65 * 1024;
@@ -656,6 +723,7 @@ impl Default for TransportConfig {
             streams_available_on_every_rise: false,
             reset_after_end: false,
             hold_at_write_keys: false,
+            receive_timestamps: ReceiveTimestamps::default(),
         }
     }
 }
@@ -893,6 +961,11 @@ impl TransportConfig {
     pub fn hold_at_write_keys(&self) -> bool {
         self.hold_at_write_keys
     }
+
+    /// Returns the ACK receive timestamps and extended ACK features a connection advertises.
+    pub fn receive_timestamps(&self) -> ReceiveTimestamps {
+        self.receive_timestamps
+    }
 }
 
 /// A builder for a [`TransportConfig`], which starts from the defaults
@@ -1089,8 +1162,9 @@ impl TransportConfigBuilder {
 
     /// Sets transport parameters to advertise as given, in order, after those RFC 9000 defines,
     /// each id above RFC 9000's and used at most once. mvfstr does not act on them, so they must
-    /// not advertise a feature it lacks; mvfst's `ack_receive_timestamps_enabled` of 0, which
-    /// turns receive timestamps off, is safe. Default empty.
+    /// not advertise a feature it lacks. The ids of mvfst's receive timestamp and extended ACK
+    /// parameters, 0xff0a001-0xff0a006, 0x4ac07 and 0x4ac26, are refused:
+    /// [`receive_timestamps`](Self::receive_timestamps) advertises them. Default empty.
     pub fn extra_params(mut self, params: Vec<(VarInt, Bytes)>) -> Self {
         self.config.extra_params = params;
         self
@@ -1198,6 +1272,13 @@ impl TransportConfigBuilder {
         self
     }
 
+    /// Sets the ACK receive timestamps and extended ACK features a connection advertises. Default
+    /// none.
+    pub fn receive_timestamps(mut self, timestamps: ReceiveTimestamps) -> Self {
+        self.config.receive_timestamps = timestamps;
+        self
+    }
+
     /// Validates the settings.
     pub fn build(self) -> Result<Arc<TransportConfig>, ConfigError> {
         let c = &self.config;
@@ -1297,9 +1378,17 @@ impl TransportConfigBuilder {
         let extra_ids_ok = c.extra_params.iter().enumerate().all(|(i, (id, _))| {
             id.into_inner() > LAST_RFC9000_PARAM
                 && id.into_inner() != MAX_DATAGRAM_FRAME_SIZE_PARAM
+                && !RECEIVE_TIMESTAMP_PARAMS.contains(&id.into_inner())
                 && c.extra_params[..i].iter().all(|(e, _)| e != id)
         });
         check(extra_ids_ok, "extra_params")?;
+        // A peer could set no other feature bit, since mvfst defines no layout for one.
+        check(
+            c.receive_timestamps.extended_ack_features
+                & !(AckForm::ECN_COUNTS | AckForm::RECEIVE_TIMESTAMPS)
+                == 0,
+            "receive_timestamps",
+        )?;
         // The idle timeout's range, so that the keepalive deadline is as representable as the
         // idle deadline.
         let keep_alive_ok = match c.keep_alive {

@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use mvfstr_crypto::InlineSealer;
+use mvfstr_wire::AckForm;
 use mvfstr_wire::Dir;
 use mvfstr_wire::Frame;
 use mvfstr_wire::Side;
@@ -21,6 +22,15 @@ use mvfstr_wire::StreamId;
 use mvfstr_wire::VarInt;
 
 use super::Connection;
+use super::receive_timestamp_tests::Server;
+use super::receive_timestamp_tests::TimestampRange;
+use super::receive_timestamp_tests::everything;
+use super::receive_timestamp_tests::frame;
+use super::receive_timestamp_tests::handshake_in_flight;
+use super::receive_timestamp_tests::handshake_packet;
+use super::receive_timestamp_tests::has_ecn;
+use super::receive_timestamp_tests::held_finished;
+use super::receive_timestamp_tests::plain;
 use super::stream_tests::App;
 use super::stream_tests::ORDER;
 use super::stream_tests::RTT;
@@ -35,8 +45,10 @@ use super::tests::limits;
 use super::tests::server_addr;
 use crate::AppCode;
 use crate::ConnCounters;
+use crate::ConnStats;
 use crate::DropReason;
 use crate::PacketDrop;
+use crate::ReceiveTimestamps;
 use crate::RecvSummary;
 use crate::StreamSendCounts;
 use crate::TxReport;
@@ -1254,6 +1266,112 @@ fn reset_codes_past_the_capacity_count_as_overflow() {
     assert_eq!(codes.iter().next(), Some((AppCode::from_u32(0), 2)));
     assert_eq!(codes.iter().count(), super::ResetCodes::CAPACITY);
     assert_eq!(codes.overflow(), 2);
+}
+
+/// Returns the receive timestamps `counters` holds: legacy, extended ACK and draft-02.
+fn timestamps(counters: &ConnCounters) -> (u32, u32, u32) {
+    (
+        counters.ack_timestamps_legacy,
+        counters.ack_timestamps_extended,
+        counters.ack_timestamps_draft,
+    )
+}
+
+/// Five timestamps from Largest Acknowledged down.
+const FIVE: [TimestampRange<'static>; 1] = [(0, &[1_000, 10, 10, 10, 10])];
+
+#[test]
+fn an_advertised_form_counts_the_timestamps_that_name_outstanding_packets_under_its_type() {
+    let cases = [
+        (AckForm::ReceiveTimestamps, (3, 0, 0)),
+        (AckForm::Extended { features: 2 }, (0, 3, 0)),
+        (AckForm::Extended { features: 3 }, (0, 3, 0)),
+        (AckForm::Draft02, (0, 0, 3)),
+        (AckForm::Draft02Ecn, (0, 0, 3)),
+    ];
+    for (form, counted) in cases {
+        let mut server = Server::new(everything());
+        let first = *server.sent.start();
+        assert_eq!(server.receive(&plain(&(first..=first + 1), false)), None);
+        server.server().take_counters();
+        // The timestamps name the five packets, of which the first two are acknowledged.
+        let sent = server.sent.clone();
+        assert_eq!(server.receive(&frame(form, &sent, &FIVE)), None, "{form:?}");
+        assert_eq!(
+            timestamps(&server.server().take_counters()),
+            counted,
+            "{form:?}"
+        );
+    }
+}
+
+#[test]
+fn a_form_whose_timestamps_are_not_mapped_counts_nothing() {
+    let ecn_only = AckForm::Extended { features: 1 };
+    let timestamps_only = AckForm::Extended { features: 2 };
+    let unrequested = ReceiveTimestamps {
+        request: None,
+        ..everything()
+    };
+    for (form, config) in [(ecn_only, everything()), (timestamps_only, unrequested)] {
+        let mut server = Server::new(config);
+        server.server().take_counters();
+        let sent = server.sent.clone();
+        assert_eq!(server.receive(&frame(form, &sent, &FIVE)), None, "{form:?}");
+        assert_eq!(server.outstanding(), [], "{form:?}");
+        assert_eq!(
+            timestamps(&server.server().take_counters()),
+            (0, 0, 0),
+            "{form:?}"
+        );
+    }
+    // Timestamps are mapped in the application data space only.
+    for form in [
+        AckForm::ReceiveTimestamps,
+        AckForm::Extended { features: 3 },
+    ] {
+        let mut pair = held_finished(everything());
+        let acked = handshake_in_flight(&pair);
+        pair.server.conn_mut().take_counters();
+        assert_eq!(
+            handshake_packet(&mut pair, &frame(form, &acked, &FIVE)),
+            None
+        );
+        let counters = pair.server.conn_mut().take_counters();
+        assert_eq!(timestamps(&counters), (0, 0, 0), "{form:?}");
+    }
+}
+
+#[test]
+fn each_form_acknowledges_as_the_plain_ack_with_its_fields() {
+    let forms = [
+        AckForm::ReceiveTimestamps,
+        AckForm::Extended { features: 0 },
+        AckForm::Extended { features: 1 },
+        AckForm::Extended { features: 2 },
+        AckForm::Extended { features: 3 },
+        AckForm::Draft02,
+        AckForm::Draft02Ecn,
+    ];
+    // What the server holds once it took the ACK that `bytes` builds: the packets still in
+    // flight, and its stats but for the bytes received.
+    let outcome = |bytes: &dyn Fn(&RangeInclusive<u64>) -> Vec<u8>| {
+        let mut server = Server::new(everything());
+        let first = *server.sent.start();
+        // The ACK leaves out the first two packets, which reordering declares lost.
+        assert_eq!(server.receive(&bytes(&(first + 2..=first + 4))), None);
+        let stats = server.server().stats();
+        let stats = ConnStats {
+            recv_bytes: 0,
+            ..stats
+        };
+        (server.outstanding(), stats)
+    };
+    for form in forms {
+        let twin = outcome(&|acked| plain(acked, has_ecn(form)));
+        let taken = outcome(&|acked| frame(form, acked, &FIVE));
+        assert_eq!(taken, twin, "{form:?}");
+    }
 }
 
 /// A microbenchmark of the in-order 1-RTT receive path: each iteration hands the client a
