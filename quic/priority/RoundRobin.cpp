@@ -84,40 +84,48 @@ void RoundRobin::insert(quic::PriorityQueue::Identifier value) {
 }
 
 bool RoundRobin::erase(quic::PriorityQueue::Identifier value) {
-  if (list_.empty()) {
+  const auto listIt = find(value);
+  if (listIt == list_.end()) {
     return false;
   }
   if (useIndexMap_) {
-    auto it = indexMap_.find(value);
-    if (it == indexMap_.end()) {
-      return false;
-    }
-    auto listIt = it->second;
-    indexMap_.erase(it);
-    erase(listIt);
-    return true;
-  } else {
-    // the most likely erase is from next or next - 1
-    if (*nextIt_ == value) {
-      erase(nextIt_);
-      return true;
-    }
-
-    // Search backwards from nextIt_ - 1 to the beginning
-    auto reverseIt = std::make_reverse_iterator(nextIt_);
-    auto rpos = std::find(reverseIt, list_.rend(), value);
-    if (rpos != list_.rend()) {
-      erase(std::prev(rpos.base()));
-      return true;
-    }
-    // Search forwards from nextIt_ + 1 to the end
-    auto pos = std::find(std::next(nextIt_), list_.end(), value);
-    if (pos != list_.end()) {
-      erase(pos);
-      return true;
-    }
-    return false;
+    indexMap_.erase(value);
   }
+  erase(listIt);
+  return true;
+}
+
+RoundRobin::ListType::iterator RoundRobin::find(
+    quic::PriorityQueue::Identifier value) {
+  if (list_.empty()) {
+    return list_.end();
+  }
+  if (useIndexMap_) {
+    auto it = indexMap_.find(value);
+    return it == indexMap_.end() ? list_.end() : it->second;
+  }
+  // the most likely element is next or next - 1
+  if (*nextIt_ == value) {
+    return nextIt_;
+  }
+  // Search backwards from nextIt_ - 1 to the beginning
+  auto reverseIt = std::make_reverse_iterator(nextIt_);
+  auto rpos = std::find(reverseIt, list_.rend(), value);
+  if (rpos != list_.rend()) {
+    return std::prev(rpos.base());
+  }
+  // Search forwards from nextIt_ + 1 to the end
+  return std::find(std::next(nextIt_), list_.end(), value);
+}
+
+void RoundRobin::moveBehindTurn(quic::PriorityQueue::Identifier value) {
+  const auto it = find(value);
+  if (it == list_.end() || it == nextIt_) {
+    return;
+  }
+  // Splicing within the list keeps every iterator valid, so indexMap_ and
+  // nextIt_ still name the same nodes.
+  list_.splice(nextIt_, list_, it);
 }
 
 quic::PriorityQueue::Identifier RoundRobin::getNext(
@@ -150,6 +158,24 @@ void RoundRobin::consume(const quic::Optional<uint64_t>& bytes) {
     current_++;
   }
   maybeAdvance();
+}
+
+quic::Optional<quic::PriorityQueue::Identifier> RoundRobin::peekFirstMatching(
+    FunctionRef<bool(quic::PriorityQueue::Identifier)> matches) const {
+  if (list_.empty()) {
+    return std::nullopt;
+  }
+  for (auto it = ListType::const_iterator(nextIt_); it != list_.end(); ++it) {
+    if (matches(*it)) {
+      return *it;
+    }
+  }
+  for (auto it = list_.begin(); it != ListType::const_iterator(nextIt_); ++it) {
+    if (matches(*it)) {
+      return *it;
+    }
+  }
+  return std::nullopt;
 }
 
 void RoundRobin::clear() {

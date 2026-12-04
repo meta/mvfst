@@ -10,6 +10,7 @@
 #include <quic/mvfst-config.h>
 
 #include <folly/CppAttributes.h>
+#include <quic/common/FunctionRef.h>
 #include <quic/priority/PriorityQueue.h>
 #include <quic/priority/RoundRobin.h>
 
@@ -53,7 +54,7 @@ class HTTPPriorityQueue : public quic::PriorityQueue {
 #endif
     /*implicit*/ Priority(const PriorityQueue::Priority& basePriority);
 
-    Priority(uint8_t u, bool i, OrderId o = 0);
+    Priority(uint8_t urgency, bool incremental, OrderId order = 0);
     Priority& operator=(const PriorityQueue::Priority& basePriority);
 
     enum Paused { PAUSED };
@@ -183,6 +184,27 @@ class HTTPPriorityQueue : public quic::PriorityQueue {
   [[nodiscard]] Priority headHTTPPriority() const {
     return static_cast<const HTTPPriorityQueue::Priority&>(headPriority());
   }
+
+ protected:
+  // Extension points for subclasses that implement more sophisticated
+  // priority schemes on top of this queue. They don't change how this queue
+  // schedules on its own.
+
+  // The first element, in the order this queue serves them, for which
+  // `matches` is true. Changes nothing.
+  [[nodiscard]] quic::Optional<Identifier> peekFirstMatching(
+      FunctionRef<bool(Identifier, const Priority&)> matches) const;
+
+  // Advances round-robin state after `id` is served, even out of order:
+  // - If `id` is the incremental stream whose turn it is at its urgency,
+  //   calls consume(consumed), which may pass the turn on.
+  // - If `id` is another incremental stream, moves it to the end of its
+  //   urgency's rotation, just before the current stream. The current stream
+  //   and its progress through its turn are unchanged, and `consumed` is
+  //   ignored.
+  // - No-op for sequential streams, which don't round-robin, and for an `id`
+  //   that isn't queued.
+  void consumeServed(Identifier id, const quic::Optional<uint64_t>& consumed);
 
  private:
   // Heap Element.  If priority.incremental is true, then Identifier is

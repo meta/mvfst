@@ -9,7 +9,12 @@
 #include <folly/portability/GTest.h>
 #include <quic/priority/HTTPPriorityQueue.h>
 #include <algorithm>
+#include <array>
+#include <deque>
 #include <list>
+#include <optional>
+#include <random>
+#include <tuple>
 
 namespace {
 
@@ -487,6 +492,594 @@ TEST_F(HTTPPriorityQueueTest, RollbackPreservesPausedReplacement) {
   EXPECT_FALSE(queue_.contains(id));
   EXPECT_EQ(queue_.getRoundRobinElements(), 0);
   EXPECT_TRUE(queue_.empty());
+}
+
+using QueuePriority = HTTPPriorityQueue::Priority;
+
+struct Entry {
+  Identifier id;
+  QueuePriority priority;
+};
+
+// (stream ID, priority) pairs, printable when an expectation fails.
+std::vector<std::pair<uint64_t, uint64_t>> asPairs(
+    const std::vector<Entry>& entries) {
+  std::vector<std::pair<uint64_t, uint64_t>> pairs;
+  pairs.reserve(entries.size());
+  for (const auto& entry : entries) {
+    pairs.emplace_back(entry.id.asStreamID(), entry.priority.toUint64());
+  }
+  return pairs;
+}
+
+std::optional<uint64_t> asStreamID(quic::Optional<Identifier> id) {
+  if (!id) {
+    return std::nullopt;
+  }
+  return id->asStreamID();
+}
+
+// A plain-container model of how HTTPPriorityQueue schedules: at each urgency,
+// the sequential elements by order and then ID, then the incremental elements
+// in rotation, the one whose turn it is first.
+class QueueModel {
+ public:
+  void insertOrUpdate(Identifier id, const QueuePriority& priority) {
+    forgetErased(id);
+    if (contains(id)) {
+      if (updatedInPlace(id, priority)) {
+        return;
+      }
+      remove(id);
+    }
+    if (!priority->paused) {
+      add(id, priority);
+    }
+  }
+
+  void updateIfExist(Identifier id, const QueuePriority& priority) {
+    if (!contains(id)) {
+      return;
+    }
+    forgetErased(id);
+    if (updatedInPlace(id, priority)) {
+      return;
+    }
+    remove(id);
+    if (!priority->paused) {
+      add(id, priority);
+    }
+  }
+
+  void erase(Identifier id) {
+    const auto priority = priorityOf(id);
+    if (!priority) {
+      return;
+    }
+    if (inTransaction_) {
+      erased_.push_back({id, *priority});
+    }
+    remove(id);
+  }
+
+  void clear() {
+    sequential_.clear();
+    for (auto& rotation : rotations_) {
+      rotation.clear();
+    }
+  }
+
+  Identifier getNext() {
+    const auto head = servingOrder().front().id;
+    consume();
+    return head;
+  }
+
+  // Ends the head's turn if it's incremental.
+  void consume() {
+    const auto head = servingOrder().front();
+    if (head.priority->incremental) {
+      endTurn(rotations_[head.priority->urgency]);
+    }
+  }
+
+  void consumeServed(Identifier id) {
+    for (auto& rotation : rotations_) {
+      const auto it = std::ranges::find(rotation, id);
+      if (it == rotation.end()) {
+        continue;
+      }
+      if (it == rotation.begin()) {
+        endTurn(rotation);
+      } else {
+        rotation.erase(it);
+        rotation.push_back(id);
+      }
+      return;
+    }
+  }
+
+  void beginTransaction() {
+    if (inTransaction_) {
+      rollbackTransaction();
+    }
+    inTransaction_ = true;
+  }
+
+  void commitTransaction() {
+    inTransaction_ = false;
+    erased_.clear();
+  }
+
+  void rollbackTransaction() {
+    for (const auto& entry : erased_) {
+      if (!contains(entry.id)) {
+        add(entry.id, entry.priority);
+      }
+    }
+    erased_.clear();
+    inTransaction_ = false;
+  }
+
+  [[nodiscard]] bool empty() const {
+    return servingOrder().empty();
+  }
+
+  [[nodiscard]] bool contains(Identifier id) const {
+    return priorityOf(id).has_value();
+  }
+
+  [[nodiscard]] size_t incrementalCount() const {
+    size_t count = 0;
+    for (const auto& rotation : rotations_) {
+      count += rotation.size();
+    }
+    return count;
+  }
+
+  [[nodiscard]] std::vector<Entry> servingOrder() const {
+    auto sequential = sequential_;
+    std::ranges::sort(sequential, [](const Entry& a, const Entry& b) {
+      return std::tuple(
+                 a.priority->urgency, a.priority->order, a.id.asUint64()) <
+          std::tuple(b.priority->urgency, b.priority->order, b.id.asUint64());
+    });
+    std::vector<Entry> order;
+    auto next = sequential.begin();
+    for (size_t urgency = 0; urgency < rotations_.size(); ++urgency) {
+      for (; next != sequential.end() && next->priority->urgency <= urgency;
+           ++next) {
+        order.push_back(*next);
+      }
+      for (const auto id : rotations_[urgency]) {
+        order.push_back(
+            {id, {static_cast<uint8_t>(urgency), /*incremental=*/true}});
+      }
+    }
+    return order;
+  }
+
+ private:
+  [[nodiscard]] std::optional<QueuePriority> priorityOf(Identifier id) const {
+    for (const auto& entry : sequential_) {
+      if (entry.id == id) {
+        return entry.priority;
+      }
+    }
+    for (size_t urgency = 0; urgency < rotations_.size(); ++urgency) {
+      if (std::ranges::find(rotations_[urgency], id) !=
+          rotations_[urgency].end()) {
+        return QueuePriority{
+            static_cast<uint8_t>(urgency), /*incremental=*/true};
+      }
+    }
+    return std::nullopt;
+  }
+
+  // A sequential element changes priority in place, and an incremental one
+  // keeps its place at the same urgency.
+  bool updatedInPlace(Identifier id, const QueuePriority& priority) {
+    if (priority->paused) {
+      return false;
+    }
+    const auto current = *priorityOf(id);
+    if (current->incremental || priority->incremental) {
+      return current->incremental && priority->incremental &&
+          current->urgency == priority->urgency;
+    }
+    for (auto& entry : sequential_) {
+      if (entry.id == id) {
+        entry.priority = priority;
+      }
+    }
+    return true;
+  }
+
+  void add(Identifier id, const QueuePriority& priority) {
+    if (priority->incremental) {
+      rotations_[priority->urgency].push_back(id);
+    } else {
+      sequential_.push_back({id, priority});
+    }
+  }
+
+  void remove(Identifier id) {
+    std::erase_if(
+        sequential_, [id](const Entry& entry) { return entry.id == id; });
+    for (auto& rotation : rotations_) {
+      std::erase(rotation, id);
+    }
+  }
+
+  void forgetErased(Identifier id) {
+    std::erase_if(erased_, [id](const Entry& entry) { return entry.id == id; });
+  }
+
+  static void endTurn(std::deque<Identifier>& rotation) {
+    rotation.push_back(rotation.front());
+    rotation.pop_front();
+  }
+
+  std::vector<Entry> sequential_;
+  std::array<std::deque<Identifier>, 8> rotations_;
+  std::vector<Entry> erased_;
+  bool inTransaction_{false};
+};
+
+// Reaches the protected extension points.
+class ExtendedQueue : public HTTPPriorityQueue {
+ public:
+  using HTTPPriorityQueue::consumeServed;
+  using HTTPPriorityQueue::peekFirstMatching;
+
+  // Every element in serving order, with the priority it's offered at, read
+  // through peekFirstMatching alone.
+  [[nodiscard]] std::vector<Entry> servingOrder() const {
+    std::vector<Entry> order;
+    const auto none =
+        peekFirstMatching([&](Identifier id, const Priority& priority) {
+          order.push_back({id, priority});
+          return false;
+        });
+    EXPECT_FALSE(none);
+    return order;
+  }
+};
+
+struct Op {
+  enum class Kind : uint8_t {
+    InsertOrUpdate,
+    UpdateIfExist,
+    Erase,
+    GetNext,
+    Consume,
+    BeginTransaction,
+    CommitTransaction,
+    RollbackTransaction,
+    Clear,
+  };
+  Kind kind;
+  Identifier id;
+  QueuePriority priority;
+};
+
+enum class Mix : uint8_t { Any, SequentialOnly, IncrementalOnly };
+
+class RandomOps {
+ public:
+  RandomOps(uint32_t seed, size_t idCount, Mix mix = Mix::Any)
+      : rng_(seed), idCount_(idCount), mix_(mix) {}
+
+  [[nodiscard]] size_t idCount() const {
+    return idCount_;
+  }
+
+  [[nodiscard]] size_t below(size_t n) {
+    return std::uniform_int_distribution<size_t>(0, n - 1)(rng_);
+  }
+
+  [[nodiscard]] Identifier randomId() {
+    return Identifier::fromStreamID(4 * below(idCount_));
+  }
+
+  [[nodiscard]] QueuePriority randomPriority() {
+    if (below(10) == 0) {
+      return {QueuePriority::PAUSED};
+    }
+    if (mix_ == Mix::IncrementalOnly) {
+      return {static_cast<uint8_t>(2 + below(2)), /*incremental=*/true};
+    }
+    static constexpr std::array<uint8_t, 5> kUrgencies{0, 1, 2, 3, 7};
+    const auto urgency = kUrgencies[below(kUrgencies.size())];
+    if (mix_ == Mix::Any && below(2) == 0) {
+      return {urgency, /*incremental=*/true};
+    }
+    return {
+        urgency,
+        /*incremental=*/false,
+        static_cast<QueuePriority::OrderId>(below(4))};
+  }
+
+  [[nodiscard]] Op next() {
+    using Kind = Op::Kind;
+    static constexpr std::array kKinds{
+        Kind::InsertOrUpdate,
+        Kind::InsertOrUpdate,
+        Kind::UpdateIfExist,
+        Kind::Erase,
+        Kind::GetNext,
+        Kind::Consume,
+        Kind::BeginTransaction,
+        Kind::CommitTransaction,
+        Kind::RollbackTransaction};
+    const auto kind =
+        below(100) == 0 ? Kind::Clear : kKinds[below(kKinds.size())];
+    const auto id = randomId();
+    return Op{.kind = kind, .id = id, .priority = randomPriority()};
+  }
+
+ private:
+  std::mt19937 rng_;
+  size_t idCount_;
+  Mix mix_;
+};
+
+// Applies `op` to the queue and the model, and checks the ID
+// getNextScheduledID returns. GetNext and Consume skip an empty queue, where
+// they're errors, and a commit or rollback needs an open transaction.
+template <class Queue>
+void apply(
+    const Op& op,
+    Queue& queue,
+    std::optional<PriorityQueue::Transaction>& transaction,
+    QueueModel& model) {
+  switch (op.kind) {
+    case Op::Kind::InsertOrUpdate:
+      queue.insertOrUpdate(op.id, op.priority);
+      model.insertOrUpdate(op.id, op.priority);
+      return;
+    case Op::Kind::UpdateIfExist:
+      queue.updateIfExist(op.id, op.priority);
+      model.updateIfExist(op.id, op.priority);
+      return;
+    case Op::Kind::Erase:
+      queue.erase(op.id);
+      model.erase(op.id);
+      return;
+    case Op::Kind::GetNext:
+      if (!model.empty()) {
+        ASSERT_EQ(queue.getNextScheduledID(std::nullopt), model.getNext());
+      }
+      return;
+    case Op::Kind::Consume:
+      if (!model.empty()) {
+        queue.consume(std::nullopt);
+        model.consume();
+      }
+      return;
+    case Op::Kind::BeginTransaction:
+      transaction = queue.beginTransaction();
+      model.beginTransaction();
+      return;
+    case Op::Kind::CommitTransaction:
+      if (transaction) {
+        queue.commitTransaction(std::move(*transaction));
+        transaction.reset();
+        model.commitTransaction();
+      }
+      return;
+    case Op::Kind::RollbackTransaction:
+      if (transaction) {
+        queue.rollbackTransaction(std::move(*transaction));
+        transaction.reset();
+        model.rollbackTransaction();
+      }
+      return;
+    case Op::Kind::Clear:
+      queue.clear();
+      model.clear();
+      return;
+  }
+}
+
+void expectSameState(
+    const HTTPPriorityQueue& queue,
+    const QueueModel& model,
+    size_t idCount) {
+  ASSERT_EQ(queue.empty(), model.empty());
+  ASSERT_EQ(queue.getRoundRobinElements(), model.incrementalCount());
+  for (size_t i = 0; i < idCount; ++i) {
+    const auto id = Identifier::fromStreamID(4 * i);
+    ASSERT_EQ(queue.contains(id), model.contains(id)) << "stream " << 4 * i;
+  }
+  if (!model.empty()) {
+    const auto head = model.servingOrder().front();
+    ASSERT_EQ(queue.peekNextScheduledID(), head.id);
+    ASSERT_EQ(queue.headHTTPPriority(), head.priority);
+  }
+}
+
+// Takes every element, in turn, from the queue and the model.
+template <class Queue>
+void expectSameDrain(Queue& queue, QueueModel& model) {
+  while (!model.empty()) {
+    ASSERT_FALSE(queue.empty());
+    const auto id = model.getNext();
+    ASSERT_EQ(queue.getNextScheduledID(std::nullopt), id);
+    queue.erase(id);
+    model.erase(id);
+  }
+  EXPECT_TRUE(queue.empty());
+}
+
+TEST(HTTPPriorityQueueModelTest, RandomOperationsMatchTheModel) {
+  for (uint32_t seed = 0; seed < 200; ++seed) {
+    SCOPED_TRACE(seed);
+    RandomOps ops(seed, seed % 2 == 0 ? 8 : 40);
+    HTTPPriorityQueue queue;
+    std::optional<PriorityQueue::Transaction> transaction;
+    QueueModel model;
+
+    for (int step = 0; step < 400; ++step) {
+      ASSERT_NO_FATAL_FAILURE(apply(ops.next(), queue, transaction, model));
+      ASSERT_NO_FATAL_FAILURE(expectSameState(queue, model, ops.idCount()));
+    }
+    ASSERT_NO_FATAL_FAILURE(expectSameDrain(queue, model));
+  }
+}
+
+// Past 100 sequential or 30 same-urgency incremental elements, the queue and
+// its rotations index their elements, and drop the indexes again as the queue
+// drains.
+TEST(HTTPPriorityQueueModelTest, QueuesPastTheIndexThresholdsMatchTheModel) {
+  for (uint32_t seed = 0; seed < 20; ++seed) {
+    SCOPED_TRACE(seed);
+    RandomOps ops(
+        seed, 160, seed % 2 == 0 ? Mix::SequentialOnly : Mix::IncrementalOnly);
+    HTTPPriorityQueue queue;
+    std::optional<PriorityQueue::Transaction> transaction;
+    QueueModel model;
+    for (size_t i = 0; i < ops.idCount(); ++i) {
+      const auto id = Identifier::fromStreamID(4 * i);
+      const auto priority = ops.randomPriority();
+      queue.insertOrUpdate(id, priority);
+      model.insertOrUpdate(id, priority);
+    }
+
+    for (int step = 0; step < 1000; ++step) {
+      ASSERT_NO_FATAL_FAILURE(apply(ops.next(), queue, transaction, model));
+      ASSERT_NO_FATAL_FAILURE(expectSameState(queue, model, ops.idCount()));
+    }
+    ASSERT_NO_FATAL_FAILURE(expectSameDrain(queue, model));
+  }
+}
+
+TEST(HTTPPriorityQueueExtensionTest, PeekFirstMatchingFollowsTheServingOrder) {
+  for (uint32_t seed = 0; seed < 100; ++seed) {
+    SCOPED_TRACE(seed);
+    RandomOps ops(seed, seed % 2 == 0 ? 8 : 40);
+    ExtendedQueue queue;
+    std::optional<PriorityQueue::Transaction> transaction;
+    QueueModel model;
+
+    for (int step = 0; step < 300; ++step) {
+      ASSERT_NO_FATAL_FAILURE(apply(ops.next(), queue, transaction, model));
+      const auto order = model.servingOrder();
+
+      const auto first = queue.peekFirstMatching(
+          [](Identifier, const QueuePriority&) { return true; });
+      if (order.empty()) {
+        ASSERT_FALSE(first);
+      } else {
+        ASSERT_EQ(asStreamID(first), queue.peekNextScheduledID().asStreamID());
+      }
+      ASSERT_EQ(asPairs(queue.servingOrder()), asPairs(order));
+
+      const auto modulus = 1 + ops.below(4);
+      const auto remainder = ops.below(modulus);
+      const auto matches = [&](Identifier id) {
+        return (id.asStreamID() / 4) % modulus == remainder;
+      };
+      const auto expected = std::ranges::find_if(
+          order, [&](const Entry& entry) { return matches(entry.id); });
+      ASSERT_EQ(
+          asStreamID(
+              queue.peekFirstMatching([&](Identifier id, const QueuePriority&) {
+                return matches(id);
+              })),
+          expected == order.end() ? std::nullopt : asStreamID(expected->id));
+
+      // Peeking changed nothing.
+      ASSERT_NO_FATAL_FAILURE(expectSameState(queue, model, ops.idCount()));
+    }
+    ASSERT_NO_FATAL_FAILURE(expectSameDrain(queue, model));
+  }
+}
+
+TEST(HTTPPriorityQueueExtensionTest, ConsumeServedAtTheHeadIsConsume) {
+  for (uint32_t seed = 0; seed < 100; ++seed) {
+    SCOPED_TRACE(seed);
+    const size_t idCount = seed % 2 == 0 ? 8 : 40;
+    RandomOps servedOps(seed, idCount);
+    RandomOps consumedOps(seed, idCount);
+    ExtendedQueue served;
+    ExtendedQueue consumed;
+    std::optional<PriorityQueue::Transaction> servedTransaction;
+    std::optional<PriorityQueue::Transaction> consumedTransaction;
+    QueueModel servedModel;
+    QueueModel consumedModel;
+
+    for (int step = 0; step < 300; ++step) {
+      ASSERT_NO_FATAL_FAILURE(
+          apply(servedOps.next(), served, servedTransaction, servedModel));
+      ASSERT_NO_FATAL_FAILURE(apply(
+          consumedOps.next(), consumed, consumedTransaction, consumedModel));
+      if (!servedModel.empty()) {
+        served.consumeServed(served.peekNextScheduledID(), std::nullopt);
+        servedModel.consume();
+        consumed.consume(std::nullopt);
+        consumedModel.consume();
+      }
+      ASSERT_EQ(
+          asPairs(served.servingOrder()), asPairs(consumed.servingOrder()));
+    }
+  }
+}
+
+TEST(HTTPPriorityQueueExtensionTest, ConsumeServedOutOfTurnKeepsTheTurn) {
+  ExtendedQueue queue;
+  const auto id = [](uint64_t stream) {
+    return Identifier::fromStreamID(stream);
+  };
+  for (uint64_t stream : {0, 4, 8}) {
+    queue.insertOrUpdate(id(stream), QueuePriority(3, /*incremental=*/true));
+  }
+  queue.insertOrUpdate(id(12), QueuePriority(5, /*incremental=*/false));
+  const auto order = [&] {
+    std::vector<uint64_t> streams;
+    for (const auto& entry : queue.servingOrder()) {
+      streams.push_back(entry.id.asStreamID());
+    }
+    return streams;
+  };
+
+  // Served while 0 had the turn, 4 goes to the end of the rotation.
+  queue.consumeServed(id(4), std::nullopt);
+  EXPECT_EQ(order(), (std::vector<uint64_t>{0, 8, 4, 12}));
+  EXPECT_EQ(queue.peekNextScheduledID(), id(0));
+
+  // A sequential element has no turns.
+  queue.consumeServed(id(12), std::nullopt);
+  EXPECT_EQ(order(), (std::vector<uint64_t>{0, 8, 4, 12}));
+
+  // Served at its turn, 0 ends it.
+  queue.consumeServed(id(0), std::nullopt);
+  EXPECT_EQ(order(), (std::vector<uint64_t>{8, 4, 0, 12}));
+}
+
+TEST(
+    HTTPPriorityQueueExtensionTest,
+    ExtensionsMixedWithOperationsMatchTheModel) {
+  for (uint32_t seed = 0; seed < 200; ++seed) {
+    SCOPED_TRACE(seed);
+    RandomOps ops(seed, seed % 2 == 0 ? 8 : 40);
+    ExtendedQueue queue;
+    std::optional<PriorityQueue::Transaction> transaction;
+    QueueModel model;
+
+    for (int step = 0; step < 400; ++step) {
+      if (ops.below(4) == 0) {
+        const auto id = ops.randomId();
+        queue.consumeServed(id, std::nullopt);
+        model.consumeServed(id);
+      } else {
+        ASSERT_NO_FATAL_FAILURE(apply(ops.next(), queue, transaction, model));
+      }
+      ASSERT_NO_FATAL_FAILURE(expectSameState(queue, model, ops.idCount()));
+      ASSERT_EQ(asPairs(queue.servingOrder()), asPairs(model.servingOrder()));
+    }
+    ASSERT_NO_FATAL_FAILURE(expectSameDrain(queue, model));
+  }
 }
 
 } // namespace

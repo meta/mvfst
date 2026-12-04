@@ -9,6 +9,8 @@
 #include <folly/portability/GTest.h>
 #include <quic/priority/RoundRobin.h>
 
+#include <vector>
+
 namespace {
 
 using quic::RoundRobin;
@@ -46,6 +48,75 @@ TEST_F(RoundRobinTest, AdvanceAfterBytes) {
   EXPECT_EQ(rr_.getNext(5), Identifier::fromStreamID(1));
   EXPECT_EQ(rr_.getNext(10), Identifier::fromStreamID(2));
   EXPECT_EQ(rr_.getNext(std::nullopt), Identifier::fromStreamID(3));
+}
+
+TEST_F(RoundRobinTest, PeekFirstMatchingStartsAtTheTurnAndWraps) {
+  rr_.consume(std::nullopt);
+  const auto not2 = [](Identifier id) {
+    return id != Identifier::fromStreamID(2);
+  };
+
+  EXPECT_EQ(rr_.peekFirstMatching(not2), Identifier::fromStreamID(3));
+  EXPECT_EQ(
+      rr_.peekFirstMatching(
+          [](Identifier id) { return id == Identifier::fromStreamID(1); }),
+      Identifier::fromStreamID(1));
+  EXPECT_FALSE(rr_.peekFirstMatching([](Identifier) { return false; }));
+  EXPECT_EQ(rr_.peekNext(), Identifier::fromStreamID(2));
+}
+
+// An element whose turn it isn't moves to the end of the rotation, and the
+// turn, and the bytes spent in it, stay where they were.
+TEST_F(RoundRobinTest, MoveBehindTurnKeepsTheTurn) {
+  rr_.advanceAfterBytes(10);
+  EXPECT_EQ(rr_.getNext(6), Identifier::fromStreamID(1));
+
+  rr_.moveBehindTurn(Identifier::fromStreamID(2));
+
+  EXPECT_EQ(rr_.getNext(4), Identifier::fromStreamID(1));
+  EXPECT_EQ(rr_.getNext(10), Identifier::fromStreamID(3));
+  EXPECT_EQ(rr_.getNext(10), Identifier::fromStreamID(2));
+  EXPECT_EQ(rr_.getNext(10), Identifier::fromStreamID(1));
+}
+
+TEST_F(RoundRobinTest, MoveBehindTurnLeavesTheTurnAndOthersAlone) {
+  rr_.moveBehindTurn(Identifier::fromStreamID(1));
+  rr_.moveBehindTurn(Identifier::fromStreamID(9));
+
+  EXPECT_EQ(rr_.getNext(std::nullopt), Identifier::fromStreamID(1));
+  EXPECT_EQ(rr_.getNext(std::nullopt), Identifier::fromStreamID(2));
+  EXPECT_EQ(rr_.getNext(std::nullopt), Identifier::fromStreamID(3));
+}
+
+// Past the index threshold, the moved element stays indexed where it now is.
+TEST(RoundRobinIndexedTest, MoveBehindTurnKeepsTheIndex) {
+  RoundRobin rr;
+  constexpr uint64_t kElements = 40;
+  for (uint64_t stream = 0; stream < kElements; ++stream) {
+    rr.insert(Identifier::fromStreamID(stream));
+  }
+  EXPECT_EQ(rr.getNext(std::nullopt), Identifier::fromStreamID(0));
+
+  rr.moveBehindTurn(Identifier::fromStreamID(5));
+
+  std::vector<Identifier> order;
+  order.reserve(kElements);
+  for (uint64_t i = 0; i < kElements; ++i) {
+    order.push_back(rr.getNext(std::nullopt));
+  }
+  std::vector<Identifier> expected;
+  for (uint64_t stream = 1; stream < kElements; ++stream) {
+    if (stream != 5) {
+      expected.push_back(Identifier::fromStreamID(stream));
+    }
+  }
+  expected.push_back(Identifier::fromStreamID(0));
+  expected.push_back(Identifier::fromStreamID(5));
+  EXPECT_EQ(order, expected);
+
+  // The index still finds it.
+  EXPECT_TRUE(rr.erase(Identifier::fromStreamID(5)));
+  EXPECT_FALSE(rr.erase(Identifier::fromStreamID(5)));
 }
 
 TEST_F(RoundRobinTest, EraseHeadResetsCurrent) {

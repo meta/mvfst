@@ -29,6 +29,7 @@ mvfst_cpp_library(
     ],
     exported_deps = [
         "fbsource//xplat/quic:config",
+        "fbsource//xplat/quic/common:function_ref",
         "fbsource//xplat/quic/common:optional",
         ":priority_queue",
     ],
@@ -49,6 +50,7 @@ mvfst_cpp_library(
     exported_deps = [
         "fbsource//xplat/folly:cpp_attributes",
         "fbsource//xplat/quic:config",
+        "fbsource//xplat/quic/common:function_ref",
         ":priority_queue",
         ":round_robin",
     ],

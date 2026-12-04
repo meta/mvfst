@@ -35,11 +35,14 @@ HTTPPriorityQueue::Priority& HTTPPriorityQueue::Priority::operator=(
   return *this;
 }
 
-HTTPPriorityQueue::Priority::Priority(uint8_t u, bool i, OrderId o) {
+HTTPPriorityQueue::Priority::Priority(
+    uint8_t urgency,
+    bool incremental,
+    OrderId order) {
   auto& fields = getFields();
-  fields.urgency = u;
-  fields.incremental = i;
-  fields.order = (i ? 0 : o);
+  fields.urgency = urgency;
+  fields.incremental = incremental;
+  fields.order = (incremental ? 0 : order);
   fields.paused = false;
   fields.uninitialized = false;
 }
@@ -238,6 +241,82 @@ void HTTPPriorityQueue::consume(quic::Optional<uint64_t> consumed) {
   if (!elem) {
     roundRobins_[lowestRoundRobin_].consume(consumed);
   }
+}
+
+quic::Optional<quic::PriorityQueue::Identifier>
+HTTPPriorityQueue::peekFirstMatching(
+    FunctionRef<bool(Identifier, const Priority&)> matches) const {
+  // Each urgency's sequential elements come before its rotation, and the heap
+  // gives them in order: visit it best first from the root, keeping the
+  // frontier, the children of the elements visited, in a heap of indexes.
+  bool rootPending = !heap_.empty();
+  std::vector<size_t> frontier;
+  const auto later = [this](size_t a, size_t b) { return heap_[b] < heap_[a]; };
+  const auto nextSequential = [&]() -> quic::Optional<size_t> {
+    if (rootPending) {
+      return 0;
+    }
+    if (frontier.empty()) {
+      return std::nullopt;
+    }
+    return frontier.front();
+  };
+  auto urgency = lowestRoundRobin_;
+  while (true) {
+    const auto index = nextSequential();
+    if (index &&
+        (urgency >= roundRobins_.size() ||
+         heap_[*index].priority->urgency <= urgency)) {
+      if (rootPending) {
+        rootPending = false;
+      } else {
+        // The index came from the frontier's front.
+        MVDCHECK(!frontier.empty());
+        std::ranges::pop_heap(frontier, later);
+        frontier.pop_back();
+      }
+      const auto& elem = heap_[*index];
+      if (matches(elem.identifier, elem.priority)) {
+        return elem.identifier;
+      }
+      for (const auto child : {2 * *index + 1, 2 * *index + 2}) {
+        if (child < heap_.size()) {
+          frontier.push_back(child);
+          std::ranges::push_heap(frontier, later);
+        }
+      }
+      continue;
+    }
+    if (urgency >= roundRobins_.size()) {
+      return std::nullopt;
+    }
+    const Priority priority(urgency, /*incremental=*/true);
+    if (auto id =
+            roundRobins_[urgency].peekFirstMatching([&](Identifier candidate) {
+              return matches(candidate, priority);
+            })) {
+      return id;
+    }
+    do {
+      ++urgency;
+    } while (urgency < roundRobins_.size() && roundRobins_[urgency].empty());
+  }
+}
+
+void HTTPPriorityQueue::consumeServed(
+    Identifier id,
+    const quic::Optional<uint64_t>& consumed) {
+  // Incremental elements are always indexed.
+  const auto it = indexMap_.find(id);
+  if (it == indexMap_.end() || !it->second.incremental) {
+    return;
+  }
+  auto& rr = roundRobins_[it->second.index];
+  if (rr.peekNext() == id) {
+    rr.consume(consumed);
+    return;
+  }
+  rr.moveBehindTurn(id);
 }
 
 quic::PriorityQueue::Priority HTTPPriorityQueue::headPriority() const {

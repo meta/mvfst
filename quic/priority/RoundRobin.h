@@ -9,6 +9,7 @@
 
 #include <quic/mvfst-config.h>
 
+#include <quic/common/FunctionRef.h>
 #include <quic/common/Optional.h>
 #include <quic/priority/PriorityQueue.h>
 #include <list>
@@ -41,12 +42,25 @@ class RoundRobin {
   quic::PriorityQueue::Identifier getNext(
       const quic::Optional<uint64_t>& bytes);
   [[nodiscard]] quic::PriorityQueue::Identifier peekNext() const;
+  // The first element, from the one whose turn it is around the rotation, for
+  // which `matches` is true. Changes nothing. An extension point for queues
+  // that implement more sophisticated priority schemes on a RoundRobin.
+  [[nodiscard]] quic::Optional<quic::PriorityQueue::Identifier>
+  peekFirstMatching(
+      FunctionRef<bool(quic::PriorityQueue::Identifier)> matches) const;
+  // Moves `value` to the end of the rotation, just before the element whose
+  // turn it is, without reallocating it. The turn, and its progress, stay where
+  // they were. Does nothing for the element whose turn it is, or one not in the
+  // rotation.
+  void moveBehindTurn(quic::PriorityQueue::Identifier value);
   void consume(const quic::Optional<uint64_t>& bytes);
   void clear();
 
  private:
   using ListType = std::list<PriorityQueue::Identifier>;
 
+  // Where `value` is in list_, or list_.end() if it isn't.
+  ListType::iterator find(PriorityQueue::Identifier value);
   void erase(ListType::iterator eraseIt);
   void maybeAdvance();
   void buildIndex();
