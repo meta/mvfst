@@ -116,7 +116,11 @@ impl Receiver {
                 data: data.as_mut_slice(),
             })
             .collect();
-        let summary = self.pair.server.conn_mut().recv_batch(self.now, &mut batch);
+        let summary = self
+            .pair
+            .server
+            .conn_mut()
+            .recv_batch(self.now, &mut batch, None);
         assert_eq!(summary.packets as usize, batch.len(), "{summary:?}");
     }
 
@@ -131,7 +135,7 @@ impl Receiver {
         let now = self.now;
         let conn = self.pair.server.conn_mut();
         let mut sink = VecSink::new(1500);
-        conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+        conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
         let sent = sink.take();
         let Some(datagram) = sent.first() else {
             return false;
@@ -158,7 +162,7 @@ impl Receiver {
         let now = self.now;
         let conn = self.pair.server.conn_mut();
         let mut sink = VecSink::new(1500);
-        conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+        conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
         sink.take()
             .iter()
             .flat_map(|datagram| open_own_one_rtt(conn, &datagram.data))
@@ -178,7 +182,7 @@ impl Receiver {
     fn acknowledge(&mut self) {
         if let Some(at) = self.ack_deadline() {
             self.now = at;
-            self.pair.server.conn_mut().on_deadline(at);
+            self.pair.server.conn_mut().on_deadline(at, None);
         }
         assert!(self.acks_now(), "the server did not acknowledge");
     }
@@ -307,7 +311,7 @@ fn only_the_ack_decision_may_take_a_receive_time_from_packets_without_ack_frames
     let server = rx.pair.server.conn_mut();
     server.ping();
     let mut sink = VecSink::new(1500);
-    server.poll_transmit(&limits(rx.now), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(rx.now), &mut sink, &mut InlineSealer, None);
     assert_eq!(sink.take().len(), 1, "the server's PING");
     let pinged = server.recovery.space(Space::Data).next_pn() - 1;
     rx.now += 20 * MS;

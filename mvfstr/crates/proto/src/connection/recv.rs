@@ -82,6 +82,11 @@ use crate::sources::AckedRun;
 use crate::sources::LossCause;
 use crate::streams::conn::StreamState;
 use crate::streams::recv_buf::RecvError;
+use crate::tap::AckFacts;
+use crate::tap::AckTap;
+use crate::tap::AckWriter;
+use crate::tap::NoTap;
+use crate::tap::TapBuf;
 use crate::token::NEW_TOKEN_LEN;
 
 /// The TLS no_application_protocol alert (RFC 9001).
@@ -132,6 +137,7 @@ impl<P: Prioritizer> Connection<P> {
         &mut self,
         now: Instant,
         datagrams: &mut [RxDatagram<'_>],
+        mut tap: Option<&mut TapBuf>,
     ) -> RecvSummary {
         let mut summary = RecvSummary::default();
         for datagram in datagrams.iter_mut() {
@@ -163,9 +169,15 @@ impl<P: Prioritizer> Connection<P> {
                     continue;
                 }
             }
-            self.recv_datagram(now, datagram.meta, datagram.data, &mut summary);
+            self.recv_datagram(
+                now,
+                datagram.meta,
+                datagram.data,
+                &mut summary,
+                tap.as_deref_mut(),
+            );
         }
-        self.replay_buffered(now, &mut summary);
+        self.replay_buffered(now, &mut summary, tap);
         self.sources.streams.flush_received();
         summary.tls_due = self.tls_due();
         self.decide_acks(now);
@@ -174,9 +186,9 @@ impl<P: Prioritizer> Connection<P> {
 
     /// Opens the buffered packets whose keys a TLS host's step installed, as a batch of their own,
     /// and publishes their STREAM bytes.
-    pub(super) fn replay_after_tls(&mut self, now: Instant) {
+    pub(super) fn replay_after_tls(&mut self, now: Instant, tap: Option<&mut TapBuf>) {
         let mut summary = RecvSummary::default();
-        self.replay_buffered(now, &mut summary);
+        self.replay_buffered(now, &mut summary, tap);
         self.sources.streams.flush_received();
         self.counters.count_replay(&summary);
         if summary.packets > 0 {
@@ -211,6 +223,7 @@ impl<P: Prioritizer> Connection<P> {
         meta: &RxMeta,
         data: &mut [u8],
         summary: &mut RecvSummary,
+        mut tap: Option<&mut TapBuf>,
     ) {
         // A Retry is the whole datagram (RFC 9000). A client can follow only one, and only before
         // it processes a packet from the server, so only then is the header read for one.
@@ -223,7 +236,7 @@ impl<P: Prioritizer> Connection<P> {
         if retry_followable
             && let Ok(Header::Retry(retry)) = Header::parse(data, self.local_cid.len())
         {
-            if !self.recv_retry(now, &retry, &data[..retry.packet_len()]) {
+            if !self.recv_retry(now, &retry, &data[..retry.packet_len()], tap) {
                 summary.count_drop(PacketDrop::UnexpectedRetry);
             }
             return;
@@ -262,7 +275,15 @@ impl<P: Prioritizer> Connection<P> {
                 summary.count_drop(PacketDrop::ParseErrorDcid);
                 continue;
             }
-            self.recv_packet(now, meta, datagram_len, packet, info, summary);
+            self.recv_packet(
+                now,
+                meta,
+                datagram_len,
+                packet,
+                info,
+                summary,
+                tap.as_deref_mut(),
+            );
         }
         if !self.path.validated {
             let most = granted.saturating_add(DATAGRAM_GRANTS * u64::from(self.path.grant));
@@ -307,7 +328,13 @@ impl<P: Prioritizer> Connection<P> {
     /// token; 0-RTT data goes again too. What was sent before leaves loss recovery without
     /// counting as lost, and congestion control starts over. Returns whether the Retry was
     /// followed; any other is discarded.
-    fn recv_retry(&mut self, now: Instant, retry: &RetryHeader<'_>, packet: &[u8]) -> bool {
+    fn recv_retry(
+        &mut self,
+        now: Instant,
+        retry: &RetryHeader<'_>,
+        packet: &[u8],
+        tap: Option<&mut TapBuf>,
+    ) -> bool {
         let Ok(scid) = ConnectionId::new(retry.scid()) else {
             return false;
         };
@@ -354,7 +381,11 @@ impl<P: Prioritizer> Connection<P> {
             &self.recovery,
             &mut self.rng,
         );
-        self.app_limited = false;
+        let cx = self.tap_cx(now);
+        self.app_limited = 0;
+        if let Some(buf) = self.tap.app(tap) {
+            self.tap.change(buf, cx, 0);
+        }
         self.spaces[Space::Initial.index()].keys = Some(keys);
         self.sources.cids.peer.set_handshake_cid(scid);
         self.retry = Some(Box::new(RetryState {
@@ -403,6 +434,10 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Processes one packet, or buffers it until its keys arrive.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "two call sites, the packet's inputs and the batch's outputs"
+    )]
     fn recv_packet(
         &mut self,
         now: Instant,
@@ -411,6 +446,7 @@ impl<P: Prioritizer> Connection<P> {
         packet: &mut [u8],
         info: PacketInfo,
         summary: &mut RecvSummary,
+        mut tap: Option<&mut TapBuf>,
     ) {
         let space = match info.ty {
             PacketType::Initial => Space::Initial,
@@ -501,7 +537,7 @@ impl<P: Prioritizer> Connection<P> {
             self.recv_while_closing(now, payload);
             return;
         }
-        match self.recv_frames(now, meta.rx_time, space, &info, payload) {
+        match self.recv_frames(now, meta.rx_time, space, &info, payload, tap.as_deref_mut()) {
             Err(error) => self.close_on_error(now, error),
             Ok(received) if self.state == State::Open => {
                 self.sources.ack[space.index()].on_packet(
@@ -534,7 +570,7 @@ impl<P: Prioritizer> Connection<P> {
                 // validates the address and ends the Initial space (RFC 9000, RFC 9001).
                 if self.side == Side::Server && space == Space::Handshake {
                     self.path.validated = true;
-                    self.discard_space(Space::Initial, now);
+                    self.discard_space(Space::Initial, now, tap.as_deref_mut());
                 }
             }
             Ok(_) => {}
@@ -543,7 +579,7 @@ impl<P: Prioritizer> Connection<P> {
         // packet that confirmed it: its later frames may repeat Handshake CRYPTO data, and new
         // Handshake data in them must still close the connection, as RFC 9001 requires.
         if self.handshake.confirmed {
-            self.discard_space(Space::Handshake, now);
+            self.discard_space(Space::Handshake, now, tap);
         }
     }
 
@@ -797,6 +833,7 @@ impl<P: Prioritizer> Connection<P> {
         space: Space,
         info: &PacketInfo,
         payload: &[u8],
+        mut tap: Option<&mut TapBuf>,
     ) -> Result<Received, ConnError> {
         let ty = info.ty;
         let mut received = Received {
@@ -828,7 +865,9 @@ impl<P: Prioritizer> Connection<P> {
                 // mvfst tells the application of every PING it reads, in any space
                 // (ServerStateMachine.cpp's notifyPingReceived).
                 Frame::Ping => self.push_event(ConnEvent::PingReceived),
-                Frame::Ack(ack) => self.recv_ack(ack_time(rx_time, now), space, &ack)?,
+                Frame::Ack(ack) => {
+                    self.recv_ack(ack_time(rx_time, now), space, &ack, tap.as_deref_mut())?;
+                }
                 Frame::Crypto { offset, data } => self.recv_crypto(space, offset, data)?,
                 Frame::HandshakeDone => self.recv_handshake_done()?,
                 Frame::NewToken { token } => self.recv_new_token(token)?,
@@ -970,7 +1009,7 @@ impl<P: Prioritizer> Connection<P> {
                     }
                 }
                 Frame::PathChallenge(data) => received.challenge = Some(data),
-                Frame::PathResponse(data) => self.on_path_response(now, data),
+                Frame::PathResponse(data) => self.on_path_response(now, data, tap.as_deref_mut()),
                 Frame::StreamsBlocked { .. } => {}
                 Frame::Datagram { data, with_length } => {
                     // RFC 9221: a DATAGRAM frame must fit the max_datagram_frame_size advertised,
@@ -1032,19 +1071,21 @@ impl<P: Prioritizer> Connection<P> {
     /// Processes an ACK frame that arrived at `ack_time`: newly acknowledged and lost packets go
     /// back to the sources that sent their frames. Loss detection runs as of that time too; a
     /// loss that falls due before the batch is processed sets a loss time `next_deadline`
-    /// already reports. It stays out of line, so that the loop over a packet's frames does not
-    /// carry its state.
+    /// already reports. With an ACK bit of the mask set, the frame writes its AckFrame group into
+    /// `tap`; a frame that fails leaves none. It stays out of line, so that the loop over a
+    /// packet's frames does not carry its state.
     #[inline(never)]
     fn recv_ack(
         &mut self,
         ack_time: Instant,
         space: Space,
         ack: &AckFrame<'_>,
+        tap: Option<&mut TapBuf>,
     ) -> Result<(), ConnError> {
         if ack.form() != AckForm::Plain {
-            return self.recv_ack_form(ack_time, space, ack);
+            return self.recv_ack_form(ack_time, space, ack, tap);
         }
-        self.apply_ack(ack_time, space, ack)
+        self.apply_ack(ack_time, space, ack, tap)
     }
 
     /// Processes an ACK frame of one of mvfst's forms: checks it as [`check_ack_form`] says,
@@ -1057,9 +1098,10 @@ impl<P: Prioritizer> Connection<P> {
         ack_time: Instant,
         space: Space,
         ack: &AckFrame<'_>,
+        tap: Option<&mut TapBuf>,
     ) -> Result<(), ConnError> {
         let timestamps = self.check_ack_form(space, ack)?;
-        self.apply_ack(ack_time, space, ack)?;
+        self.apply_ack(ack_time, space, ack, tap)?;
         if timestamps > 0 {
             self.counters.add_ack_timestamps(ack.form(), timestamps);
         }
@@ -1073,7 +1115,53 @@ impl<P: Prioritizer> Connection<P> {
         ack_time: Instant,
         space: Space,
         ack: &AckFrame<'_>,
+        tap: Option<&mut TapBuf>,
     ) -> Result<(), ConnError> {
+        let Some(buf) = self.tap.acks(tap) else {
+            return self.process_ack(ack_time, space, ack, &mut NoTap).map(drop);
+        };
+        let largest_pn = ack.largest().into_inner();
+        let cx = self.tap_cx(self.now);
+        let mut writer = AckTap::begin(&mut self.tap, buf, cx, space.index() as u8, largest_pn);
+        match self.process_ack(ack_time, space, ack, &mut writer) {
+            Err(error) => {
+                writer.abandon(&mut self.tap);
+                Err(error)
+            }
+            Ok((delay, rtt_sample)) => {
+                let facts = AckFacts {
+                    ack_time,
+                    delay,
+                    rtt_sample,
+                    tx_seq: self.tx_seq,
+                    oldest_tx_seq: self.oldest_tx_seq(),
+                };
+                writer.commit(&mut self.tap, &facts);
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns the smallest tx_seq of the front records of the sent rings, or the connection's
+    /// tx_seq when they are empty: no later ACK frame newly acknowledges a packet sent in an earlier
+    /// datagram.
+    fn oldest_tx_seq(&self) -> u64 {
+        Space::ALL
+            .into_iter()
+            .filter_map(|space| self.recovery.space(space).front_tx_seq())
+            .min()
+            .unwrap_or(self.tx_seq)
+    }
+
+    /// Processes an ACK frame as [`recv_ack`](Self::recv_ack) describes, handing every packet
+    /// event to `writer` too. Returns the decoded ACK Delay and the frame's RTT sample.
+    fn process_ack<W: AckWriter>(
+        &mut self,
+        ack_time: Instant,
+        space: Space,
+        ack: &AckFrame<'_>,
+        writer: &mut W,
+    ) -> Result<(Duration, Option<Duration>), ConnError> {
         self.stats.acks_received += 1;
         let exponent = u32::from(self.peer_ack_delay_exponent);
         let micros = ack
@@ -1082,7 +1170,7 @@ impl<P: Prioritizer> Connection<P> {
             .checked_shl(exponent)
             .filter(|scaled| scaled >> exponent == ack.delay().into_inner())
             .unwrap_or(u64::MAX);
-        let delay = std::time::Duration::from_micros(micros);
+        let delay = Duration::from_micros(micros);
         let Self {
             recovery,
             sources,
@@ -1110,6 +1198,7 @@ impl<P: Prioritizer> Connection<P> {
                     acked_in_recovery += u64::from(packet.size);
                 }
             }
+            writer.on_event(&event);
             sources.on_packet_event(Some(space), event, LossCause::Detected, Some(&mut run));
         });
         stats.bytes_acked += acked_bytes;
@@ -1133,7 +1222,7 @@ impl<P: Prioritizer> Connection<P> {
                 largest_acked_sent: sent,
                 rtt: recovery.rtt().smoothed(),
                 rtt_sample: outcome.ack.rtt_sample,
-                app_limited: *app_limited,
+                app_limited: *app_limited != 0,
             });
         }
         if let Some(start) = outcome.spurious_congestion {
@@ -1166,7 +1255,7 @@ impl<P: Prioritizer> Connection<P> {
         if self.sources.ping.take_acked() {
             self.push_event(ConnEvent::PingAcked);
         }
-        Ok(())
+        Ok((delay, outcome.ack.rtt_sample))
     }
 
     /// Checks an ACK of one of mvfst's forms against what this connection's config advertised, as
@@ -1682,7 +1771,12 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Processes buffered packets whose keys have arrived, repeating while more become processable.
-    fn replay_buffered(&mut self, now: Instant, summary: &mut RecvSummary) {
+    fn replay_buffered(
+        &mut self,
+        now: Instant,
+        summary: &mut RecvSummary,
+        mut tap: Option<&mut TapBuf>,
+    ) {
         while self.replay_due {
             self.replay_due = false;
             let mut queue = self.buffered.take();
@@ -1699,6 +1793,7 @@ impl<P: Prioritizer> Connection<P> {
                         &mut packet.data[..len],
                         info,
                         summary,
+                        tap.as_deref_mut(),
                     );
                 }
                 self.buffered.recycle(packet.data);

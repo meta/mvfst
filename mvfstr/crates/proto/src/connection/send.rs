@@ -82,6 +82,8 @@ use crate::sources::PacketCx;
 use crate::sources::SendCx;
 use crate::sources::SourceId;
 use crate::streams::guard::List;
+use crate::tap::TapBuf;
+use crate::tap::reason;
 use crate::transmit::admission::Blocked;
 use crate::transmit::admission::Class;
 use crate::transmit::admission::Gate;
@@ -241,6 +243,7 @@ impl<P: Prioritizer> Connection<P> {
         lim: &TxLimits,
         sink: &mut S,
         sealer: &mut Z,
+        tap: Option<&mut TapBuf>,
     ) -> TxOutcome {
         if self.write_keys_held() {
             return TxOutcome {
@@ -256,9 +259,9 @@ impl<P: Prioritizer> Connection<P> {
         // A connection configured without pacing never paces, so its attempts run an instance whose
         // pacing checks fold away at compile time.
         if self.config.pacing() {
-            self.attempt::<true, S, Z>(lim, sink, sealer)
+            self.attempt::<true, S, Z>(lim, sink, sealer, tap)
         } else {
-            self.attempt::<false, S, Z>(lim, sink, sealer)
+            self.attempt::<false, S, Z>(lim, sink, sealer, tap)
         }
     }
 
@@ -268,6 +271,7 @@ impl<P: Prioritizer> Connection<P> {
         lim: &TxLimits,
         sink: &mut S,
         sealer: &mut Z,
+        tap: Option<&mut TapBuf>,
     ) -> TxOutcome {
         #[cfg(debug_assertions)]
         let before = self.digest();
@@ -282,6 +286,11 @@ impl<P: Prioritizer> Connection<P> {
             due: false,
             cwnd_blocked: false,
         };
+        let mut tap = self.tap.for_attempt(tap);
+        if tap.is_some() {
+            self.tap
+                .attempt_start(lim.now, self.tx_seq, self.app_limited);
+        }
         let mut skipped = SourceSet::default();
         let mut empty = SourceSet::default();
         // The start of the datagram just sent, if the next one may skip the scan.
@@ -395,7 +404,8 @@ impl<P: Prioritizer> Connection<P> {
                 now: lim.now,
                 release: run.as_ref().map_or(lim.now, |open| open.release),
             };
-            match self.build::<PACES, Z>(times, start, joins, slot, buf, sealer) {
+            match self.build::<PACES, Z>(times, start, joins, slot, buf, sealer, tap.as_deref_mut())
+            {
                 Outcome::Empty => {
                     sink.end_segment(0);
                     skipped.insert(start.source);
@@ -445,7 +455,12 @@ impl<P: Prioritizer> Connection<P> {
         if out.datagrams == 0 && skipped.any() {
             out.stop = Stop::Inconsistent;
         }
-        self.app_limited = self.is_app_limited(out.stop);
+        let reason = self.is_app_limited(out.stop);
+        if let Some(buf) = tap {
+            let cx = self.tap_cx(lim.now);
+            self.tap.attempt_end(buf, cx, reason, out.datagrams > 0);
+        }
+        self.app_limited = reason;
         // Paced bytes that the backend still holds are pending transmissions, which keep the
         // connection from being marked application-limited, as in draft-ietf-ccwg-bbr-07.
         if self.recovery.takes_rate_samples()
@@ -634,23 +649,25 @@ impl<P: Prioritizer> Connection<P> {
         (stop, blocked.pacing_at())
     }
 
-    /// Returns whether an attempt that ended at `stop` leaves the window underused for want of
-    /// data: it ran out of candidates with a datagram of the window unused and did not have a
-    /// producer to poll or DATAGRAM frames queued, or connection flow control stopped it, which
-    /// RFC 9002 treats the same way.
-    fn is_app_limited(&self, stop: Stop) -> bool {
+    /// Returns why an attempt that ended at `stop` leaves the window underused for want of data,
+    /// as [`reason`] bits, or 0 when it does not: it ran out of candidates with a datagram of the
+    /// window unused and did not have a producer to poll or DATAGRAM frames queued
+    /// ([`reason::IDLE`]), or connection flow control stopped it, which RFC 9002 treats the same
+    /// way ([`reason::CONN_FLOW_CONTROL`]).
+    fn is_app_limited(&self, stop: Stop) -> u8 {
         match stop {
             Stop::Idle => {
                 let left = self
                     .cc
                     .cwnd()
                     .saturating_sub(self.recovery.bytes_in_flight());
-                !self.sources.streams.has_pull_ready()
+                let idle = !self.sources.streams.has_pull_ready()
                     && self.sources.streams.datagrams.is_empty()
-                    && left >= u64::from(self.mtu)
+                    && left >= u64::from(self.mtu);
+                if idle { reason::IDLE } else { 0 }
             }
-            Stop::ConnFlowControl => true,
-            _ => false,
+            Stop::ConnFlowControl => reason::CONN_FLOW_CONTROL,
+            _ => 0,
         }
     }
 
@@ -912,7 +929,12 @@ impl<P: Prioritizer> Connection<P> {
             && self.sources.crypto[space.index()].has_data()
     }
 
-    /// Builds one datagram into `buf` and commits it once sealed, with `PACES` as in `attempt`.
+    /// Builds one datagram into `buf` and commits it once sealed, with `PACES` as in `attempt`,
+    /// writing its records into `tap`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call site, all inputs of the datagram"
+    )]
     fn build<const PACES: bool, Z: Sealer>(
         &mut self,
         times: Times,
@@ -921,6 +943,7 @@ impl<P: Prioritizer> Connection<P> {
         slot: SlotId,
         buf: &mut [u8],
         sealer: &mut Z,
+        tap: Option<&mut TapBuf>,
     ) -> Outcome {
         let room = usize::try_from(self.credit_of(start.path))
             .unwrap_or(usize::MAX)
@@ -1040,7 +1063,7 @@ impl<P: Prioritizer> Connection<P> {
         if pos == 0 {
             return Outcome::Empty;
         }
-        self.commit::<PACES, Z>(times, start.path, slot, buf, &built, pos, sealer)
+        self.commit::<PACES, Z>(times, start.path, slot, buf, &built, pos, sealer, tap)
     }
 
     /// Seals the datagram's packets, then records them: packet numbers, sent-frame records, the
@@ -1059,6 +1082,7 @@ impl<P: Prioritizer> Connection<P> {
         built: &[Option<Built>; 3],
         len: usize,
         sealer: &mut Z,
+        tap: Option<&mut TapBuf>,
     ) -> Outcome {
         for packet in built.iter().flatten() {
             let keys = match &self.spaces[packet.space.index()].keys {
@@ -1169,7 +1193,7 @@ impl<P: Prioritizer> Connection<P> {
         }
         // A client discards its Initial keys when it first sends a Handshake packet (RFC 9001).
         if handshake_sent && self.side == Side::Client {
-            self.discard_space(Space::Initial, now);
+            self.discard_space(Space::Initial, now, tap);
         }
         self.maybe_update_keys(now);
         Outcome::Sent {
@@ -1547,7 +1571,7 @@ mod tests {
         let mut sink = VecSink::new(1500);
         let mut attempt = |server: &mut Connection| {
             lookups::reset();
-            let out = server.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+            let out = server.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
             (out, lookups::read())
         };
         let (burst, in_burst) = attempt(server);
@@ -1623,9 +1647,15 @@ mod tests {
         between(conn);
         let mut buf = vec![0; usize::from(conn.mtu)];
         let times = Times { now, release: now };
-        let Outcome::Sent { len, .. } =
-            conn.build::<false, _>(times, start, joins, SlotId(1), &mut buf, &mut InlineSealer)
-        else {
+        let Outcome::Sent { len, .. } = conn.build::<false, _>(
+            times,
+            start,
+            joins,
+            SlotId(1),
+            &mut buf,
+            &mut InlineSealer,
+            None,
+        ) else {
             panic!("the datagram started by {start:?} was not sent");
         };
         let plaintexts = open_own_one_rtt(conn, &buf[..usize::from(len)]);
@@ -1646,7 +1676,7 @@ mod tests {
         let mut sink = VecSink::new(1500);
         let mut attempt = |server: &mut Connection| {
             census::reset();
-            let out = server.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+            let out = server.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
             (out, census::read().scheduler_visits)
         };
         let (burst, in_burst) = attempt(server);
@@ -1693,12 +1723,12 @@ mod tests {
         let mut sink = VecSink::new(1500);
         let mut lost = Bytes::from(pattern(2_400));
         assert_eq!(server.stream(ids[3]).unwrap().send(&mut lost), Ok(2_400));
-        server.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        server.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
         for &id in &ids[..3] {
             let mut new = Bytes::from_static(&[7; 100]);
             assert_eq!(server.stream(id).unwrap().send(&mut new), Ok(100));
         }
-        server.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        server.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
         // The last stream's bytes are lost, more than a datagram holds.
         let streams = &mut server.sources.streams;
         assert!(streams.on_stream_lost(ids[3], 0, 2_400, false, false));
@@ -1757,7 +1787,7 @@ mod tests {
         let mut sink = VecSink::new(1500);
         let mut attempt = |server: &mut Connection| {
             min_lens::reset();
-            let out = server.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+            let out = server.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
             (out, min_lens::read())
         };
         let (burst, in_burst) = attempt(server);
@@ -1863,10 +1893,10 @@ mod tests {
             let mut bytes = Bytes::from(pattern(1_200));
             assert_eq!(server.stream(id).unwrap().send(&mut bytes), Ok(1_200));
         }
-        server.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        server.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
         let mut new = Bytes::from_static(&[7; 100]);
         assert_eq!(server.stream(ids[0]).unwrap().send(&mut new), Ok(100));
-        server.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        server.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
         let streams = &mut server.sources.streams;
         for &id in &ids {
             assert!(streams.on_stream_lost(id, 0, 1_200, false, false));
@@ -1932,7 +1962,7 @@ mod tests {
             polls: Vec::new(),
         };
         source_polls::reset();
-        let out = conn.poll_transmit(limits, &mut sink, &mut InlineSealer);
+        let out = conn.poll_transmit(limits, &mut sink, &mut InlineSealer, None);
         let per_datagram = std::iter::once(0)
             .chain(sink.polls.iter().copied())
             .zip(&sink.polls)
@@ -1960,7 +1990,7 @@ mod tests {
         // A PING takes the ACK of what the server has received, so that the sources ahead of
         // Scheduled other than Control are empty when the bulk attempt starts.
         server.ping();
-        server.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer);
+        server.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer, None);
         stage_bulk(server);
         let (out, datagrams, polls) = polls_per_datagram(server, &limits);
         assert_eq!(out.stop, Stop::Idle);
@@ -2071,10 +2101,10 @@ mod tests {
         // A PING that the client never receives takes the ACK the server holds, and its PTO makes
         // 1-RTT probes due.
         server.ping();
-        server.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer);
+        server.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer, None);
         let pto = loop {
             let at = server.next_deadline().expect("a timer");
-            server.on_deadline(at);
+            server.on_deadline(at, None);
             if server.recovery.probes_due(Space::Data) > 0 {
                 break at;
             }
@@ -2146,6 +2176,7 @@ mod tests {
             SlotId(1),
             &mut buf,
             &mut InlineSealer,
+            None,
         );
     }
 
@@ -2193,7 +2224,7 @@ mod tests {
         let server = pair.server.conn_mut();
         prepare(server);
         let mut sink = VecSink::new(1500);
-        let out = server.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        let out = server.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
         let datagrams = sink.take();
         let at_once = shapes(server, &datagrams);
 
@@ -2207,7 +2238,7 @@ mod tests {
         let attempts = (0..100)
             .take_while(|_| {
                 server
-                    .poll_transmit(&single, &mut sink, &mut InlineSealer)
+                    .poll_transmit(&single, &mut sink, &mut InlineSealer, None)
                     .datagrams
                     > 0
             })
@@ -2496,7 +2527,7 @@ mod tests {
             readings: Vec::new(),
         };
         full_scans::reset();
-        let out = conn.poll_transmit(limits, &mut sink, &mut InlineSealer);
+        let out = conn.poll_transmit(limits, &mut sink, &mut InlineSealer, None);
         let in_attempt = full_scans::read();
         (out, sink.sink.take(), sink.readings, in_attempt)
     }
@@ -2548,7 +2579,7 @@ mod tests {
         // A PING takes the ACK of what the server has received, so that the datagrams of the bulk
         // attempt hold only STREAM bytes.
         server.ping();
-        server.poll_transmit(&unbounded, &mut VecSink::new(1500), &mut InlineSealer);
+        server.poll_transmit(&unbounded, &mut VecSink::new(1500), &mut InlineSealer, None);
         // 64 KiB take more than 40 full datagrams.
         stage_on_new_stream(server, ORDER, 64 * 1024);
         let (out, datagrams, scans, in_attempt) = full_scans_by_datagram(server, &forty);

@@ -139,7 +139,12 @@ fn recorded() -> Pair {
 fn send_more(conn: &mut Connection, id: StreamId, len: usize, now: Instant) -> TxOutcome {
     let mut data = Bytes::from(pattern(len));
     assert_eq!(conn.stream(id).unwrap().send(&mut data), Ok(len));
-    conn.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer)
+    conn.poll_transmit(
+        &limits(now),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    )
 }
 
 /// Builds a 1-RTT packet from `server`, with a packet number it never used, carrying an ACK
@@ -256,7 +261,7 @@ fn a_loss_timeout_reaches_the_hook_with_its_time_its_losses_and_the_declared_los
     deliver(client, t0 + Duration::from_millis(20), server_addr(), ack);
     assert_eq!(recording(client).events[0].lost.len(), 2);
     let at = client.next_deadline().unwrap();
-    client.on_deadline(at);
+    client.on_deadline(at, None);
     let events = &recording(client).events;
     assert_eq!(events.len(), 2);
     let event = &events[1];
@@ -356,7 +361,7 @@ fn the_count_of_streams_with_lost_data_follows_loss_retransmission_acknowledgmen
         match way {
             0 => {
                 let limits = limits(t0 + 21 * ms);
-                client.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer);
+                client.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer, None);
             }
             1 => {
                 let ack = ack_from(server, first..=first, VarInt::ZERO);
@@ -467,7 +472,7 @@ fn a_datagram_of_queued_datagram_frames_keeps_the_mark_off() {
         // An attempt the socket refuses leaves them queued.
         let mut sink = VecSink::new(1500);
         sink.set_refuse(true);
-        client.poll_transmit(&limits(t0), &mut sink, &mut InlineSealer);
+        client.poll_transmit(&limits(t0), &mut sink, &mut InlineSealer, None);
         assert_eq!(client.recovery.is_app_limited(), short == 1, "{short}");
     }
 }
@@ -501,13 +506,13 @@ fn datagrams_that_cannot_be_sent_behind_a_sent_one_do_not_keep_the_mark_off() {
             max_datagram: 1100,
             ..limits(t0 + Duration::from_millis(1))
         };
-        let outcome = client.poll_transmit(&lim, &mut VecSink::new(1500), &mut InlineSealer);
+        let outcome = client.poll_transmit(&lim, &mut VecSink::new(1500), &mut InlineSealer, None);
         assert_eq!(
             (outcome.datagrams, outcome.stop),
             (1, Stop::Idle),
             "{expire}"
         );
-        assert!(client.app_limited, "{expire}");
+        assert_ne!(client.app_limited, 0, "{expire}");
         assert!(client.recovery.is_app_limited(), "{expire}");
         let stats = client.datagram_stats();
         let dropped = if expire { (2, 0) } else { (0, 2) };
@@ -534,7 +539,12 @@ fn a_push_sender_waiting_for_writable_keeps_the_mark_off() {
     // The stream takes its credit's worth and refuses the rest.
     let mut data = Bytes::from(pattern(5_000));
     assert_eq!(client.stream(id).unwrap().send(&mut data), Ok(2_000));
-    client.poll_transmit(&limits(t0), &mut VecSink::new(1500), &mut InlineSealer);
+    client.poll_transmit(
+        &limits(t0),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
     let backlog = client.sources.streams.backlog();
     assert_eq!(backlog.staged, 0);
     assert!(backlog.push_blocked);
@@ -548,7 +558,12 @@ fn a_pull_ready_producer_keeps_the_mark_off() {
     let client = pair.client.conn_mut();
     let id = client.open_stream(Dir::Uni, ORDER).unwrap();
     client.stream(id).unwrap().wake_producer();
-    client.poll_transmit(&limits(t0), &mut VecSink::new(1500), &mut InlineSealer);
+    client.poll_transmit(
+        &limits(t0),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
     let backlog = client.sources.streams.backlog();
     assert_eq!(backlog.staged, 0);
     assert!(backlog.pull_ready);
@@ -578,7 +593,12 @@ fn lost_stream_or_crypto_data_waiting_is_not_app_limited() {
     let (epoch, mut pair) = start(setup(config(|c| c)).pair());
     let client = pair.client.conn_mut();
     record(client);
-    client.poll_transmit(&limits(epoch), &mut VecSink::new(1500), &mut InlineSealer);
+    client.poll_transmit(
+        &limits(epoch),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
     assert!(client.limited_by_app());
     client.sources.crypto[Space::Initial.index()].resend_unacked();
     assert!(!client.limited_by_app());

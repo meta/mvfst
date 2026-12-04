@@ -199,7 +199,7 @@ fn sent_frames(conn: &mut Connection) -> Vec<(ConnectionId, Vec<String>)> {
         max_bytes: u32::MAX,
         epoch: None,
     };
-    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
     frames_of(conn, &sink.take())
 }
 
@@ -718,7 +718,7 @@ fn datagrams_sent(conn: &mut Connection, now: Instant) -> Vec<Vec<u8>> {
         max_bytes: u32::MAX,
         epoch: None,
     };
-    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
     sink.take().into_iter().map(|sent| sent.data).collect()
 }
 
@@ -1416,7 +1416,7 @@ fn a_reset_counts_only_from_the_peers_address() {
         max_bytes: u32::MAX,
         epoch: None,
     };
-    client.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    client.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
     assert!(sink.take().is_empty(), "a reset connection drains silently");
 }
 
@@ -1540,7 +1540,7 @@ fn a_version_negotiation_ending_in_the_peer_token_resets_an_established_client()
     assert!(events(&mut client).contains(&reset));
 }
 
-fn stranger() -> std::net::SocketAddr {
+pub(super) fn stranger() -> std::net::SocketAddr {
     std::net::SocketAddr::new(
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 7)),
         50_000,
@@ -1571,7 +1571,7 @@ fn transmit_outcome(conn: &mut Connection, now: Instant) -> (TxOutcome, Vec<Sent
             tick: Tick(0),
         }),
     };
-    let outcome = conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
     (outcome, sink.take())
 }
 
@@ -1597,7 +1597,11 @@ fn path_frames(conn: &Connection, datagram: &[u8]) -> Vec<PathFrame> {
 }
 
 /// Returns the data of the first PATH_CHALLENGE among `sent` that went to `to`.
-fn challenge_to(conn: &Connection, sent: &[SentDatagram], to: SocketAddr) -> Option<[u8; 8]> {
+pub(super) fn challenge_to(
+    conn: &Connection,
+    sent: &[SentDatagram],
+    to: SocketAddr,
+) -> Option<[u8; 8]> {
     sent.iter()
         .filter(|datagram| datagram.meta.dst == to)
         .flat_map(|datagram| path_frames(conn, &datagram.data))
@@ -2223,7 +2227,7 @@ fn a_failed_move_under_a_new_connection_id_returns_to_the_old_id_and_retires_the
     while server.remote_address() == stranger() {
         at = server.next_deadline().expect("a deadline");
         assert!(at <= limit, "validation never failed");
-        server.on_deadline(at);
+        server.on_deadline(at, None);
         if server.remote_address() == stranger() {
             transmit(server, at);
         }
@@ -2621,7 +2625,7 @@ fn a_failed_validation_that_retires_past_the_bound_closes_the_connection() {
     while server.remote_address() == stranger() {
         let at = server.next_deadline().expect("a deadline");
         assert!(at <= limit, "validation never failed");
-        server.on_deadline(at);
+        server.on_deadline(at, None);
         transmit(server, at);
     }
     let events = events(server);
@@ -2784,7 +2788,7 @@ fn a_validated_move_to_a_new_ip_restarts_the_configured_window_and_the_pacer() {
     assert_eq!(server.pacer.next_release(pair.now), pair.now);
     // The idle server's last attempt before the move left the old window underused, which does
     // not carry over to the new one.
-    assert!(!server.app_limited);
+    assert_eq!(server.app_limited, 0);
 }
 
 #[test]
@@ -3249,7 +3253,7 @@ fn an_unanswered_challenge_goes_again_after_a_pto_even_once_acknowledged_three_a
     while server.remote_address() == stranger() {
         let at = server.next_deadline().expect("a deadline");
         assert!(at <= limit, "validation never failed");
-        server.on_deadline(at);
+        server.on_deadline(at, None);
         let sent = transmit(server, at);
         challenges.extend(
             sent.iter()
@@ -3310,7 +3314,7 @@ fn eight_chances_to_challenge_send_three_distinct_challenges_within_one_deadline
                 deliver(server, at, stranger(), ping);
             }
             if server.next_deadline().is_some_and(|due| due <= at) {
-                server.on_deadline(at);
+                server.on_deadline(at, None);
             }
         }
         let server = pair.server.conn_mut();
@@ -3362,7 +3366,7 @@ fn a_new_address_that_fails_validation_sends_the_connection_back_to_the_validate
         transmit(server, at);
         at = server.next_deadline().expect("a deadline");
         assert!(at <= limit, "validation never failed");
-        server.on_deadline(at);
+        server.on_deadline(at, None);
     }
     assert_eq!(server.remote_address(), client_addr());
     assert!(server.path.validated);
@@ -3422,7 +3426,7 @@ fn a_move_whose_validation_fails_counts_the_failure() {
         transmit(server, at);
         at = server.next_deadline().expect("a deadline");
         assert!(at <= limit, "validation never failed");
-        server.on_deadline(at);
+        server.on_deadline(at, None);
     }
     // The previous address, challenged when the client left it, was validated already.
     assert_eq!(path_counts(server.take_counters()), (1, 0, 1, 1));
@@ -3498,7 +3502,7 @@ fn a_second_move_before_validation_keeps_the_last_validated_address_to_return_to
         };
         at = next;
         assert!(at <= limit, "validation never failed");
-        server.on_deadline(at);
+        server.on_deadline(at, None);
     }
     assert_eq!(
         server.remote_address(),
@@ -3756,7 +3760,7 @@ fn ping(conn: &mut Connection, now: Instant) -> Vec<Vec<u8>> {
         max_bytes: u32::MAX,
         epoch: None,
     };
-    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
     sink.take()
         .into_iter()
         .map(|datagram| datagram.data)
@@ -4165,7 +4169,7 @@ fn the_previous_read_keys_stay_for_three_ptos_after_the_first_packet_under_the_n
     );
     let later = now + 3 * client.pto_interval();
     assert_eq!(client.next_deadline().map(|at| at <= later), Some(true));
-    client.on_deadline(later);
+    client.on_deadline(later, None);
     assert!(!client.key_phases.as_ref().unwrap().has_previous());
     assert_eq!(deliver(client, later, server_addr(), old_b).packets, 0);
 }

@@ -194,7 +194,7 @@ fn accepted_on(config: PairConfig, endpoint: Arc<EndpointConfig>, sent: Sent) ->
         client.set_test_token(token);
     }
     let mut sink = VecSink::new(1500);
-    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     let mut datagrams = sink.take().into_iter().map(|datagram| datagram.data);
     let first = datagrams.next().unwrap();
     let meta = RxMeta {

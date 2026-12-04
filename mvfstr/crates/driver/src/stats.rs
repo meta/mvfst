@@ -1399,7 +1399,7 @@ mod tests {
         let first = next_one_rtt_pn(server);
         for _ in 0..3 {
             server.ping();
-            server.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer);
+            server.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer, None);
         }
         assert_eq!(next_one_rtt_pn(server), first + 3, "three PINGs");
         // An ACK_RECEIVE_TIMESTAMPS of the PINGs, with a timestamp for each.
@@ -1425,7 +1425,7 @@ mod tests {
             meta: &meta,
             data: &mut data,
         }];
-        assert_eq!(server.recv_batch(limits.now, rx).packets, 1);
+        assert_eq!(server.recv_batch(limits.now, rx, None).packets, 1);
         let mut collector = Collector::default();
         collector.grow(0);
         take(&mut collector);

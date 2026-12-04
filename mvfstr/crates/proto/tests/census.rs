@@ -146,7 +146,7 @@ const CHAIN_IDLE_CLIENT: usize = 13_829;
 /// a heap box of its own, the allocator's size class for that box, such as jemalloc's, would decide
 /// the real cost. The bound includes the 8 bytes of the hysteresis that holds a busy flow's grown
 /// sent-packet rings, the loss recovery's `drain_pn` and `busy_drain_ms`.
-const CONNECTION_INLINE: usize = 7_672;
+const CONNECTION_INLINE: usize = 7_736;
 
 /// Returns what ring adds to the heap of a connection on `side` when it is the only crypto
 /// backend: ring keeps its keys in Rust allocations, where aws-lc-rs keeps them in C.

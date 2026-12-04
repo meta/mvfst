@@ -1,0 +1,1698 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! Instrumentation records, the tap: compact records of what a connection's ACK processing, loss
+//! detection, transmit attempts and key discards did, for a host that rebuilds a transport
+//! monitor's view from them (proposal §11's instrumentation ring).
+//!
+//! A connection writes records only under its mask ([`Connection::set_tap_mask`]), which is 0 by
+//! default, and only into a [`TapBuf`] its caller passes to an entry point; with mask 0 it writes
+//! nothing. The records describe only the packets mvfst tracks, those with an ack-eliciting frame:
+//! a packet without one gets no Sent record and no Outcome, and adds nothing to an AckFrame or a
+//! Dropped record.
+//!
+//! # Framing
+//!
+//! Records are written in groups. Each group starts with a 16-byte [`GroupHeader`] carrying the
+//! [`ConnKey`](crate::ConnKey) of the connection that wrote it, the group's length (a multiple of
+//! 8, header included), its kind, its flags and its packet number space. A reader skips a group
+//! whose kind it does not know by its length. An [`Outcome`] rides inside its AckFrame or LossEvent
+//! group, after the group's leading record. The Sent records of one transmit attempt share a
+//! group. Every field is little-endian at the offset of its `#[repr(C)]` struct, which
+//! [`LAYOUTS`] lists. Times are signed microseconds from the buffer's epoch, the time of the first
+//! record after the last drain; a time that does not fit saturates and sets
+//! [`flags::TIME_SATURATED`].
+//!
+//! # Mask bits
+//!
+//! | Bit | Records |
+//! |---|---|
+//! | 0-2 ([`mask::ACK_FRAME`], [`mask::OUTCOME`], [`mask::LOSS_EVENT`]) | any of them: an [`AckFrame`] group per ACK frame and a [`LossEvent`] group per timeout loss and dropped datagram, each with its [`Outcome`]s |
+//! | 3 ([`mask::APP_LIMITED`]) | [`AppLimited`] on each change of the application-limited reason |
+//! | 0-3 | any of them: a [`Dropped`] group when a space's keys are discarded |
+//! | 4 ([`mask::SENT`]) | a [`Sent`] record per sealed ack-eliciting packet |
+//! | 5 ([`mask::STREAM_PROGRESS`]) | [`StreamProgress`], written by the stream tap |
+//! | 6 ([`mask::VERBOSE`]) | [`StreamTx`] and [`StreamAck`], written by the stream tap |
+//! | 7 ([`mask::RECV_TS`]) | [`RecvTsHeader`] and its [`RecvTsEntry`] records |
+//! | 8 ([`mask::TX_SUMMARY`]) | a [`TxSummary`] per transmit attempt that sent a datagram |
+//! | 9 ([`mask::DETAIL`]) | the DETAIL extensions ([`SentDetail`], [`AckFrameDetail`], [`OutcomeDetail`], [`AppLimitedDetail`]) |
+//!
+//! Bits 0-3 are the base mask, [`mask::BASE`]. A mask change from 0 sets the gap flag on the
+//! connection's next group, and a change between two non-zero masks does not set it. The first
+//! group a connection writes with bit 3 set comes after an AppLimited record with its current
+//! reason.
+
+use std::mem::offset_of;
+use std::mem::size_of;
+use std::time::Duration;
+use std::time::Instant;
+
+#[cfg(doc)]
+use crate::Connection;
+use crate::recovery::Space;
+use crate::recovery::sent::PacketEvent;
+use crate::recovery::sent::SentFlags;
+
+/// The mask bits of [`Connection::set_tap_mask`].
+pub mod mask {
+    /// An [`AckFrame`](super::AckFrame) group per ACK frame.
+    pub const ACK_FRAME: u16 = 1 << 0;
+    /// [`Outcome`](super::Outcome)s, which ride in AckFrame and LossEvent groups.
+    pub const OUTCOME: u16 = 1 << 1;
+    /// A [`LossEvent`](super::LossEvent) group per timeout loss and dropped datagram.
+    pub const LOSS_EVENT: u16 = 1 << 2;
+    /// [`AppLimited`](super::AppLimited) records.
+    pub const APP_LIMITED: u16 = 1 << 3;
+    /// [`Sent`](super::Sent) records: the send bit.
+    pub const SENT: u16 = 1 << 4;
+    /// [`StreamProgress`](super::StreamProgress) records, which the stream tap writes.
+    pub const STREAM_PROGRESS: u16 = 1 << 5;
+    /// [`StreamTx`](super::StreamTx) and [`StreamAck`](super::StreamAck) records, which the stream
+    /// tap writes.
+    pub const VERBOSE: u16 = 1 << 6;
+    /// [`RecvTsHeader`](super::RecvTsHeader) records with their entries.
+    pub const RECV_TS: u16 = 1 << 7;
+    /// [`TxSummary`](super::TxSummary) records.
+    pub const TX_SUMMARY: u16 = 1 << 8;
+    /// The DETAIL extensions of Sent, AckFrame, Outcome and AppLimited records.
+    pub const DETAIL: u16 = 1 << 9;
+    /// The base mask, which a host sets on every connection it monitors: AckFrame, Outcome,
+    /// LossEvent and AppLimited.
+    pub const BASE: u16 = 0x000f;
+    /// Any of these turns on the AckFrame and LossEvent groups with their Outcomes.
+    pub(crate) const ACK: u16 = ACK_FRAME | OUTCOME | LOSS_EVENT;
+}
+
+/// The kind numbers of the records, as [`GroupHeader::kind`] and [`LAYOUTS`] carry them. A group's
+/// kind is the kind of its leading record.
+pub mod kind {
+    /// The [`GroupHeader`](super::GroupHeader), only in the layout table.
+    pub const HEADER: u8 = 0;
+    /// [`AckFrame`](super::AckFrame), a group kind.
+    pub const ACK_FRAME: u8 = 1;
+    /// [`Outcome`](super::Outcome), inside AckFrame and LossEvent groups.
+    pub const OUTCOME: u8 = 2;
+    /// [`LossEvent`](super::LossEvent), a group kind.
+    pub const LOSS_EVENT: u8 = 3;
+    /// [`AppLimited`](super::AppLimited), a group kind.
+    pub const APP_LIMITED: u8 = 4;
+    /// [`Dropped`](super::Dropped), a group kind.
+    pub const DROPPED: u8 = 5;
+    /// [`Sent`](super::Sent), a group kind.
+    pub const SENT: u8 = 6;
+    /// [`StreamProgress`](super::StreamProgress), a group kind.
+    pub const STREAM_PROGRESS: u8 = 7;
+    /// [`StreamTx`](super::StreamTx), a group kind.
+    pub const STREAM_TX: u8 = 8;
+    /// [`StreamAck`](super::StreamAck), a group kind.
+    pub const STREAM_ACK: u8 = 9;
+    /// [`RecvTsHeader`](super::RecvTsHeader), a group kind.
+    pub const RECV_TS: u8 = 10;
+    /// [`RecvTsEntry`](super::RecvTsEntry), inside RecvTs groups.
+    pub const RECV_TS_ENTRY: u8 = 11;
+    /// [`TxSummary`](super::TxSummary), a group kind.
+    pub const TX_SUMMARY: u8 = 12;
+    /// [`SentDetail`](super::SentDetail), appended to each Sent record under DETAIL.
+    pub const SENT_DETAIL: u8 = 13;
+    /// [`AckFrameDetail`](super::AckFrameDetail), appended to the AckFrame record under DETAIL.
+    pub const ACK_FRAME_DETAIL: u8 = 14;
+    /// [`OutcomeDetail`](super::OutcomeDetail), appended to each Outcome under DETAIL.
+    pub const OUTCOME_DETAIL: u8 = 15;
+    /// [`AppLimitedDetail`](super::AppLimitedDetail), appended to the AppLimited record under
+    /// DETAIL.
+    pub const APP_LIMITED_DETAIL: u8 = 16;
+
+    /// Returns whether a group may have kind `kind`.
+    pub const fn is_group(kind: u8) -> bool {
+        matches!(
+            kind,
+            ACK_FRAME
+                | LOSS_EVENT
+                | APP_LIMITED
+                | DROPPED
+                | SENT
+                | STREAM_PROGRESS
+                | STREAM_TX
+                | STREAM_ACK
+                | RECV_TS
+                | TX_SUMMARY
+        )
+    }
+}
+
+/// The bits of [`GroupHeader::flags`].
+pub mod flags {
+    /// The connection skipped a group before this one, because the buffer was full or its mask
+    /// had just turned on: totals do not continue across it.
+    pub const GAP: u8 = 1 << 0;
+    /// AckFrame: the frame newly acknowledged no ack-eliciting packet, so the newly acked fields
+    /// are 0.
+    pub const NONE_NEWLY_ACKED: u8 = 1 << 1;
+    /// AckFrame: the frame gave no RTT sample of a newly acknowledged ack-eliciting largest packet,
+    /// so `rtt_sample_us` is 0.
+    pub const NO_RTT_SAMPLE: u8 = 1 << 2;
+    /// AckFrame under DETAIL: the controller has no bandwidth estimate, so `bandwidth_bps` is 0.
+    pub const NO_BANDWIDTH: u8 = 1 << 3;
+    /// Each record of the group carries its DETAIL extension.
+    pub const DETAIL: u8 = 1 << 6;
+    /// A time in the group did not fit and saturated.
+    pub const TIME_SATURATED: u8 = 1 << 7;
+}
+
+/// The values of [`Outcome::kind`].
+pub mod outcome {
+    /// Newly acknowledged.
+    pub const ACKED: u8 = 0;
+    /// Acknowledged after it was declared lost.
+    pub const ACKED_AFTER_LOSS: u8 = 1;
+    /// Declared lost.
+    pub const LOST: u8 = 2;
+    /// [`Outcome::flags`](super::Outcome::flags): the packet's datagram did not leave (a
+    /// dropped datagram), now or before an acknowledgment after loss.
+    pub const DROPPED: u8 = 1 << 0;
+}
+
+/// The values of [`LossEvent::cause`].
+pub mod cause {
+    /// The loss detection timer declared the packets lost by time.
+    pub const TIMEOUT: u8 = 0;
+    /// The backend reported their datagrams did not leave.
+    pub const DROPPED: u8 = 1;
+}
+
+/// The bits of [`AppLimited::reason`]; 0 is not limited.
+pub mod reason {
+    /// Nothing to send with at least a datagram of congestion window left, mvfst's definition.
+    pub const IDLE: u8 = 1 << 0;
+    /// Connection flow control stopped the attempt, which mvfst does not count.
+    pub const CONN_FLOW_CONTROL: u8 = 1 << 1;
+}
+
+/// [`GroupHeader::space`] of a group whose kind has no packet number space.
+pub const NO_SPACE: u8 = 0xff;
+
+/// A field of a record: its name, offset and size in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TapField {
+    /// The field's name.
+    pub name: &'static str,
+    /// Its offset from the start of the record.
+    pub offset: usize,
+    /// Its size.
+    pub size: usize,
+}
+
+/// The layout of one record kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TapLayout {
+    /// The kind number.
+    pub kind: u8,
+    /// The record's name.
+    pub name: &'static str,
+    /// Its size in bytes.
+    pub size: usize,
+    /// Its fields, in order.
+    pub fields: &'static [TapField],
+}
+
+/// A fixed-size record of the tap, written little-endian at the offsets of its `#[repr(C)]`
+/// layout.
+pub trait TapRecord: Copy + Default {
+    /// Its kind number.
+    const KIND: u8;
+    /// Its name in the layout table.
+    const NAME: &'static str;
+    /// Its size in bytes.
+    const SIZE: usize;
+    /// Its fields.
+    const FIELDS: &'static [TapField];
+
+    /// Writes the record into `out`, which holds at least [`SIZE`](Self::SIZE) bytes.
+    fn encode(&self, out: &mut [u8]);
+
+    /// Reads a record from `bytes`, which hold at least [`SIZE`](Self::SIZE) bytes.
+    fn decode(bytes: &[u8]) -> Self;
+
+    /// Returns the record's bytes.
+    fn to_bytes(&self) -> [u8; 64] {
+        let mut out = [0; 64];
+        self.encode(&mut out);
+        out
+    }
+}
+
+/// A field value of a record.
+trait Field: Copy {
+    const SIZE: usize;
+    fn put(self, out: &mut [u8]);
+    fn get(bytes: &[u8]) -> Self;
+}
+
+macro_rules! int_field {
+    ($($ty:ty),*) => {$(
+        impl Field for $ty {
+            const SIZE: usize = size_of::<$ty>();
+            fn put(self, out: &mut [u8]) {
+                out[..Self::SIZE].copy_from_slice(&self.to_le_bytes());
+            }
+            fn get(bytes: &[u8]) -> Self {
+                let mut raw = [0; size_of::<$ty>()];
+                raw.copy_from_slice(&bytes[..Self::SIZE]);
+                <$ty>::from_le_bytes(raw)
+            }
+        }
+    )*};
+}
+
+int_field!(u8, u16, u32, u64, i32);
+
+impl<const N: usize> Field for [u8; N] {
+    const SIZE: usize = N;
+    fn put(self, out: &mut [u8]) {
+        out[..N].copy_from_slice(&self);
+    }
+    fn get(bytes: &[u8]) -> Self {
+        let mut raw = [0; N];
+        raw.copy_from_slice(&bytes[..N]);
+        raw
+    }
+}
+
+macro_rules! record {
+    (
+        $(#[$meta:meta])*
+        $name:ident = $kind:expr, $size:literal {
+            $($(#[$field_meta:meta])* $field:ident: $ty:ty,)*
+        }
+    ) => {
+        $(#[$meta])*
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct $name {
+            $($(#[$field_meta])* pub $field: $ty,)*
+        }
+
+        const _: () = assert!(size_of::<$name>() == $size);
+
+        impl TapRecord for $name {
+            const KIND: u8 = $kind;
+            const NAME: &'static str = stringify!($name);
+            const SIZE: usize = size_of::<$name>();
+            const FIELDS: &'static [TapField] = &[$(TapField {
+                name: stringify!($field),
+                offset: offset_of!($name, $field),
+                size: <$ty as Field>::SIZE,
+            },)*];
+
+            fn encode(&self, out: &mut [u8]) {
+                $(Field::put(self.$field, &mut out[offset_of!($name, $field)..]);)*
+            }
+
+            fn decode(bytes: &[u8]) -> Self {
+                Self {
+                    $($field: Field::get(&bytes[offset_of!($name, $field)..]),)*
+                }
+            }
+        }
+    };
+}
+
+record! {
+    /// The 16-byte header of every group.
+    GroupHeader = kind::HEADER, 16 {
+        /// The slot index of the [`ConnKey`](crate::ConnKey) of the connection that wrote it.
+        slot: u32,
+        /// The generation of that key.
+        generation: u32,
+        /// The group's length in bytes, header included; a multiple of 8.
+        len: u32,
+        /// The kind of its leading record.
+        kind: u8,
+        /// [`flags`] bits: bit 0 is the gap flag, the others belong to the kind.
+        flags: u8,
+        /// The packet number space (0 Initial, 1 Handshake, 2 Application Data), or [`NO_SPACE`].
+        space: u8,
+        /// Zero.
+        reserved: u8,
+    }
+}
+
+record! {
+    /// One ACK frame, followed in its group by an [`Outcome`] per event of an ack-eliciting packet:
+    /// newly acknowledged, acknowledged after loss, or declared lost by the loss detection the
+    /// frame ran, in the order ACK processing reported them. The newly acked fields count only
+    /// ack-eliciting packets.
+    AckFrame = kind::ACK_FRAME, 56 {
+        /// The frame's Largest Acknowledged, the reference of its Outcomes' deltas.
+        largest_pn: u64,
+        /// The tx_seq of the largest ack-eliciting packet the frame newly acknowledged.
+        newly_acked_tx_seq: u64,
+        /// The connection's tx_seq when it processed the frame: the sequence number of the next
+        /// datagram it builds.
+        tx_seq: u64,
+        /// The bytes of ack-eliciting packets newly acknowledged while an ACK bit was set, this
+        /// frame included, on every path: mvfst's `totalBytesAcked`.
+        bytes_acked: u64,
+        /// The tx_seq of the oldest record any space's sent-packet ring still holds after the
+        /// frame, or `tx_seq` when every ring is empty: no later frame newly acknowledges a packet
+        /// sent in an earlier datagram.
+        oldest_tx_seq: u64,
+        /// When the frame arrived.
+        t_recv: i32,
+        /// The decoded ACK Delay, in µs, saturating.
+        ack_delay_us: u32,
+        /// The send time of the largest ack-eliciting packet the frame newly acknowledged.
+        newly_acked_time_sent: i32,
+        /// The RTT sample in µs, unadjusted for ACK Delay, when the frame's Largest Acknowledged is
+        /// that packet.
+        rtt_sample_us: u32,
+    }
+}
+
+record! {
+    /// What happened to one ack-eliciting packet, inside an AckFrame or LossEvent group.
+    Outcome = kind::OUTCOME, 8 {
+        /// The group's reference packet number minus this packet's.
+        pn_delta: i32,
+        /// The packet's size, QUIC header and AEAD tag included.
+        size: u16,
+        /// An [`outcome`] value.
+        kind: u8,
+        /// [`outcome::DROPPED`] or 0.
+        flags: u8,
+    }
+}
+
+impl Outcome {
+    /// Returns the record's bytes as one little-endian word, as [`TapRecord::encode`] writes
+    /// them.
+    fn word(&self) -> [u8; Self::SIZE] {
+        let word = u64::from(self.pn_delta as u32) << (8 * offset_of!(Outcome, pn_delta))
+            | u64::from(self.size) << (8 * offset_of!(Outcome, size))
+            | u64::from(self.kind) << (8 * offset_of!(Outcome, kind))
+            | u64::from(self.flags) << (8 * offset_of!(Outcome, flags));
+        word.to_le_bytes()
+    }
+}
+
+record! {
+    /// Losses outside an ACK frame: a loss timeout, or datagrams the backend dropped, in one
+    /// space, followed in its group by a Lost [`Outcome`] per ack-eliciting packet.
+    LossEvent = kind::LOSS_EVENT, 16 {
+        /// The packet number of the group's first Outcome, the reference of their deltas.
+        ref_pn: u64,
+        /// When the loss was declared.
+        time: i32,
+        /// A [`cause`] value.
+        cause: u8,
+        /// Zero.
+        reserved: [u8; 3],
+    }
+}
+
+record! {
+    /// A change of the connection's application-limited reason, or its reason ahead of its first
+    /// group after its mask turned on or after an overflow.
+    AppLimited = kind::APP_LIMITED, 16 {
+        /// The connection's tx_seq at the change: the datagrams from it on were sent in the new
+        /// state.
+        tx_seq: u64,
+        /// When it changed.
+        time: i32,
+        /// [`reason`] bits; 0 is not limited.
+        reason: u8,
+        /// Zero.
+        reserved: [u8; 3],
+    }
+}
+
+record! {
+    /// A space's keys were discarded; the space is in the header.
+    Dropped = kind::DROPPED, 8 {
+        /// When.
+        time: i32,
+        /// The bytes of ack-eliciting packets that left flight with it.
+        bytes: u32,
+    }
+}
+
+record! {
+    /// One sealed ack-eliciting packet.
+    Sent = kind::SENT, 24 {
+        /// Its packet number.
+        pn: u64,
+        /// The tx_seq of its datagram, which the datagram's coalesced packets share.
+        tx_seq: u64,
+        /// Its send time: its run's release.
+        time_sent: i32,
+        /// Its size, QUIC header and AEAD tag included.
+        size: u16,
+        /// Its packet number space.
+        space: u8,
+        /// Its [`SentFlags`] bits.
+        flags: u8,
+    }
+}
+
+record! {
+    /// A stream's progress after one ACK frame, written by the stream tap.
+    StreamProgress = kind::STREAM_PROGRESS, 40 {
+        /// The stream ID.
+        id: u64,
+        /// The end of the bytes acknowledged in order.
+        acked_end: u64,
+        /// The end of the bytes sent.
+        sent_end: u64,
+        /// The bytes acknowledged that a retransmission delivered.
+        retx_acked: u64,
+        /// When the frame arrived.
+        t_recv: i32,
+        /// Per-record flags.
+        flags: u8,
+        /// Zero.
+        reserved: [u8; 3],
+    }
+}
+
+record! {
+    /// A STREAM frame sent, written by the stream tap under VERBOSE.
+    StreamTx = kind::STREAM_TX, 32 {
+        /// The stream ID.
+        id: u64,
+        /// The offset of the frame's first byte.
+        offset: u64,
+        /// The packet number of the packet that carried it.
+        pn: u64,
+        /// The frame's length.
+        len: u16,
+        /// Per-record flags.
+        flags: u8,
+        /// Zero.
+        reserved: u8,
+        /// When.
+        time: i32,
+    }
+}
+
+record! {
+    /// A stream interval newly delivered by an acknowledged frame, written by the stream tap under
+    /// VERBOSE.
+    StreamAck = kind::STREAM_ACK, 32 {
+        /// The stream ID.
+        id: u64,
+        /// The offset of the interval's first byte.
+        offset: u64,
+        /// The packet number of the packet that carried it.
+        pn: u64,
+        /// The interval's length, at most 65,535.
+        len: u16,
+        /// Per-record flags.
+        flags: u8,
+        /// Zero.
+        reserved: u8,
+        /// When the frame arrived.
+        time: i32,
+    }
+}
+
+record! {
+    /// The leading record of a RecvTs group: the peer's receive timestamps from one ACK frame,
+    /// followed by `count` [`RecvTsEntry`] records.
+    RecvTsHeader = kind::RECV_TS, 16 {
+        /// The frame's Largest Acknowledged.
+        largest_pn: u64,
+        /// The entries that follow.
+        count: u16,
+        /// The timestamp encoding the frame used.
+        encoding: u8,
+        /// Per-record flags.
+        flags: u8,
+        /// Zero.
+        reserved: [u8; 4],
+    }
+}
+
+record! {
+    /// One newly acknowledged ack-eliciting packet with a peer receive timestamp.
+    RecvTsEntry = kind::RECV_TS_ENTRY, 16 {
+        /// The peer's receive time, in µs as the frame decodes it.
+        recv_time_us: u64,
+        /// The packet's number below the header's `largest_pn`.
+        pn_delta: u32,
+        /// The packet's send time as µs before the ACK arrived, saturating.
+        send_age_us: u32,
+    }
+}
+
+record! {
+    /// One transmit attempt that sent a datagram, with mvfst's per-write totals.
+    TxSummary = kind::TX_SUMMARY, 40 {
+        /// The connection's attempts that sent a datagram so far: mvfst's `writeCount`.
+        write_count: u64,
+        /// The congestion window.
+        cwnd: u64,
+        /// The bytes the window allowed.
+        writable: u64,
+        /// The bytes of every packet of the attempt: mvfst's `numBytesWritten`.
+        bytes: u32,
+        /// When.
+        time: i32,
+        /// The send time of the attempt's last packet.
+        last_sent: i32,
+        /// Every packet of the attempt: mvfst's `numPacketsWritten`.
+        packets: u16,
+        /// Its ack-eliciting packets: mvfst's `numAckElicitingPacketsWritten`.
+        ack_eliciting: u16,
+    }
+}
+
+record! {
+    /// The DETAIL extension of a Sent record.
+    SentDetail = kind::SENT_DETAIL, 32 {
+        /// Bytes in flight after the packet.
+        inflight: u64,
+        /// The bytes of every packet sent so far.
+        total_bytes_sent: u64,
+        /// The ack-eliciting packets sent so far.
+        total_ack_eliciting: u32,
+        /// The packet's encoded body size.
+        body_size: u16,
+        /// Zero.
+        reserved: u16,
+        /// The time the connection was application-limited so far, in µs.
+        total_app_limited_us: u64,
+    }
+}
+
+record! {
+    /// The DETAIL extension of an AckFrame record.
+    AckFrameDetail = kind::ACK_FRAME_DETAIL, 40 {
+        /// The congestion window.
+        cwnd: u64,
+        /// The bytes the window allows.
+        writable: u64,
+        /// The bandwidth estimate in bits per second, or 0 with [`flags::NO_BANDWIDTH`].
+        bandwidth_bps: u64,
+        /// The frame's ECT(0) count.
+        ecn_ect0: u32,
+        /// The frame's ECT(1) count.
+        ecn_ect1: u32,
+        /// The frame's ECN-CE count.
+        ecn_ce: u32,
+        /// Zero.
+        reserved: u32,
+    }
+}
+
+record! {
+    /// The DETAIL extension of an Outcome; both fields are 0 for an acknowledged packet.
+    OutcomeDetail = kind::OUTCOME_DETAIL, 8 {
+        /// The loss timeout dividend.
+        timeout_dividend: u32,
+        /// The reorder distance.
+        reorder_distance: u32,
+    }
+}
+
+record! {
+    /// The DETAIL extension of an AppLimited record.
+    AppLimitedDetail = kind::APP_LIMITED_DETAIL, 32 {
+        /// The connection's write count.
+        write_count: u64,
+        /// The congestion window.
+        cwnd: u64,
+        /// The bytes the window allows.
+        writable: u64,
+        /// The send time of the connection's last packet of any kind.
+        last_sent: i32,
+        /// Zero.
+        reserved: u32,
+    }
+}
+
+const fn layout<R: TapRecord>() -> TapLayout {
+    TapLayout {
+        kind: R::KIND,
+        name: R::NAME,
+        size: R::SIZE,
+        fields: R::FIELDS,
+    }
+}
+
+/// The layout of every record kind, in kind order.
+pub const LAYOUTS: &[TapLayout] = &[
+    layout::<GroupHeader>(),
+    layout::<AckFrame>(),
+    layout::<Outcome>(),
+    layout::<LossEvent>(),
+    layout::<AppLimited>(),
+    layout::<Dropped>(),
+    layout::<Sent>(),
+    layout::<StreamProgress>(),
+    layout::<StreamTx>(),
+    layout::<StreamAck>(),
+    layout::<RecvTsHeader>(),
+    layout::<RecvTsEntry>(),
+    layout::<TxSummary>(),
+    layout::<SentDetail>(),
+    layout::<AckFrameDetail>(),
+    layout::<OutcomeDetail>(),
+    layout::<AppLimitedDetail>(),
+];
+
+/// The driver-owned buffer connections write their records into. It starts empty, so a host that
+/// never sets a mask never allocates for it, and keeps its capacity across drains.
+#[derive(Debug, Default)]
+pub struct TapBuf {
+    bytes: Vec<u8>,
+    /// The end of the last complete group; bytes past it belong to a group being written.
+    committed: usize,
+    high_water: usize,
+    epoch: Option<Instant>,
+    slot: u32,
+    generation: u32,
+    /// Whether a time of the group being written saturated.
+    saturated: bool,
+}
+
+impl TapBuf {
+    /// Tags the groups written from now on with the connection key `slot` and `generation`.
+    pub fn set_conn(&mut self, slot: u32, generation: u32) {
+        self.slot = slot;
+        self.generation = generation;
+    }
+
+    /// Returns the complete groups written since the last drain.
+    pub fn records(&self) -> &[u8] {
+        &self.bytes[..self.committed]
+    }
+
+    /// Returns whether the buffer holds no complete group.
+    pub fn is_empty(&self) -> bool {
+        self.committed == 0
+    }
+
+    /// Returns the bytes of the complete groups.
+    pub fn len(&self) -> usize {
+        self.committed
+    }
+
+    /// Returns the buffer's allocated capacity.
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// Returns the most bytes of complete groups the buffer has held.
+    pub fn high_water(&self) -> usize {
+        self.high_water
+    }
+
+    /// Returns the epoch of the record times: when the first record after the last drain was
+    /// written; `None` while the buffer is empty.
+    pub fn epoch(&self) -> Option<Instant> {
+        self.epoch
+    }
+
+    /// Returns a reader over the complete groups.
+    pub fn groups(&self) -> TapGroups<'_> {
+        groups(self.records())
+    }
+
+    /// Hands the complete groups and their epoch to `f`, if there are any, then empties the
+    /// buffer, keeping its capacity, and resets the epoch.
+    pub fn drain(&mut self, f: impl FnOnce(&[u8], Instant)) {
+        if let Some(epoch) = self.epoch
+            && self.committed > 0
+        {
+            f(&self.bytes[..self.committed], epoch);
+        }
+        self.clear();
+    }
+
+    /// Empties the buffer, keeping its capacity, and resets the epoch.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.committed = 0;
+        self.epoch = None;
+    }
+}
+
+/// Returns a reader over the groups in `bytes`, which skips groups of kinds it does not know.
+pub fn groups(bytes: &[u8]) -> TapGroups<'_> {
+    TapGroups { bytes }
+}
+
+/// A reader over framed groups; it skips groups of kinds it does not know by their length, and
+/// stops at a malformed one.
+#[derive(Clone, Debug)]
+pub struct TapGroups<'a> {
+    bytes: &'a [u8],
+}
+
+/// One group: its header and the bytes after it.
+#[derive(Clone, Copy, Debug)]
+pub struct TapGroup<'a> {
+    /// The header.
+    pub header: GroupHeader,
+    /// The records after the header.
+    pub payload: &'a [u8],
+}
+
+impl<'a> TapGroup<'a> {
+    /// Returns the group's leading record, read as `R`, if the payload holds one.
+    pub fn lead<R: TapRecord>(&self) -> Option<R> {
+        (self.payload.len() >= R::SIZE).then(|| R::decode(self.payload))
+    }
+
+    /// Returns the records of type `R` that follow the first `skip` bytes of the payload.
+    #[allow(
+        clippy::chunks_exact_to_as_chunks,
+        reason = "R::SIZE is a generic constant, which as_chunks cannot take"
+    )]
+    pub fn records<R: TapRecord + 'a>(&self, skip: usize) -> impl Iterator<Item = R> + 'a {
+        self.payload
+            .get(skip..)
+            .unwrap_or_default()
+            .chunks_exact(R::SIZE)
+            .map(R::decode)
+    }
+
+    /// Returns the Outcomes of an AckFrame or LossEvent group.
+    pub fn outcomes(&self) -> impl Iterator<Item = Outcome> + 'a {
+        let lead = match self.header.kind {
+            kind::ACK_FRAME => AckFrame::SIZE,
+            kind::LOSS_EVENT => LossEvent::SIZE,
+            _ => self.payload.len(),
+        };
+        self.records::<Outcome>(lead)
+    }
+}
+
+impl<'a> Iterator for TapGroups<'a> {
+    type Item = TapGroup<'a>;
+
+    fn next(&mut self) -> Option<TapGroup<'a>> {
+        loop {
+            if self.bytes.len() < GroupHeader::SIZE {
+                return None;
+            }
+            let header = GroupHeader::decode(self.bytes);
+            let len = header.len as usize;
+            if len < GroupHeader::SIZE || len > self.bytes.len() {
+                self.bytes = &[];
+                return None;
+            }
+            let (group, rest) = self.bytes.split_at(len);
+            self.bytes = rest;
+            if kind::is_group(header.kind) {
+                return Some(TapGroup {
+                    header,
+                    payload: &group[GroupHeader::SIZE..],
+                });
+            }
+        }
+    }
+}
+
+/// [`TapState::pending`]: the connection's next group carries the gap flag.
+const GAP: u8 = flags::GAP;
+/// [`TapState::pending`]: the connection's next group follows an AppLimited record, the start
+/// record, with the reason [`TapState::start_reason`] gives.
+const START: u8 = 1 << 1;
+/// [`TapState::pending`]: the running transmit attempt is a write from idle, which owes an
+/// AppLimited record with the idle bit clear ahead of its first group.
+const WRITE_START: u8 = 1 << 2;
+/// [`TapState::last_reason`] before the connection writes an AppLimited record.
+const UNKNOWN: u8 = 0xff;
+
+/// What a connection keeps for its tap: the mask and the state its records continue from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TapState {
+    mask: u16,
+    /// [`GAP`], [`START`] and [`WRITE_START`] bits.
+    pending: u8,
+    /// The reason of the last AppLimited record written, or [`UNKNOWN`].
+    last_reason: u8,
+    /// [`AckFrame::bytes_acked`] as of the last frame.
+    bytes_acked: u64,
+    /// The time and first tx_seq of the connection's transmit attempt running, under bit 3. It is
+    /// the connection's, not the shared buffer's, so an attempt that a contained panic cut short
+    /// leaves nothing that another connection's records read.
+    attempt: Option<(Instant, u64)>,
+}
+
+impl Default for TapState {
+    fn default() -> Self {
+        Self {
+            mask: 0,
+            pending: 0,
+            last_reason: UNKNOWN,
+            bytes_acked: 0,
+            attempt: None,
+        }
+    }
+}
+
+/// What a group's start record takes from its connection: the entry point's time, and the
+/// connection's tx_seq and application-limited reason.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cx {
+    pub(crate) now: Instant,
+    pub(crate) tx_seq: u64,
+    pub(crate) reason: u8,
+}
+
+impl TapState {
+    /// Returns the mask.
+    pub(crate) fn mask(&self) -> u16 {
+        self.mask
+    }
+
+    /// Sets the mask. A change from 0 makes the next group carry the gap flag, since totals do
+    /// not continue across the time the mask was 0, and turning bit 3 on makes it follow an
+    /// AppLimited record with the connection's reason.
+    pub(crate) fn set_mask(&mut self, mask: u16) {
+        let old = self.mask;
+        self.mask = mask;
+        if old == 0 && mask != 0 {
+            self.pending |= GAP;
+            self.last_reason = UNKNOWN;
+        }
+        if mask & mask::APP_LIMITED == 0 {
+            self.pending &= !START;
+        } else if old & mask::APP_LIMITED == 0 {
+            self.pending |= START;
+            self.last_reason = UNKNOWN;
+        }
+    }
+
+    /// Returns what a transmit attempt reads of the mask, once for the attempt: `tap` when the
+    /// mask is not 0, else `None`.
+    pub(crate) fn for_attempt<'a>(&self, tap: Option<&'a mut TapBuf>) -> Option<&'a mut TapBuf> {
+        if self.mask == 0 { None } else { tap }
+    }
+
+    /// Returns `tap` when an ACK bit of the mask is set, else `None`.
+    pub(crate) fn acks<'a>(&self, tap: Option<&'a mut TapBuf>) -> Option<&'a mut TapBuf> {
+        if self.mask & mask::ACK == 0 {
+            None
+        } else {
+            tap
+        }
+    }
+
+    /// Returns `tap` when a base bit of the mask is set, else `None`.
+    pub(crate) fn base<'a>(&self, tap: Option<&'a mut TapBuf>) -> Option<&'a mut TapBuf> {
+        if self.mask & mask::BASE == 0 {
+            None
+        } else {
+            tap
+        }
+    }
+
+    /// Returns `tap` when bit 3 of the mask is set, else `None`.
+    pub(crate) fn app<'a>(&self, tap: Option<&'a mut TapBuf>) -> Option<&'a mut TapBuf> {
+        if self.mask & mask::APP_LIMITED == 0 {
+            None
+        } else {
+            tap
+        }
+    }
+
+    /// Notes a transmit attempt starting at `now`, whose first datagram would be `tx_seq`, by a
+    /// connection whose reason is `reason`. Under bit 3, if the last reason written has the idle
+    /// bit, the attempt owes a write-start record ahead of its first group, as mvfst's write loop
+    /// clears its tracker at the start of every write.
+    pub(crate) fn attempt_start(&mut self, now: Instant, tx_seq: u64, reason: u8) {
+        if self.mask & mask::APP_LIMITED == 0 {
+            return;
+        }
+        self.attempt = Some((now, tx_seq));
+        if self.start_reason(reason) & reason::IDLE != 0 {
+            self.pending |= WRITE_START;
+        }
+    }
+
+    /// Ends the transmit attempt. Under bit 3, one that sent a datagram writes the records it
+    /// still owes, then an AppLimited record if its end reason `reason` differs from the last one
+    /// written; one that sent nothing writes neither, as mvfst makes no write when it has nothing
+    /// to send.
+    pub(crate) fn attempt_end(&mut self, buf: &mut TapBuf, cx: Cx, reason: u8, sent: bool) {
+        if self.mask & mask::APP_LIMITED == 0 {
+            return;
+        }
+        if sent {
+            self.change(buf, cx, reason);
+        }
+        self.pending &= !WRITE_START;
+        self.attempt = None;
+    }
+
+    /// Writes the records the connection owes, then an AppLimited record if `reason`, the reason
+    /// it changes to from `cx.reason`, differs from the last one written.
+    pub(crate) fn change(&mut self, buf: &mut TapBuf, cx: Cx, reason: u8) {
+        if self.pending & (START | WRITE_START) == 0 && reason == self.last_reason {
+            return;
+        }
+        buf.start(cx.now);
+        let saved = (self.pending, self.last_reason);
+        self.prefix(buf, cx, saved);
+        if reason != self.last_reason {
+            self.app_record(buf, cx.now, cx.tx_seq, reason, saved);
+        }
+        buf.commit();
+    }
+
+    /// Returns the reason of the last AppLimited record, written or owed as the start record:
+    /// `flag`, the connection's reason, before the connection's first record under bit 3.
+    fn start_reason(&self, flag: u8) -> u8 {
+        if self.last_reason == UNKNOWN {
+            flag
+        } else {
+            self.last_reason
+        }
+    }
+
+    /// Writes the start record and the write-start record the connection owes, at the start of
+    /// the running transmit attempt if there is one.
+    fn prefix(&mut self, buf: &mut TapBuf, cx: Cx, saved: (u8, u8)) {
+        let (now, tx_seq) = self.attempt.unwrap_or((cx.now, cx.tx_seq));
+        if self.pending & START != 0 {
+            self.pending &= !START;
+            let reason = self.start_reason(cx.reason);
+            self.app_record(buf, now, tx_seq, reason, saved);
+        }
+        if self.pending & WRITE_START != 0 {
+            self.pending &= !WRITE_START;
+            let reason = self.last_reason & !reason::IDLE;
+            self.app_record(buf, now, tx_seq, reason, saved);
+        }
+    }
+
+    /// Writes an AppLimited group, which becomes visible with the group that follows it.
+    fn app_record(
+        &mut self,
+        buf: &mut TapBuf,
+        now: Instant,
+        tx_seq: u64,
+        reason: u8,
+        saved: (u8, u8),
+    ) {
+        let open = self.open(buf, kind::APP_LIMITED, NO_SPACE, saved);
+        let record = AppLimited {
+            tx_seq,
+            time: buf.time(now),
+            reason,
+            reserved: [0; 3],
+        };
+        buf.push_record(&record);
+        self.seal(buf, &open);
+        self.last_reason = reason;
+    }
+
+    /// Writes the Dropped group of `space`, whose keys were discarded at `cx.now` with `bytes` of
+    /// ack-eliciting packets in flight.
+    pub(crate) fn dropped(&mut self, buf: &mut TapBuf, cx: Cx, space: Space, bytes: u64) {
+        let open = self.begin(buf, cx, kind::DROPPED, space.index() as u8);
+        let record = Dropped {
+            time: buf.time(cx.now),
+            bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
+        };
+        buf.push_record(&record);
+        self.close(buf, open);
+    }
+
+    /// Starts a group of `kind` in `space`, first dropping any bytes past the last complete group.
+    /// A start record the connection owes goes first; it becomes visible with the group.
+    pub(crate) fn begin(&mut self, buf: &mut TapBuf, cx: Cx, kind: u8, space: u8) -> Open {
+        buf.start(cx.now);
+        let saved = (self.pending, self.last_reason);
+        if self.pending & (START | WRITE_START) != 0 {
+            self.prefix(buf, cx, saved);
+        }
+        self.open(buf, kind, space, saved)
+    }
+
+    /// Opens a group of `kind` in `space` at the end of the buffer.
+    fn open(&self, buf: &mut TapBuf, kind: u8, space: u8, saved: (u8, u8)) -> Open {
+        buf.saturated = false;
+        let open = Open {
+            start: buf.bytes.len(),
+            kind,
+            space,
+            flags: 0,
+            saved,
+        };
+        buf.push(&[0; GroupHeader::SIZE]);
+        open
+    }
+
+    /// Writes the header of `open`, which carries the gap flag if the connection owes one.
+    fn seal(&mut self, buf: &mut TapBuf, open: &Open) {
+        let header = GroupHeader {
+            slot: buf.slot,
+            generation: buf.generation,
+            len: u32::try_from(buf.bytes.len() - open.start).unwrap_or(u32::MAX),
+            kind: open.kind,
+            flags: open.flags | (self.pending & GAP) | saturated(buf.saturated),
+            space: open.space,
+            reserved: 0,
+        };
+        self.pending &= !GAP;
+        header.encode(&mut buf.bytes[open.start..]);
+    }
+
+    /// Completes `open` and makes it visible, with any start record written ahead of it.
+    pub(crate) fn close(&mut self, buf: &mut TapBuf, open: Open) {
+        self.seal(buf, &open);
+        buf.commit();
+    }
+
+    /// Drops `open` and any start record written ahead of it, as if neither had begun.
+    pub(crate) fn abandon(&mut self, buf: &mut TapBuf, open: Open) {
+        self.rollback(buf, open.saved);
+    }
+
+    /// Drops the bytes past the last complete group and restores the connection's pending flags
+    /// and last reason to `saved`; a buffer left without records has no epoch again.
+    fn rollback(&mut self, buf: &mut TapBuf, saved: (u8, u8)) {
+        (self.pending, self.last_reason) = saved;
+        buf.bytes.truncate(buf.committed);
+        if buf.committed == 0 {
+            buf.epoch = None;
+        }
+    }
+}
+
+/// A group being written into a [`TapBuf`]; it becomes visible when its connection closes it.
+#[derive(Debug)]
+pub(crate) struct Open {
+    start: usize,
+    kind: u8,
+    space: u8,
+    flags: u8,
+    /// The connection's pending flags and last reason before the group began.
+    saved: (u8, u8),
+}
+
+impl TapBuf {
+    /// Starts writing at `now`: drops any bytes past the last complete group, and sets the epoch
+    /// if the buffer has none.
+    fn start(&mut self, now: Instant) {
+        self.bytes.truncate(self.committed);
+        self.epoch.get_or_insert(now);
+    }
+
+    /// Appends `bytes` to the group being written.
+    fn push(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// Appends `record` to the group being written.
+    fn push_record<R: TapRecord>(&mut self, record: &R) {
+        self.push(&record.to_bytes()[..R::SIZE]);
+    }
+
+    /// Writes `record` at the start of the open group's payload, over the bytes pushed for it.
+    fn put_lead<R: TapRecord>(&mut self, open: &Open, record: &R) {
+        record.encode(&mut self.bytes[open.start + GroupHeader::SIZE..]);
+    }
+
+    /// Makes every byte written visible.
+    fn commit(&mut self) {
+        self.committed = self.bytes.len();
+        self.high_water = self.high_water.max(self.committed);
+    }
+
+    /// Returns `t` as a record time: signed microseconds from the epoch. A time that does not
+    /// fit saturates, and marks the group being written.
+    fn time(&mut self, t: Instant) -> i32 {
+        let epoch = self.epoch.unwrap_or(t);
+        let time = if t >= epoch {
+            i32::try_from((t - epoch).as_micros()).ok()
+        } else {
+            i32::try_from((epoch - t).as_micros())
+                .ok()
+                .map(|micros| -micros)
+        };
+        time.unwrap_or_else(|| {
+            self.saturated = true;
+            if t >= epoch { i32::MAX } else { i32::MIN }
+        })
+    }
+}
+
+/// What a connection's ACK processing hands its writer for each ACK frame: nothing to a
+/// connection without the ACK bits, and the frame's Outcomes and facts to one with them.
+pub(crate) trait AckWriter {
+    /// Takes one packet event of the frame, before the frame's sources do.
+    fn on_event(&mut self, event: &PacketEvent<'_>);
+}
+
+/// The writer of a connection without the ACK bits, which writes nothing.
+pub(crate) struct NoTap;
+
+impl AckWriter for NoTap {
+    #[inline(always)]
+    fn on_event(&mut self, _event: &PacketEvent<'_>) {}
+}
+
+/// The writer of an AckFrame group: its Outcomes as the events come, then the AckFrame record.
+pub(crate) struct AckTap<'a> {
+    buf: &'a mut TapBuf,
+    open: Open,
+    /// The frame's Largest Acknowledged.
+    largest_pn: u64,
+    /// The packet number, send time and tx_seq of the largest packet newly acknowledged.
+    largest: Option<(u64, Instant, u64)>,
+    /// The bytes of the packets newly acknowledged.
+    bytes: u64,
+}
+
+/// What the AckFrame record takes from the connection once the frame is processed.
+pub(crate) struct AckFacts {
+    /// When the frame arrived.
+    pub(crate) ack_time: Instant,
+    /// The decoded ACK Delay.
+    pub(crate) delay: Duration,
+    /// The frame's RTT sample.
+    pub(crate) rtt_sample: Option<Duration>,
+    /// The connection's tx_seq.
+    pub(crate) tx_seq: u64,
+    /// The smallest tx_seq of the sent rings' front records, or `tx_seq` when they are empty.
+    pub(crate) oldest_tx_seq: u64,
+}
+
+impl<'a> AckTap<'a> {
+    /// Starts the AckFrame group of a frame received in `space` with Largest Acknowledged
+    /// `largest_pn`.
+    pub(crate) fn begin(
+        state: &mut TapState,
+        buf: &'a mut TapBuf,
+        cx: Cx,
+        space: u8,
+        largest_pn: u64,
+    ) -> Self {
+        let open = state.begin(buf, cx, kind::ACK_FRAME, space);
+        buf.push_record(&AckFrame::default());
+        Self {
+            buf,
+            open,
+            largest_pn,
+            largest: None,
+            bytes: 0,
+        }
+    }
+
+    /// Drops the group of a frame that failed.
+    pub(crate) fn abandon(self, state: &mut TapState) {
+        state.abandon(self.buf, self.open);
+    }
+
+    /// Fills in the AckFrame record from the frame's facts and commits the group.
+    pub(crate) fn commit(self, state: &mut TapState, facts: &AckFacts) {
+        let Self {
+            buf,
+            mut open,
+            largest_pn,
+            largest,
+            bytes,
+        } = self;
+        state.bytes_acked += bytes;
+        let (newly_acked_tx_seq, newly_acked_time_sent) = match largest {
+            Some((_, time_sent, tx_seq)) => (tx_seq, buf.time(time_sent)),
+            None => {
+                open.flags |= flags::NONE_NEWLY_ACKED;
+                (0, 0)
+            }
+        };
+        // As mvfst samples, only when the largest packet acknowledged is a tracked one the frame
+        // newly acknowledged.
+        let rtt_sample = facts
+            .rtt_sample
+            .filter(|_| largest.is_some_and(|(pn, ..)| pn == largest_pn));
+        if rtt_sample.is_none() {
+            open.flags |= flags::NO_RTT_SAMPLE;
+        }
+        let record = AckFrame {
+            largest_pn,
+            newly_acked_tx_seq,
+            tx_seq: facts.tx_seq,
+            bytes_acked: state.bytes_acked,
+            oldest_tx_seq: facts.oldest_tx_seq,
+            t_recv: buf.time(facts.ack_time),
+            ack_delay_us: micros(facts.delay),
+            newly_acked_time_sent,
+            rtt_sample_us: rtt_sample.map_or(0, micros),
+        };
+        buf.put_lead(&open, &record);
+        state.close(buf, open);
+    }
+}
+
+impl AckWriter for AckTap<'_> {
+    #[inline(always)]
+    fn on_event(&mut self, event: &PacketEvent<'_>) {
+        let (packet, kind) = match event {
+            PacketEvent::Acked(packet) => (packet, outcome::ACKED),
+            PacketEvent::AckedAfterLoss(packet) => (packet, outcome::ACKED_AFTER_LOSS),
+            PacketEvent::Lost(packet) => (packet, outcome::LOST),
+        };
+        // Only packets mvfst tracks, those with an ack-eliciting frame, write records.
+        if !packet.flags.contains(SentFlags::ACK_ELICITING) {
+            return;
+        }
+        if kind == outcome::ACKED {
+            if self.largest.is_none_or(|(pn, ..)| packet.pn > pn) {
+                self.largest = Some((packet.pn, packet.time_sent(), packet.tx_seq));
+            }
+            self.bytes += u64::from(packet.size);
+        }
+        let outcome = Outcome {
+            pn_delta: pn_delta(self.largest_pn, packet.pn),
+            size: packet.size,
+            kind,
+            flags: 0,
+        };
+        self.buf.push(&outcome.word());
+    }
+}
+
+/// The writer of LossEvent groups outside an ACK frame: a group for the tracked packets one loss
+/// timeout declared lost, begun at the first of them.
+pub(crate) struct LossTap<'a> {
+    state: &'a mut TapState,
+    buf: &'a mut TapBuf,
+    cx: Cx,
+    cause: u8,
+    /// The open group and its reference packet number, the first Outcome's.
+    open: Option<(Open, u64)>,
+}
+
+impl<'a> LossTap<'a> {
+    /// Returns a writer of groups with `cause` at `cx.now`.
+    pub(crate) fn new(state: &'a mut TapState, buf: &'a mut TapBuf, cx: Cx, cause: u8) -> Self {
+        Self {
+            state,
+            buf,
+            cx,
+            cause,
+            open: None,
+        }
+    }
+
+    /// Takes one packet event of the loss.
+    pub(crate) fn on_event(&mut self, event: &PacketEvent<'_>) {
+        let PacketEvent::Lost(packet) = event else {
+            return;
+        };
+        if !packet.flags.contains(SentFlags::ACK_ELICITING) {
+            return;
+        }
+        let (_, ref_pn) = self.open.get_or_insert_with(|| {
+            let open = self
+                .state
+                .begin(self.buf, self.cx, kind::LOSS_EVENT, NO_SPACE);
+            self.buf.push_record(&LossEvent::default());
+            (open, packet.pn)
+        });
+        let outcome = Outcome {
+            pn_delta: pn_delta(*ref_pn, packet.pn),
+            size: packet.size,
+            kind: outcome::LOST,
+            flags: 0,
+        };
+        self.buf.push_record(&outcome);
+    }
+
+    /// Commits the group, if any, as one of `space`.
+    pub(crate) fn finish(self, space: Space) {
+        let Some((mut open, ref_pn)) = self.open else {
+            return;
+        };
+        open.space = space.index() as u8;
+        let record = LossEvent {
+            ref_pn,
+            time: self.buf.time(self.cx.now),
+            cause: self.cause,
+            reserved: [0; 3],
+        };
+        self.buf.put_lead(&open, &record);
+        self.state.close(self.buf, open);
+    }
+}
+
+/// Returns [`flags::TIME_SATURATED`] if `saturated`, else 0.
+fn saturated(saturated: bool) -> u8 {
+    if saturated { flags::TIME_SATURATED } else { 0 }
+}
+
+/// Returns `reference` less `pn`, saturating. Packet numbers are below 2^62, so the difference
+/// fits an `i64`.
+fn pn_delta(reference: u64, pn: u64) -> i32 {
+    let delta = reference.wrapping_sub(pn) as i64;
+    i32::try_from(delta).unwrap_or_else(|_| saturated_delta(delta))
+}
+
+/// Returns `delta`, which does not fit an `i32`, saturated.
+#[cold]
+fn saturated_delta(delta: i64) -> i32 {
+    if delta > 0 { i32::MAX } else { i32::MIN }
+}
+
+/// Returns `duration` in whole microseconds, saturating.
+fn micros(duration: Duration) -> u32 {
+    u32::try_from(duration.as_micros()).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks that `R`'s table entry has its size and lists `fields` at their `offset_of!`.
+    fn check<R: TapRecord>(size: usize, fields: &[(&str, usize)]) {
+        assert_eq!((R::SIZE, size_of::<R>()), (size, size), "{}", R::NAME);
+        let layout = LAYOUTS
+            .iter()
+            .find(|layout| layout.kind == R::KIND)
+            .unwrap_or_else(|| panic!("{} is in the table", R::NAME));
+        assert_eq!((layout.name, layout.size), (R::NAME, size));
+        let table: Vec<(&str, usize)> = layout.fields.iter().map(|f| (f.name, f.offset)).collect();
+        assert_eq!(table, fields, "{}", R::NAME);
+        // The fields cover the record without gaps or overlaps.
+        let mut end = 0;
+        for field in layout.fields {
+            assert_eq!(field.offset, end, "{}.{}", R::NAME, field.name);
+            end += field.size;
+        }
+        assert_eq!(end, size, "{}", R::NAME);
+        // Read back field by field at the table's offsets.
+        let pattern: Vec<u8> = (1..=size as u8).collect();
+        let mut out = vec![0; size];
+        R::decode(&pattern).encode(&mut out);
+        for field in layout.fields {
+            let at = field.offset..field.offset + field.size;
+            assert_eq!(out[at.clone()], pattern[at], "{}.{}", R::NAME, field.name);
+        }
+    }
+
+    macro_rules! fields {
+        ($ty:ty { $($field:ident),* }) => {
+            [$((stringify!($field), offset_of!($ty, $field))),*]
+        };
+    }
+
+    #[test]
+    fn records_have_their_sizes_and_the_table_their_offsets() {
+        check::<GroupHeader>(
+            16,
+            &fields!(GroupHeader {
+                slot,
+                generation,
+                len,
+                kind,
+                flags,
+                space,
+                reserved
+            }),
+        );
+        check::<AckFrame>(
+            56,
+            &fields!(AckFrame {
+                largest_pn,
+                newly_acked_tx_seq,
+                tx_seq,
+                bytes_acked,
+                oldest_tx_seq,
+                t_recv,
+                ack_delay_us,
+                newly_acked_time_sent,
+                rtt_sample_us
+            }),
+        );
+        check::<Outcome>(
+            8,
+            &fields!(Outcome {
+                pn_delta,
+                size,
+                kind,
+                flags
+            }),
+        );
+        check::<LossEvent>(
+            16,
+            &fields!(LossEvent {
+                ref_pn,
+                time,
+                cause,
+                reserved
+            }),
+        );
+        check::<AppLimited>(
+            16,
+            &fields!(AppLimited {
+                tx_seq,
+                time,
+                reason,
+                reserved
+            }),
+        );
+        check::<Dropped>(8, &fields!(Dropped { time, bytes }));
+        check::<Sent>(
+            24,
+            &fields!(Sent {
+                pn,
+                tx_seq,
+                time_sent,
+                size,
+                space,
+                flags
+            }),
+        );
+        check::<StreamProgress>(
+            40,
+            &fields!(StreamProgress {
+                id,
+                acked_end,
+                sent_end,
+                retx_acked,
+                t_recv,
+                flags,
+                reserved
+            }),
+        );
+        check::<StreamTx>(
+            32,
+            &fields!(StreamTx {
+                id,
+                offset,
+                pn,
+                len,
+                flags,
+                reserved,
+                time
+            }),
+        );
+        check::<StreamAck>(
+            32,
+            &fields!(StreamAck {
+                id,
+                offset,
+                pn,
+                len,
+                flags,
+                reserved,
+                time
+            }),
+        );
+        check::<RecvTsHeader>(
+            16,
+            &fields!(RecvTsHeader {
+                largest_pn,
+                count,
+                encoding,
+                flags,
+                reserved
+            }),
+        );
+        check::<RecvTsEntry>(
+            16,
+            &fields!(RecvTsEntry {
+                recv_time_us,
+                pn_delta,
+                send_age_us
+            }),
+        );
+        check::<TxSummary>(
+            40,
+            &fields!(TxSummary {
+                write_count,
+                cwnd,
+                writable,
+                bytes,
+                time,
+                last_sent,
+                packets,
+                ack_eliciting
+            }),
+        );
+        check::<SentDetail>(
+            32,
+            &fields!(SentDetail {
+                inflight,
+                total_bytes_sent,
+                total_ack_eliciting,
+                body_size,
+                reserved,
+                total_app_limited_us
+            }),
+        );
+        check::<AckFrameDetail>(
+            40,
+            &fields!(AckFrameDetail {
+                cwnd,
+                writable,
+                bandwidth_bps,
+                ecn_ect0,
+                ecn_ect1,
+                ecn_ce,
+                reserved
+            }),
+        );
+        check::<OutcomeDetail>(
+            8,
+            &fields!(OutcomeDetail {
+                timeout_dividend,
+                reorder_distance
+            }),
+        );
+        check::<AppLimitedDetail>(
+            32,
+            &fields!(AppLimitedDetail {
+                write_count,
+                cwnd,
+                writable,
+                last_sent,
+                reserved
+            }),
+        );
+        let kinds: Vec<u8> = LAYOUTS.iter().map(|layout| layout.kind).collect();
+        assert_eq!(kinds, (0..=kind::APP_LIMITED_DETAIL).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_record_reads_back_at_the_table_offsets() {
+        let record = Sent {
+            pn: 0x0102_0304_0506_0708,
+            tx_seq: 0x1112_1314_1516_1718,
+            time_sent: -5,
+            size: 1200,
+            space: 2,
+            flags: 0x81,
+        };
+        let bytes = record.to_bytes();
+        let at = |name: &str| {
+            let layout = LAYOUTS
+                .iter()
+                .find(|layout| layout.kind == kind::SENT)
+                .unwrap();
+            let field = layout
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap();
+            &bytes[field.offset..field.offset + field.size]
+        };
+        assert_eq!(at("pn"), record.pn.to_le_bytes());
+        assert_eq!(at("tx_seq"), record.tx_seq.to_le_bytes());
+        assert_eq!(at("time_sent"), record.time_sent.to_le_bytes());
+        assert_eq!(at("size"), record.size.to_le_bytes());
+        assert_eq!(at("space"), [record.space]);
+        assert_eq!(at("flags"), [record.flags]);
+        assert_eq!(Sent::decode(&bytes), record);
+    }
+
+    #[test]
+    fn a_time_that_does_not_fit_saturates_and_marks_its_group() {
+        let mut state = TapState::default();
+        state.set_mask(mask::ACK_FRAME);
+        let mut buf = TapBuf::default();
+        let t0 = crate::recovery::test_epoch() + Duration::from_secs(3600);
+        let far = Duration::from_secs(40 * 60);
+        let cx = |now| Cx {
+            now,
+            tx_seq: 0,
+            reason: 0,
+        };
+        state.dropped(&mut buf, cx(t0), Space::Initial, 100);
+        state.dropped(&mut buf, cx(t0 + far), Space::Handshake, 100);
+        state.dropped(&mut buf, cx(t0 - far), Space::Data, 100);
+        state.dropped(&mut buf, cx(t0), Space::Data, 100);
+        let read: Vec<(u8, i32)> = buf
+            .groups()
+            .map(|g| (g.header.flags, g.lead::<Dropped>().unwrap().time))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (flags::GAP, 0),
+                (flags::TIME_SATURATED, i32::MAX),
+                (flags::TIME_SATURATED, i32::MIN),
+                (0, 0)
+            ]
+        );
+    }
+
+    /// Returns a group of `kind` holding `payload`.
+    fn group(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let header = GroupHeader {
+            slot: 7,
+            generation: 3,
+            len: (GroupHeader::SIZE + payload.len()) as u32,
+            kind,
+            flags: 0,
+            space: NO_SPACE,
+            reserved: 0,
+        };
+        let mut bytes = header.to_bytes()[..GroupHeader::SIZE].to_vec();
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    #[test]
+    fn the_reader_skips_a_group_of_an_unknown_kind_by_its_length() {
+        let dropped = Dropped {
+            time: 5,
+            bytes: 1200,
+        };
+        let app = AppLimited {
+            tx_seq: 9,
+            time: 6,
+            reason: reason::IDLE,
+            reserved: [0; 3],
+        };
+        let mut bytes = group(kind::DROPPED, &dropped.to_bytes()[..Dropped::SIZE]);
+        bytes.extend(group(200, &[0xee; 24]));
+        bytes.extend(group(
+            kind::APP_LIMITED,
+            &app.to_bytes()[..AppLimited::SIZE],
+        ));
+        let read: Vec<TapGroup<'_>> = groups(&bytes).collect();
+        assert_eq!(
+            read.iter()
+                .map(|g| (g.header.kind, g.header.len))
+                .collect::<Vec<_>>(),
+            [(kind::DROPPED, 24), (kind::APP_LIMITED, 32)]
+        );
+        assert_eq!(read[0].lead::<Dropped>(), Some(dropped));
+        assert_eq!(read[1].lead::<AppLimited>(), Some(app));
+        // A length that runs past the bytes ends the reading.
+        let mut cut = group(kind::DROPPED, &dropped.to_bytes()[..Dropped::SIZE]);
+        cut.extend(&group(kind::APP_LIMITED, &app.to_bytes()[..AppLimited::SIZE])[..20]);
+        assert_eq!(groups(&cut).count(), 1);
+    }
+}

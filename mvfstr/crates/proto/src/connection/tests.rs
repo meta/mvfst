@@ -218,6 +218,7 @@ pub(super) fn deliver(
             meta: &meta,
             data: &mut data,
         }],
+        None,
     )
 }
 
@@ -273,7 +274,7 @@ fn accepted_from(setup: &Setup, datagram: impl FnOnce(Vec<SentDatagram>) -> Vec<
         )
         .unwrap();
     let mut sink = VecSink::new(1500);
-    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     let datagram = datagram(sink.take());
     let meta = RxMeta {
         src: client_addr(),
@@ -1341,6 +1342,7 @@ fn abort_ends_the_connection_without_sending() {
         &limits(aborted_at),
         &mut VecSink::new(1500),
         &mut InlineSealer,
+        None,
     );
     assert_eq!((outcome.datagrams, outcome.stop), (0, Stop::Closed));
 }
@@ -1543,7 +1545,7 @@ fn a_refused_slot_leaves_the_connection_unchanged() {
     );
     let mut sink = VecSink::new(1500);
     sink.set_refuse(true);
-    let outcome = conn.poll_transmit(&limits(epoch), &mut sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&limits(epoch), &mut sink, &mut InlineSealer, None);
     assert_eq!((outcome.datagrams, outcome.stop), (0, Stop::Socket));
     let after = (
         format!("{:?}", conn.explain_transmit(&limits(epoch))),
@@ -1561,6 +1563,7 @@ fn a_refused_slot_leaves_the_connection_unchanged() {
         },
         &mut sink,
         &mut InlineSealer,
+        None,
     );
     assert_eq!((outcome.datagrams, outcome.stop), (0, Stop::BatchFull));
     assert_eq!(sink.slots_lent(), 0);
@@ -1572,11 +1575,12 @@ fn a_refused_slot_leaves_the_connection_unchanged() {
         },
         &mut sink,
         &mut InlineSealer,
+        None,
     );
     assert_eq!((outcome.datagrams, outcome.stop), (0, Stop::Endpoint));
     assert_eq!(sink.slots_lent(), 0);
     // The next attempt sends the ClientHello with packet number 0.
-    let outcome = conn.poll_transmit(&limits(epoch), &mut sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&limits(epoch), &mut sink, &mut InlineSealer, None);
     assert_eq!(outcome.datagrams, 1);
     assert_eq!(conn.recovery.space(Space::Initial).next_pn(), 1);
 }
@@ -1590,7 +1594,7 @@ fn a_candidate_that_fits_no_packet_is_skipped_and_counted() {
         ..limits(epoch)
     };
     let mut sink = VecSink::new(20);
-    let outcome = conn.poll_transmit(&tiny, &mut sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&tiny, &mut sink, &mut InlineSealer, None);
     assert_eq!((outcome.datagrams, outcome.stop), (0, Stop::Inconsistent));
     assert_eq!(conn.stats().tx_inconsistent, 1);
     assert_eq!(conn.stats().sent_packets, 0);
@@ -1604,11 +1608,11 @@ fn an_idle_connection_reports_idle_and_keys_pending_waits_for_keys() {
     let (epoch, mut pair) = start(Setup::default().pair());
     let mut sink = VecSink::new(1500);
     let conn = pair.client.conn_mut();
-    let outcome = conn.poll_transmit(&limits(epoch), &mut sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&limits(epoch), &mut sink, &mut InlineSealer, None);
     assert_eq!((outcome.datagrams, outcome.stop), (1, Stop::Idle));
     // A PING waits for 1-RTT keys.
     conn.ping();
-    let outcome = conn.poll_transmit(&limits(epoch), &mut sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&limits(epoch), &mut sink, &mut InlineSealer, None);
     assert_eq!((outcome.datagrams, outcome.stop), (0, Stop::KeysPending));
     drop(sink.take());
     assert!(pair.handshake(epoch + LIMIT));
@@ -1617,6 +1621,7 @@ fn an_idle_connection_reports_idle_and_keys_pending_waits_for_keys() {
         &limits(now),
         &mut VecSink::new(1500),
         &mut InlineSealer,
+        None,
     );
     assert_eq!((outcome.datagrams, outcome.stop), (0, Stop::Idle));
 }
@@ -1655,7 +1660,7 @@ fn discarding_a_space_drops_the_packets_that_wait_for_its_keys() {
     for space in [Space::Handshake, Space::Data] {
         assert!(client.buffered.push(space, &meta, 100, &[0; 100], 20));
     }
-    client.discard_space(Space::Handshake, now);
+    client.discard_space(Space::Handshake, now, None);
     let waiting = client.buffered.take();
     let spaces: Vec<_> = waiting.iter().map(|packet| packet.space).collect();
     assert_eq!(spaces, [Space::Data]);
@@ -1703,6 +1708,7 @@ fn buffers_1rtt_packets_up_to(setup: Setup, limit: usize) {
                 meta: &meta,
                 data: &mut data,
             }],
+            None,
         );
         let expect = if copy < limit { (1, 0) } else { (0, 1) };
         assert_eq!((summary.buffered, summary.dropped()), expect);
@@ -1719,6 +1725,7 @@ fn buffers_1rtt_packets_up_to(setup: Setup, limit: usize) {
             meta: &meta,
             data: &mut data,
         }],
+        None,
     );
     assert!(server.handshake.complete);
     // The Handshake packet, then one copy of the PING; the other copies are duplicates, and the
@@ -1782,18 +1789,18 @@ fn datagrams_from_another_address_earn_no_amplification_credit() {
         now, mut server, ..
     } = accepted(&setup);
     let mut sink = VecSink::new(1500);
-    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(outcome.stop, Stop::Amplification);
     // Datagrams routed here by connection ID, but from another address.
     let stranger = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 9);
     for _ in 0..3 {
         deliver(&mut server, now, stranger, vec![0; 1200]);
     }
-    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!((outcome.datagrams, outcome.stop), (0, Stop::Amplification));
     // Credit comes only from the address being validated, as RFC 9000 requires.
     deliver(&mut server, now, client_addr(), vec![0; 1200]);
-    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert!(outcome.datagrams > 0);
     let sent: usize = sink.take().iter().map(|d| d.data.len()).sum();
     assert!(sent <= 3 * 2400, "sent {sent}");
@@ -1828,7 +1835,7 @@ fn per_packet() -> Setup {
 /// Has `conn` send what it may at `now`; returns its datagrams and why it stopped.
 pub(super) fn flight(conn: &mut Connection, now: Instant) -> (Vec<Vec<u8>>, Stop) {
     let mut sink = VecSink::new(1500);
-    let outcome = conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     let datagrams = sink.take().into_iter().map(|d| d.data).collect();
     (datagrams, outcome.stop)
 }
@@ -2055,13 +2062,13 @@ fn a_datagram_started_by_an_ack_takes_no_data_past_the_egress_grant() {
         max_bytes: 0,
         ..limits(now)
     };
-    let outcome = server.poll_transmit(&spent, &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&spent, &mut sink, &mut InlineSealer, None);
     // The grant never refuses the due Initial ACK, but CRYPTO data needs the grant to join it.
     assert_eq!((outcome.datagrams, outcome.stop), (1, Stop::Endpoint));
     let datagram = sink.take().remove(0).data;
     assert_eq!(packet_types(&datagram), [PacketType::Initial]);
     assert!(datagram.len() < 1200, "an ACK-only Initial is not padded");
-    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert!(outcome.datagrams > 0);
     drop(sink.take());
 }
@@ -2071,17 +2078,17 @@ fn a_due_probe_goes_out_with_the_egress_grant_spent() {
     let (epoch, mut pair) = start(Setup::default().pair());
     let conn = pair.client.conn_mut();
     let mut sink = VecSink::new(1500);
-    conn.poll_transmit(&limits(epoch), &mut sink, &mut InlineSealer);
+    conn.poll_transmit(&limits(epoch), &mut sink, &mut InlineSealer, None);
     assert_eq!(sink.take().len(), 1);
     // The ClientHello is lost: the PTO makes probes due and queues its bytes again as lost data.
     let pto = conn.next_deadline().unwrap();
-    conn.on_deadline(pto);
+    conn.on_deadline(pto, None);
     assert!(conn.recovery.probes_due(Space::Initial) > 0);
     let spent = TxLimits {
         max_bytes: 0,
         ..limits(pto)
     };
-    let outcome = conn.poll_transmit(&spent, &mut sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&spent, &mut sink, &mut InlineSealer, None);
     // The grant refuses the lost data's own start but never a probe, which the lost data joins.
     assert!(outcome.datagrams > 0, "{outcome:?}");
     let probe = sink.take().remove(0).data;
@@ -2108,7 +2115,7 @@ fn a_short_credit_goes_to_the_start_packet_before_any_joiner() {
         mut server,
     } = accepted(&setup);
     let mut sink = VecSink::new(1500);
-    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(outcome.stop, Stop::Amplification);
     drop(sink.take());
     // A client PING makes the Initial ACK due while Handshake CRYPTO data is still queued.
@@ -2125,7 +2132,7 @@ fn a_short_credit_goes_to_the_start_packet_before_any_joiner() {
                 as u64
     );
     server.path.sent = 3 * server.path.received - credit;
-    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(outcome.datagrams, 1);
     // The datagram holds the packet its start was admitted for.
     let datagram = sink.take().remove(0).data;
@@ -2149,6 +2156,7 @@ fn window_full_before_validation() -> Accepted {
         &limits(accepted.now),
         &mut VecSink::new(1500),
         &mut InlineSealer,
+        None,
     );
     assert_eq!(filled.stop, Stop::Cwnd, "{filled:?}");
     accepted
@@ -2167,7 +2175,12 @@ fn a_write_check_with_an_ack_due_and_short_credit_does_not_count_as_cwnd_blocked
         mut server,
     } = window_full_before_validation();
     short_credit(&mut server);
-    let idle = server.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer);
+    let idle = server.poll_transmit(
+        &limits(now),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
     assert!(idle.cwnd_blocked, "with nothing due: {idle:?}");
     let ping = Forge {
         len: 1200,
@@ -2175,7 +2188,12 @@ fn a_write_check_with_an_ack_due_and_short_credit_does_not_count_as_cwnd_blocked
     };
     deliver(&mut server, now, client_addr(), ping.seal(&client));
     short_credit(&mut server);
-    let check = server.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer);
+    let check = server.poll_transmit(
+        &limits(now),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
     assert!(server.bytes_in_flight() >= server.stats().cwnd);
     assert_eq!((check.datagrams, check.stop), (0, Stop::Amplification));
     // mvfst's write check returns on the due ACK before it looks at the window.
@@ -2189,19 +2207,29 @@ fn a_write_check_with_probes_due_and_short_credit_does_not_count_as_cwnd_blocked
     } = window_full_before_validation();
     let sent = server.path.sent;
     short_credit(&mut server);
-    let idle = server.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer);
+    let idle = server.poll_transmit(
+        &limits(now),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
     assert!(idle.cwnd_blocked, "with nothing due: {idle:?}");
     // The credit left after the flight arms the PTO.
     server.path.sent = sent;
     let pto = server.next_deadline().unwrap();
-    server.on_deadline(pto);
+    server.on_deadline(pto, None);
     assert!(
         Space::ALL
             .into_iter()
             .any(|space| server.recovery.probes_due(space) > 0)
     );
     short_credit(&mut server);
-    let check = server.poll_transmit(&limits(pto), &mut VecSink::new(1500), &mut InlineSealer);
+    let check = server.poll_transmit(
+        &limits(pto),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
     assert!(server.bytes_in_flight() >= server.stats().cwnd);
     assert_eq!((check.datagrams, check.stop), (0, Stop::Amplification));
     // mvfst's write check returns on the due probes before it looks at the window.
@@ -2233,7 +2261,7 @@ fn a_close_waits_for_credit_that_holds_its_frame() {
     // the 1-RTT CLOSE with its reason.
     server.path.sent = 3 * server.path.received - 200;
     let mut sink = VecSink::new(1500);
-    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     let sent = sink.take();
     assert_eq!(sent.len(), 1);
     assert_eq!(
@@ -2246,7 +2274,7 @@ fn a_close_waits_for_credit_that_holds_its_frame() {
     assert_eq!(server.stats().tx_inconsistent, 0);
     // The client's next datagram brings the credit the CLOSE needs.
     deliver(&mut server, now, client_addr(), vec![0; 1200]);
-    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(outcome.datagrams, 1);
     let opened = open_own(&server, &sink.take().remove(0).data);
     assert_eq!(opened.len(), 1);
@@ -2273,7 +2301,7 @@ fn a_closing_connection_sends_no_packet_without_its_close() {
     let credit = server.min_packet_len(Space::Initial) as u64 + 11;
     server.path.sent = 3 * server.path.received - credit;
     let mut sink = VecSink::new(1500);
-    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     // While closing, an ACK goes out only in a packet with the CLOSE (RFC 9000).
     for datagram in sink.take() {
         for (ty, plaintext) in open_own(&server, &datagram.data) {
@@ -2283,7 +2311,7 @@ fn a_closing_connection_sends_no_packet_without_its_close() {
     assert_eq!((outcome.datagrams, outcome.stop), (0, Stop::Amplification));
     assert_eq!(server.stats().tx_inconsistent, 0);
     deliver(&mut server, now, client_addr(), vec![0; 1200]);
-    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(outcome.datagrams, 1);
     let opened = open_own(&server, &sink.take().remove(0).data);
     assert_eq!(opened.len(), 3);
@@ -2327,7 +2355,7 @@ fn stream_data_at_write_keys_with(
 /// Makes `conn` transmit at `now`; returns why the attempt stopped and the datagrams.
 fn attempt(conn: &mut Connection, now: Instant) -> (Stop, Vec<Vec<u8>>) {
     let mut sink = VecSink::new(1500);
-    let outcome = conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     (
         outcome.stop,
         sink.take().into_iter().map(|d| d.data).collect(),
@@ -2451,7 +2479,7 @@ fn a_server_sends_its_stream_data_after_the_flight_it_sends_again() {
         .unwrap();
     // The flight is lost: the PTO queues its CRYPTO data again as lost data.
     let pto = server.next_deadline().unwrap();
-    server.on_deadline(pto);
+    server.on_deadline(pto, None);
     assert!(server.sources.crypto[Space::Handshake.index()].has_lost());
     deliver(&mut server, pto, client_addr(), vec![0; 1200]);
     let (_, datagrams) = attempt(&mut server, pto);
@@ -2592,7 +2620,7 @@ fn a_held_server_that_closes_sends_its_close_without_its_flight() {
         Bytes::from_static(b"refused"),
     );
     let mut sink = VecSink::new(1500);
-    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(outcome.datagrams, 1);
     let opened = open_own(&server, &sink.take().remove(0).data);
     assert!(!opened.is_empty());
@@ -2675,6 +2703,7 @@ fn rtt_samples_run_to_when_the_ack_arrived() {
             meta: &meta,
             data: &mut data,
         }],
+        None,
     );
     assert_eq!(summary.packets, 1);
     // The sample ends when the ACK was received, as RFC 9002 defines it.
@@ -2701,6 +2730,7 @@ fn an_ack_that_arrived_after_its_batch_time_ends_its_rtt_sample_at_the_batch_tim
             meta: &meta,
             data: &mut data,
         }],
+        None,
     );
     assert_eq!(summary.packets, 1);
     assert_eq!(client.recovery.rtt().latest(), Duration::from_millis(100));
@@ -2732,6 +2762,7 @@ fn a_packet_buffered_for_its_keys_keeps_its_arrival_for_the_ack_delay_after_the_
             meta: &arrived_from(client, arrived),
             data: &mut one_rtt,
         }],
+        None,
     );
     assert_eq!(summary.buffered, 1);
     let summary = server.recv_batch(
@@ -2740,13 +2771,14 @@ fn a_packet_buffered_for_its_keys_keeps_its_arrival_for_the_ack_delay_after_the_
             meta: &arrived_from(client, later),
             data: &mut rest,
         }],
+        None,
     );
     assert!(server.handshake.complete);
     assert_eq!(summary.packets, 2, "the Handshake packet and the PING");
     // The server's ACK of the PING, sent then, counts from the PING's arrival, in units of
     // 2^3 µs, the default ack_delay_exponent.
     let mut sink = VecSink::new(1500);
-    server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer, None);
     let delays: Vec<VarInt> = sink
         .take()
         .iter()
@@ -2771,7 +2803,7 @@ fn a_server_arms_its_pto_when_its_credit_covers_a_handshake_probe() {
         mut server,
     } = accepted(&Setup::default());
     let mut sink = VecSink::new(1500);
-    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     drop(sink.take());
     // The client acknowledges the server's Initial but does not send a Handshake packet, so the
     // address stays unvalidated with only Handshake data in flight.
@@ -2923,7 +2955,12 @@ fn every_ack_frame_received_is_counted() {
 fn write_and_transmit(conn: &mut Connection, id: StreamId, at: Instant) {
     let mut data = Bytes::from_static(b"twelve bytes");
     conn.stream(id).unwrap().send(&mut data).unwrap();
-    conn.poll_transmit(&limits(at), &mut VecSink::new(1500), &mut InlineSealer);
+    conn.poll_transmit(
+        &limits(at),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
 }
 
 #[test]
@@ -2951,9 +2988,14 @@ fn the_loss_timer_moves_with_every_transmit_of_ack_eliciting_data() {
         "a later write moves it"
     );
     let fired = later + pto;
-    client.on_deadline(fired);
+    client.on_deadline(fired, None);
     assert_eq!(client.recovery.pto_period(Space::Data), 2 * pto);
-    client.poll_transmit(&limits(fired), &mut VecSink::new(1500), &mut InlineSealer);
+    client.poll_transmit(
+        &limits(fired),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
     assert_eq!(
         loss_timer(client),
         Some(fired + 2 * pto),
@@ -3288,7 +3330,7 @@ fn a_draining_or_drained_connection_drops_packets_as_closed_on_its_side() {
         let now = pair.now;
         let summary = deliver(draining, now, from, packet.clone());
         assert_eq!(summary.dropped_for(reason), 1, "draining: {reason:?}");
-        draining.on_deadline(draining.next_deadline().expect("a draining deadline"));
+        draining.on_deadline(draining.next_deadline().expect("a draining deadline"), None);
         assert_eq!(draining.state, State::Drained);
         let summary = deliver(draining, now, from, packet);
         assert_eq!(summary.dropped_for(reason), 1, "drained: {reason:?}");
@@ -3348,7 +3390,7 @@ fn an_application_close_before_confirmation_goes_out_in_every_keyed_space() {
         Bytes::from_static(b"bye"),
     );
     let mut sink = VecSink::new(1500);
-    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(outcome.datagrams, 1);
     let datagram = sink.take().remove(0).data;
     let opened = open_own(&server, &datagram);
@@ -3391,7 +3433,7 @@ fn a_dropped_datagram_is_lost_at_once_and_its_ack_sent_again() {
         now, mut server, ..
     } = accepted(&Setup::default());
     let mut sink = VecSink::new(1500);
-    let first = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let first = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     let sent_packets: usize = sink
         .take()
         .iter()
@@ -3399,7 +3441,7 @@ fn a_dropped_datagram_is_lost_at_once_and_its_ack_sent_again() {
         .sum();
     let acks = |server: &Connection| server.sources.ack[Space::Initial.index()].log.frames.len();
     assert_eq!(acks(&server), 1);
-    let idle = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let idle = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!((idle.datagrams, idle.stop), (0, Stop::Idle));
     server.on_tx_report(
         now,
@@ -3428,7 +3470,7 @@ fn a_dropped_datagram_is_lost_at_once_and_its_ack_sent_again() {
         "a dropped datagram's packets are not losses"
     );
     // The CRYPTO data goes out again at once, with the Initial ACK.
-    let again = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let again = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(again.datagrams, first.datagrams);
     assert_eq!(acks(&server), 2);
     drop(sink.take());
@@ -3448,13 +3490,13 @@ fn a_seal_failure_sends_nothing_and_keeps_the_crypto_data() {
     let (epoch, mut pair) = start(Setup::default().pair());
     let conn = pair.client.conn_mut();
     let mut sink = VecSink::new(1500);
-    let outcome = conn.poll_transmit(&limits(epoch), &mut sink, &mut Refusing);
+    let outcome = conn.poll_transmit(&limits(epoch), &mut sink, &mut Refusing, None);
     assert_eq!((outcome.datagrams, outcome.stop), (0, Stop::Inconsistent));
     assert!(sink.take().is_empty());
     assert_eq!(conn.recovery.space(Space::Initial).next_pn(), 0);
     assert_eq!(conn.stats().sent_packets, 0);
     // The ClientHello went back to its buffer: the next attempt sends it.
-    let outcome = conn.poll_transmit(&limits(epoch), &mut sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&limits(epoch), &mut sink, &mut InlineSealer, None);
     assert_eq!(outcome.datagrams, 1);
     assert_eq!(conn.recovery.space(Space::Initial).next_pn(), 1);
     drop(sink.take());
@@ -3591,7 +3633,12 @@ fn send_on(conn: &mut Connection, id: StreamId, len: usize, now: Instant) -> u64
     let first = next_pn(conn);
     let mut data = Bytes::from(vec![0x5a; len]);
     assert_eq!(conn.stream(id).unwrap().send(&mut data), Ok(len));
-    conn.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer);
+    conn.poll_transmit(
+        &limits(now),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
     next_pn(conn) - first
 }
 
@@ -3613,7 +3660,12 @@ fn an_ack_frame_covering_a_run_of_one_streams_packets_reindexes_it_once() {
     // More than the initial window takes, so that ten full packets fill it.
     let mut data = Bytes::from(vec![0x5a; 16_000]);
     server.stream(id).unwrap().send(&mut data).unwrap();
-    server.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer);
+    server.poll_transmit(
+        &limits(now),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
     assert_eq!(next_pn(server), first + 10, "ten packets fill the window");
     let sent = server.stream_send_buf(id).unwrap().sent_end();
     let ack = ack_frame(client, next_pn(client) + 10, first..=first + 9, &[]);
@@ -3652,8 +3704,12 @@ fn an_ack_frame_covering_more_than_65535_bytes_of_one_stream_acknowledges_them_i
     let mut data = Bytes::from(vec![0x5a; 200_000]);
     loop {
         server.stream(id).unwrap().send(&mut data).unwrap();
-        let attempt =
-            server.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer);
+        let attempt = server.poll_transmit(
+            &limits(now),
+            &mut VecSink::new(1500),
+            &mut InlineSealer,
+            None,
+        );
         if attempt.datagrams == 0 {
             break;
         }
@@ -4039,7 +4095,8 @@ fn run_ack_twins(seed: u64, side: Side, steps: u64, seen: &mut AckRunsSeen) -> [
             };
             let (had_lost, datagrams) = on_twins(&mut twins, side, &at, |conn, _| {
                 let had_lost = conn.sources.streams.streams.lost() > 0;
-                let sent = conn.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer);
+                let sent =
+                    conn.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer, None);
                 (had_lost, sent.datagrams)
             });
             seen.retransmits += usize::from(had_lost && datagrams > 0);
@@ -4075,7 +4132,7 @@ fn run_ack_twins(seed: u64, side: Side, steps: u64, seen: &mut AckRunsSeen) -> [
         assert_twins_agree(&mut twins, side, &opened, &at);
         on_twins(&mut twins, side, &at, |conn, _| {
             if conn.next_deadline().is_some_and(|deadline| deadline <= now) {
-                conn.on_deadline(now);
+                conn.on_deadline(now, None);
             }
         });
         let after = on_twins(&mut twins, side, &at, |conn, _| outstanding(conn));

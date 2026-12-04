@@ -69,6 +69,7 @@ use mvfstr_proto::Side;
 use mvfstr_proto::SlotId;
 use mvfstr_proto::Stop;
 use mvfstr_proto::StreamId;
+use mvfstr_proto::TapBuf;
 use mvfstr_proto::TimestampRequest;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::TxClass;
@@ -80,6 +81,7 @@ use mvfstr_proto::streams::recv_buf::RecvBuffer;
 use mvfstr_proto::streams::send_buf::FrameKind;
 use mvfstr_proto::streams::send_buf::FrameWriter;
 use mvfstr_proto::streams::send_buf::SendBuffer;
+use mvfstr_proto::tap;
 use mvfstr_proto::testing::Loss;
 use mvfstr_proto::testing::Pair;
 use mvfstr_proto::testing::PairConfig;
@@ -253,7 +255,7 @@ fn buffer_copies(pair: &mut Pair) -> usize {
     let server = pair.server.conn_mut();
     let before = ALLOCATIONS.with(Cell::get);
     for data in &mut copies {
-        let summary = server.recv_batch(now, &mut [RxDatagram { meta: &meta, data }]);
+        let summary = server.recv_batch(now, &mut [RxDatagram { meta: &meta, data }], None);
         assert_eq!((summary.buffered, summary.packets), (1, 0));
     }
     let allocations = ALLOCATIONS.with(Cell::get) - before;
@@ -282,7 +284,7 @@ fn buffer_client_copies(pair: &mut Pair) -> usize {
     let client = pair.client.conn_mut();
     let before = ALLOCATIONS.with(Cell::get);
     for data in &mut copies {
-        let summary = client.recv_batch(now, &mut [RxDatagram { meta: &meta, data }]);
+        let summary = client.recv_batch(now, &mut [RxDatagram { meta: &meta, data }], None);
         assert_eq!((summary.buffered, summary.packets), (1, 0));
     }
     let allocations = ALLOCATIONS.with(Cell::get) - before;
@@ -371,7 +373,7 @@ fn resume_with_0rtt_copies(
     let kept = server.take_counters().buffered_zero_rtt;
     let before = ALLOCATIONS.with(Cell::get);
     for data in &mut datagrams {
-        let summary = server.recv_batch(now, &mut [RxDatagram { meta: &meta, data }]);
+        let summary = server.recv_batch(now, &mut [RxDatagram { meta: &meta, data }], None);
         assert_eq!(
             (summary.buffered, summary.packets, summary.dropped()),
             (0, 0, 0)
@@ -390,7 +392,7 @@ fn resume_with_0rtt_copies(
         };
         let before = ALLOCATIONS.with(Cell::get);
         server
-            .tls_deliver(now, step)
+            .tls_deliver(now, step, None)
             .expect("the server takes the host's step");
         replay += ALLOCATIONS.with(Cell::get) - before;
     }
@@ -486,7 +488,7 @@ fn client_initial(config: &PairConfig, now: Instant, seed: u64) -> Vec<u8> {
         epoch: None,
     };
     let mut sink = VecSink::new(1500);
-    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
     sink.take().remove(0).data
 }
 
@@ -663,11 +665,11 @@ fn a_datagram_from_shared_parts_is_queued_and_sealed_without_allocating() {
     let client = pair.client.conn_mut();
     // A first datagram warms up the queue and the sent-packet records.
     client.send_datagram(&parts, order, None).unwrap();
-    client.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    client.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
     // An attempt that seals a PING does not allocate, even with a debug build's checks.
     client.ping();
     let before = ALLOCATIONS.with(Cell::get);
-    client.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    client.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
     let ping = ALLOCATIONS.with(Cell::get) - before;
     assert_eq!(ping, 0, "an attempt that seals a PING does not allocate");
     sink.lens.clear();
@@ -679,7 +681,7 @@ fn a_datagram_from_shared_parts_is_queued_and_sealed_without_allocating() {
         "queuing keeps the parts"
     );
     let before = ALLOCATIONS.with(Cell::get);
-    let outcome = client.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    let outcome = client.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
     let datagram = ALLOCATIONS.with(Cell::get) - before;
     assert_eq!(outcome.datagrams, 1);
     assert!(usize::from(sink.lens[0]) > 2 + 40 + 600, "{:?}", sink.lens);
@@ -780,7 +782,8 @@ impl SegmentSink for SlotSink {
 /// Drives a connected pair by hand, one instant at a time, as a driver would: each side routes
 /// and receives what arrived in batches of up to [`BATCH`] datagrams, fires a due deadline,
 /// drains its events, and then runs its application and transmits until an attempt sends
-/// nothing. A paced side transmits again when its pacer releases the next run. Its census counts
+/// nothing. A paced side transmits again when its pacer releases the next run. The server's calls
+/// take its instrumentation buffer, which is drained at the end of each instant. Its census counts
 /// those calls on one side; the links and the copies between them and the sinks are not counted.
 struct Driver {
     census: Census,
@@ -793,6 +796,10 @@ struct Driver {
     largest_batch: usize,
     /// The attempts of the counted side that the pacer stopped while the census was on.
     paced: usize,
+    /// The server's instrumentation buffer.
+    tap: TapBuf,
+    /// The groups drained from it.
+    drained: usize,
 }
 
 impl Driver {
@@ -807,7 +814,14 @@ impl Driver {
             pacing: [None; 2],
             largest_batch: 0,
             paced: 0,
+            tap: TapBuf::default(),
+            drained: 0,
         }
+    }
+
+    /// Returns the buffer `side`'s calls take.
+    fn tap(tap: &mut TapBuf, side: Side) -> Option<&mut TapBuf> {
+        (side == Side::Server).then_some(tap)
     }
 
     /// Runs instant after instant until `done` holds after one.
@@ -861,9 +875,10 @@ impl Driver {
                 &mut peer.endpoint,
                 peer.key,
             );
+            let tap = Self::tap(&mut self.tap, side);
             self.census.count(side, || {
                 if conn.next_deadline().is_some_and(|at| at <= now) {
-                    conn.on_deadline(now);
+                    conn.on_deadline(now, tap);
                 }
                 while conn.poll_event().is_some() {}
                 while let Some(event) = conn.poll_endpoint_event() {
@@ -881,6 +896,10 @@ impl Driver {
                 }
             }
         }
+        let (tap, drained) = (&mut self.tap, &mut self.drained);
+        self.census.count(Side::Server, || {
+            tap.drain(|records, _| *drained += tap::groups(records).count());
+        });
     }
 
     /// Hands `side` the datagrams that have arrived.
@@ -922,7 +941,9 @@ impl Driver {
                 .map(|(data, meta)| RxDatagram { meta, data })
                 .collect();
             let conn = peer.conn.as_mut().expect("the peer has a connection");
-            self.census.count(side, || conn.recv_batch(now, &mut rx));
+            let tap = Self::tap(&mut self.tap, side);
+            self.census
+                .count(side, || conn.recv_batch(now, &mut rx, tap));
         }
     }
 
@@ -945,8 +966,9 @@ impl Driver {
         let conn = peer.conn.as_mut().expect("the peer has a connection");
         let mut sent = false;
         loop {
+            let tap = Self::tap(&mut self.tap, side);
             let outcome = self.census.count(side, || {
-                conn.poll_transmit(&limits, sink, &mut InlineSealer)
+                conn.poll_transmit(&limits, sink, &mut InlineSealer, tap)
             });
             self.pacing[index] = outcome.pacing_at;
             if self.census.on && side == self.census.side && matches!(outcome.stop, Stop::Pacing(_))
@@ -1064,6 +1086,7 @@ impl Bulk {
             sent(pair) >= start + warm_up
         });
         driver.census.on = true;
+        driver.drained = 0;
         let (start, consumed, before) = (sent(&pair), self.consumed(), pair.server.conn().stats());
         let begun = pair.now;
         driver.run_until(&mut pair, &mut |side, conn| self.run(side, conn), |pair| {
@@ -1085,6 +1108,7 @@ impl Bulk {
             acks: after.acks_received - before.acks_received,
             lost: after.lost_packets - before.lost_packets,
             elapsed: pair.now - begun,
+            drained: driver.drained,
         }
     }
 }
@@ -1127,10 +1151,17 @@ struct Window {
     lost: u64,
     /// How long the counted window lasted.
     elapsed: Duration,
+    /// The instrumentation groups drained while it was on.
+    drained: usize,
 }
 
-/// Runs the census of a bulk transfer on one stream, as [`Bulk::census`] does.
-fn bulk_census(mut pair: Pair, side: Side, warm_up: u64, counted: u64) -> Window {
+/// The mask of the census with instrumentation: the base bits and the send bit.
+const TAP_MASK: u16 = tap::mask::BASE | tap::mask::SENT;
+
+/// Runs the census of a bulk transfer on one stream, as [`Bulk::census`] does, with the server's
+/// instrumentation mask at `mask`.
+fn bulk_census(mut pair: Pair, side: Side, warm_up: u64, counted: u64, mask: u16) -> Window {
+    pair.server.conn_mut().set_tap_mask(mask);
     Bulk::start(&mut pair).census(pair, side, warm_up, counted)
 }
 
@@ -1143,14 +1174,20 @@ fn lose_one_in_100(pair: &mut Pair) {
 
 #[test]
 fn census_bulk_send_with_ack_processing_allocates_nothing() {
-    let window = bulk_census(connected(census_config()), Side::Server, 2000, 2000);
-    assert!(window.acks > 0, "the server processes ACKs");
-    assert_eq!(window.allocations, 0, "bulk send with ACK processing");
+    for mask in [0, TAP_MASK] {
+        let window = bulk_census(connected(census_config()), Side::Server, 2000, 2000, mask);
+        assert!(window.acks > 0, "the server processes ACKs");
+        assert_eq!(window.drained > 0, mask != 0, "records with mask {mask:#x}");
+        assert_eq!(
+            window.allocations, 0,
+            "bulk send with ACK processing, mask {mask:#x}"
+        );
+    }
 }
 
 #[test]
 fn census_bulk_receive_with_consume_in_batches_of_64() {
-    let window = bulk_census(connected(census_config()), Side::Client, 2000, 2048);
+    let window = bulk_census(connected(census_config()), Side::Client, 2000, 2048, 0);
     assert_eq!(
         window.largest_batch, BATCH,
         "the client receives full batches"
@@ -1161,16 +1198,22 @@ fn census_bulk_receive_with_consume_in_batches_of_64() {
 
 #[test]
 fn census_a_loss_and_retransmit_cycle_allocates_nothing() {
-    let mut pair = connected(census_config());
-    // The losses run through the warm-up and the counted packets.
-    lose_one_in_100(&mut pair);
-    let window = bulk_census(pair, Side::Server, 2000, 2000);
-    assert!(
-        window.lost >= 10,
-        "the server declares packets lost: {}",
-        window.lost
-    );
-    assert_eq!(window.allocations, 0, "a loss and retransmit cycle");
+    for mask in [0, TAP_MASK] {
+        let mut pair = connected(census_config());
+        // The losses run through the warm-up and the counted packets.
+        lose_one_in_100(&mut pair);
+        let window = bulk_census(pair, Side::Server, 2000, 2000, mask);
+        assert!(
+            window.lost >= 10,
+            "the server declares packets lost: {}",
+            window.lost
+        );
+        assert_eq!(window.drained > 0, mask != 0, "records with mask {mask:#x}");
+        assert_eq!(
+            window.allocations, 0,
+            "a loss and retransmit cycle, mask {mask:#x}"
+        );
+    }
 }
 
 #[test]
@@ -1180,7 +1223,7 @@ fn census_bulk_send_bbr3_paced_allocates_nothing() {
             .congestion_control(CongestionControl::Bbr3)
             .pacing(true),
     );
-    let window = bulk_census(connected(config), Side::Server, 2000, 11_000);
+    let window = bulk_census(connected(config), Side::Server, 2000, 11_000, 0);
     assert!(window.acks > 0, "the server processes ACKs");
     assert!(window.paced > 0, "the pacer holds the server's runs");
     // BBRv3 probes for bandwidth 2 to 3 s after its probe cycle starts, which is early in the
@@ -1216,7 +1259,7 @@ fn census_bulk_receive_under_one_percent_loss() {
     // The bytes after each lost datagram arrive before its retransmission, so the client
     // reassembles them out of order.
     lose_one_in_100(&mut pair);
-    let window = bulk_census(pair, Side::Client, 2000, 2048);
+    let window = bulk_census(pair, Side::Client, 2000, 2048, 0);
     assert!(
         window.lost >= 10,
         "the server declares packets lost: {}",
@@ -1259,7 +1302,7 @@ fn v2_census_config() -> PairConfig {
 #[test]
 fn census_bulk_send_under_the_version_2_layout_allocates_nothing() {
     // The server routes each of the client's short headers to its connection on the way.
-    let window = bulk_census(connected(v2_census_config()), Side::Server, 2000, 2000);
+    let window = bulk_census(connected(v2_census_config()), Side::Server, 2000, 2000, 0);
     assert!(window.acks > 0, "the server processes ACKs");
     assert_eq!(
         window.allocations, 0,
@@ -1403,7 +1446,7 @@ fn census_an_advertised_ack_with_receive_timestamps_allocates_nothing() {
         let server = pair.server.conn_mut();
         let pn = next_one_rtt_pn(server);
         server.ping();
-        server.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        server.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
         assert_eq!(sink.lens.len(), 1, "the PING goes out");
         sink.lens.clear();
         // An ACK_RECEIVE_TIMESTAMPS of the PING, with a timestamp for it.
@@ -1425,6 +1468,7 @@ fn census_an_advertised_ack_with_receive_timestamps_allocates_nothing() {
                     meta: &meta,
                     data: &mut data,
                 }],
+                None,
             )
         });
         assert_eq!(summary.packets, 1);

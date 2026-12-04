@@ -43,6 +43,7 @@ use crate::sources::path::ALTERNATE;
 use crate::sources::path::CHALLENGES;
 use crate::sources::path::CURRENT;
 use crate::sources::path::PathSlot;
+use crate::tap::TapBuf;
 
 /// The alternate path: the previous path while a migration is validated, or an address the peer
 /// probes from.
@@ -205,7 +206,12 @@ impl<P: Prioritizer> Connection<P> {
     /// validated, a migration is reported and resets congestion control and the RTT estimate
     /// unless only the port changed; a path first validated without a full-size challenge is
     /// validated again, now that its credit allows one.
-    pub(super) fn on_path_response(&mut self, now: Instant, data: [u8; 8]) {
+    pub(super) fn on_path_response(
+        &mut self,
+        now: Instant,
+        data: [u8; 8],
+        tap: Option<&mut TapBuf>,
+    ) {
         let Some((slot, full_size)) = self.sources.path.answered(data) else {
             return;
         };
@@ -231,7 +237,11 @@ impl<P: Prioritizer> Connection<P> {
                     &self.recovery,
                     &mut self.rng,
                 );
-                self.app_limited = false;
+                let cx = self.tap_cx(now);
+                self.app_limited = 0;
+                if let Some(buf) = self.tap.app(tap) {
+                    self.tap.change(buf, cx, 0);
+                }
             }
             self.drop_alt();
             self.push_event(ConnEvent::Path(PathEvent::Migrated {

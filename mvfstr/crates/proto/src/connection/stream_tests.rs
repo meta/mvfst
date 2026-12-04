@@ -3430,7 +3430,7 @@ fn the_census_counts_plug_calls_per_default_round() {
     let first = conn.recovery.space(Space::Data).next_pn();
     let mut sink = VecSink::new(1500);
     while conn
-        .poll_transmit(&limits, &mut sink, &mut InlineSealer)
+        .poll_transmit(&limits, &mut sink, &mut InlineSealer, None)
         .stop
         == Stop::BatchFull
     {}
@@ -3770,7 +3770,7 @@ fn pull_ready_follows_the_wire_schedulers_turns_within_an_incremental_bucket() {
         if wire_order(conn) == [b, a] {
             break;
         }
-        conn.poll_transmit(&one, &mut sink, &mut InlineSealer);
+        conn.poll_transmit(&one, &mut sink, &mut InlineSealer, None);
     }
     assert_eq!(wire_order(conn), [b, a]);
     assert_eq!(pull_ready_ids(conn), [b, a]);
@@ -3803,7 +3803,7 @@ fn incremental_streams_take_turns_of_one_datagram_and_join_behind_the_rotation()
         if !wire_order(conn).contains(&x) {
             break;
         }
-        conn.poll_transmit(&one, &mut sink, &mut InlineSealer);
+        conn.poll_transmit(&one, &mut sink, &mut InlineSealer, None);
     }
     assert_eq!(
         wire_order(conn),
@@ -3834,7 +3834,7 @@ fn incremental_streams_take_turns_of_one_datagram_and_join_behind_the_rotation()
         if wire_order(conn) != [b, x, d, a] {
             break;
         }
-        conn.poll_transmit(&one, &mut sink, &mut InlineSealer);
+        conn.poll_transmit(&one, &mut sink, &mut InlineSealer, None);
     }
     assert_eq!(wire_order(conn), [x, d, a, b], "after a datagram of `b`");
 }

@@ -251,7 +251,7 @@ pub(super) fn server_ping(pair: &mut Pair, now: Instant) -> u64 {
     let pn = server.recovery.space(Space::Data).next_pn();
     server.sources.ping.queue();
     let mut sink = VecSink::new(1500);
-    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(
         server.recovery.space(Space::Data).next_pn(),
         pn + 1,
@@ -368,7 +368,7 @@ fn losses_count_in_the_stats_by_threshold_over_the_connections_life() {
         .space(Space::Data)
         .loss_time()
         .expect("should wait for the time threshold");
-    server.on_deadline(lost_at);
+    server.on_deadline(lost_at, None);
     assert_eq!(lifetime_losses(&mut pair), (3, 2), "by the loss timer");
 }
 
@@ -392,7 +392,7 @@ fn a_loss_the_timer_finds_counts_by_time_and_its_late_ack_as_spurious() {
         .space(Space::Data)
         .loss_time()
         .expect("should wait for the time threshold");
-    server.on_deadline(at);
+    server.on_deadline(at, None);
     assert_eq!(losses(&server.take_counters()), (1, 1, 0));
     ack_to_server(&mut pair, at, 1, first..=second);
     assert_eq!(pair.server.conn_mut().take_counters().spurious_losses, 1);
@@ -410,7 +410,7 @@ fn a_probe_timeout_counts_a_pto() {
         let at = server
             .next_deadline()
             .expect("should wait for the probe timeout");
-        server.on_deadline(at);
+        server.on_deadline(at, None);
         ptos += server.take_counters().ptos;
         if ptos > 0 {
             break;
@@ -431,7 +431,7 @@ fn a_probe_timeout_and_its_probe_packets_stay_in_the_stats_after_the_counters_ar
         at = server
             .next_deadline()
             .expect("should wait for the probe timeout");
-        server.on_deadline(at);
+        server.on_deadline(at, None);
         if server.recovery.pto_count() > 0 {
             break;
         }
@@ -440,13 +440,13 @@ fn a_probe_timeout_and_its_probe_packets_stay_in_the_stats_after_the_counters_ar
     let data = |server: &Connection| server.recovery.space(Space::Data).next_pn();
     let before_probes = data(server);
     let mut sink = VecSink::new(1500);
-    server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer, None);
     let probes = data(server) - before_probes;
     assert_eq!(server.recovery.probes_due(Space::Data), 0);
     assert_eq!(probes, 2, "the default pto_probes, each probe a PING");
     // An ack-eliciting packet once no probe is due is not a probe.
     server.sources.ping.queue();
-    server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer, None);
     assert_eq!(data(server), before_probes + probes + 1);
     drop(sink.take());
     server.take_counters();
@@ -476,7 +476,7 @@ fn stream_bytes_a_probe_carries_again_do_not_count_as_retransmissions() {
     stream.finish().unwrap();
     let first = server.recovery.space(Space::Data).next_pn();
     let mut sink = VecSink::new(1500);
-    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     server.take_counters();
     let retransmitted = server.stats().retransmitted_bytes;
     // The client does not acknowledge the packet, so the probe timeout fires and a probe carries
@@ -487,8 +487,8 @@ fn stream_bytes_a_probe_carries_again_do_not_count_as_retransmissions() {
         at = server
             .next_deadline()
             .expect("should wait for the probe timeout");
-        server.on_deadline(at);
-        server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+        server.on_deadline(at, None);
+        server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer, None);
         let counters = server.take_counters();
         counted.ptos += counters.ptos;
         counted.retransmissions += counters.retransmissions;
@@ -537,7 +537,7 @@ fn packets_loss_detection_declares_lost_count_as_retransmitted_for_the_connectio
         .space(Space::Data)
         .loss_time()
         .expect("should wait for the time threshold");
-    server.on_deadline(deadline);
+    server.on_deadline(deadline, None);
     assert_eq!(server.stats().retransmitted_packets - before, 4);
     assert!(first < last);
 }
@@ -635,7 +635,7 @@ fn stream_bytes_sent_again_after_a_detected_loss_count_as_retransmitted_bytes() 
     assert_eq!(server.stream(id).unwrap().send(&mut data), Ok(100));
     let lost = server.recovery.space(Space::Data).next_pn();
     let mut sink = VecSink::new(1500);
-    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     let before = server.stats().retransmitted_bytes;
     server_ping(&mut pair, now);
     server_ping(&mut pair, now);
@@ -645,7 +645,7 @@ fn stream_bytes_sent_again_after_a_detected_loss_count_as_retransmitted_bytes() 
     // The packet threshold declares the stream's packet lost.
     ack_to_server(&mut pair, later, 0, last..=last);
     let server = pair.server.conn_mut();
-    server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer, None);
     assert_eq!(server.stats().retransmitted_bytes - before, 100);
 }
 
@@ -663,12 +663,12 @@ fn a_stream_counts_the_frames_that_carried_its_new_bytes_or_its_fin_once() {
     };
     let first = server.recovery.space(Space::Data).next_pn();
     let mut sink = VecSink::new(1500);
-    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     let packets = server.recovery.space(Space::Data).next_pn() - first;
     assert!(packets > 1, "3,000 bytes take more than one packet");
     assert_eq!(new_data(server), packets);
     server.stream(id).unwrap().finish().unwrap();
-    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(new_data(server), packets + 1, "the FIN alone");
     server_ping(&mut pair, now);
     server_ping(&mut pair, now);
@@ -678,7 +678,7 @@ fn a_stream_counts_the_frames_that_carried_its_new_bytes_or_its_fin_once() {
     ack_to_server(&mut pair, later, 0, last..=last);
     let server = pair.server.conn_mut();
     let before = server.stats().retransmitted_bytes;
-    server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer, None);
     assert!(server.stats().retransmitted_bytes > before);
     assert_eq!(
         new_data(server),
@@ -697,7 +697,7 @@ fn a_stream_counts_the_packets_loss_detection_declared_lost_with_its_bytes() {
     assert_eq!(server.stream(id).unwrap().send(&mut data), Ok(100));
     let losses = |server: &mut Connection| server.stream(id).unwrap().send_counts().unwrap().losses;
     let mut sink = VecSink::new(1500);
-    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     server_ping(&mut pair, now);
     server_ping(&mut pair, now);
     let last = server_ping(&mut pair, now);
@@ -706,7 +706,7 @@ fn a_stream_counts_the_packets_loss_detection_declared_lost_with_its_bytes() {
     ack_to_server(&mut pair, at, 0, last..=last);
     let server = pair.server.conn_mut();
     assert_eq!(losses(server), 1);
-    server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer, None);
 
     // Nothing more is acknowledged, so a probe carries the bytes again without a loss.
     let mut ptos = 0;
@@ -714,8 +714,8 @@ fn a_stream_counts_the_packets_loss_detection_declared_lost_with_its_bytes() {
         at = server
             .next_deadline()
             .expect("should wait for the probe timeout");
-        server.on_deadline(at);
-        server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+        server.on_deadline(at, None);
+        server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer, None);
         ptos += server.take_counters().ptos;
         if ptos > 0 {
             break;
@@ -727,7 +727,7 @@ fn a_stream_counts_the_packets_loss_detection_declared_lost_with_its_bytes() {
     let mut more = Bytes::from(vec![8; 100]);
     assert_eq!(server.stream(id).unwrap().send(&mut more), Ok(100));
     let start = server.tx_seq;
-    let sent = server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+    let sent = server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer, None);
     assert!(sent.datagrams > 0);
     let tx = TxSeqRange {
         start,
@@ -762,7 +762,7 @@ fn crypto_bytes_sent_again_after_a_loss_count_as_a_retransmission() {
     ack_to_server(&mut pair, later, 0, last..=last);
     let server = pair.server.conn_mut();
     let mut sink = VecSink::new(1500);
-    server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer);
+    server.poll_transmit(&limits(later), &mut sink, &mut InlineSealer, None);
     let counters = server.take_counters();
     assert_eq!((counters.lost, counters.retransmissions), (1, 1));
 }
@@ -830,7 +830,7 @@ impl TwoStreams {
         let server = self.server();
         let first = server.recovery.space(Space::Data).next_pn();
         let mut sink = VecSink::new(1500);
-        server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer);
+        server.poll_transmit(&limits(at), &mut sink, &mut InlineSealer, None);
         first..server.recovery.space(Space::Data).next_pn()
     }
 
@@ -873,7 +873,7 @@ impl TwoStreams {
                 .server()
                 .next_deadline()
                 .expect("should wait for the probe timeout");
-            self.server().on_deadline(at);
+            self.server().on_deadline(at, None);
             let sent = self.transmit(at);
             if self.take().ptos > 0 {
                 return (at, sent);

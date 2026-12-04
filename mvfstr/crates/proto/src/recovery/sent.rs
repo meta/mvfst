@@ -455,6 +455,8 @@ pub struct SentPackets {
     /// [`SentFlags::OFF_PATH`].
     off_path_bytes: u64,
     ack_eliciting_in_flight: u32,
+    /// The bytes of the packets `ack_eliciting_in_flight` counts.
+    ack_eliciting_bytes_in_flight: u64,
     last_ack_eliciting: Option<u64>,
     loss_time: Option<u64>,
     /// In-flight records declared lost by loss detection and still in the ring.
@@ -515,6 +517,7 @@ impl SentPackets {
             path_from: 0,
             off_path_bytes: 0,
             ack_eliciting_in_flight: 0,
+            ack_eliciting_bytes_in_flight: 0,
             last_ack_eliciting: None,
             loss_time: None,
             declared_lost: 0,
@@ -631,6 +634,7 @@ impl SentPackets {
         }
         if flags.contains(SentFlags::ACK_ELICITING) {
             self.ack_eliciting_in_flight += 1;
+            self.ack_eliciting_bytes_in_flight += u64::from(size);
             self.last_ack_eliciting = Some(time_sent);
         }
         Ok(())
@@ -776,6 +780,7 @@ impl SentPackets {
         }
         if pkt.flags.contains(SentFlags::ACK_ELICITING) {
             self.ack_eliciting_in_flight -= 1;
+            self.ack_eliciting_bytes_in_flight -= u64::from(pkt.size);
         }
     }
 
@@ -989,6 +994,7 @@ impl SentPackets {
         self.bytes_in_flight = 0;
         self.off_path_bytes = 0;
         self.ack_eliciting_in_flight = 0;
+        self.ack_eliciting_bytes_in_flight = 0;
         self.last_ack_eliciting = None;
         self.loss_time = None;
         self.declared_lost = 0;
@@ -1139,6 +1145,16 @@ impl SentPackets {
     /// Returns the number of ack-eliciting packets neither acknowledged nor declared lost.
     pub fn ack_eliciting_in_flight(&self) -> u32 {
         self.ack_eliciting_in_flight
+    }
+
+    /// Returns the bytes of the ack-eliciting packets neither acknowledged nor declared lost.
+    pub fn ack_eliciting_bytes_in_flight(&self) -> u64 {
+        self.ack_eliciting_bytes_in_flight
+    }
+
+    /// Returns the tx_seq of the oldest record the ring holds, resolved or not.
+    pub fn front_tx_seq(&self) -> Option<u64> {
+        self.pkts.front().map(|pkt| pkt.tx_seq)
     }
 
     /// Returns when the most recent ack-eliciting packet was sent.

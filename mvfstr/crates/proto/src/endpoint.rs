@@ -1883,12 +1883,14 @@ impl<P: Prioritizer> Endpoint<P> {
             .map_err(|e| AcceptError::Tls(rustls_error(e)))?;
         let meta = incoming.meta;
         let mut datagram = incoming.datagram;
+        // No mask can be set before the connection exists, so the first datagram writes no record.
         let summary = conn.recv_batch(
             cx.now,
             &mut [RxDatagram {
                 meta: &meta,
                 data: &mut datagram,
             }],
+            None,
         );
         self.counters.count_accept(&summary);
         // Anyone can forge the datagram, so the endpoint keeps state only once a packet opens.
@@ -1923,6 +1925,7 @@ impl<P: Prioritizer> Endpoint<P> {
                     meta: &meta,
                     data: &mut data,
                 }],
+                None,
             );
             self.counters.count_accept(&summary);
             self.pools.datagrams.recycle(data);
@@ -2363,7 +2366,7 @@ mod tests {
             max_bytes: u32::MAX,
             epoch: None,
         };
-        conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
         sink.take().remove(0).data
     }
 
@@ -2429,7 +2432,7 @@ mod tests {
             max_bytes: u32::MAX,
             epoch: None,
         };
-        conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
         let datagram = sink.take().remove(0).data;
         let incoming = incoming(server.route(now, &meta(now), &datagram));
         let accepted: Connection<Plug> = server
@@ -2888,7 +2891,7 @@ mod tests {
                 max_bytes: u32::MAX,
                 epoch: None,
             };
-            conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+            conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
             let first = sink.take().remove(0).data;
             let Ok(Header::Protected(header)) = Header::parse(&first, 8) else {
                 panic!("a long header");
@@ -4103,6 +4106,7 @@ mod tests {
                 meta: &server_meta,
                 data: &mut data,
             }],
+            None,
         );
         let event = conn.poll_event();
         assert_eq!(
@@ -4367,6 +4371,7 @@ mod tests {
                 meta: &server_meta,
                 data: &mut data,
             }],
+            None,
         );
         assert_eq!(
             conn.poll_event(),
@@ -4416,6 +4421,7 @@ mod tests {
                 meta: &server_meta,
                 data: &mut data,
             }],
+            None,
         );
         assert_eq!(
             conn.poll_event(),
@@ -4525,6 +4531,7 @@ mod tests {
                 meta: &server_meta,
                 data: &mut data,
             }],
+            None,
         );
         assert_eq!(
             conn.poll_event(),

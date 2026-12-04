@@ -96,7 +96,7 @@ fn deliver_batch(conn: &mut Connection, now: Instant, mut datagrams: Vec<Vec<u8>
         .zip(&metas)
         .map(|(data, meta)| RxDatagram { meta, data })
         .collect();
-    conn.recv_batch(now, &mut rx)
+    conn.recv_batch(now, &mut rx, None)
 }
 
 /// Returns the readable bytes of a stream, flattened.

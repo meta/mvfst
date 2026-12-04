@@ -320,7 +320,12 @@ fn cubic_undoes_a_reduction_whose_losses_prove_spurious() {
     let id = client.open_stream(Dir::Uni, ORDER).unwrap();
     let mut data = Bytes::from(pattern(6_000));
     client.stream(id).unwrap().send(&mut data).unwrap();
-    client.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer);
+    client.poll_transmit(
+        &limits(now),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
     let last = client.recovery.space(Space::Data).next_pn() - 1;
     assert!(last >= first + 3, "packets {first}..={last}");
     let cwnd = client.stats().cwnd;
@@ -351,7 +356,12 @@ fn cubic_undoes_a_reduction_whose_losses_prove_spurious() {
 fn send_more(conn: &mut Connection, id: StreamId, len: usize, now: Instant) -> TxOutcome {
     let mut data = Bytes::from(pattern(len));
     assert_eq!(conn.stream(id).unwrap().send(&mut data), Ok(len));
-    conn.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer)
+    conn.poll_transmit(
+        &limits(now),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    )
 }
 
 #[test]
@@ -687,7 +697,7 @@ fn a_probe_carries_the_oldest_data_before_new_data_of_a_more_urgent_stream() {
 fn sent_at(pair: &mut Pair, now: Instant) -> Vec<Vec<Seen>> {
     let mut sink = VecSink::new(1500);
     let conn = pair.client.conn_mut();
-    conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     sink.take()
         .iter()
         .map(|d| frames_in(conn, &d.data))
@@ -700,7 +710,7 @@ fn until_probes(pair: &mut Pair) -> Instant {
     loop {
         let conn = pair.client.conn_mut();
         let at = conn.next_deadline().expect("a timer");
-        conn.on_deadline(at);
+        conn.on_deadline(at, None);
         if conn.recovery.probes_due(Space::Data) > 0 {
             return at;
         }
@@ -870,7 +880,12 @@ fn a_probe_passes_over_stop_sending_of_ended_receive_halves_to_the_oldest_data_s
 /// Makes one attempt by the client at `now` and discards its datagrams.
 fn attempt(pair: &mut Pair, now: Instant) -> TxOutcome {
     let conn = pair.client.conn_mut();
-    conn.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer)
+    conn.poll_transmit(
+        &limits(now),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    )
 }
 
 /// Returns a pair whose paced client has `f`'s settings and a window of 100 datagrams, one RTT
@@ -900,7 +915,7 @@ fn attempt_runs(pair: &mut Pair, now: Instant) -> (TxOutcome, Vec<Vec<SentDatagr
         max_segments: 44,
         ..limits(now)
     };
-    let outcome = conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
     let mut runs: Vec<Vec<SentDatagram>> = Vec::new();
     for datagram in sink.take() {
         match runs.last_mut() {
@@ -1080,13 +1095,13 @@ fn only_the_attempt_that_sends_the_last_due_probe_counts_as_cwnd_blocked() {
     let mut pair = window_full();
     let conn = pair.client.conn_mut();
     let pto = conn.next_deadline().unwrap();
-    conn.on_deadline(pto);
+    conn.on_deadline(pto, None);
     assert_eq!(conn.recovery.probes_due(Space::Data), 2);
     let one = TxLimits {
         max_segments: 1,
         ..limits(pto)
     };
-    let mut probe = || conn.poll_transmit(&one, &mut VecSink::new(1500), &mut InlineSealer);
+    let mut probe = || conn.poll_transmit(&one, &mut VecSink::new(1500), &mut InlineSealer, None);
     let first = probe();
     assert_eq!((first.datagrams, first.stop), (1, Stop::BatchFull));
     assert!(!first.cwnd_blocked, "with a probe still due: {first:?}");
@@ -1262,7 +1277,7 @@ fn probe_datagrams_take_no_pacing_tokens() {
     // The discarded datagrams are not acknowledged, so the PTO comes long after the pacer's clock.
     let conn = pair.client.conn_mut();
     let pto = conn.next_deadline().unwrap();
-    conn.on_deadline(pto);
+    conn.on_deadline(pto, None);
     assert_eq!(conn.recovery.probes_due(Space::Data), 2);
     let (outcome, runs) = attempt_runs(&mut pair, pto);
     // The two full-size probes in an unpaced run, then the data after them in runs of its
@@ -1449,7 +1464,7 @@ fn bbr3_restarting_probe_bw_from_idle_paces_the_attempt_at_the_restart_rate() {
     pacer.set_rate(NonZeroU64::new(1_000_000).unwrap());
     let now = pair.now;
     let mut sink = VecSink::new(1500);
-    let outcome = conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     let mut runs: Vec<(TxSeqRange, u64)> = Vec::new();
     for datagram in sink.take() {
         match runs.last_mut() {

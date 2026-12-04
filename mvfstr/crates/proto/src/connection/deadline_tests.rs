@@ -133,7 +133,7 @@ fn the_first_half_serves_the_other_timers_and_leaves_a_due_probe_timeout_to_the_
         Some(loss_at),
         "the probe timeout is still armed"
     );
-    server.on_loss_deadline(at);
+    server.on_loss_deadline(at, None);
     assert_eq!(server.take_counters().ptos, 1);
     assert!(
         probes(server)[Space::Data.index()] > 0,
@@ -156,9 +156,9 @@ fn the_two_halves_in_order_do_what_on_deadline_does() {
         server.take_counters();
         if halves {
             server.on_deadline_except_loss(at);
-            server.on_loss_deadline(at);
+            server.on_loss_deadline(at, None);
         } else {
-            server.on_deadline(at);
+            server.on_deadline(at, None);
         }
         let since = |deadline: Option<Instant>| deadline.map(|d| d - base);
         (
@@ -189,7 +189,7 @@ fn the_second_half_reads_the_timer_again_when_it_runs() {
     // The acknowledgment is processed between the halves, as one already waiting in a socket is.
     ack_to_server(&mut pair, at, 0, ping..=ping);
     let server = pair.server.conn_mut();
-    server.on_loss_deadline(at);
+    server.on_loss_deadline(at, None);
     assert_eq!(
         server.take_counters().ptos,
         0,
@@ -204,6 +204,6 @@ fn the_second_half_reads_the_timer_again_when_it_runs() {
     let again = server
         .loss_deadline()
         .expect("the ping arms the probe timeout");
-    server.on_loss_deadline(again);
+    server.on_loss_deadline(again, None);
     assert_eq!(server.take_counters().ptos, 1);
 }

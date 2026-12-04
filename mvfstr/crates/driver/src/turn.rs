@@ -2707,7 +2707,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     entry.conn.on_deadline_except_loss(now);
                     self.hold_loss(key, entry);
                 } else {
-                    entry.conn.on_deadline(now);
+                    entry.conn.on_deadline(now, None);
                     entry.rx_or_timer = true;
                 }
                 self.mark_dirty(key, entry);
@@ -2753,7 +2753,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 served += 1;
                 self.with_entry(key, "deadline", |entry| {
                     entry.loss = LossStep::Free;
-                    entry.conn.on_loss_deadline(now);
+                    entry.conn.on_loss_deadline(now, None);
                     entry.rx_or_timer = true;
                     self.mark_dirty(key, entry);
                     self.queue_app(key, entry);
@@ -4129,7 +4129,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     fn deliver_one(&self, key: ConnKey, now: Instant, meta: &RxMeta, data: &mut [u8]) {
         self.with_entry(key, "receive", |entry| {
             let datagram = RxDatagram { meta, data };
-            let summary = entry.conn.recv_batch(now, &mut [datagram]);
+            let summary = entry.conn.recv_batch(now, &mut [datagram], None);
             self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
             self.stats.borrow_mut().summary(&summary);
             self.after_receive(key, entry, summary.tls_due);
@@ -4326,7 +4326,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     .map(|(_, _, meta, data)| RxDatagram { meta, data }),
             );
             self.with_entry(key, "receive", |entry| {
-                let summary = entry.conn.recv_batch(now, &mut datagrams);
+                let summary = entry.conn.recv_batch(now, &mut datagrams, None);
                 self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
                 self.stats.borrow_mut().summary(&summary);
                 self.after_receive(key, entry, summary.tls_due);
@@ -4625,7 +4625,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             });
             // The connection counts the bytes of every datagram it takes, dropped ones too.
             let before = conn.recv_bytes();
-            let summary = conn.recv_batch(now, &mut datagrams);
+            let summary = conn.recv_batch(now, &mut datagrams, None);
             let bytes = conn.recv_bytes() - before;
             tls_due = summary.tls_due;
             self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
@@ -4801,7 +4801,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 // Queued first, so a step that closes the connection leaves the cancel to the TLS
                 // phase's check.
                 self.queue_tls(key, entry);
-                if entry.conn.tls_deliver(now, step).is_ok() {
+                if entry.conn.tls_deliver(now, step, None).is_ok() {
                     self.after_tls(key, entry);
                 }
             });
@@ -4841,7 +4841,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             let TlsPoll::Ready(step) = self.call_host(tls, |host| host.handle(id, input)) else {
                 break;
             };
-            delivered |= entry.conn.tls_deliver(pass.now, step).is_ok();
+            delivered |= entry.conn.tls_deliver(pass.now, step, None).is_ok();
         }
         entry.tls_queued = stopped;
         if delivered {
@@ -5260,7 +5260,7 @@ fn attempt<B: Backend>(
         epoch: caps.release.epoch(),
     };
     let mut sink = backend.sink(key);
-    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer)
+    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None)
 }
 
 /// What the transmit phases of a driver did, for tests.

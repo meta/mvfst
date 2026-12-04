@@ -7906,7 +7906,7 @@ fn transmit(conn: &mut Connection, now: Instant) -> Vec<Vec<u8>> {
         max_bytes: u32::MAX,
         epoch: None,
     };
-    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
     sink.take().into_iter().map(|sent| sent.data).collect()
 }
 
@@ -7953,7 +7953,7 @@ fn client_initial(
 /// Returns the datagram `conn` sends again when its first probe timeout fires.
 fn retransmission(conn: &mut Connection) -> Vec<u8> {
     let at = conn.next_deadline().expect("a probe timeout");
-    conn.on_deadline(at);
+    conn.on_deadline(at, None);
     transmit(conn, at).swap_remove(0)
 }
 

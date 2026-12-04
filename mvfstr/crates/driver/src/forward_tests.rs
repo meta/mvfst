@@ -240,7 +240,7 @@ impl Group {
             max_bytes: u32::MAX,
             epoch: None,
         };
-        conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
         let initial = sink.take().swap_remove(0).data;
         assert_eq!(initial[6..14], dcid, "the Initial carries the chosen ID");
         initial

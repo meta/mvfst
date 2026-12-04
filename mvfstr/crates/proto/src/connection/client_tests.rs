@@ -220,7 +220,7 @@ fn client_datagrams(pair: &Pair) -> Vec<Vec<u8>> {
 /// Makes the client transmit and returns the datagrams.
 fn transmit(conn: &mut Connection, now: Instant) -> Vec<Vec<u8>> {
     let mut sink = VecSink::new(1500);
-    conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    conn.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     sink.take().into_iter().map(|sent| sent.data).collect()
 }
 
@@ -230,7 +230,7 @@ fn cid(byte: u8) -> ConnectionId {
 
 /// Builds a Retry from the server to `conn` naming `scid` and carrying `token`, its tag computed
 /// over `odcid`.
-fn retry_packet(
+pub(super) fn retry_packet(
     conn: &Connection,
     scid: ConnectionId,
     token: &[u8],
@@ -951,7 +951,7 @@ fn a_client_follows_a_retry() {
     // Every later Initial carries the token, through PTOs.
     for _ in 0..2 {
         let now = client.next_deadline().unwrap();
-        client.on_deadline(now);
+        client.on_deadline(now, None);
         let sent = transmit(client, now);
         assert!(!sent.is_empty());
         for datagram in &sent {

@@ -53,6 +53,7 @@ use crate::SegmentSink;
 use crate::ServerConfig;
 use crate::SlotId;
 use crate::Stop;
+use crate::TapBuf;
 use crate::Tick;
 use crate::TlsConnId;
 use crate::TlsHost;
@@ -467,6 +468,11 @@ pub struct Peer {
     pub sink: VecSink,
     /// The TLS host of a connection whose handshake runs outside it.
     pub tls: Option<HostedTls>,
+    /// The buffer every entry point the pair calls passes, tagged with `key`: the records the
+    /// connection wrote under its mask.
+    pub tap: TapBuf,
+    /// The mask each connection the peer starts or accepts from now on gets.
+    pub tap_mask: u16,
     rng: TestRng,
 }
 
@@ -513,6 +519,8 @@ impl Peer {
             drops: Vec::new(),
             sink: VecSink::new(max_datagram),
             tls: None,
+            tap: TapBuf::default(),
+            tap_mask: 0,
             rng: TestRng::new(seed),
         }
     }
@@ -657,7 +665,7 @@ impl Pair {
             unix_now: self.unix_now,
             rng: &mut client.rng,
         };
-        let conn = client
+        let mut conn = client
             .endpoint
             .connect(
                 &mut cx,
@@ -668,6 +676,7 @@ impl Pair {
                 ConnOptions::default(),
             )
             .expect("the client config creates a connection");
+        conn.set_tap_mask(client.tap_mask);
         client.conn = Some(conn);
     }
 
@@ -836,7 +845,7 @@ impl Pair {
                         unix_now,
                         rng: &mut peer.rng,
                     };
-                    let conn = peer
+                    let mut conn = peer
                         .endpoint
                         .accept(
                             &mut cx,
@@ -846,6 +855,7 @@ impl Pair {
                             ConnOptions::default(),
                         )
                         .expect("the server accepts the Initial");
+                    conn.set_tap_mask(peer.tap_mask);
                     peer.conn = Some(conn);
                 }
                 Route::Stateless(reply) => self.to_client.send(now, reply.datagram().to_vec()),
@@ -887,6 +897,8 @@ impl Pair {
         let now = self.now;
         let peer = self.peer(side);
         let id = TlsConnId(u64::from(peer.key.index));
+        peer.tap.set_conn(peer.key.index, peer.key.generation);
+        let tap = &mut peer.tap;
         let (Some(conn), Some(tls)) = (peer.conn.as_mut(), peer.tls.as_mut()) else {
             return false;
         };
@@ -901,7 +913,7 @@ impl Pair {
         }
         while tls.held.front().is_some_and(|(at, _)| *at <= now) {
             if let Some((_, step)) = tls.held.pop_front() {
-                let _ = conn.tls_deliver(now, step);
+                let _ = conn.tls_deliver(now, step, Some(&mut *tap));
                 progress = true;
             }
         }
@@ -914,18 +926,20 @@ impl Pair {
                 tls.held.push_back((now + tls.latency, step));
                 break;
             }
-            let _ = conn.tls_deliver(now, step);
+            let _ = conn.tls_deliver(now, step, Some(&mut *tap));
         }
         progress
     }
 
     fn fire_deadline(&mut self, side: Side) -> bool {
         let now = self.now;
-        let Some(conn) = self.peer(side).conn.as_mut() else {
+        let peer = self.peer(side);
+        peer.tap.set_conn(peer.key.index, peer.key.generation);
+        let Some(conn) = peer.conn.as_mut() else {
             return false;
         };
         if conn.next_deadline().is_some_and(|at| at <= now) {
-            conn.on_deadline(now);
+            conn.on_deadline(now, Some(&mut peer.tap));
             return true;
         }
         false
@@ -935,11 +949,17 @@ impl Pair {
         let limits = self.limits();
         let now = self.now;
         let peer = self.peer(side);
+        peer.tap.set_conn(peer.key.index, peer.key.generation);
         let Some(conn) = peer.conn.as_mut() else {
             return false;
         };
         loop {
-            let outcome = conn.poll_transmit(&limits, &mut peer.sink, &mut InlineSealer);
+            let outcome = conn.poll_transmit(
+                &limits,
+                &mut peer.sink,
+                &mut InlineSealer,
+                Some(&mut peer.tap),
+            );
             peer.outcomes.push(outcome);
             if outcome.stop != Stop::BatchFull {
                 break;
@@ -1001,6 +1021,7 @@ fn rx_meta(src: SocketAddr, dst: SocketAddr, now: Instant, len: usize) -> RxMeta
 
 /// Hands one receive batch to the peer's connection.
 fn recv(peer: &mut Peer, now: Instant, src: SocketAddr, mut batch: Vec<Vec<u8>>) {
+    peer.tap.set_conn(peer.key.index, peer.key.generation);
     let Some(conn) = peer.conn.as_mut() else {
         return;
     };
@@ -1016,7 +1037,7 @@ fn recv(peer: &mut Peer, now: Instant, src: SocketAddr, mut batch: Vec<Vec<u8>>)
         .zip(&metas)
         .map(|(data, meta)| RxDatagram { meta, data })
         .collect();
-    let summary = conn.recv_batch(now, &mut datagrams);
+    let summary = conn.recv_batch(now, &mut datagrams, Some(&mut peer.tap));
     peer.recvs.push(summary);
 }
 

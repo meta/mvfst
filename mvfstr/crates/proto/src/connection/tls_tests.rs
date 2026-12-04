@@ -271,7 +271,7 @@ fn a_receive_that_closes_the_connection_says_when_its_host_has_state_to_cancel()
     );
     assert_eq!(log.borrow().cancels, 1);
     let now = pair.now;
-    let summary = pair.server.conn_mut().recv_batch(now, &mut []);
+    let summary = pair.server.conn_mut().recv_batch(now, &mut [], None);
     assert!(!summary.tls_due, "the host has nothing left once cancelled");
 }
 
@@ -533,7 +533,7 @@ fn closing_while_the_host_works_cancels_its_work_and_refuses_its_step() {
     server.close(now, AppCode(VarInt::from_u32(1)), Bytes::new());
     assert!(server.tls_input().is_none());
     assert_eq!(
-        server.tls_deliver(now, TlsStep::default()),
+        server.tls_deliver(now, TlsStep::default(), None),
         Err(TlsDeliverError::Closed)
     );
     pair.step();
@@ -772,7 +772,7 @@ fn a_step_for_a_connection_that_waits_for_none_is_refused() {
     let client = pair.client.conn_mut();
     let before = client.now;
     assert_eq!(
-        client.tls_deliver(later, TlsStep::default()),
+        client.tls_deliver(later, TlsStep::default(), None),
         Err(TlsDeliverError::NotPending),
         "an inline client"
     );
@@ -785,7 +785,7 @@ fn a_step_for_a_connection_that_waits_for_none_is_refused() {
     let server = pair.server.conn_mut();
     let before = server.now;
     assert_eq!(
-        server.tls_deliver(later, TlsStep::default()),
+        server.tls_deliver(later, TlsStep::default(), None),
         Err(TlsDeliverError::NotPending),
         "an External server whose host answered every input"
     );
@@ -892,7 +892,7 @@ fn a_step_whose_transport_parameters_fail_validation_closes_the_connection() {
     step.peer_transport_params = Some(Vec::new());
     let now = pair.now;
     let server = pair.server.conn_mut();
-    assert_eq!(server.tls_deliver(now, step), Ok(()));
+    assert_eq!(server.tls_deliver(now, step, None), Ok(()));
     let events: Vec<_> = std::iter::from_fn(|| server.poll_event()).collect();
     let code = TransportErrorCode::TRANSPORT_PARAMETER_ERROR;
     let closed = ConnEvent::Closed {
@@ -982,7 +982,7 @@ fn stream_bytes_that_wait_for_a_hosts_step_are_published_by_the_step() {
     for packet in packets {
         assert_eq!(deliver(server, now, src, packet).buffered, 1);
     }
-    assert_eq!(server.tls_deliver(now, step), Ok(()));
+    assert_eq!(server.tls_deliver(now, step, None), Ok(()));
     assert!(server.handshake.complete);
     let stream = server.stream(id).expect("the client's stream is open");
     let segments = stream.readable().segment_count();
@@ -1056,7 +1056,7 @@ fn a_hosts_step_paces_at_the_rate_the_packets_it_opens_leave() {
     } = held_with_acks_and_credit();
     let server = pair.server.conn_mut();
     let before = format!("{:?}", server.pacer);
-    assert_eq!(server.tls_deliver(at, step), Ok(()));
+    assert_eq!(server.tls_deliver(at, step, None), Ok(()));
     assert!(server.handshake.complete);
     let mut current = server.pacer.clone();
     current.set_rate(server.cc.pacing_rate(server.recovery.rtt().smoothed()));
@@ -1082,7 +1082,7 @@ fn a_hosts_step_wakes_the_senders_the_credit_it_opens_unblocks() {
     } = held_with_acks_and_credit();
     let server = pair.server.conn_mut();
     assert_eq!(server.readiness().collect::<Vec<_>>(), []);
-    assert_eq!(server.tls_deliver(at, step), Ok(()));
+    assert_eq!(server.tls_deliver(at, step, None), Ok(()));
     assert_eq!(
         server.readiness().collect::<Vec<_>>(),
         [(stream, StreamReady::Writable)],
@@ -1097,7 +1097,7 @@ fn a_hosts_step_moves_the_connection_clock_to_its_time() {
     } = held_with_acks_and_credit();
     let later = at + Duration::from_millis(10);
     let server = pair.server.conn_mut();
-    assert_eq!(server.tls_deliver(later, step), Ok(()));
+    assert_eq!(server.tls_deliver(later, step, None), Ok(()));
     assert_eq!(server.now, later);
 }
 

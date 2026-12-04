@@ -41,6 +41,7 @@
 //! | `cid` | connection IDs and their layouts, reset tokens, the connection RNG |
 //! | `token` | Retry and NEW_TOKEN tokens in mvfst's format |
 //! | [`events`] | connection, stream and endpoint events |
+//! | [`tap`] | instrumentation records and the buffer they are written into |
 //! | [`testing`] | deterministic in-memory pair harness |
 
 #![forbid(unsafe_code)]
@@ -56,6 +57,7 @@ pub mod pacer;
 pub mod receive;
 pub mod recovery;
 pub mod streams;
+pub mod tap;
 pub mod testing;
 pub mod transmit;
 
@@ -171,6 +173,7 @@ pub use streams::SendOrder;
 pub use streams::StreamError;
 pub use streams::StreamMut;
 pub use streams::StreamSendCounts;
+pub use tap::TapBuf;
 pub use token::NEW_TOKEN_LIFETIME;
 pub use token::RETRY_TOKEN_LIFETIME;
 pub use token::TokenCipher;

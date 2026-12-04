@@ -370,7 +370,7 @@ mod tests {
             max_bytes: u32::MAX,
             epoch: None,
         };
-        conn.poll_transmit(&limits, &mut sink, &mut InlineSealer);
+        conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None);
         sink.take()
             .into_iter()
             .map(|datagram| datagram.data)

@@ -60,6 +60,12 @@ mod share_tests;
 mod stream_tests;
 mod streams;
 #[cfg(test)]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "a one-element array of ranges is an ACK frame with one range"
+)]
+mod tap_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tls_tests;
@@ -167,6 +173,11 @@ use crate::streams::conn::StreamState;
 use crate::streams::guard::StreamCounters;
 use crate::streams::recv_buf::PagePool;
 use crate::streams::recv_buf::RecvBuffer;
+use crate::tap::Cx;
+use crate::tap::LossTap;
+use crate::tap::TapBuf;
+use crate::tap::TapState;
+use crate::tap::cause;
 use crate::token::TokenCipher;
 
 /// The smallest datagram every QUIC path carries, and the least a datagram carrying a client's
@@ -435,9 +446,9 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     integrity_exceeded: bool,
     recovery: LossRecovery,
     cc: Cc,
-    /// Whether the last transmit attempt left the window underused for want of data, so ACKs do
-    /// not grow it.
-    app_limited: bool,
+    /// Why the last transmit attempt left the window underused for want of data, so ACKs do not
+    /// grow it: [`reason`](crate::tap::reason) bits, 0 when it did not.
+    app_limited: u8,
     pacer: Pacer,
     /// H_conn, how far ahead of now paced runs are built, fixed at creation.
     horizon: Duration,
@@ -475,6 +486,8 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     sent_frames: [Vec<crate::recovery::SentFrame>; 3],
     /// The sequence number of the next datagram built.
     tx_seq: u64,
+    /// The instrumentation mask and the state its records continue from.
+    tap: TapState,
     /// The DATAGRAM frames (RFC 9221) received and not yet read.
     datagrams_received: datagram::RecvQueue,
     /// What [`stats`](Self::stats) reports from the connection's own counts.
@@ -680,7 +693,7 @@ impl<P: Prioritizer> Connection<P> {
             integrity_exceeded: false,
             recovery,
             cc,
-            app_limited: false,
+            app_limited: 0,
             pacer,
             horizon: setup.horizon,
             path: PathCredit::default(),
@@ -707,6 +720,7 @@ impl<P: Prioritizer> Connection<P> {
             tls_out: Vec::new(),
             sent_frames: Default::default(),
             tx_seq: 0,
+            tap: TapState::default(),
             datagrams_received: datagram::RecvQueue::new(config.datagram_recv_queue()),
             stats: StatsCounts::default(),
             counters: ConnCounters {
@@ -738,9 +752,17 @@ impl<P: Prioritizer> Connection<P> {
     /// protection, decrypts in place, discards duplicates, dispatches frames, and makes the
     /// once-per-batch ACK decision. `now` is the batch's processing time; each datagram's
     /// receive time comes from its [`RxMeta`](crate::RxMeta).
-    pub fn recv_batch(&mut self, now: Instant, datagrams: &mut [RxDatagram<'_>]) -> RecvSummary {
+    ///
+    /// With a mask set ([`set_tap_mask`](Self::set_tap_mask)), the connection writes its records
+    /// into `tap`, as every entry point that takes one does.
+    pub fn recv_batch(
+        &mut self,
+        now: Instant,
+        datagrams: &mut [RxDatagram<'_>],
+        tap: Option<&mut TapBuf>,
+    ) -> RecvSummary {
         self.now = self.now.max(now);
-        let summary = self.receive(now, datagrams);
+        let summary = self.receive(now, datagrams, tap);
         self.refresh_pacing_rate();
         self.wake_writable();
         summary
@@ -769,7 +791,12 @@ impl<P: Prioritizer> Connection<P> {
     /// packets the keys open. A step that fails the handshake, such as one with an alert, closes
     /// the connection. Call `tls_input` again afterwards, since the step may leave another input
     /// ready.
-    pub fn tls_deliver(&mut self, now: Instant, step: TlsStep) -> Result<(), TlsDeliverError> {
+    pub fn tls_deliver(
+        &mut self,
+        now: Instant,
+        step: TlsStep,
+        mut tap: Option<&mut TapBuf>,
+    ) -> Result<(), TlsDeliverError> {
         if self.state != State::Open {
             return Err(TlsDeliverError::Closed);
         }
@@ -795,7 +822,7 @@ impl<P: Prioritizer> Connection<P> {
                     self.tls_host = HostState::Idle;
                 }
                 match self.feed_tls() {
-                    Ok(()) => self.replay_after_tls(now),
+                    Ok(()) => self.replay_after_tls(now, tap.as_deref_mut()),
                     Err(error) => self.close_on_error(now, error),
                 }
             }
@@ -803,7 +830,7 @@ impl<P: Prioritizer> Connection<P> {
         // A server's step can confirm the handshake outside a received packet, and a later packet
         // may never come, so the step discards the Handshake keys, as RFC 9001 requires.
         if self.handshake.confirmed {
-            self.discard_space(Space::Handshake, now);
+            self.discard_space(Space::Handshake, now, tap);
         }
         self.refresh_pacing_rate();
         self.wake_writable();
@@ -858,6 +885,7 @@ impl<P: Prioritizer> Connection<P> {
         limits: &TxLimits,
         sink: &mut S,
         sealer: &mut Z,
+        tap: Option<&mut TapBuf>,
     ) -> TxOutcome {
         debug_assert!(
             limits.epoch.is_some() || self.horizon.is_zero(),
@@ -869,7 +897,7 @@ impl<P: Prioritizer> Connection<P> {
                 .saturating_sub(self.one_rtt_overhead());
             self.sources.streams.datagrams.prune(limits.now, max_frame);
         }
-        let outcome = self.transmit(limits, sink, sealer);
+        let outcome = self.transmit(limits, sink, sealer, tap);
         self.wake_writable();
         outcome
     }
@@ -961,9 +989,9 @@ impl<P: Prioritizer> Connection<P> {
     /// Runs every timer due at `now`:
     /// [`on_deadline_except_loss`](Self::on_deadline_except_loss), then
     /// [`on_loss_deadline`](Self::on_loss_deadline).
-    pub fn on_deadline(&mut self, now: Instant) {
+    pub fn on_deadline(&mut self, now: Instant, tap: Option<&mut TapBuf>) {
         self.on_deadline_except_loss(now);
-        self.on_loss_deadline(now);
+        self.on_loss_deadline(now, tap);
     }
 
     /// Runs every timer due at `now` but the loss detection timer, which a caller may then run
@@ -1016,23 +1044,39 @@ impl<P: Prioritizer> Connection<P> {
     /// Runs the loss detection timer if it is due at `now` (RFC 9002) and the connection is open:
     /// declares the packets past the time threshold lost, or makes probes due. The timer is read
     /// again here, so an acknowledgment processed since it came due cancels or moves it.
-    pub fn on_loss_deadline(&mut self, now: Instant) {
+    pub fn on_loss_deadline(&mut self, now: Instant, tap: Option<&mut TapBuf>) {
         self.now = self.now.max(now);
         if self.state != State::Open {
             return;
         }
         let amplification_blocked = self.amplification_blocked();
+        let tap = self.tap.acks(tap);
+        let cx = self.tap_cx(now);
         let Self {
             recovery,
             sources,
             stats,
             counters,
             cc,
+            tap: state,
             ..
         } = self;
-        let outcome = recovery.on_timeout(now, amplification_blocked, |event| {
-            sources.on_packet_event(None, event, LossCause::Detected, None);
-        });
+        let outcome = match tap {
+            None => recovery.on_timeout(now, amplification_blocked, |event| {
+                sources.on_packet_event(None, event, LossCause::Detected, None);
+            }),
+            Some(buf) => {
+                let mut writer = LossTap::new(state, buf, cx, cause::TIMEOUT);
+                let outcome = recovery.on_timeout(now, amplification_blocked, |event| {
+                    writer.on_event(&event);
+                    sources.on_packet_event(None, event, LossCause::Detected, None);
+                });
+                if let TimeoutOutcome::Lost(space, _) = outcome {
+                    writer.finish(space);
+                }
+                outcome
+            }
+        };
         match outcome {
             TimeoutOutcome::Lost(_, lost) => {
                 stats.count_losses(&lost);
@@ -1549,6 +1593,27 @@ impl<P: Prioritizer> Connection<P> {
     pub fn has_counts(&mut self) -> bool {
         self.gather_counters();
         self.counters != ConnCounters::default()
+    }
+
+    /// Sets the instrumentation mask, whose bits [`tap::mask`](crate::tap::mask) lists: the
+    /// records the connection writes into the [`TapBuf`] its caller passes to an entry point. The
+    /// mask is 0 by default, and with mask 0 the connection writes nothing.
+    pub fn set_tap_mask(&mut self, mask: u16) {
+        self.tap.set_mask(mask);
+    }
+
+    /// Returns the instrumentation mask.
+    pub fn tap_mask(&self) -> u16 {
+        self.tap.mask()
+    }
+
+    /// Returns what a start record written at `now` takes from the connection.
+    fn tap_cx(&self, now: Instant) -> Cx {
+        Cx {
+            now,
+            tx_seq: self.tx_seq,
+            reason: self.app_limited,
+        }
     }
 
     /// Returns the events counted since the last call, and starts counting from zero again.
@@ -2070,13 +2135,20 @@ impl<P: Prioritizer> Connection<P> {
         [current, alternate]
     }
 
-    /// Discards the keys and all state of `space` (RFC 9001, RFC 9002).
-    fn discard_space(&mut self, space: Space, now: Instant) {
+    /// Discards the keys and all state of `space` (RFC 9001, RFC 9002). With a base bit of the
+    /// mask set, writes a Dropped group into `tap`.
+    fn discard_space(&mut self, space: Space, now: Instant, tap: Option<&mut TapBuf>) {
         let state = &mut self.spaces[space.index()];
         if state.discarded {
             return;
         }
         state.discarded = true;
+        if let Some(buf) = self.tap.base(tap) {
+            let bytes = self.recovery.space(space).ack_eliciting_bytes_in_flight();
+            let cx = self.tap_cx(now);
+            self.tap.dropped(buf, cx, space, bytes);
+        }
+        let state = &mut self.spaces[space.index()];
         state.keys = None;
         state.crypto_recv = RecvBuffer::new();
         let out_of_order = self.sources.ack[space.index()].take_out_of_order();
@@ -2527,8 +2599,8 @@ pub struct ConnCounters {
     pub ack_timestamps_extended: u32,
     /// Those of both draft-02 forms (`ack_receive_timestamps_received_draft`).
     pub ack_timestamps_draft: u32,
-    /// Instrumentation records skipped because their buffer was full. Not counted, as a
-    /// connection does not write instrumentation records.
+    /// Instrumentation records skipped because their buffer was full. Not counted, as the buffer
+    /// passed to a connection has no cap.
     pub tap_overflows: u32,
     /// RESET_STREAM frames this endpoint chose to send, by code: the application's resets, and
     /// those that answer the peer's STOP_SENDING without waiting for the application

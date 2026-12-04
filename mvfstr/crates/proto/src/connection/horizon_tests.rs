@@ -174,7 +174,7 @@ fn server_attempt_into(
         ..pair.limits()
     };
     let conn = pair.server.conn_mut();
-    let outcome = conn.poll_transmit(&limits, sink, &mut InlineSealer);
+    let outcome = conn.poll_transmit(&limits, sink, &mut InlineSealer, None);
     let mut runs: Vec<Vec<SentDatagram>> = Vec::new();
     for datagram in sink.take() {
         match runs.last_mut() {
@@ -475,7 +475,7 @@ fn an_attempt_without_a_clock_epoch_on_a_connection_with_a_horizon_is_a_caller_b
         ..pair.limits()
     };
     let conn = pair.server.conn_mut();
-    conn.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer);
+    conn.poll_transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer, None);
 }
 
 #[test]
@@ -496,12 +496,12 @@ fn an_attempt_without_a_clock_epoch_builds_nothing_ahead_of_now() {
     // Two runs of 18 leave from idle, and the next waits for its own release, 209 µs on,
     // not for that less the horizon.
     let next = t0 + 209 * US;
-    let first = conn.transmit(&limits, &mut sink, &mut InlineSealer);
+    let first = conn.transmit(&limits, &mut sink, &mut InlineSealer, None);
     assert_eq!(
         (first.datagrams, first.stop, first.pacing_at),
         (36, Stop::Pacing(next), Some(next))
     );
-    let again = conn.transmit(&limits, &mut sink, &mut InlineSealer);
+    let again = conn.transmit(&limits, &mut sink, &mut InlineSealer, None);
     assert_eq!((again.datagrams, again.stop), (0, Stop::Pacing(next)));
     let sent = sink.take();
     assert!(
@@ -527,7 +527,7 @@ fn an_attempt_without_a_clock_epoch_after_runs_were_built_ahead_is_a_caller_bug(
         ..pair.limits()
     };
     let conn = pair.server.conn_mut();
-    conn.transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer);
+    conn.transmit(&limits, &mut VecSink::new(1500), &mut InlineSealer, None);
 }
 
 /// Returns `config`'s pair after its paced server sent 256 KiB on one stream.
@@ -599,7 +599,12 @@ fn client_sends(pair: &mut Pair, id: StreamId, len: usize, now: Instant) -> (Sto
     let in_flight = conn.recovery.bytes_in_flight();
     let mut data = Bytes::from(pattern(len));
     assert_eq!(conn.stream(id).unwrap().send(&mut data), Ok(len));
-    let outcome = conn.poll_transmit(&limits(now), &mut VecSink::new(1500), &mut InlineSealer);
+    let outcome = conn.poll_transmit(
+        &limits(now),
+        &mut VecSink::new(1500),
+        &mut InlineSealer,
+        None,
+    );
     (outcome.stop, conn.recovery.bytes_in_flight() - in_flight)
 }
 

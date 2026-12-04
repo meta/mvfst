@@ -246,7 +246,7 @@ fn a_datagram_is_sealed_from_its_parts_without_an_intermediate_copy() {
         );
     }
     let mut sink = VecSink::new(1500);
-    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     let expected: Vec<u8> = parts.iter().flat_map(|part| part.iter().copied()).collect();
     assert_eq!(datagram_frames(client, &mut sink), [(expected, true)]);
 }
@@ -295,7 +295,7 @@ fn an_expired_datagram_is_dropped_before_any_packet_is_built() {
         )
         .unwrap();
     let mut sink = VecSink::new(1500);
-    client.poll_transmit(&limits(soon), &mut sink, &mut InlineSealer);
+    client.poll_transmit(&limits(soon), &mut sink, &mut InlineSealer, None);
     assert_eq!(
         datagram_frames(client, &mut sink),
         [(b"fresh".to_vec(), true)]
@@ -329,7 +329,7 @@ fn a_full_send_queue_drops_its_oldest_datagram() {
             .unwrap();
     }
     let mut sink = VecSink::new(1500);
-    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(
         datagram_frames(client, &mut sink),
         [(b"two".to_vec(), true), (b"three".to_vec(), true)]
@@ -398,7 +398,7 @@ fn datagrams_win_ties_against_streams_of_equal_order_and_wait_for_earlier_ones()
         .send_datagram(&[Bytes::from_static(b"tie")], ORDER, None)
         .unwrap();
     let mut sink = VecSink::new(1500);
-    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(
         data_frames(client, &mut sink),
         [&b"tie"[..], b"stream", b"later"]
@@ -433,7 +433,7 @@ fn a_datagram_goes_while_a_more_urgent_stream_waits_for_connection_credit() {
         .send_datagram(&[Bytes::from_static(b"later")], later, None)
         .unwrap();
     let mut sink = VecSink::new(1500);
-    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(data_frames(client, &mut sink), [&b"stream"[..], b"later"]);
 }
 
@@ -455,7 +455,7 @@ fn a_datagram_too_large_for_the_attempts_datagram_size_is_dropped_rather_than_bl
         ..limits(now)
     };
     let mut sink = VecSink::new(1500);
-    client.poll_transmit(&lim, &mut sink, &mut InlineSealer);
+    client.poll_transmit(&lim, &mut sink, &mut InlineSealer, None);
     assert_eq!(data_frames(client, &mut sink), [&b"small"[..]]);
     assert_eq!(client.datagram_stats().send_dropped, 1);
 }
@@ -484,7 +484,7 @@ fn the_datagram_allowance_is_the_congestion_window_left_after_queued_datagrams()
     // The queued frame counts with its type byte and 2-byte Length.
     assert_eq!(client.datagram_allowance(), room - 103);
     let mut sink = VecSink::new(1500);
-    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer);
+    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     assert_eq!(data_frames(client, &mut sink).len(), 1);
     assert_eq!(
         client.datagram_allowance(),
