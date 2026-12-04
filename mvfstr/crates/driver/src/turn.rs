@@ -1611,6 +1611,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         self.shared.wake_task();
     }
 
+    /// Wakes the driver without giving it any work, as a timer that fires with nothing due does.
+    #[cfg(test)]
+    pub(crate) fn wake_idle(&self) {
+        self.shared.wake_task();
+    }
+
     /// Returns how many slots in the transmit queue and the dirty list carry the current slot
     /// generation of the connection in slot `index`.
     #[cfg(test)]
@@ -2110,7 +2116,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// Runs one turn: intake, application phase, transmit, receive and the loss steps the intake
     /// held, the TLS host's calls, application phase and transmit, then decides between another
     /// turn, waiting for a wake and finishing. `entry` is the reading a poll with a work budget
-    /// took as it began, which its first turn runs at.
+    /// took as it began, which its first turn runs at. The application and transmit phases after
+    /// the first application phase run only if they have work.
     ///
     /// After a check stops a turn, the next turn starts at the phase after the one that stopped,
     /// and only a turn that starts at the intake counts as a new turn. After a transmit phase
@@ -2178,7 +2185,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     }
                 }
                 Phase::FirstApp => self.app_phase(now),
-                Phase::FirstTransmit | Phase::SecondTransmit => self.transmit_phase(at(), cx),
+                Phase::FirstTransmit | Phase::SecondTransmit => {
+                    if self.has_transmit_work() {
+                        self.transmit_phase(at(), cx);
+                    }
+                }
                 Phase::Receive => {
                     self.rx_owed.set(false);
                     self.receive(cx);
@@ -2189,7 +2200,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                         self.tls_phase(tls, (phase == start).then_some(now));
                     }
                 }
-                Phase::SecondApp => self.app_phase(at()),
+                Phase::SecondApp => {
+                    if !self.sched.borrow().app.is_empty() {
+                        self.app_phase(at());
+                    }
+                }
             }
             if self.stopped.take() {
                 #[cfg(test)]
@@ -2207,6 +2222,16 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             return Next::Again;
         }
         self.park(cx, pushing)
+    }
+
+    /// Returns whether a transmit phase has work: slots in its queue or the dirty list, or an
+    /// armed pacing wake. Runs that the server socket holds behind an EAGAIN leave through the
+    /// intake once the socket is writable.
+    fn has_transmit_work(&self) -> bool {
+        let sched = self.sched.borrow();
+        !sched.tx_queue.is_empty()
+            || !sched.dirty.is_empty()
+            || sched.timers.next_pacing().is_some()
     }
 
     /// Returns whether a unit of `kind` may run. Without a work budget, and for a poll's first
@@ -2254,20 +2279,21 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     }
 
     /// Returns the host's time. A turn reads it once for its quiesce steps, intake and first
-    /// application phase, then again for each later application or transmit phase, for a TLS phase
-    /// with connections due a call, after each batch is received, and at the end of a receive phase
-    /// that did not stop with loss steps held, so packet times, RTT samples and loss steps do not
-    /// lag by earlier work. A transmit phase also reads it for each attempt on a socket with kernel
-    /// release and each attempt of a paced connection, and before each pop from its queue while a
-    /// pacing wake is armed, until the phase's requeue cap is spent; under a work budget, only
-    /// before the pops on the wakes' turn, and once per 64 pops inside a run of stale slots. Under
-    /// a work budget, a poll also reads it as it begins, for the budget and its first turn, and a
-    /// check reads it only when it cannot reuse one of these. Under a work budget, a transmit phase
-    /// also reads it after its end-of-phase flush, and before the flush unless a check stopped the
-    /// phase. With a release hold, a transmit phase also reads it after each flush the check before
-    /// an attempt makes; while the server socket holds runs, for that check before an unpaced
-    /// attempt on a socket without kernel release or on its own; and at its end if an EAGAIN
-    /// stopped its flushes with runs held.
+    /// application phase, then again for each later application phase with connections queued and
+    /// each later transmit phase with work (see [`has_transmit_work`](Self::has_transmit_work)),
+    /// for a TLS phase with connections due a call, after each batch is received, and at the end of
+    /// a receive phase that did not stop with loss steps held, so packet times, RTT samples and
+    /// loss steps do not lag by earlier work. A transmit phase also reads it for each attempt on a
+    /// socket with kernel release and each attempt of a paced connection, and before each pop from
+    /// its queue while a pacing wake is armed, until the phase's requeue cap is spent; under a work
+    /// budget, only before the pops on the wakes' turn, and once per 64 pops inside a run of stale
+    /// slots. Under a work budget, a poll also reads it as it begins, for the budget and its first
+    /// turn, and a check reads it only when it cannot reuse one of these. Under a work budget, a
+    /// transmit phase also reads it after its end-of-phase flush, and before the flush unless a
+    /// check stopped the phase. With a release hold, a transmit phase also reads it after each
+    /// flush the check before an attempt makes; while the server socket holds runs, for that check
+    /// before an unpaced attempt on a socket without kernel release or on its own; and at its end
+    /// if an EAGAIN stopped its flushes with runs held.
     /// A receive phase also reads it as it takes datagrams from its steering inbox, if there are
     /// any, and then before each chunk of forwarded datagrams it routes and before it takes up
     /// waiting Initials, except for the first of these after a take with a reading, which uses that

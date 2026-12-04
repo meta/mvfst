@@ -626,7 +626,7 @@ fn scripted_run() -> String {
 }
 
 /// The reference hash of [`scripted_run`]'s summary, which a driver without a budget must produce.
-const SCRIPTED_RUN: u64 = 0x6fc5_486a_4700_bbbb;
+const SCRIPTED_RUN: u64 = 0x6540_12b2_4aab_53f6;
 
 #[test]
 fn without_a_budget_a_scripted_runs_record_matches_the_drivers_before_the_budget() {
@@ -967,10 +967,10 @@ fn with_no_initials_waiting_a_server_turn_reads_no_clock_in_its_receive_phase() 
     );
     assert_eq!(
         reads(&scene) - before,
-        5,
-        "one reading for the intake and the first application phase, one each for the first \
-         transmit phase, the second application phase and the second transmit phase, and one as \
-         the turn parks: {marks:?}"
+        3,
+        "one reading for the intake and the first application phase, one for the first transmit \
+         phase, and one as the turn parks; the second application and transmit phases have no \
+         work and do not read: {marks:?}"
     );
 }
 

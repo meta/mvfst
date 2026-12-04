@@ -12458,3 +12458,278 @@ fn a_wake_during_a_paced_send_runs_poll_session_by_the_next_attempt() {
         "the session's `poll_session` runs"
     );
 }
+
+/// Returns a datagram for a connection ID the server never issued, too short for a stateless
+/// reset to answer, so the server drops it and has no other work from it.
+fn unanswered_datagram() -> crate::lab::Arrival {
+    let mut datagram = vec![0x40, 0xee];
+    datagram.resize(21, 0xee);
+    crate::lab::Arrival {
+        src: SocketAddr::from(([127, 0, 0, 1], 9)),
+        stride: 21,
+        data: datagram,
+    }
+}
+
+/// Returns the host clock readings logged in `events` before the server socket's first receive
+/// that took datagrams, from that receive to the pass over its batch, and after that pass.
+fn readings_around_receive(events: &[crate::lab::NetEvent]) -> (usize, usize, usize) {
+    use crate::lab::NetEvent;
+    let received = events
+        .iter()
+        .position(|event| matches!(event, NetEvent::Recv(SERVER, n) if *n > 0))
+        .unwrap_or_else(|| panic!("the server socket received nothing: {events:?}"));
+    let passed = events
+        .iter()
+        .position(|event| *event == NetEvent::Chunk(SERVER))
+        .unwrap_or_else(|| panic!("the driver made no pass over a batch: {events:?}"));
+    let readings = |events: &[NetEvent]| {
+        events
+            .iter()
+            .filter(|event| matches!(event, NetEvent::Clock(_)))
+            .count()
+    };
+    (
+        readings(&events[..received]),
+        readings(&events[received..passed]),
+        readings(&events[passed..]),
+    )
+}
+
+/// Starts a lab whose server sessions read their peers' streams and never answer, with the lab's
+/// transport settings paced or not and `budget` as the server's work budget.
+fn quiet_lab(pacing: bool, budget: Option<WorkBudget>) -> DeadlineLab<Answering> {
+    DeadlineLab::start_with(1, lab_transport(pacing), budget, |_| {
+        Answering(Rc::default())
+    })
+}
+
+/// Returns the clock reads the server of `lab` has made and the turns it has run.
+fn reads_and_turns<S: QuicSession + 'static>(lab: &DeadlineLab<S>) -> (u64, u64) {
+    (lab.server.tx_record().clock_reads, lab.server.stats().turns)
+}
+
+#[test]
+fn an_empty_turn_reads_the_clock_as_it_starts_and_as_it_parks() {
+    let lab = quiet_lab(false, None);
+    assert!(
+        !lab.lab.queued(lab.server_task),
+        "the server waits for a wake"
+    );
+    let (reads, turns) = reads_and_turns(&lab);
+    lab.core().wake_idle();
+    assert!(lab.lab.poll(lab.server_task), "the wake polls the server");
+    let (after, after_turns) = reads_and_turns(&lab);
+    assert_eq!(after_turns - turns, 1, "the wake runs one turn");
+    assert!(
+        !lab.lab.queued(lab.server_task),
+        "the server waits for a wake again"
+    );
+    assert_eq!(
+        after - reads,
+        2,
+        "one reading for the intake and the first application phase, and one as the turn parks; \
+         the transmit phases and the second application phase have no work and do not read"
+    );
+}
+
+#[test]
+fn a_turn_with_only_receive_work_reads_the_clock_in_its_receive_phase_and_as_it_parks() {
+    // The server drops the datagram, so the turn it wakes has receive work and nothing else.
+    let lab = quiet_lab(false, None);
+    lab.lab.net.log_clock();
+    lab.lab.net.clear_events();
+    let (reads, turns) = reads_and_turns(&lab);
+    lab.lab.net.inject(SERVER, unanswered_datagram());
+    assert!(
+        lab.lab.poll(lab.server_task),
+        "the datagram wakes the server"
+    );
+    let (after, after_turns) = reads_and_turns(&lab);
+    assert_eq!(after_turns - turns, 1, "the datagram runs one turn");
+    assert!(
+        !lab.lab.queued(lab.server_task),
+        "the server waits for a wake again"
+    );
+    let events = lab.lab.net.events();
+    assert_eq!(
+        readings_around_receive(&events),
+        (1, 1, 1),
+        "(before the receive, for its batch, after the pass over the batch): the turn's own \
+         reading, the batch's, and the reading as the turn parks; the first transmit phase, the \
+         second application phase and the second transmit phase have no work and do not read: \
+         {events:?}"
+    );
+    assert_eq!(
+        after - reads,
+        3,
+        "the turn's reading, the batch's, and the reading as the turn parks"
+    );
+}
+
+#[test]
+fn under_a_work_budget_a_due_pacing_wake_with_nothing_queued_is_taken_on_time_in_a_transmit_phase()
+{
+    // Under a work budget the transmit phases, not the intake, take the pacing wakes. The paced
+    // connection has nothing queued and is not dirty, and its pacing wake is due, so only a
+    // transmit phase that reads the clock for the armed wake releases it.
+    const SLICE: Duration = Duration::from_millis(1);
+    let lab = quiet_lab(true, Some(WorkBudget::per_poll(SLICE)));
+    let record = lab.server.tx_record();
+    let (wakes, attempts) = (record.wakes.len(), record.attempts.len());
+    let (_, turns) = reads_and_turns(&lab);
+    let due = lab.lab.net.now();
+    lab.core().arm_pacing_at(0, due);
+    assert!(lab.lab.poll(lab.server_task), "the wake polls the server");
+    let record = lab.server.tx_record();
+    let taken = &record.wakes[wakes..];
+    // The lab's clock stands still, so on time is at the wake's due time.
+    assert!(
+        matches!(
+            taken,
+            [wake] if wake.phase.is_some() && wake.taken == due && wake.next == Some(attempts)
+        ),
+        "a transmit phase takes the wake at a reading at its due time, and the wake's connection \
+         makes the next attempt: {taken:?}"
+    );
+    assert_eq!(
+        record.attempts[attempts].at, due,
+        "the attempt runs at the wake's reading"
+    );
+    let (_, after_turns) = reads_and_turns(&lab);
+    assert_eq!(
+        after_turns - turns,
+        1,
+        "the turn that takes the wake is the poll's only one"
+    );
+}
+
+#[test]
+fn while_runs_wait_behind_an_eagain_a_turn_reads_as_it_starts_and_parks_and_the_runs_leave_once_the_socket_is_writable()
+ {
+    // The server answers a request as it reads the request's end, and the flush of the answer
+    // meets an EAGAIN, so the answer waits on the server socket until the socket is writable.
+    let state = Rc::new(AnsweringState::default());
+    state.answers.set(true);
+    let shared = Rc::clone(&state);
+    let lab = DeadlineLab::start(1, lab_transport(false), move |_| {
+        Answering(Rc::clone(&shared))
+    });
+    lab.lab.net.block_next_flush(SERVER);
+    lab.clients[0].open_streams(1);
+    lab.lab.run_until(|| state.requests.get() == 1);
+    assert!(
+        !lab.lab.queued(lab.server_task),
+        "the server waits for its socket"
+    );
+    let server_sent = |from: usize| -> usize {
+        lab.lab.net.flushes()[from..]
+            .iter()
+            .filter(|flush| flush.addr == SERVER)
+            .map(crate::lab::FlushRecord::datagrams)
+            .sum()
+    };
+    let flushes = lab.lab.net.flushes().len();
+
+    // A wake without work runs a turn while the answer waits on the socket.
+    let (reads, turns) = reads_and_turns(&lab);
+    lab.core().wake_idle();
+    assert!(lab.lab.poll(lab.server_task), "the wake polls the server");
+    let (after, after_turns) = reads_and_turns(&lab);
+    assert_eq!(after_turns - turns, 1, "the wake runs one turn");
+    assert_eq!(
+        after - reads,
+        2,
+        "one reading for the intake and the first application phase, and one as the turn parks; \
+         the runs the server socket holds leave through the intake, so the transmit phases and \
+         the second application phase have no work and do not read"
+    );
+    assert_eq!(server_sent(flushes), 0, "the answer still waits");
+
+    // The socket turns writable, and the intake of the turn that wakes sends the answer.
+    let phases = lab.server.tx_record().phases;
+    lab.lab.net.unblock(SERVER);
+    assert!(
+        lab.lab.poll(lab.server_task),
+        "the socket's writability wakes the server"
+    );
+    assert!(
+        server_sent(flushes) > 0,
+        "the server socket sends the answer once it is writable"
+    );
+    assert_eq!(
+        lab.server.tx_record().phases,
+        phases,
+        "transmit phases begun as the answer leaves"
+    );
+}
+
+/// A server session that reads its peer's streams and records the reading at which each
+/// readiness edge was handed to it.
+struct EdgeClock(Rc<RefCell<Vec<Instant>>>);
+
+impl QuicSession for EdgeClock {
+    fn on_event(&mut self, _: &mut Conn<'_>, _: ConnEvent) {}
+
+    fn on_stream(&mut self, conn: &mut Conn<'_>, id: StreamId, _: StreamReady) {
+        read_all(conn, id);
+        self.0.borrow_mut().push(conn.now());
+    }
+
+    fn poll_send(&mut self, _: &mut Context<'_>, _: StreamId, _: &mut SendSink<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+
+    fn poll_session(&mut self, _: &mut Context<'_>, _: &mut Conn<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+}
+
+#[test]
+fn a_visit_the_receive_phase_queues_runs_in_its_turn_at_a_reading_taken_after_the_receive() {
+    // The pass over the batch that carries the client's request takes 300 µs, so a reading taken
+    // after the receive phase is later than the turn's own.
+    const PASS: Duration = Duration::from_micros(300);
+    let edges = Rc::new(RefCell::new(Vec::new()));
+    let shared = Rc::clone(&edges);
+    let lab = DeadlineLab::start(1, lab_transport(false), move |_| {
+        EdgeClock(Rc::clone(&shared))
+    });
+    lab.lab.net.hold(SERVER);
+    lab.clients[0].open_streams(1);
+    lab.lab.settle_except(Some(lab.server_task));
+    let requests = lab.lab.net.take_held();
+    assert_eq!(requests.len(), 1, "the request takes one datagram");
+    lab.lab.advance(DELAY);
+    lab.lab.settle_except(Some(lab.server_task));
+    edges.take();
+    lab.lab.net.set_costs(Costs {
+        chunk: PASS,
+        ..Costs::default()
+    });
+    let start = lab.lab.net.now();
+    let (_, turns) = reads_and_turns(&lab);
+    for request in requests {
+        lab.lab.net.inject(SERVER, request);
+    }
+    assert!(
+        lab.lab.poll(lab.server_task),
+        "the request wakes the server"
+    );
+    let (_, after_turns) = reads_and_turns(&lab);
+    assert_eq!(
+        after_turns - turns,
+        1,
+        "the turn that receives the request hands it over"
+    );
+    let edges = edges.take();
+    assert!(
+        !edges.is_empty() && edges.iter().all(|&at| at >= start + PASS),
+        "the second application phase hands the request's edges at a reading taken after the pass \
+         over its batch, at least {PASS:?} after the turn's: {:?}",
+        edges
+            .iter()
+            .map(|&at| at.saturating_duration_since(start))
+            .collect::<Vec<_>>()
+    );
+}

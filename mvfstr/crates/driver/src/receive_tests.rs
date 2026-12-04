@@ -1051,7 +1051,13 @@ fn the_first_turn_after_a_park_restarts_only_the_probe_time() {
         [Rx::Pending],
         "no receive call"
     );
-    assert_eq!(rig.clock_reads() - reads, 5, "an idle turn's readings");
+    assert_eq!(
+        rig.clock_reads() - reads,
+        3,
+        "an idle turn's readings: its own, the first transmit phase's for the marked connection, \
+         and the one as it parks; the second application and transmit phases have no work and do \
+         not read"
+    );
     assert_eq!(RxCounts::of(&rig.server).since(before), RxCounts::default());
 
     // (b) The server parks one datagram short of the probe's count, and a connection wake, with
@@ -1341,8 +1347,9 @@ fn with_the_probe_off_and_four_calls_the_driver_reads_as_before() {
     }
     assert_eq!(
         (events.len(), fnv1a(&text)),
-        (804, 0x8423_fd01_319a_a2a8),
-        "the log of the busy script"
+        (713, 0x1635_ef46_84dc_e301),
+        "the log of the busy script, in which application and transmit phases without work make \
+         no reading"
     );
     assert_eq!(RxCounts::of(&rig.server).since(run.before).probes, 0);
 }
