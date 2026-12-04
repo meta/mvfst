@@ -1388,6 +1388,14 @@ impl<P: Prioritizer> Connection<P> {
         datagram::max_data(room.min(usize::try_from(peer).unwrap_or(usize::MAX)))
     }
 
+    /// Returns the size of the datagrams the connection builds now: the config's initial size and,
+    /// under [`DatagramSize::PeerMaximum`](crate::DatagramSize::PeerMaximum), the size the peer's
+    /// max_udp_payload_size gives once its transport parameters are applied. This is mvfst's
+    /// udpSendPacketLen.
+    pub fn udp_send_packet_len(&self) -> u16 {
+        self.mtu
+    }
+
     /// Returns the bytes of datagrams worth producing now: what the congestion window has left
     /// after the queued DATAGRAM frames, or 0 while the connection is not open or the peer does
     /// not take DATAGRAM frames with data.

@@ -887,6 +887,72 @@ fn a_peer_maximum_server_sends_the_smaller_of_the_clients_limit_and_the_cap() {
     assert_peer_maximum(1280, 1452, 1300, 1300);
 }
 
+/// Has the server of `setup` send to its client, and asserts that its udp_send_packet_len is the
+/// largest datagram it sent, `expected`.
+fn assert_builds_at(setup: &Setup, expected: u16, case: &str) {
+    let (pair, from) = transfer(setup, true, 200_000);
+    let largest = sizes_from(&pair.server, from).into_iter().max();
+    assert_eq!(
+        largest,
+        Some(usize::from(expected)),
+        "{case}: largest datagram"
+    );
+    assert_eq!(
+        pair.server.conn().udp_send_packet_len(),
+        expected,
+        "{case}: udp_send_packet_len"
+    );
+}
+
+#[test]
+fn the_udp_send_packet_len_is_the_size_of_the_datagrams_the_connection_builds() {
+    assert_builds_at(&fixed_sizes(), 1232, "a fixed size server");
+    for (peer, expected) in [(1300, 1300), (1500, 1452)] {
+        let setup = Setup {
+            client_transport: sending(DatagramSize::default(), peer),
+            server_transport: sending(
+                DatagramSize::PeerMaximum {
+                    initial: 1232,
+                    cap: 1452,
+                },
+                1500,
+            ),
+            ..Setup::default()
+        };
+        assert_builds_at(&setup, expected, &format!("the client's {peer}, cap 1452"));
+    }
+
+    let setup = Setup {
+        client_transport: sending(
+            DatagramSize::PeerMaximum {
+                initial: 1232,
+                cap: 1452,
+            },
+            1500,
+        ),
+        server_transport: sending(DatagramSize::default(), 1500),
+        ..Setup::default()
+    };
+    let (epoch, mut pair) = start(setup.pair());
+    pair.step();
+    assert_eq!(
+        pair.client.sent[0].1.data.len(),
+        1232,
+        "the ClientHello's datagram"
+    );
+    assert_eq!(
+        pair.client.conn().udp_send_packet_len(),
+        1232,
+        "before the server's parameters arrive"
+    );
+    assert!(pair.handshake(epoch + LIMIT), "no handshake");
+    assert_eq!(
+        pair.client.conn().udp_send_packet_len(),
+        1452,
+        "once the server's 1,500 met the cap"
+    );
+}
+
 #[test]
 fn the_peer_maximum_cap_does_not_follow_the_max_udp_payload_size_we_advertise() {
     assert_peer_maximum(1300, 1452, 1500, 1452);

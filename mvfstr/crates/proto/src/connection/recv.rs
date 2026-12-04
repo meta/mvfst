@@ -1612,7 +1612,7 @@ impl<P: Prioritizer> Connection<P> {
             sources,
             peer: self.remote.ip(),
             bdp: self.cc.bdp(),
-            udp_send_packet_len: u64::from(self.mtu),
+            udp_send_packet_len: u64::from(self.udp_send_packet_len()),
             init_cwnd_packets: u64::from(self.config.initial_window()),
             srtt,
         })
