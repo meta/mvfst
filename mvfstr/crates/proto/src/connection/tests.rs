@@ -4304,7 +4304,8 @@ fn the_tls_output_buffer_is_freed_once_the_handshake_completes() {
 #[test]
 fn a_drained_endpoint_event_queue_holds_no_heap_after_the_handshake() {
     let mut held = Vec::new();
-    // At the largest limit each side issues the most connection IDs, one NewLocalCid event each.
+    // At the largest limit each side issues as many connection IDs as `MAX_LOCAL_CIDS` allows, one
+    // NewLocalCid event each.
     for limit in [2, TransportConfig::MAX_ACTIVE_CONNECTION_ID_LIMIT] {
         let transport = TransportConfig::builder()
             .active_connection_id_limit(limit)
@@ -4317,7 +4318,7 @@ fn a_drained_endpoint_event_queue_holds_no_heap_after_the_handshake() {
             let conn = peer.conn();
             assert_eq!(
                 conn.sources.cids.local.active(),
-                limit,
+                limit.min(crate::cid::MAX_LOCAL_CIDS),
                 "the {side:?} issued its connection IDs"
             );
             assert!(conn.endpoint_events.is_empty(), "{side:?}");

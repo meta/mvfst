@@ -354,8 +354,8 @@ impl std::fmt::Debug for ConnRng {
 }
 
 /// The most local connection IDs a connection keeps issued at once, whatever the peer's
-/// active_connection_id_limit allows.
-pub(crate) const MAX_LOCAL_CIDS: u64 = 8;
+/// active_connection_id_limit allows. Five matches mvfst's limit.
+pub(crate) const MAX_LOCAL_CIDS: u64 = 5;
 
 /// The most IDs the peer retires that a connection records. Its 64th retirement ends its issuing,
 /// as RFC 9000 lets it stop replacing retired IDs, so it records none after: no later draw needs

@@ -928,29 +928,29 @@ fn issued_seqs(conn: &Connection) -> Vec<u64> {
 #[test]
 fn a_sequence_number_out_of_draws_is_withdrawn_with_those_after_it() {
     let mut crowd = Crowd::new(&Setup::default().transport(transport(8)), 1);
-    // The server accepts and answers; its handshake completes, issuing 1-7, in the next round.
+    // The server accepts and answers; its handshake completes, issuing 1-4, in the next round.
     assert!(crowd.round());
     let server = crowd.members[0].1.as_ref().unwrap();
     assert_eq!(issued_seqs(server), [0]);
-    let draws = next_draws(server, 7 + CID_ATTEMPTS);
-    // Sequence number 4's ID and each of its redraws are taken; 1-3 and 5-7 are not.
-    crowd.route_elsewhere(draws[3]);
-    for cid in &draws[7..7 + CID_ATTEMPTS - 1] {
+    let draws = next_draws(server, 4 + CID_ATTEMPTS);
+    // Sequence number 2's ID and each of its redraws are taken; 1, 3 and 4 are not.
+    crowd.route_elsewhere(draws[1]);
+    for cid in &draws[4..4 + CID_ATTEMPTS - 1] {
         crowd.route_elsewhere(*cid);
     }
     crowd.run();
     let (client, server) = &crowd.members[0];
     let server = server.as_ref().unwrap();
-    assert_eq!(issued_seqs(server), [0, 1, 2, 3]);
+    assert_eq!(issued_seqs(server), [0, 1]);
     assert_eq!(
         server.sources.cids.local.seqs(),
-        (4, 3),
+        (2, 1),
         "next and largest sent"
     );
     assert_eq!(crowd.refused, CID_ATTEMPTS);
     let routed_later = crowd.applied.iter().any(|event| {
         matches!(event, EndpointEvent::NewLocalCid { seq, cid, .. }
-            if *seq > 4 || (*seq == 4 && !draws.contains(cid)))
+            if *seq > 2 || (*seq == 2 && !draws.contains(cid)))
     });
     assert!(!routed_later, "{:?}", crowd.applied);
     let held: Vec<u64> = client
@@ -961,12 +961,12 @@ fn a_sequence_number_out_of_draws_is_withdrawn_with_those_after_it() {
         .into_iter()
         .map(|(seq, ..)| seq)
         .collect();
-    assert_eq!(held, [0, 1, 2, 3], "no NEW_CONNECTION_ID for 4-7 went out");
+    assert_eq!(held, [0, 1], "no NEW_CONNECTION_ID for 2-4 went out");
     assert_eq!(crowd.server.take_counters().cid_exhausted, 1);
     crowd.server_conn(0).issue_cids();
     crowd.vet(0);
     let server = crowd.members[0].1.as_ref().unwrap();
-    assert_eq!(issued_seqs(server), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(issued_seqs(server), [0, 1, 2, 3, 4]);
     assert_eq!(crowd.server.take_counters().cid_exhausted, 0);
 }
 
@@ -984,7 +984,7 @@ fn the_sixty_fourth_retirement_ends_issuing_for_the_connection() {
     let mut pair = settled(&Setup::default().transport(transport(8)));
     let start = pair.now;
     pair.server.endpoint.take_counters();
-    // Each retirement of 1-63 issues one ID in its place, 8-70.
+    // Each retirement of 1-63 issues one ID in its place, 5-67.
     for seq in 1..64 {
         retire_and_send(
             &mut pair,
@@ -994,22 +994,15 @@ fn the_sixty_fourth_retirement_ends_issuing_for_the_connection() {
         );
         assert_eq!(
             pair.server.conn().sources.cids.local.seqs(),
-            (seq + 8, seq + 7)
+            (seq + 5, seq + 4)
         );
     }
-    assert_eq!(
-        issued_seqs(pair.server.conn()),
-        [0, 64, 65, 66, 67, 68, 69, 70]
-    );
+    assert_eq!(issued_seqs(pair.server.conn()), [0, 64, 65, 66, 67]);
     assert_eq!(pair.server.endpoint.take_counters().cid_exhausted, 0);
     retire_and_send(&mut pair, start + Duration::from_millis(64), 1064, 64);
     assert_eq!(pair.server.endpoint.take_counters().cid_exhausted, 1);
     let server = pair.server.conn();
-    assert_eq!(
-        issued_seqs(server),
-        [0, 65, 66, 67, 68, 69, 70],
-        "none issued"
-    );
+    assert_eq!(issued_seqs(server), [0, 65, 66, 67], "none issued");
     let (len, capacity, buffer) = server.sources.cids.local.retired_list();
     assert_eq!((len, capacity), (64, 64));
     // The peer retires every ID it holds but the one its packets use.
@@ -1055,21 +1048,18 @@ fn a_redraw_due_when_the_sixty_fourth_retirement_arrives_is_withdrawn() {
             seq,
         );
     }
-    assert_eq!(
-        issued_seqs(pair.server.conn()),
-        [0, 63, 64, 65, 66, 67, 68, 69]
-    );
+    assert_eq!(issued_seqs(pair.server.conn()), [0, 63, 64, 65, 66]);
     pair.server.endpoint.take_counters();
     let taken = next_draws(pair.server.conn(), 1)[0];
     route_elsewhere(&mut pair.server, taken);
-    // In one packet, the 63rd retirement issues 70, whose first draw is taken, and the 64th
+    // In one packet, the 63rd retirement issues 67, whose first draw is taken, and the 64th
     // follows it.
     pair.now = start + Duration::from_millis(63);
     retire_server_ids(&mut pair, 1063, [63, 64]);
     let events = vet(&mut pair.server);
     let server = pair.server.conn_mut();
-    assert_eq!(issued_seqs(server), [0, 65, 66, 67, 68, 69], "{events:?}");
-    assert_eq!(server.sources.cids.local.seqs().0, 70);
+    assert_eq!(issued_seqs(server), [0, 65, 66], "{events:?}");
+    assert_eq!(server.sources.cids.local.seqs().0, 67);
     let sent = sent_frames(server);
     assert!(
         sent.iter()
@@ -1088,7 +1078,7 @@ fn a_sequence_number_out_of_draws_at_its_issue_is_counted_and_issued_later() {
     let start = pair.now;
     let rewound = pair.server.conn().rng.clone();
     let draws = next_draws(pair.server.conn(), CID_ATTEMPTS);
-    // Retiring 1-16 issues 8-23 from the next 16 draws, and 8-16 are retired with them.
+    // Retiring 1-16 issues 5-20 from the next 16 draws, and 5-16 are retired with them.
     for seq in 1..=16 {
         retire_and_send(
             &mut pair,
@@ -1099,21 +1089,18 @@ fn a_sequence_number_out_of_draws_at_its_issue_is_counted_and_issued_later() {
     }
     let ids = pair.server.conn().sources.cids.local.ids();
     let held: Vec<ConnectionId> = ids.into_iter().map(|(_, cid, _)| cid).collect();
-    assert_eq!(held[1..], draws[9..], "17-23 hold the last 7 draws");
+    assert_eq!(held[1..], draws[12..], "17-20 hold the last 4 draws");
     pair.server.endpoint.take_counters();
     // Drawn again, each of the 16 is an ID issued or retired.
     pair.server.conn_mut().rng = rewound;
     retire_and_send(&mut pair, start + Duration::from_millis(17), 1017, 17);
     let server = pair.server.conn();
-    assert_eq!(issued_seqs(server), [0, 18, 19, 20, 21, 22, 23]);
-    assert_eq!(server.sources.cids.local.seqs().0, 24, "no number is spent");
+    assert_eq!(issued_seqs(server), [0, 18, 19, 20]);
+    assert_eq!(server.sources.cids.local.seqs().0, 21, "no number is spent");
     assert_eq!(pair.server.endpoint.take_counters().cid_exhausted, 1);
     // The next retirement draws past them.
     retire_and_send(&mut pair, start + Duration::from_millis(18), 1018, 18);
-    assert_eq!(
-        issued_seqs(pair.server.conn()),
-        [0, 19, 20, 21, 22, 23, 24, 25]
-    );
+    assert_eq!(issued_seqs(pair.server.conn()), [0, 19, 20, 21, 22]);
     assert_eq!(pair.server.endpoint.take_counters().cid_exhausted, 0);
 }
 
@@ -1124,16 +1111,16 @@ fn each_routed_id_counts_its_draws() {
     let mut handshake = [0; CID_ATTEMPTS];
     handshake[0] = 1;
     assert_eq!(crowd.server.take_counters().cid_draws, handshake);
-    let draws = next_draws(crowd.members[0].1.as_ref().unwrap(), 9);
+    let draws = next_draws(crowd.members[0].1.as_ref().unwrap(), 6);
     // Sequence number 2's ID and its first redraw are taken, so it draws 3 IDs.
     crowd.route_elsewhere(draws[1]);
-    crowd.route_elsewhere(draws[7]);
+    crowd.route_elsewhere(draws[4]);
     crowd.server.take_counters();
     crowd.run();
     let counters = crowd.server.take_counters();
-    // With the handshake's, 7 IDs took one draw.
+    // With the handshake's, 4 IDs took one draw.
     let mut issued = [0; CID_ATTEMPTS];
-    issued[0] = 6;
+    issued[0] = 3;
     issued[2] = 1;
     assert_eq!(counters.cid_draws, issued);
     assert_eq!(counters.cid_collisions, 2);
@@ -4471,4 +4458,32 @@ fn past_the_integrity_limit_no_packet_is_opened_or_answered() {
         transmit(server, now).is_empty(),
         "only stateless resets answer packets past the integrity limit, as RFC 9001 requires"
     );
+}
+
+#[test]
+fn a_peer_that_allows_eight_connection_ids_receives_four_new_ones() {
+    // Each side keeps at most five of its IDs issued, as mvfst does: the handshake's and four
+    // sent in NEW_CONNECTION_ID frames.
+    let pair = settled(&Setup::default().transport(transport(8)));
+    for issued_by_server in [true, false] {
+        let (holder, issuer) = if issued_by_server {
+            (&pair.client, &pair.server)
+        } else {
+            (&pair.server, &pair.client)
+        };
+        let side = issuer.conn().side();
+        let mut sent = Vec::new();
+        for (_, datagram) in &issuer.sent {
+            for plaintext in open_own_one_rtt(issuer.conn(), &datagram.data) {
+                for frame in Frames::new(&plaintext) {
+                    if let Frame::NewConnectionId { seq, .. } = frame.unwrap() {
+                        sent.push(seq.into_inner());
+                    }
+                }
+            }
+        }
+        assert_eq!(sent, [1, 2, 3, 4], "{side:?}");
+        assert_eq!(holder.conn().sources.cids.peer.ids().len(), 5, "{side:?}");
+        assert_eq!(issuer.conn().sources.cids.local.active(), 5, "{side:?}");
+    }
 }
