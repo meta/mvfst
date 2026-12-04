@@ -1767,6 +1767,7 @@ mod tests {
     use crate::streams::prioritizer::FairShare;
     use crate::streams::prioritizer::MirroredUrgency;
     use crate::streams::prioritizer::MvfstOrder;
+    use crate::streams::recv_buf::MAX_RANGES;
 
     /// The place of a peer stream under the default config: RFC 9218's default urgency 3, not
     /// incremental.
@@ -2946,5 +2947,52 @@ mod tests {
             "a commit moves an incremental peer in the wire order only"
         );
         s.streams.assert_indexed();
+    }
+
+    /// Hands `s` one-byte STREAM frames for stream `id` at offsets 2, 4, ..., `2 * ranges`, each
+    /// with a gap before it, so that the stream holds `ranges` out-of-order ranges.
+    fn out_of_order(s: &mut StreamState, id: StreamId, ranges: usize) -> Result<(), ConnError> {
+        let now = test_epoch();
+        let srtt = Duration::from_millis(20);
+        for k in 1..=ranges as u64 {
+            s.on_stream_frame(id, 2 * k, b"x", false, now, srtt)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_1025th_out_of_order_range_on_a_stream_closes_with_internal_error() {
+        let mut s = state();
+        let id = StreamId::new(Side::Client, Dir::Bi, 0).unwrap();
+        out_of_order(&mut s, id, MAX_RANGES).unwrap();
+        let (now, srtt) = (test_epoch(), Duration::from_millis(20));
+        let past = 2 * (MAX_RANGES as u64 + 1);
+        let err = s
+            .on_stream_frame(id, past, b"x", false, now, srtt)
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            TransportErrorCode::INTERNAL_ERROR,
+            "reaching a stream's range limit is a local error, as in mvfst"
+        );
+    }
+
+    #[test]
+    fn an_8193rd_out_of_order_range_on_a_connection_closes_with_internal_error() {
+        let mut s = state();
+        let bidi = |index| StreamId::new(Side::Client, Dir::Bi, index).unwrap();
+        // Streams at their own limit fill the connection's, and one more range on another stream
+        // passes it.
+        let full = (MAX_CONN_RANGES / MAX_RANGES) as u64;
+        for index in 0..full {
+            out_of_order(&mut s, bidi(index), MAX_RANGES).unwrap();
+        }
+        assert_eq!(s.ranges, MAX_CONN_RANGES);
+        let err = out_of_order(&mut s, bidi(full), 1).unwrap_err();
+        assert_eq!(
+            err.code,
+            TransportErrorCode::INTERNAL_ERROR,
+            "reaching the connection's range limit is a local error, as in mvfst"
+        );
     }
 }

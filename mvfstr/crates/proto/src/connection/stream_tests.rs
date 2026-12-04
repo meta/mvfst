@@ -35,9 +35,11 @@ use super::tests::open_own_one_rtt;
 use super::tests::server_addr;
 use super::tests::start;
 use crate::AppCode;
+use crate::CloseReason;
 use crate::CongestionControl;
 use crate::ConnEvent;
 use crate::CreditDue;
+use crate::Initiator;
 use crate::InlineSealer;
 use crate::OpenError;
 use crate::Prioritizer;
@@ -1078,7 +1080,7 @@ fn stream_data_past_a_receive_limit_is_a_flow_control_error() {
 const RESET_STREAM_TYPE: u32 = 0x04;
 
 #[test]
-fn out_of_order_ranges_past_the_connections_cap_are_a_protocol_violation() {
+fn out_of_order_ranges_past_the_connections_cap_close_with_internal_error() {
     let (_, mut pair) = handshake(Setup::default().pair());
     let mut forge = ToServer::new(&pair);
     let gaps = |stream: u64| {
@@ -1094,11 +1096,23 @@ fn out_of_order_ranges_past_the_connections_cap_are_a_protocol_violation() {
     assert_eq!(local_close(pair.server.conn_mut()), None);
     let one_more: Vec<_> = gaps(8).take(1).collect();
     forge.send(&mut pair, &one_more);
+    let server = pair.server.conn_mut();
+    let close = std::iter::from_fn(|| server.poll_event()).find_map(|event| match event {
+        ConnEvent::Closed {
+            reason: CloseReason::Transport {
+                code, frame_type, ..
+            },
+            initiator,
+        } => Some((code, frame_type, initiator)),
+        _ => None,
+    });
+    // A close with INTERNAL_ERROR has an internal initiator.
     assert_eq!(
-        local_close(pair.server.conn_mut()),
+        close,
         Some((
-            TransportErrorCode::PROTOCOL_VIOLATION,
-            Some(VarInt::from_u32(STREAM_TYPE))
+            TransportErrorCode::INTERNAL_ERROR,
+            Some(VarInt::from_u32(STREAM_TYPE)),
+            Initiator::Internal
         ))
     );
 }

@@ -102,6 +102,7 @@ use crate::recovery::test_epoch;
 use crate::sources::AckSource;
 use crate::sources::CryptoSource;
 use crate::streams::guard::List;
+use crate::streams::recv_buf::MAX_RANGES;
 use crate::streams::recv_buf::PAGE_SIZE;
 use crate::testing::LinkConfig;
 use crate::testing::Loss;
@@ -3030,6 +3031,39 @@ fn crypto_data_far_past_what_tls_read_is_crypto_buffer_exceeded() {
     }];
     let packet = Forge::of(&server, Space::Initial, 0, &frames).seal(&server);
     deliver(&mut client, now, server_addr(), packet);
+    assert_eq!(
+        local_close(&mut client),
+        Some((TransportErrorCode::CRYPTO_BUFFER_EXCEEDED, None))
+    );
+}
+
+#[test]
+fn crypto_data_in_more_than_1024_out_of_order_ranges_is_crypto_buffer_exceeded() {
+    let Accepted {
+        now,
+        mut client,
+        server,
+    } = accepted(&Setup::default());
+    // One-byte CRYPTO frames at offsets 2, 4, ..., each with a gap before it, well inside the
+    // CRYPTO buffer limit. The last one is the 1,025th range.
+    let offsets: Vec<u32> = (1..=MAX_RANGES as u32 + 1).map(|k| 2 * k).collect();
+    let packets = offsets.chunks(200);
+    let count = packets.len();
+    for (pn, chunk) in packets.enumerate() {
+        let frames: Vec<Frame<'_>> = chunk
+            .iter()
+            .map(|&offset| Frame::Crypto {
+                offset: VarInt::from_u32(offset),
+                data: &[1],
+            })
+            .collect();
+        let packet = Forge::of(&server, Space::Initial, pn as u64, &frames).seal(&server);
+        let summary = deliver(&mut client, now, server_addr(), packet);
+        if pn + 1 < count {
+            assert_eq!(summary.packets, 1);
+            assert_eq!(local_close(&mut client), None, "at most 1,024 ranges");
+        }
+    }
     assert_eq!(
         local_close(&mut client),
         Some((TransportErrorCode::CRYPTO_BUFFER_EXCEEDED, None))

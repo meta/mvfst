@@ -754,7 +754,7 @@ impl RecvBuffer {
     }
 }
 
-/// A peer error found by [`RecvBuffer`]; the connection closes with [`code`](Self::code).
+/// The reason [`RecvBuffer`] refuses a frame; the connection closes with [`code`](Self::code).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecvError {
     /// The frame would leave more than [`MAX_RANGES`] out-of-order ranges.
@@ -766,11 +766,12 @@ pub enum RecvError {
 }
 
 impl RecvError {
-    /// Returns the transport error code that closes the connection. For CRYPTO data the caller
-    /// may prefer CRYPTO_BUFFER_EXCEEDED for [`TooManyRanges`](Self::TooManyRanges).
+    /// Returns the transport error code that closes the connection. An honest peer can reach the
+    /// range limit, so [`TooManyRanges`](Self::TooManyRanges) is INTERNAL_ERROR, as in mvfst; for
+    /// CRYPTO data the caller may prefer CRYPTO_BUFFER_EXCEEDED.
     pub fn code(self) -> TransportErrorCode {
         match self {
-            Self::TooManyRanges => TransportErrorCode::PROTOCOL_VIOLATION,
+            Self::TooManyRanges => TransportErrorCode::INTERNAL_ERROR,
             Self::FinalSize => TransportErrorCode::FINAL_SIZE_ERROR,
             Self::OffsetOverflow => TransportErrorCode::FRAME_ENCODING_ERROR,
         }
@@ -862,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn more_than_1024_out_of_order_ranges_is_a_peer_error() {
+    fn more_than_1024_out_of_order_ranges_exceed_the_range_limit() {
         let pool = PagePool::new();
         let mut buf = RecvBuffer::new();
         // Ranges at 2, 4, 6, ...: each one byte with a gap before it.
@@ -1034,7 +1035,8 @@ mod tests {
         );
         assert_eq!(
             RecvError::TooManyRanges.code(),
-            TransportErrorCode::PROTOCOL_VIOLATION
+            TransportErrorCode::INTERNAL_ERROR,
+            "reaching the range limit is a local error, as in mvfst"
         );
     }
 
