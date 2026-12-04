@@ -2784,6 +2784,122 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsSingleStreamFinWithRetransmit) {
   }
 }
 
+// The connection's stream byte totals and each packet's per-stream details
+// count the same STREAM frames in the same unit, payload without the FIN, so
+// while one stream sends they grow by the same amounts after every packet:
+// new data, data with the FIN, a loss retransmission and a resend of
+// outstanding data alike.
+TEST_F(QuicTransportFunctionsTest, StreamDetailsGrowWithConnectionStreamBytes) {
+  auto conn = createConn();
+  auto* stream = conn->streamManager->createNextBidirectionalStream().value();
+  ASSERT_FALSE(writeDataToQuicStream(
+                   *stream, folly::IOBuf::copyBuffer("0123456789"), true)
+                   .hasError());
+  const auto expectTotalsMatchDetails = [&conn, &stream]() {
+    uint64_t sent = 0;
+    uint64_t newSent = 0;
+    for (const auto& packet : conn->outstandings.packets) {
+      const auto& details = packet.metadata.detailsPerStream.at(stream->id);
+      sent += details.streamBytesSent;
+      newSent += details.newStreamBytesSent;
+    }
+    EXPECT_EQ(conn->lossState.totalStreamBytesSent, sent);
+    EXPECT_EQ(conn->lossState.totalNewStreamBytesSent, newSent);
+  };
+
+  ASSERT_FALSE(
+      updateStreamFrame(*conn, WriteStreamFrame(stream->id, 0, 6, false))
+          .hasError());
+  expectTotalsMatchDetails();
+  ASSERT_FALSE(
+      updateStreamFrame(*conn, WriteStreamFrame(stream->id, 6, 4, true))
+          .hasError());
+  expectTotalsMatchDetails();
+
+  auto lostBuffer = stream->retransmissionBuffer.find(0);
+  ASSERT_NE(lostBuffer, stream->retransmissionBuffer.end());
+  stream->insertIntoLossBuffer(std::move(lostBuffer->second));
+  stream->retransmissionBuffer.erase(lostBuffer);
+  ASSERT_FALSE(
+      updateStreamFrame(*conn, WriteStreamFrame(stream->id, 0, 6, false))
+          .hasError());
+  EXPECT_EQ(
+      WriteStreamFrame::Origin::LossRetransmission,
+      lastSentStreamFrameOrigin(*conn));
+  expectTotalsMatchDetails();
+  // A probe that clones the packet with the FIN.
+  const ClonedPacketIdentifier clonedPacketIdentifier(
+      PacketNumberSpace::AppData,
+      conn->outstandings.packets.at(1).packet.header.getPacketSequenceNum());
+  conn->outstandings.clonedPacketIdentifiers.insert(clonedPacketIdentifier);
+  ASSERT_FALSE(updateStreamFrame(
+                   *conn,
+                   WriteStreamFrame(stream->id, 6, 4, true),
+                   clonedPacketIdentifier)
+                   .hasError());
+  EXPECT_EQ(WriteStreamFrame::Origin::Clone, lastSentStreamFrameOrigin(*conn));
+  expectTotalsMatchDetails();
+
+  // Each byte once as new and the resent 10 again; the stream's write offset
+  // counts the FIN as one more.
+  EXPECT_EQ(conn->lossState.totalStreamBytesSent, 20);
+  EXPECT_EQ(conn->lossState.totalNewStreamBytesSent, 10);
+  EXPECT_EQ(stream->currentWriteOffset, 11);
+}
+
+// With a second stream sending, the connection's stream byte totals exceed
+// one stream's details by exactly the other stream's.
+TEST_F(
+    QuicTransportFunctionsTest,
+    StreamDetailsOfOtherStreamsMakeUpTheRestOfConnectionStreamBytes) {
+  auto conn = createConn();
+  const auto streamId =
+      conn->streamManager->createNextBidirectionalStream().value()->id;
+  const auto otherStreamId =
+      conn->streamManager->createNextUnidirectionalStream().value()->id;
+  auto* stream = conn->streamManager->findStream(streamId);
+  auto* otherStream = conn->streamManager->findStream(otherStreamId);
+  ASSERT_NE(stream, nullptr);
+  ASSERT_NE(otherStream, nullptr);
+  ASSERT_FALSE(writeDataToQuicStream(
+                   *stream, folly::IOBuf::copyBuffer("01234567"), false)
+                   .hasError());
+  ASSERT_FALSE(writeDataToQuicStream(
+                   *otherStream, folly::IOBuf::copyBuffer("abc"), false)
+                   .hasError());
+
+  ASSERT_FALSE(
+      updateStreamFrame(*conn, WriteStreamFrame(stream->id, 0, 8, false))
+          .hasError());
+  ASSERT_FALSE(
+      updateStreamFrame(*conn, WriteStreamFrame(otherStream->id, 0, 3, false))
+          .hasError());
+  // A resend on the first stream.
+  ASSERT_FALSE(
+      updateStreamFrame(*conn, WriteStreamFrame(stream->id, 0, 8, false))
+          .hasError());
+
+  const auto sumDetails = [&conn](StreamId id) {
+    std::pair<uint64_t, uint64_t> sentAndNewSent{0, 0};
+    for (const auto& packet : conn->outstandings.packets) {
+      const auto it = packet.metadata.detailsPerStream.find(id);
+      if (it != packet.metadata.detailsPerStream.end()) {
+        sentAndNewSent.first += it->second.streamBytesSent;
+        sentAndNewSent.second += it->second.newStreamBytesSent;
+      }
+    }
+    return sentAndNewSent;
+  };
+  const auto [sent, newSent] = sumDetails(stream->id);
+  EXPECT_EQ(sent, 16);
+  EXPECT_EQ(newSent, 8);
+  EXPECT_EQ(
+      std::pair(
+          conn->lossState.totalStreamBytesSent - sent,
+          conn->lossState.totalNewStreamBytesSent - newSent),
+      sumDetails(otherStream->id));
+}
+
 TEST_F(
     QuicTransportFunctionsTest,
     StreamDetailsSingleStreamSingleBytePktsPartialAckRetransmit) {
