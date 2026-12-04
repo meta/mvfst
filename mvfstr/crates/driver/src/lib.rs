@@ -22,7 +22,9 @@
 //! An [`AlpnRouter`] serves several applications on one endpoint, and picks the application of
 //! each connection by the ALPN protocol that its handshake negotiated.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(counting_allocator), forbid(unsafe_code))]
+// The allocation census installs a global allocator, which implements an unsafe trait.
+#![cfg_attr(counting_allocator, deny(unsafe_code))]
 
 #[cfg(test)]
 mod alpn_tests;
@@ -43,6 +45,8 @@ mod gated;
 mod hold_tests;
 #[cfg(test)]
 mod lab;
+#[cfg(all(test, counting_allocator))]
+mod lab_census;
 mod limits;
 #[cfg(test)]
 mod loss_tests;

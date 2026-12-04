@@ -496,7 +496,8 @@ pub(crate) struct MemOptions {
 
 /// A socket on the lab network. Its runs leave at its flush and arrive [`DELAY`] later, it takes
 /// up to 64 arrivals per receive, it sends up to 64 datagrams at once unless its options set
-/// another limit, and it is writable unless the test blocks it.
+/// another limit, and it is writable unless the test blocks it. Its send and receive calls pause
+/// the allocation census while they run, as the network's allocations are not the driver's.
 pub(crate) struct MemBackend {
     net: Net,
     addr: SocketAddr,
@@ -570,6 +571,8 @@ pub(crate) struct MemSink<'a> {
 
 impl Drop for MemSink<'_> {
     fn drop(&mut self) {
+        #[cfg(counting_allocator)]
+        let _paused = crate::lab_census::pause();
         let backend = &*self.backend;
         backend
             .net
@@ -579,6 +582,8 @@ impl Drop for MemSink<'_> {
 
 impl SegmentSink for MemSink<'_> {
     fn next_segment(&mut self, max_len: u16, _class: TxClass) -> Option<(SlotId, &mut [u8])> {
+        #[cfg(counting_allocator)]
+        let _paused = crate::lab_census::pause();
         let backend = &mut *self.backend;
         if backend.port.blocked.get() {
             return None;
@@ -592,6 +597,8 @@ impl SegmentSink for MemSink<'_> {
     }
 
     fn end_segment(&mut self, len: u16) {
+        #[cfg(counting_allocator)]
+        let _paused = crate::lab_census::pause();
         if len > 0 {
             self.built += 1;
             self.run
@@ -600,6 +607,8 @@ impl SegmentSink for MemSink<'_> {
     }
 
     fn end_run(&mut self, meta: TxMeta) {
+        #[cfg(counting_allocator)]
+        let _paused = crate::lab_census::pause();
         self.backend.net.log(NetEvent::Run(
             self.backend.addr,
             self.conn,
@@ -620,6 +629,8 @@ impl TxBackend for MemBackend {
     }
 
     fn sink(&mut self, conn: ConnKey) -> MemSink<'_> {
+        #[cfg(counting_allocator)]
+        let _paused = crate::lab_census::pause();
         self.net.charge(self.net.costs().attempt);
         self.net.log(NetEvent::Attempt(self.addr, conn));
         MemSink {
@@ -631,6 +642,8 @@ impl TxBackend for MemBackend {
     }
 
     fn flush(&mut self, _now: Instant) -> FlushOutcome {
+        #[cfg(counting_allocator)]
+        let _paused = crate::lab_census::pause();
         self.net.log(NetEvent::Flush(self.addr));
         let began = self.net.now();
         if self.port.eagain_next.take() {
@@ -780,6 +793,8 @@ impl MemBackend {
 
 impl RxBackend for MemBackend {
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        #[cfg(counting_allocator)]
+        let _paused = crate::lab_census::pause();
         self.net.deliver();
         if !self.port.cached.get() {
             if self.port.inbox.borrow().is_empty() && self.port.cut_short.get() == 0 {
@@ -807,6 +822,8 @@ impl RxBackend for MemBackend {
     }
 
     fn poll_recv_now(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        #[cfg(counting_allocator)]
+        let _paused = crate::lab_census::pause();
         if !self.port.cached.get() {
             return Poll::Pending;
         }
@@ -832,6 +849,8 @@ impl RxBackend for MemBackend {
     }
 
     fn buffers(&mut self) -> impl Iterator<Item = (&RxMeta, &mut [u8])> {
+        #[cfg(counting_allocator)]
+        let _paused = crate::lab_census::pause();
         self.net.charge(self.net.costs().chunk);
         self.net.log(NetEvent::Chunk(self.addr));
         self.batch
