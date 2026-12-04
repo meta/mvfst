@@ -6,4 +6,4 @@ gh_facebook_folly = git
 
 [external_cell_gh_facebook_folly]
 git_origin = https://github.com/facebook/folly.git
-commit_hash = b7ce0c89f3bd69e131a17e87365858444fe6681a
+commit_hash = 2c4d785e727f80e52ff8e49a40c83f9bbe14192d
