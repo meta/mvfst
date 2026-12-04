@@ -888,6 +888,7 @@ impl ServerCounters {
             server_rx_probes: stats.server_rx_probes,
             server_rx_probes_empty: stats.server_rx_probes_empty,
             server_rx_bound_hits: stats.server_rx_bound_hits,
+            empty_app_visits: stats.empty_app_visits,
             ..ServerTally::default()
         };
         *self.driver.lock().unwrap_or_else(PoisonError::into_inner) = copy;
@@ -1224,6 +1225,24 @@ mod tests {
                 server_rx_bound_hits: 2005,
                 ..ServerTally::default()
             }
+        );
+    }
+
+    #[test]
+    fn the_summary_reads_the_drivers_empty_app_visits_as_last_copied() {
+        let counters = ServerCounters::default();
+        let mut stats = EndpointStats::default();
+        stats.empty_app_visits = 4_096;
+        counters.copy_driver(&stats);
+        stats.empty_app_visits = 7_919;
+        counters.copy_driver(&stats);
+        assert_eq!(
+            counters.tally(),
+            ServerTally {
+                empty_app_visits: 7_919,
+                ..ServerTally::default()
+            },
+            "the empty visits land in their own field, as of the last copy"
         );
     }
 

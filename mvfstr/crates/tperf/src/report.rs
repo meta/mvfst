@@ -216,6 +216,9 @@ pub(crate) struct ServerTally {
     pub(crate) server_rx_probes_empty: u64,
     /// Receive phases that ended at their bound on receive calls.
     pub(crate) server_rx_bound_hits: u64,
+    /// Application visits to a connection that did not hand its session an event or readiness
+    /// edge, poll a producer, or run `poll_session` or `on_quiesce`.
+    pub(crate) empty_app_visits: u64,
 }
 
 /// Returns the value at `per_mille` thousandths of `sorted`, by nearest rank: the smallest value
@@ -395,7 +398,7 @@ pub(crate) fn server_summary_line(mode: WriteMode, tally: &ServerTally) -> Strin
          messages_per_call={} hold_flushes_age={} hold_flushes_stamp={} hold_stop_flushes={} \
          hold_late={} hold_blocked={} hold_carried_flushes={} pacing_wake_lateness={} \
          server_rx_batches={} server_rx_datagrams={} server_rx_probes={} \
-         server_rx_probes_empty={} server_rx_bound_hits={}",
+         server_rx_probes_empty={} server_rx_bound_hits={} empty_app_visits={}",
         tally.dropped_initials,
         tally.turns,
         tally.sendmmsg_calls,
@@ -417,6 +420,7 @@ pub(crate) fn server_summary_line(mode: WriteMode, tally: &ServerTally) -> Strin
         tally.server_rx_probes,
         tally.server_rx_probes_empty,
         tally.server_rx_bound_hits,
+        tally.empty_app_visits,
     ));
     line
 }
@@ -1436,7 +1440,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
         messages_per_call=0,0,0,0,0,0,0,0 hold_flushes_age=0 hold_flushes_stamp=0 \
         hold_stop_flushes=0 hold_late=0 hold_blocked=0 hold_carried_flushes=0 \
         pacing_wake_lateness=0,0,0,0,0,0,0,0 server_rx_batches=0 server_rx_datagrams=0 \
-        server_rx_probes=0 server_rx_probes_empty=0 server_rx_bound_hits=0";
+        server_rx_probes=0 server_rx_probes_empty=0 server_rx_bound_hits=0 empty_app_visits=0";
 
     #[test]
     fn the_server_summary_line_adds_its_object_counts_in_paced_mode() {
@@ -1497,7 +1501,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
     }
 
     #[test]
-    fn the_server_summary_line_ends_with_the_drivers_server_socket_reads_after_its_pacing_wakes() {
+    fn the_server_summary_line_ends_with_the_drivers_empty_app_visits_in_both_modes() {
         let tally = ServerTally {
             pacing_wake_lateness: [51, 52, 53, 54, 55, 56, 57, 58],
             server_rx_batches: 61,
@@ -1505,6 +1509,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             server_rx_probes: 63,
             server_rx_probes_empty: 64,
             server_rx_bound_hits: 65,
+            empty_app_visits: 66,
             ..ServerTally::default()
         };
         for mode in [WriteMode::Saturate, PACED] {
@@ -1513,7 +1518,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
                 line.ends_with(
                     " pacing_wake_lateness=51,52,53,54,55,56,57,58 server_rx_batches=61 \
                      server_rx_datagrams=62 server_rx_probes=63 server_rx_probes_empty=64 \
-                     server_rx_bound_hits=65"
+                     server_rx_bound_hits=65 empty_app_visits=66"
                 ),
                 "{line}"
             );
@@ -1549,6 +1554,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             server_rx_probes: 63,
             server_rx_probes_empty: 64,
             server_rx_bound_hits: 65,
+            empty_app_visits: 66,
         };
         // The attempts by lead are those that built nothing, only runs due at once, only runs
         // released later, and both; the histograms list their buckets in order.
@@ -1558,7 +1564,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             hold_flushes_age=41 hold_flushes_stamp=42 hold_stop_flushes=43 hold_late=44 \
             hold_blocked=45 hold_carried_flushes=46 pacing_wake_lateness=51,52,53,54,55,56,57,58 \
             server_rx_batches=61 server_rx_datagrams=62 server_rx_probes=63 \
-            server_rx_probes_empty=64 server_rx_bound_hits=65";
+            server_rx_probes_empty=64 server_rx_bound_hits=65 empty_app_visits=66";
         assert_eq!(
             server_summary_line(WriteMode::Saturate, &tally),
             format!(

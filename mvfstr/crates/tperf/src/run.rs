@@ -1827,7 +1827,7 @@ mod tests {
     /// mode adds, and the driver's counters, which end the line in every mode.
     const SERVER_KEYS: [&str; 3] = ["stack", "mode", "conns"];
     const SERVER_PACED_KEYS: [&str; 3] = ["objects_sent", "objects_dropped", "late_ticks"];
-    const SERVER_DRIVER_KEYS: [&str; 21] = [
+    const SERVER_DRIVER_KEYS: [&str; 22] = [
         "dropped_initials",
         "turns",
         "sendmmsg_calls",
@@ -1849,6 +1849,7 @@ mod tests {
         "server_rx_probes",
         "server_rx_probes_empty",
         "server_rx_bound_hits",
+        "empty_app_visits",
     ];
 
     /// The release hold's counters in the server's summary line, which stay 0 without a hold.
