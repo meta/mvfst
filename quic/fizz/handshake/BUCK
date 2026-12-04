@@ -1,5 +1,3 @@
-load("@fbsource//tools/build_defs:available_platforms.bzl", "is_fbcode_available", "select_fbcode_available")
-load("@fbsource//tools/build_defs:fb_native_wrapper.bzl", "fb_native")
 load("@fbsource//xplat/quic:defs.bzl", "mvfst_cpp_library", "mvfst_fbcode_only")
 
 oncall("traffic_protocols")
@@ -76,17 +74,6 @@ mvfst_fbcode_only(
     ],
 )
 
-# The `Apple` variants of the handshake libraries append their suffix to this
-# dep in an arm that only fbcode builds select, so that name needs a target too.
-[
-    fb_native.alias(
-        name = "haberdashery_aeadApple",
-        actual = ":haberdashery_aead",
-        visibility = ["PUBLIC"],
-    )
-    for _ in ([None] if is_fbcode_available() else [])
-]
-
 mvfst_cpp_library(
     name = "fizz_packet_number_cipher",
     srcs = select({
@@ -144,15 +131,7 @@ mvfst_cpp_library(
     fbcode_only_exported_deps = select({
         "DEFAULT": [],
         "ovr_config//runtime/constraints:fbcode": select({
-            # Packet protection with haberdashery's AES-128-GCM on Linux.
-            "DEFAULT": select_fbcode_available(  # @fb-only
-                select({  # @fb-only
-                    "DEFAULT": [],  # @fb-only
-                    "ovr_config//os:linux-arm64": [":haberdashery_aead"],  # @fb-only
-                    "ovr_config//os:linux-x86_64": [":haberdashery_aead"],  # @fb-only
-                }),  # @fb-only
-                [],  # @fb-only
-            ),  # @fb-only
+            "DEFAULT": [],  # @fb-only
             "fbcode//quic:use_alt_crypto-enabled": ["fbsource//xplat/quic/facebook/handshake:xsec_crypto_bridge"],  # @fb-only
             "ovr_config//build_mode:arvr_mode[enabled]": [],  # @fb-only
             "ovr_config//runtime/constraints:android-host-test": [],  # @fb-only
