@@ -11,8 +11,9 @@
 //! bound. The scenarios are (a) an idle pair after a handshake without session tickets, with a
 //! small certificate and again with a certificate chain the size of a production one, (b) a pair
 //! after one request and response, (c) a pair after an HTTP/3-shaped flight, (d) an idle client
-//! after its session tickets arrive, and (e) an idle server after a burst of 1,000 packets, with
-//! CUBIC, unpaced, and with BBR3, paced. Three more tests count the receive pages that
+//! after its session tickets arrive, (e) an idle server after a burst of 1,000 packets, with
+//! CUBIC, unpaced, and with BBR3, paced, and (f) an idle server after 64 concurrent requests and
+//! their responses, whose streams it has reaped. Three more tests count the receive pages that
 //! connections allocate: later connections of the same endpoints after a full handshake, and a
 //! connection whose 0-RTT was rejected, during its handshake and after it. The endpoints' pools
 //! hold the pages that connections give back. One more test bounds the bytes that a `Connection`
@@ -805,4 +806,46 @@ fn census_of_a_server_idle_after_a_burst_with_cubic() {
 #[test]
 fn census_of_a_server_idle_after_a_burst_with_bbr3() {
     census_of_a_server_idle_after_a_burst(mvfstr_proto::CongestionControl::Bbr3, BURST_SERVER_BBR3);
+}
+
+/// The concurrent requests of (f).
+const CONCURRENT: usize = 64;
+/// The most heap that a server holds once idle after the requests of (f), whose streams it has
+/// reaped: what an idle server holds, the 64 slots that the stream table and the vectors beside
+/// it grew to (53,760 bytes), the record and frame rings that the responses' packets grew
+/// (2,336 bytes), and a few smaller buffers (448 bytes). A slot takes 720 bytes in the stream
+/// table, 96 in the order tree, 16 among the final sizes of the latest reaped streams, and 4 each
+/// in the table's free list and stream ID window, and the slots stay allocated after the reaps.
+const STREAMS_SERVER: usize = 59_426;
+
+#[test]
+fn census_of_a_server_idle_after_concurrent_requests() {
+    let mut pair = connected(config(true, self_signed()));
+    // The client opens every request's stream at once, under the default limit of 100, and the
+    // server answers each request once it has read it to the FIN.
+    let ids = (0..CONCURRENT)
+        .map(|_| send(&mut pair, Side::Client, Dir::Bi, REQUEST, true))
+        .collect::<Vec<_>>();
+    let mut apps = Apps::default();
+    apps.run(&mut pair, Duration::from_secs(1));
+    for &id in &ids {
+        let read = [&apps.read[1], &apps.read[0]].map(|read| read.get(&id).copied());
+        assert_eq!(
+            read,
+            [Some(REQUEST), Some(RESPONSE)],
+            "the request on {id:?} and its response"
+        );
+    }
+    for closed in &apps.closed {
+        let mut closed = closed.clone();
+        closed.sort_unstable();
+        assert_eq!(closed, ids, "every request's stream closes, on both sides");
+    }
+    let scenario = format!("(f) idle after {CONCURRENT} concurrent requests");
+    check(
+        &scenario,
+        Side::Server,
+        held(&mut pair, Side::Server),
+        STREAMS_SERVER,
+    );
 }
