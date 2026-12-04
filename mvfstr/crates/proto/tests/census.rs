@@ -10,8 +10,9 @@
 //! connection alone held. Each scenario prints that number and asserts that it is at most a pinned
 //! bound. The scenarios are (a) an idle pair after a handshake without session tickets, with a
 //! small certificate and again with a certificate chain the size of a production one, (b) a pair
-//! after one request and response, (c) a pair after an HTTP/3-shaped flight, and (d) an idle
-//! client after its session tickets arrive. Three more tests count the receive pages that
+//! after one request and response, (c) a pair after an HTTP/3-shaped flight, (d) an idle client
+//! after its session tickets arrive, and (e) an idle server after a burst of 1,000 packets, with
+//! CUBIC, unpaced, and with BBR3, paced. Three more tests count the receive pages that
 //! connections allocate: later connections of the same endpoints after a full handshake, and a
 //! connection whose 0-RTT was rejected, during its handshake and after it. The endpoints' pools
 //! hold the pages that connections give back. One more test bounds the bytes that a `Connection`
@@ -142,8 +143,9 @@ const CHAIN_IDLE_CLIENT: usize = 13_829;
 /// The most bytes that a [`Connection`] takes inline, outside the heap that the scenarios count.
 /// The driver keeps each connection's entry inline in a slab of 64-slot chunks. If each entry were
 /// a heap box of its own, the allocator's size class for that box, such as jemalloc's, would decide
-/// the real cost.
-const CONNECTION_INLINE: usize = 7_664;
+/// the real cost. The bound includes the 8 bytes of the hysteresis that holds a busy flow's grown
+/// sent-packet rings, the loss recovery's `drain_pn` and `busy_drain_ms`.
+const CONNECTION_INLINE: usize = 7_672;
 
 /// Returns what ring adds to the heap of a connection on `side` when it is the only crypto
 /// backend: ring keeps its keys in Rust allocations, where aws-lc-rs keeps them in C.
@@ -664,4 +666,143 @@ fn a_handshake_whose_0rtt_was_rejected_allocates_one_page_on_each_side() {
         "the client's session tickets arrive after its streams are rebuilt for the rejected \
          0-RTT, and take the page of its handshake from the endpoint's pool"
     );
+}
+
+/// The bytes of the burst in (e), which take 1,000 packets.
+const BURST: usize = 1_000 * 1_150;
+/// The congestion window that (e) starts with, in datagrams: it holds the whole burst, so the
+/// burst leaves in one flight.
+const BURST_WINDOW: u32 = 2_000;
+/// The receive windows of (e), in bytes: they hold the whole burst too.
+const BURST_CREDIT: u64 = 4 << 20;
+/// The most heap that a server holds once idle after a burst of 1,000 packets with CUBIC: what an
+/// idle server holds, what the burst's reaped stream leaves (3,584 bytes, as after a 1 KB burst),
+/// and the 256 entries that its emptied record and frame rings keep (14,336 bytes) in place of an
+/// idle server's smaller rings.
+const BURST_SERVER_CUBIC: usize = 20_674;
+/// The same with BBR3, plus its controller (904 bytes) and the 256 entries that its emptied send
+/// snapshot ring and lost sample buffer keep (20,480 bytes).
+const BURST_SERVER_BBR3: usize = 42_058;
+
+/// Runs (e) with `cc`, paced if it is BBR3, as BBR3 needs: on a pair connected as for (a), the
+/// server sends [`BURST`] bytes and the FIN on a unidirectional stream, the client reads them, and
+/// the pair goes idle. Then checks the server's census against `bound`.
+fn census_of_a_server_idle_after_a_burst(cc: mvfstr_proto::CongestionControl, bound: usize) {
+    let bbr3 = cc == mvfstr_proto::CongestionControl::Bbr3;
+    let transport = TransportConfig::builder()
+        .congestion_control(cc)
+        .pacing(bbr3)
+        .initial_window(BURST_WINDOW)
+        .max_data(BURST_CREDIT)
+        .max_stream_data_uni(BURST_CREDIT)
+        .build()
+        .expect("a transport config");
+    let plain = config(false, self_signed());
+    let client_tls = plain
+        .client
+        .tls()
+        .rustls()
+        .expect("a rustls client")
+        .clone();
+    let server_tls = plain
+        .server
+        .tls()
+        .rustls()
+        .expect("a rustls server")
+        .clone();
+    let config = PairConfig {
+        client: ClientConfig::builder(client_tls)
+            .transport(transport.clone())
+            .build()
+            .expect("a client config"),
+        server: ServerConfig::builder(server_tls)
+            .transport(transport)
+            .build()
+            .expect("a server config"),
+        ..plain
+    };
+    let mut pair = connected(config);
+    let start = pair.server.conn().sent_packets();
+    let id = pair
+        .server
+        .conn_mut()
+        .open_stream(Dir::Uni, ORDER)
+        .expect("the server opens a stream");
+    let mut left = BURST;
+    let mut apps = Apps::default();
+    let until = pair.now + Duration::from_secs(1);
+    loop {
+        // The server stages what the stream takes each time it drains, up to the per-stream cap,
+        // and ends the stream with the burst's last byte.
+        while left > 0 {
+            let before = left;
+            let mut stream = pair
+                .server
+                .conn_mut()
+                .stream(id)
+                .expect("the stream is open");
+            while left > 0 {
+                let mut chunk = Bytes::from_static(&PAYLOAD[..left.min(PAYLOAD.len())]);
+                left -= stream.send(&mut chunk).expect("the stream takes the burst");
+                if !chunk.is_empty() {
+                    break;
+                }
+            }
+            if left == 0 {
+                stream.finish().expect("the burst ends");
+            }
+            pair.step();
+            if left == before {
+                break;
+            }
+        }
+        pair.step();
+        apps.poll(Side::Client, pair.client.conn_mut());
+        apps.poll(Side::Server, pair.server.conn_mut());
+        pair.step();
+        match pair.next_event() {
+            Some(at) if at <= until => {
+                assert!(at > pair.now, "an event at {at:?} did not move on");
+                pair.now = at;
+            }
+            _ => break,
+        }
+    }
+    // Any burst of 513 to 1,024 packets grows the record ring to 1,024 entries, as 1,000 do.
+    let packets = pair.server.conn().sent_packets() - start;
+    println!("census: the burst took {packets} packets");
+    assert!(
+        (513..=1_024).contains(&packets),
+        "the burst grows the record ring to 1,024 entries: {packets} packets"
+    );
+    assert_eq!(
+        apps.read[0].get(&id).copied(),
+        Some(BURST),
+        "the client reads the burst"
+    );
+    assert_eq!(
+        apps.closed,
+        [vec![id], vec![id]],
+        "the burst's stream closes on both sides"
+    );
+    let scenario = format!("(e) idle after a 1,000-packet burst, {cc:?}");
+    check(
+        &scenario,
+        Side::Server,
+        held(&mut pair, Side::Server),
+        bound,
+    );
+}
+
+#[test]
+fn census_of_a_server_idle_after_a_burst_with_cubic() {
+    census_of_a_server_idle_after_a_burst(
+        mvfstr_proto::CongestionControl::Cubic,
+        BURST_SERVER_CUBIC,
+    );
+}
+
+#[test]
+fn census_of_a_server_idle_after_a_burst_with_bbr3() {
+    census_of_a_server_idle_after_a_burst(mvfstr_proto::CongestionControl::Bbr3, BURST_SERVER_BBR3);
 }

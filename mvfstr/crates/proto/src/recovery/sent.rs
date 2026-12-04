@@ -466,8 +466,9 @@ pub struct SentPackets {
     /// The packet number where loss detection starts; the holes below it are not outstanding.
     loss_scan_from: u64,
     /// The send snapshot, if any, of each packet number from `snapshots_from` through the last
-    /// record given one. [`SentPackets::set_last_snapshot`] drops the snapshots of pruned records,
-    /// so pruning leaves this ring alone and a connection without snapshots never touches it.
+    /// record given one; a connection without snapshots never allocates it.
+    /// [`SentPackets::set_last_snapshot`] drops the snapshots of pruned records, so pruning leaves
+    /// this ring alone, and [`SentPackets::shrink`] clears it.
     snapshots: VecDeque<Option<SendSnapshot>>,
     /// The packet number of `snapshots[0]`; every tracked record is at or above it.
     snapshots_from: u64,
@@ -493,6 +494,11 @@ pub struct SentPackets {
 impl SentPackets {
     /// The most packet numbers one call to [`SentPackets::on_sent`] may skip.
     pub const MAX_SKIP: u64 = 256;
+    /// The record ring capacity, in entries, above which an emptied space has grown
+    /// ([`SentPackets::emptied_after_growth`]).
+    pub(crate) const SHRINK_ABOVE: usize = 512;
+    /// The capacity, in entries, that the rings of an emptied space shrink to.
+    pub(crate) const SHRINK_TO: usize = 256;
 
     /// Creates an empty ring whose first packet will be `first_pn`. Times are kept as offsets
     /// from `epoch`, which should be no later than the first packet is sent.
@@ -946,6 +952,28 @@ impl SentPackets {
         }
         self.declared_lost -= forgotten_lost;
         forgotten_lost
+    }
+
+    /// Returns whether the space is empty while its record ring has grown past
+    /// [`SentPackets::SHRINK_ABOVE`] entries, as after a burst whose records were all pruned.
+    pub(crate) fn emptied_after_growth(&self) -> bool {
+        self.pkts.is_empty() && self.pkts.capacity() > Self::SHRINK_ABOVE
+    }
+
+    /// Shrinks the record, frame, hole and snapshot rings of an emptied space to
+    /// [`SentPackets::SHRINK_TO`] entries, and clears the snapshot ring so that it restarts at the
+    /// next packet number. Loss recovery calls it when an ACK empties a grown Data space.
+    #[cold]
+    pub(crate) fn shrink(&mut self) {
+        debug_assert!(self.pkts.is_empty(), "only an emptied space shrinks");
+        self.pkts.shrink_to(Self::SHRINK_TO);
+        // `shrink_to` keeps the frames of the packet being built.
+        self.frames.shrink_to(Self::SHRINK_TO);
+        self.holes.shrink_to(Self::SHRINK_TO);
+        // The snapshots left belong to pruned records, and the next record takes `next_pn`.
+        self.snapshots.clear();
+        self.snapshots.shrink_to(Self::SHRINK_TO);
+        self.snapshots_from = self.next_pn;
     }
 
     /// Forgets every packet and frees the rings, because the space's keys were discarded
@@ -2275,5 +2303,119 @@ mod tests {
         }
         assert_eq!(Some((s.pkts.capacity(), s.frames.capacity())), capacity);
         assert_eq!(s.tracked(), 10);
+    }
+
+    /// The send snapshot that the capacity tests give packet `pn`.
+    fn burst_snapshot(pn: u64) -> SendSnapshot {
+        SendSnapshot {
+            delivered: 1200 * pn,
+            first_send_time: 0,
+            delivered_time: 0,
+            from_send: true,
+            app_limited: false,
+            tx_in_flight: 1200,
+            lost: 0,
+            total_sent: 1200 * pn,
+        }
+    }
+
+    #[test]
+    fn an_ack_that_empties_a_grown_ring_gives_back_its_capacity() {
+        // A burst of 1,500 packets, each with a frame and a send snapshot, grows the record, frame
+        // and snapshot rings to 2,048 entries. An ACK of the even packets leaves the odd ones as
+        // holes, and the prune after it keeps every ring. The ACK of the odd packets empties the
+        // space, the prune after it keeps the capacity too, and the shrink gives back what the
+        // rings hold beyond 256 entries.
+        let t0 = crate::recovery::test_epoch();
+        let mut s = SentPackets::new(t0, 0);
+        for pn in 0..1500 {
+            s.push_frame(stream_frame(1000 * pn));
+            s.on_sent(pn, t0, 1200, ELICITING, pn).unwrap();
+            s.set_last_snapshot(burst_snapshot(pn));
+        }
+        let even: Vec<_> = (0..750).rev().map(|i| 2 * i..=2 * i).collect();
+        ack(&mut s, &even, t0 + 10 * MS).unwrap();
+        s.prune(t0);
+        assert_eq!(s.tracked(), 1499);
+        let held = s.capacities();
+        assert_eq!(
+            (held, s.emptied_after_growth()),
+            ([2048, 2048, 1024, 2048], false),
+            "a ring that still holds records"
+        );
+        ack(&mut s, &[0..=1499], t0 + 20 * MS).unwrap();
+        // The next packet is being built while the space empties.
+        s.push_frame(SentFrame::Ack { largest: 9 });
+        s.prune(t0);
+        assert_eq!(s.tracked(), 0);
+        assert_eq!(
+            (s.capacities(), s.emptied_after_growth()),
+            (held, true),
+            "the emptied space, before the shrink"
+        );
+        s.shrink();
+        let kept = s.capacities();
+        assert!(
+            kept.iter().all(|&c| c <= 256),
+            "the record, frame, hole and snapshot rings of an emptied space: {kept:?}, from \
+             {held:?}"
+        );
+        // The frame of the packet being built stays, and the snapshots that follow belong to
+        // their own packets: an ACK-only packet does not have one.
+        s.on_sent(1500, t0 + 30 * MS, 50, SentFlags::empty(), 1500)
+            .unwrap();
+        s.push_frame(stream_frame(1_500_000));
+        s.on_sent(1501, t0 + 30 * MS, 1200, ELICITING, 1501)
+            .unwrap();
+        s.set_last_snapshot(burst_snapshot(1501));
+        let ack_only = s.get(1500).unwrap();
+        assert_eq!(
+            (frames(&ack_only), ack_only.snapshot),
+            (vec![SentFrame::Ack { largest: 9 }], None)
+        );
+        let next = s.get(1501).unwrap();
+        assert_eq!(
+            (frames(&next), next.snapshot),
+            (vec![stream_frame(1_500_000)], Some(&burst_snapshot(1501)))
+        );
+    }
+
+    #[test]
+    fn bursts_below_the_threshold_never_reallocate() {
+        // Each burst of 400 packets, a frame and a send snapshot each, grows the record, frame and
+        // snapshot rings to 512 entries, which is not past the shrink threshold, so an emptied
+        // space keeps them. The idle time between the bursts does not give that capacity back, and
+        // later bursts reuse it.
+        let t0 = crate::recovery::test_epoch();
+        let mut s = SentPackets::new(t0, 0);
+        let mut first_burst = None;
+        for burst in 0..10u32 {
+            let at = t0 + burst * Duration::from_secs(1);
+            let first = s.next_pn();
+            for pn in first..first + 400 {
+                s.push_frame(stream_frame(1000 * pn));
+                s.on_sent(pn, at, 1200, ELICITING, pn).unwrap();
+                s.set_last_snapshot(burst_snapshot(pn));
+            }
+            let sent = s.capacities();
+            let grown = *first_burst.get_or_insert(sent);
+            ack(&mut s, &[first..=first + 399], at + 10 * MS).unwrap();
+            s.prune(at + 10 * MS);
+            assert_eq!(s.tracked(), 0);
+            assert!(
+                !s.emptied_after_growth(),
+                "burst {burst}: a record ring of 512 entries has not grown past the threshold"
+            );
+            assert_eq!(
+                (sent, s.capacities()),
+                (grown, grown),
+                "burst {burst}: the ring capacities after its sends and after its prune"
+            );
+        }
+        assert_eq!(
+            first_burst,
+            Some([512, 512, 0, 512]),
+            "the record, frame, hole and snapshot rings after the first burst's sends"
+        );
     }
 }

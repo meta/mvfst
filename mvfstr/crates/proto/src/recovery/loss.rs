@@ -8,6 +8,7 @@
 //! Loss detection for a connection: the sent packets of the three spaces, the RTT estimator,
 //! the loss detection timer with PTO backoff, probes and per-space discard (RFC 9002).
 
+use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 use std::time::Instant;
@@ -251,6 +252,12 @@ pub struct LossRecovery {
     delivery: Delivery,
     /// The per-packet losses of the last ACK frame or loss timeout, reused.
     lost_samples: Vec<LostSample>,
+    /// The low 32 bits of the Data space's next packet number at the last grown drain
+    /// ([`LossRecovery::give_back`]), or at its start before one.
+    drain_pn: u32,
+    /// When the last busy drain ([`LossRecovery::give_back_after_drain`]) happened, in
+    /// milliseconds since the epoch, truncated to 32 bits, with 1 in place of 0.
+    busy_drain_ms: Option<NonZeroU32>,
     /// How many times [`LossRecovery::prune`] computed how long records are kept, for tests of
     /// its cost.
     #[cfg(test)]
@@ -263,6 +270,9 @@ pub struct LossRecovery {
     /// The ack-eliciting packets sealed while their space had probes due, over the connection's
     /// life.
     pto_probe_packets: u64,
+    /// Calls of [`LossRecovery::give_back`], for tests of where it runs.
+    #[cfg(test)]
+    give_back_checks: u64,
 }
 
 /// The connection's delivery state across the spaces, as the BBR draft defines it, with the
@@ -420,12 +430,16 @@ impl LossRecovery {
             loss_confirmed: false,
             delivery: Delivery::new(epoch),
             lost_samples: Vec::new(),
+            drain_pn: first_pn[Space::Data.index()] as u32,
+            busy_drain_ms: None,
             #[cfg(test)]
             keep_computed: 0,
             #[cfg(test)]
             snapshot_copies: 0,
             total_ptos: 0,
             pto_probe_packets: 0,
+            #[cfg(test)]
+            give_back_checks: 0,
         })
     }
 
@@ -645,7 +659,7 @@ impl LossRecovery {
         let sent = &mut self.spaces[space.index()];
         sent.set_last_snapshot(snapshot);
         // One ACK frame or loss timeout may declare every packet of the space lost; growing the
-        // buffer here keeps the ACK pass free of allocation.
+        // buffer here keeps the ACK pass from growing it.
         let records = sent.tracked();
         self.lost_samples
             .reserve(records.saturating_sub(self.lost_samples.len()));
@@ -747,6 +761,7 @@ impl LossRecovery {
             self.timer_base = now;
         }
         self.prune(space, now);
+        self.give_back(space, now);
         // RFC 9438 allows the undo only once the losses are known to be spurious: every packet
         // declared lost has been acknowledged, not merely one of them.
         if ack.spurious > 0 && self.declared_lost() == 0 && !self.loss_confirmed {
@@ -902,11 +917,71 @@ impl LossRecovery {
         {
             self.keep_computed += 1;
         }
-        let keep = self.loss_delay()
-            + self.rtt.pto_base(self.config.granularity)
-            + self.peer_max_ack_delay;
-        if let Some(forget_before) = now.checked_sub(keep) {
+        if let Some(forget_before) = now.checked_sub(self.keep_period()) {
             self.loss_confirmed |= self.spaces[space.index()].prune(forget_before) > 0;
+        }
+    }
+
+    /// Returns how long a record is kept after its packet was sent: a loss delay and the Data
+    /// space's PTO period without backoff.
+    fn keep_period(&self) -> Duration {
+        self.loss_delay() + self.rtt.pto_base(self.config.granularity) + self.peer_max_ack_delay
+    }
+
+    /// Passes an ACK frame in `space`, received at `now`, to
+    /// [`LossRecovery::give_back_after_drain`] when the Data space is empty after its record ring
+    /// or the lost sample buffer grew past [`SentPackets::SHRINK_ABOVE`] entries. ACK processing
+    /// calls it once per frame, and sending never does.
+    #[inline]
+    fn give_back(&mut self, space: Space, now: Instant) {
+        #[cfg(test)]
+        {
+            self.give_back_checks += 1;
+        }
+        let ring = &self.spaces[Space::Data.index()];
+        if space != Space::Data || ring.tracked() > 0 {
+            return;
+        }
+        if ring.emptied_after_growth() || self.lost_samples.capacity() > SentPackets::SHRINK_ABOVE {
+            self.give_back_after_drain(now);
+        }
+    }
+
+    /// Gives back the capacity of the Data space's rings and the lost sample buffer at a grown
+    /// drain at `now`, unless the drain is busy, more than [`SentPackets::SHRINK_TO`] packet
+    /// numbers after the previous grown drain, and comes less than a keep period after the
+    /// previous busy drain. Every round of a busy flow whose flights drain is such a drain, so the
+    /// flow keeps its rings instead of shrinking and growing them each round. A flow that stops
+    /// after such a drain keeps its rings until its next grown drain.
+    ///
+    /// A grown drain is the first ACK frame that leaves the space empty after packets were sent.
+    /// Later frames before the next send, such as a repeat of that ACK, leave its decision in
+    /// place.
+    #[cold]
+    fn give_back_after_drain(&mut self, now: Instant) {
+        let next_pn = self.spaces[Space::Data.index()].next_pn() as u32;
+        let sent = next_pn.wrapping_sub(self.drain_pn);
+        if sent == 0 {
+            return;
+        }
+        self.drain_pn = next_pn;
+        if sent > SentPackets::SHRINK_TO as u32 {
+            let nanos = self.spaces[Space::Data.index()].offset_of(now).unwrap_or(0);
+            let at = NonZeroU32::new((nanos / 1_000_000) as u32).unwrap_or(NonZeroU32::MIN);
+            if let Some(previous) = self.busy_drain_ms.replace(at) {
+                let keep = self.keep_period().as_nanos().div_ceil(1_000_000);
+                if u128::from(at.get().wrapping_sub(previous.get())) < keep {
+                    return;
+                }
+            }
+        }
+        let ring = &mut self.spaces[Space::Data.index()];
+        if ring.emptied_after_growth() {
+            ring.shrink();
+        }
+        // `shrink_to` keeps the losses of the ACK that emptied the space.
+        if self.lost_samples.capacity() > SentPackets::SHRINK_ABOVE {
+            self.lost_samples.shrink_to(SentPackets::SHRINK_TO);
         }
     }
 
@@ -2045,5 +2120,301 @@ mod tests {
             1,
             "send snapshots copied for an ACK of 32 packets with send snapshots"
         );
+    }
+
+    #[test]
+    fn an_ack_that_empties_the_data_ring_gives_back_the_lost_sample_buffer() {
+        // Sends with send snapshots grow the lost sample buffer to hold a loss of every tracked
+        // packet. An ACK that leaves records in the ring keeps it. The ACK that empties the ring
+        // declares ten packets lost and forgets them at once, since they are older than records
+        // are kept; their samples stay readable after it.
+        let t0 = crate::recovery::test_epoch();
+        let config = RecoveryConfig {
+            rate_samples: true,
+            ..RecoveryConfig::default()
+        };
+        let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+        send(&mut r, Space::Data, 1500, t0);
+        // An RTT of 10 ms; packets 1,490 to 1,499 stay outstanding above the largest acknowledged.
+        ack(
+            &mut r,
+            Space::Data,
+            &[0..=1489],
+            Duration::ZERO,
+            t0 + 10 * MS,
+        );
+        assert_eq!(r.space(Space::Data).tracked(), 10);
+        let held = r.lost_samples.capacity();
+        assert!(
+            held >= 1500,
+            "the buffer of a ring that still holds records: {held}"
+        );
+        let at = t0 + Duration::from_secs(1);
+        send(&mut r, Space::Data, 1, at);
+        let outcome = ack(
+            &mut r,
+            Space::Data,
+            &[1500..=1500],
+            Duration::ZERO,
+            at + 10 * MS,
+        );
+        assert_eq!(outcome.loss.newly_lost, 10);
+        assert_eq!(r.space(Space::Data).tracked(), 0);
+        assert_eq!(
+            r.lost_samples().iter().map(|l| l.pn).collect::<Vec<_>>(),
+            (1490..1500).collect::<Vec<u64>>(),
+            "the losses of the ACK that emptied the ring"
+        );
+        let kept = r.lost_samples.capacity();
+        assert!(
+            kept <= 256,
+            "the lost sample buffer once the ring is empty: {kept}, from {held}"
+        );
+        let rings = r.space(Space::Data).capacities();
+        assert!(
+            rings.iter().all(|&c| c <= 256),
+            "the rings of the emptied space: {rings:?}"
+        );
+    }
+
+    #[test]
+    fn an_ack_that_empties_the_initial_ring_keeps_the_lost_sample_buffer_of_the_data_ring() {
+        // A client sends 0-RTT under a large window before its Initial packet is acknowledged.
+        // The lost sample buffer holds the Data space's losses, so the ACK that empties the
+        // Initial ring leaves it at its capacity while Data holds records.
+        let t0 = crate::recovery::test_epoch();
+        let config = RecoveryConfig {
+            rate_samples: true,
+            ..RecoveryConfig::default()
+        };
+        let mut r = LossRecovery::new(config, Side::Client, t0, [0, 0, 0]).unwrap();
+        send(&mut r, Space::Initial, 1, t0);
+        send(&mut r, Space::Data, 1500, t0);
+        let held = r.lost_samples.capacity();
+        assert!(held > 512, "the buffer of 1,500 Data records: {held}");
+        ack(
+            &mut r,
+            Space::Initial,
+            &[0..=0],
+            Duration::ZERO,
+            t0 + 10 * MS,
+        );
+        assert_eq!(
+            (
+                r.space(Space::Initial).tracked(),
+                r.space(Space::Data).tracked()
+            ),
+            (0, 1500)
+        );
+        assert_eq!(
+            r.lost_samples.capacity(),
+            held,
+            "the lost sample buffer once the Initial ring is empty"
+        );
+    }
+
+    #[test]
+    fn bursts_below_the_threshold_keep_the_lost_sample_buffer() {
+        // Each burst of 400 packets with send snapshots grows the lost sample buffer to 512
+        // entries, which the ACK that empties the Data ring keeps for the next burst.
+        let t0 = crate::recovery::test_epoch();
+        let config = RecoveryConfig {
+            rate_samples: true,
+            ..RecoveryConfig::default()
+        };
+        let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+        for burst in 0..10u32 {
+            let at = t0 + burst * Duration::from_secs(1);
+            let first = r.space(Space::Data).next_pn();
+            send(&mut r, Space::Data, 400, at);
+            let sent = r.lost_samples.capacity();
+            ack(
+                &mut r,
+                Space::Data,
+                &[first..=first + 399],
+                Duration::ZERO,
+                at + 10 * MS,
+            );
+            assert_eq!(r.space(Space::Data).tracked(), 0);
+            assert_eq!(
+                (sent, r.lost_samples.capacity()),
+                (512, 512),
+                "burst {burst}: the lost sample buffer after its sends and after its ACK"
+            );
+        }
+    }
+
+    /// A server with send snapshots, as BBR3 has, so that its sends grow the snapshot ring and the
+    /// lost sample buffer with the record ring.
+    fn sampling_server(t0: Instant) -> LossRecovery {
+        let config = RecoveryConfig {
+            rate_samples: true,
+            ..RecoveryConfig::default()
+        };
+        LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap()
+    }
+
+    /// The capacities of the Data space's record, frame, hole and snapshot rings, and of the lost
+    /// sample buffer.
+    fn held(r: &LossRecovery) -> ([usize; 4], usize) {
+        (r.space(Space::Data).capacities(), r.lost_samples.capacity())
+    }
+
+    /// Sends a flight of `count` packets in Data at `at` and acknowledges all of it 10 ms later,
+    /// which empties the space. Returns what the rings and the buffer held after the sends.
+    fn drained_flight(r: &mut LossRecovery, count: u64, at: Instant) -> ([usize; 4], usize) {
+        let first = r.space(Space::Data).next_pn();
+        send(r, Space::Data, count, at);
+        let sent = held(r);
+        ack(
+            r,
+            Space::Data,
+            &[first..=first + count - 1],
+            Duration::ZERO,
+            at + 10 * MS,
+        );
+        assert_eq!(r.space(Space::Data).tracked(), 0);
+        sent
+    }
+
+    #[test]
+    fn flights_that_drain_every_round_keep_their_rings() {
+        // Each round, a flight of 1,000 packets leaves at one instant and its ACK arrives 10 ms
+        // later, which empties the Data space. The first drain gives the capacity back. Each later
+        // one comes less than a keep period after the previous, since a keep period includes the
+        // peer's max_ack_delay of 25 ms, so the rings and the buffer keep what the flights grow.
+        // A repeat of a round's ACK before the next flight keeps them too.
+        let t0 = crate::recovery::test_epoch();
+        let mut r = sampling_server(t0);
+        drained_flight(&mut r, 1000, t0);
+        let (rings, buffer) = held(&r);
+        assert!(
+            rings.iter().all(|&c| c <= 256) && buffer <= 256,
+            "after the first drain: {rings:?}, {buffer}"
+        );
+        let mut grown = None;
+        for round in 1..10u32 {
+            let at = t0 + round * 10 * MS;
+            let first = r.space(Space::Data).next_pn();
+            let sent = drained_flight(&mut r, 1000, at);
+            assert_eq!(
+                held(&r),
+                sent,
+                "round {round}: what its ACK keeps of what its sends grew"
+            );
+            let repeat = ack(
+                &mut r,
+                Space::Data,
+                &[first..=first + 999],
+                Duration::ZERO,
+                at + 10 * MS,
+            );
+            assert_eq!(
+                (repeat.ack.newly_acked, held(&r)),
+                (0, sent),
+                "round {round}: what a repeat of its ACK keeps"
+            );
+            assert_eq!(
+                sent,
+                *grown.get_or_insert(sent),
+                "round {round}: what its sends grew, against round 1"
+            );
+        }
+        assert_eq!(
+            grown,
+            Some(([1024, 0, 0, 1024], 1024)),
+            "the rings and the buffer after round 1's sends"
+        );
+    }
+
+    #[test]
+    fn lossy_bursts_a_second_apart_each_give_their_rings_back() {
+        // An ACK of only the last packet of a burst of 1,500 leaves 1,499 holes, most of them
+        // declared lost, and an ACK of the rest 10 ms later empties the space. Bursts a second
+        // apart, more than a keep period, each give the capacity back at that drain. Sending does
+        // not grow the hole ring, so each burst's first ACK grows it.
+        let t0 = crate::recovery::test_epoch();
+        let mut r = sampling_server(t0);
+        let mut holes = Vec::new();
+        for burst in 0..2u32 {
+            let at = t0 + burst * Duration::from_secs(1);
+            let first = r.space(Space::Data).next_pn();
+            let last = first + 1499;
+            send(&mut r, Space::Data, 1500, at);
+            let sent = r.space(Space::Data).capacities()[2];
+            ack(
+                &mut r,
+                Space::Data,
+                &[last..=last],
+                Duration::ZERO,
+                at + 10 * MS,
+            );
+            holes.push((sent, r.space(Space::Data).capacities()[2]));
+            ack(
+                &mut r,
+                Space::Data,
+                &[first..=last],
+                Duration::ZERO,
+                at + 20 * MS,
+            );
+            assert_eq!(r.space(Space::Data).tracked(), 0);
+            let (rings, buffer) = held(&r);
+            assert!(
+                rings.iter().all(|&c| c <= 256) && buffer <= 256,
+                "burst {burst}: after the drain: {rings:?}, {buffer}"
+            );
+        }
+        assert_eq!(
+            holes,
+            [(0, 2048), (256, 2048)],
+            "each burst's hole ring after its sends and after the ACK of its last packet"
+        );
+    }
+
+    #[test]
+    fn a_flow_that_slows_down_gets_its_rings_back() {
+        // Rounds of 1,000 packets that drain every 10 ms keep their rings after the first. A
+        // flight of 10 packets fits in the rings that a give-back leaves, so its drain gives the
+        // capacity back at once, 10 ms after the last round's.
+        let t0 = crate::recovery::test_epoch();
+        let mut r = sampling_server(t0);
+        for round in 0..4u32 {
+            drained_flight(&mut r, 1000, t0 + round * 10 * MS);
+        }
+        drained_flight(&mut r, 10, t0 + 40 * MS);
+        let (rings, buffer) = held(&r);
+        assert!(
+            rings.iter().all(|&c| c <= 256) && buffer <= 256,
+            "after the drain of the small flight: {rings:?}, {buffer}"
+        );
+    }
+
+    #[test]
+    fn sends_never_check_for_a_give_back() {
+        // Each ACK frame checks once whether to give the capacity back. A send records its packet
+        // before it prunes, so it cannot empty the space and does not check.
+        let t0 = crate::recovery::test_epoch();
+        let mut r = recovery(Side::Server, t0);
+        send(&mut r, Space::Data, 1000, t0);
+        assert_eq!(r.give_back_checks, 0);
+        ack(
+            &mut r,
+            Space::Data,
+            &[0..=999],
+            Duration::ZERO,
+            t0 + 10 * MS,
+        );
+        assert_eq!((r.give_back_checks, r.space(Space::Data).tracked()), (1, 0));
+        send(&mut r, Space::Data, 10, t0 + 10 * MS);
+        assert_eq!(r.give_back_checks, 1);
+
+        // Each send of an ACK-only sender prunes past the in-flight front's early return.
+        let mut r = recovery(Side::Client, t0);
+        for pn in 0..100 {
+            let at = t0 + pn as u32 * MS;
+            r.on_packet_sent(Space::Data, pn, at, 50, SentFlags::empty(), pn)
+                .unwrap();
+        }
+        assert_eq!((r.keep_computed, r.give_back_checks), (100, 0));
     }
 }
