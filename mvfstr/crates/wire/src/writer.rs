@@ -8,10 +8,7 @@
 //! The in-place packet writer.
 
 use std::fmt;
-use std::ops::Range;
 use std::ops::RangeInclusive;
-
-use bytes::Bytes;
 
 use crate::ConnectionId;
 use crate::EcnCounts;
@@ -19,7 +16,6 @@ use crate::Frame;
 use crate::FrameEncodeError;
 use crate::InvalidFrame;
 use crate::SAMPLE_LEN;
-use crate::StreamId;
 use crate::VarInt;
 use crate::Version;
 use crate::codec::Writer;
@@ -27,12 +23,7 @@ use crate::codec::varint_from_len;
 use crate::codec::varint_len_of;
 use crate::frame::ACK;
 use crate::frame::ACK_ECN;
-use crate::frame::CRYPTO;
 use crate::frame::DATAGRAM_LEN;
-use crate::frame::STREAM;
-use crate::frame::STREAM_FIN;
-use crate::frame::STREAM_LEN;
-use crate::frame::STREAM_OFF;
 use crate::frame::datagram_frame_len;
 use crate::frame::type_varint;
 use crate::header::FIXED_BIT;
@@ -89,11 +80,10 @@ pub enum HeaderSpec<'t> {
 
 /// An in-place writer for one packet: the header, then frames, leaving room for the AEAD tag.
 ///
-/// Frame encoders write a frame whole or refuse it and leave the packet as it was; the STREAM
-/// and CRYPTO encoders take as much data as fits, and the ACK encoder as many ranges.
-/// [`finish`](Self::finish) pads for header protection, fills in a long header's Length field
-/// and returns the [`PacketLayout`] the sealer needs. Coalesced packets are written by one writer
-/// each over consecutive parts of a slot. The writer never allocates.
+/// Frame encoders write a frame whole or refuse it and leave the packet as it was; the ACK encoder
+/// takes as many ranges as fit. [`finish`](Self::finish) pads for header protection, fills in a
+/// long header's Length field and returns the [`PacketLayout`] the sealer needs. Coalesced packets
+/// are written by one writer each over consecutive parts of a slot. The writer never allocates.
 #[derive(Debug)]
 pub struct PacketWriter<'a> {
     buf: &'a mut [u8],
@@ -264,144 +254,6 @@ impl<'a> PacketWriter<'a> {
         Ok(())
     }
 
-    /// Writes a STREAM frame with as much of `data` as fits, from stream offset `offset`, and
-    /// returns how much it took. `fin` is set only if all of `data` fits. A frame whose data
-    /// reaches the end of the packet omits its Length field, and PADDING may precede it to make it
-    /// do so. Returns [`Full`] if `data` is not empty and its first byte does not fit, or if a
-    /// FIN-only frame does not fit. Data that would end beyond stream offset 2^62 - 1, which flow
-    /// control never allows, is refused whole with [`Full`].
-    pub fn stream(
-        &mut self,
-        id: StreamId,
-        offset: VarInt,
-        data: &[u8],
-        fin: bool,
-    ) -> Result<StreamFit, Full> {
-        let mut payload = self.begin_stream(id, offset, data.len(), fin)?;
-        let len = payload.fit.len;
-        payload.put(&data[..len]).map_err(|_| Full)?;
-        payload.finish().map_err(|_| Full)
-    }
-
-    /// Starts a STREAM frame for up to `len` bytes from stream offset `offset`, writing its
-    /// header, and returns the [`FramePayload`] through which the caller supplies the data. As
-    /// with [`stream`](Self::stream), the frame takes as many bytes as fit.
-    pub fn begin_stream(
-        &mut self,
-        id: StreamId,
-        offset: VarInt,
-        len: usize,
-        fin: bool,
-    ) -> Result<FramePayload<'_, 'a>, Full> {
-        if len > room_after(offset) {
-            return Err(Full);
-        }
-        let id = VarInt::from(id);
-        let has_offset = offset != VarInt::ZERO;
-        let header_len = 1 + id.encoded_size() + if has_offset { offset.encoded_size() } else { 0 };
-        let avail = self.remaining().checked_sub(header_len).ok_or(Full)?;
-        // Data that reaches the end of the packet does not need a Length field, as RFC 9000
-        // allows for a packet's last frame; the frame then fills the packet exactly, so other
-        // frames, padding included, cannot follow it. Data that fits only without the Length
-        // field is preceded by PADDING so that it still ends the packet.
-        let (data_len, with_length, pad) = if len >= avail {
-            (avail, false, 0)
-        } else if fit_with_length(avail, len).ok_or(Full)? < len {
-            (len, false, avail - len)
-        } else {
-            (len, true, 0)
-        };
-        if data_len == 0 && len > 0 {
-            return Err(Full);
-        }
-        let fin = fin && data_len == len;
-        let mut ty = STREAM;
-        if with_length {
-            ty |= STREAM_LEN;
-        }
-        if has_offset {
-            ty |= STREAM_OFF;
-        }
-        if fin {
-            ty |= STREAM_FIN;
-        }
-        let frame_start = self.pos;
-        let limit = self.limit();
-        let mut w = Writer::new(&mut self.buf[frame_start..limit]);
-        w.put_zeros(pad);
-        w.put_varint(type_varint(ty));
-        w.put_varint(id);
-        if has_offset {
-            w.put_varint(offset);
-        }
-        if with_length {
-            w.put_varint(varint_from_len(data_len));
-        }
-        self.pos += w.pos();
-        Ok(self.payload(frame_start, StreamFit { len: data_len, fin }))
-    }
-
-    /// Writes a CRYPTO frame with as much of `data` as fits, from crypto stream offset `offset`,
-    /// and returns how many bytes it took, or [`Full`] if the first byte does not fit. As with
-    /// [`stream`](Self::stream), data that would end beyond offset 2^62 - 1 is refused whole.
-    pub fn crypto(&mut self, offset: VarInt, data: &[u8]) -> Result<usize, Full> {
-        let mut payload = self.begin_crypto(offset, data.len())?;
-        let len = payload.fit.len;
-        payload.put(&data[..len]).map_err(|_| Full)?;
-        Ok(payload.finish().map_err(|_| Full)?.len)
-    }
-
-    /// Starts a CRYPTO frame for up to `len` bytes, as [`begin_stream`](Self::begin_stream) does
-    /// for STREAM frames.
-    pub fn begin_crypto(
-        &mut self,
-        offset: VarInt,
-        len: usize,
-    ) -> Result<FramePayload<'_, 'a>, Full> {
-        if len > room_after(offset) {
-            return Err(Full);
-        }
-        let avail = self
-            .remaining()
-            .checked_sub(1 + offset.encoded_size())
-            .ok_or(Full)?;
-        let data_len = fit_with_length(avail, len).ok_or(Full)?;
-        if data_len == 0 && len > 0 {
-            return Err(Full);
-        }
-        let frame_start = self.pos;
-        let limit = self.limit();
-        let mut w = Writer::new(&mut self.buf[frame_start..limit]);
-        w.put_varint(type_varint(CRYPTO));
-        w.put_varint(offset);
-        w.put_varint(varint_from_len(data_len));
-        self.pos += w.pos();
-        Ok(self.payload(
-            frame_start,
-            StreamFit {
-                len: data_len,
-                fin: false,
-            },
-        ))
-    }
-
-    /// Hands out the payload of a frame whose header ends at `self.pos`.
-    fn payload(&mut self, frame_start: usize, fit: StreamFit) -> FramePayload<'_, 'a> {
-        let was_empty = !self.has_frames;
-        let was_ack_eliciting = self.ack_eliciting;
-        self.has_frames = true;
-        self.ack_eliciting = true;
-        FramePayload {
-            writer: self,
-            frame_start,
-            was_empty,
-            was_ack_eliciting,
-            fit,
-            due: fit.len,
-            done: false,
-        }
-    }
-
     /// Writes an ACK frame, or ACK_ECN when `ecn` is given, and returns how many ranges it
     /// holds.
     ///
@@ -566,22 +418,6 @@ impl<'a> PacketWriter<'a> {
     }
 }
 
-/// Returns the largest data length `d <= len` such that a variable-length integer holding `d` and
-/// then `d` bytes fit in `avail` bytes, or `None` if not even an empty length field fits.
-fn fit_with_length(avail: usize, len: usize) -> Option<usize> {
-    let mut data_len = len.min(avail.checked_sub(1)?);
-    // Shrinking the data can only shrink its length field, so this settles within a few steps.
-    while varint_len_of(data_len) + data_len > avail {
-        data_len -= 1;
-    }
-    Some(data_len)
-}
-
-/// Returns how many bytes can follow `offset` before data would end beyond 2^62 - 1.
-fn room_after(offset: VarInt) -> usize {
-    usize::try_from(VarInt::MAX.into_inner() - offset.into_inner()).unwrap_or(usize::MAX)
-}
-
 /// The Gap and ACK Range Length fields of ACK ranges in descending order, ending at the first
 /// range that does not lie below the one before it.
 #[derive(Clone)]
@@ -629,81 +465,6 @@ pub struct PacketLayout {
     pub payload_len: usize,
     /// The packet length, AEAD tag included.
     pub len: usize,
-}
-
-/// How much of the offered data a STREAM or CRYPTO frame carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StreamFit {
-    /// The data bytes in the frame.
-    pub len: usize,
-    /// Whether the frame carries FIN; always false for CRYPTO.
-    pub fin: bool,
-}
-
-/// The data of a STREAM or CRYPTO frame whose header is written, supplied by
-/// [`put_payload`](Self::put_payload).
-///
-/// The frame becomes part of the packet only through [`finish`](Self::finish) once all its
-/// bytes are supplied; dropping the payload unfinished removes the frame again, so a packet never
-/// holds a frame whose Length disagrees with its data.
-#[derive(Debug)]
-#[must_use = "an unfinished frame payload is removed from the packet"]
-pub struct FramePayload<'w, 'a> {
-    writer: &'w mut PacketWriter<'a>,
-    frame_start: usize,
-    was_empty: bool,
-    was_ack_eliciting: bool,
-    fit: StreamFit,
-    due: usize,
-    done: bool,
-}
-
-impl FramePayload<'_, '_> {
-    /// Returns how much data the frame carries, and whether it has FIN.
-    pub fn fit(&self) -> StreamFit {
-        self.fit
-    }
-
-    /// Returns how many bytes are still to supply.
-    pub fn due(&self) -> usize {
-        self.due
-    }
-
-    /// Copies `data[range]` into the frame. On error the frame is unchanged.
-    pub fn put_payload(&mut self, data: &Bytes, range: Range<usize>) -> Result<(), PayloadError> {
-        self.put(data.get(range).ok_or(PayloadError::OutOfBounds)?)
-    }
-
-    /// Completes the frame, or returns [`PayloadError::Incomplete`] and removes it if bytes are
-    /// still due.
-    pub fn finish(mut self) -> Result<StreamFit, PayloadError> {
-        if self.due > 0 {
-            return Err(PayloadError::Incomplete);
-        }
-        self.done = true;
-        Ok(self.fit)
-    }
-
-    fn put(&mut self, data: &[u8]) -> Result<(), PayloadError> {
-        if data.len() > self.due {
-            return Err(PayloadError::TooLong);
-        }
-        let pos = self.writer.pos;
-        self.writer.buf[pos..pos + data.len()].copy_from_slice(data);
-        self.writer.pos += data.len();
-        self.due -= data.len();
-        Ok(())
-    }
-}
-
-impl Drop for FramePayload<'_, '_> {
-    fn drop(&mut self) {
-        if !self.done {
-            self.writer.pos = self.frame_start;
-            self.writer.has_frames = !self.was_empty;
-            self.writer.ack_eliciting = self.was_ack_eliciting;
-        }
-    }
 }
 
 /// The error for a frame that does not fit in the packet, which is left unchanged.
@@ -757,26 +518,3 @@ impl fmt::Display for WriterError {
 }
 
 impl std::error::Error for WriterError {}
-
-/// Why [`FramePayload`] refused data.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PayloadError {
-    /// The range is not within the data.
-    OutOfBounds,
-    /// The range is longer than the bytes still due.
-    TooLong,
-    /// The frame was finished with bytes still due, and was removed.
-    Incomplete,
-}
-
-impl fmt::Display for PayloadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::OutOfBounds => "payload range outside the data",
-            Self::TooLong => "payload longer than the frame's declared length",
-            Self::Incomplete => "frame finished before all of its payload was supplied",
-        })
-    }
-}
-
-impl std::error::Error for PayloadError {}

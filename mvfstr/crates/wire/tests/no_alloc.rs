@@ -89,7 +89,11 @@ fn writing_and_parsing_coalesced_packets_does_not_allocate() {
         Some(ecn),
     )
     .unwrap();
-    w.crypto(v(0), &data[..300]).unwrap();
+    w.frame(&Frame::Crypto {
+        offset: v(0),
+        data: &data[..300],
+    })
+    .unwrap();
     let handshake_len = w.finish().len;
     let spec = HeaderSpec::OneRtt {
         dcid,
@@ -98,12 +102,16 @@ fn writing_and_parsing_coalesced_packets_does_not_allocate() {
     };
     let mut w = PacketWriter::new(&mut slot[handshake_len..], spec, 1000, 2, 16).unwrap();
     w.frame(&Frame::MaxData(v(1 << 20))).unwrap();
-    let mut payload = w
-        .begin_stream(StreamId::from(v(4)), v(0), data.len(), true)
-        .unwrap();
-    let len = payload.fit().len;
-    payload.put_payload(&data, 0..len).unwrap();
-    payload.finish().unwrap();
+    // The type, the stream ID and a 2-byte Length leave the rest of the packet for data.
+    let len = w.remaining() - 4;
+    w.frame(&Frame::Stream {
+        id: StreamId::from(v(4)),
+        offset: v(0),
+        data: &data[..len],
+        fin: false,
+    })
+    .unwrap();
+    assert_eq!(w.remaining(), 0);
     let one_rtt_len = w.finish().len;
 
     let mut frames = 0;

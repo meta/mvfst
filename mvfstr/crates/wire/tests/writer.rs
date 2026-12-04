@@ -24,9 +24,7 @@ use mvfstr_wire::InvalidFrame;
 use mvfstr_wire::PacketLayout;
 use mvfstr_wire::PacketType;
 use mvfstr_wire::PacketWriter;
-use mvfstr_wire::PayloadError;
 use mvfstr_wire::ProtectedHeader;
-use mvfstr_wire::StreamFit;
 use mvfstr_wire::StreamId;
 use mvfstr_wire::VarInt;
 use mvfstr_wire::Version;
@@ -94,7 +92,11 @@ fn writes_the_rfc9001_server_initial() {
     };
     let mut w = PacketWriter::new(&mut slot, header, 1, 2, TAG).unwrap();
     assert_eq!(w.ack(0..=0, [], VarInt::ZERO, None), Ok(1));
-    assert_eq!(w.crypto(VarInt::ZERO, &payload[9..]), Ok(90));
+    let crypto = Frame::Crypto {
+        offset: VarInt::ZERO,
+        data: &payload[9..],
+    };
+    assert_eq!(w.frame(&crypto), Ok(()));
     let layout = w.finish();
     let header = hex("c1000000010008f067a5502a4262b50040750001");
     assert_eq!(
@@ -132,7 +134,11 @@ fn writes_the_rfc9001_client_initial_padded_to_1200() {
         token: b"",
     };
     let mut w = PacketWriter::new(&mut slot, header, 2, 4, TAG).unwrap();
-    assert_eq!(w.crypto(VarInt::ZERO, &hello), Ok(241));
+    let crypto = Frame::Crypto {
+        offset: VarInt::ZERO,
+        data: &hello,
+    };
+    assert_eq!(w.frame(&crypto), Ok(()));
     w.pad_to(1200).unwrap();
     let layout = w.finish();
     let header = hex("c300000001088394c8f03e5157080000449e00000002");
@@ -350,342 +356,6 @@ fn frames_of(slot: &[u8], layout: PacketLayout) -> Vec<Frame<'_>> {
 }
 
 #[test]
-fn crypto_takes_as_much_data_as_fits() {
-    let data = [0x16_u8; 100];
-    let mut slot = [0u8; 80];
-    let mut w = short_writer(&mut slot);
-    // 80 - 11 - 16 = 53 bytes: type, a 2-byte offset and a 1-byte length leave 49 for data.
-    assert_eq!(w.remaining(), 53);
-    assert_eq!(w.crypto(v(1000), &data), Ok(49));
-    assert_eq!(w.remaining(), 0);
-    assert!(w.is_ack_eliciting());
-    let layout = w.finish();
-    assert_eq!(
-        frames_of(&slot, layout),
-        [Frame::Crypto {
-            offset: v(1000),
-            data: &data[..49]
-        }]
-    );
-}
-
-#[test]
-fn crypto_is_full_when_no_data_byte_fits() {
-    let data = [0x16_u8; 100];
-    let mut slot = [0u8; 80];
-    let mut w = short_writer(&mut slot);
-    w.frame(&Frame::Padding { len: 50 }).unwrap();
-    // Three bytes left: type, offset and length, so data does not fit.
-    assert_eq!(w.remaining(), 3);
-    assert_eq!(w.crypto(VarInt::ZERO, &data), Err(Full));
-    assert_eq!(w.remaining(), 3);
-    assert_eq!(w.crypto(VarInt::ZERO, &[]), Ok(0));
-    assert_eq!(w.remaining(), 0);
-}
-
-#[test]
-fn crypto_data_never_ends_beyond_the_largest_offset() {
-    // RFC 9000 does not allow crypto data to end beyond 2^62 - 1.
-    let max = VarInt::MAX.into_inner();
-    let mut slot = [0u8; 200];
-    let mut w = short_writer(&mut slot);
-    let room = w.remaining();
-    assert_eq!(w.crypto(v(max - 9), &[1; 20]), Err(Full));
-    assert_eq!(w.crypto(v(max), &[1, 2, 3]), Err(Full));
-    assert!(w.begin_crypto(v(max - 9), usize::MAX).is_err());
-    assert_eq!(w.remaining(), room);
-    assert!(w.is_empty());
-    assert_eq!(w.crypto(v(max - 9), &[1; 9]), Ok(9));
-    let layout = w.finish();
-    assert_eq!(
-        frames_of(&slot, layout),
-        [Frame::Crypto {
-            offset: v(max - 9),
-            data: &[1; 9]
-        }]
-    );
-}
-
-#[test]
-fn crypto_length_field_shrinks_with_the_data() {
-    // 67 bytes for the frame: type and offset leave 65, too few for 64 bytes behind a 2-byte
-    // length, so the frame takes 63 behind a 1-byte length.
-    let data = [0x16_u8; 200];
-    let mut slot = [0u8; 11 + 67 + TAG];
-    let mut w = short_writer(&mut slot);
-    assert_eq!(w.crypto(VarInt::ZERO, &data), Ok(63));
-    assert_eq!(w.remaining(), 1);
-}
-
-#[test]
-fn stream_frames_that_leave_room_carry_a_length() {
-    let mut slot = [0u8; 200];
-    let mut w = short_writer(&mut slot);
-    let id = StreamId::from_varint(v(4));
-    assert_eq!(
-        w.stream(id, v(100), b"hello", true),
-        Ok(StreamFit { len: 5, fin: true })
-    );
-    assert_eq!(
-        w.stream(id, VarInt::ZERO, b"", true),
-        Ok(StreamFit { len: 0, fin: true })
-    );
-    w.frame(&Frame::Ping).unwrap();
-    let layout = w.finish();
-    assert_eq!(
-        frames_of(&slot, layout),
-        [
-            Frame::Stream {
-                id,
-                offset: v(100),
-                data: b"hello",
-                fin: true
-            },
-            Frame::Stream {
-                id,
-                offset: VarInt::ZERO,
-                data: b"",
-                fin: true
-            },
-            Frame::Ping,
-        ]
-    );
-    // Type, ID, 2-byte offset, length and data; then type, ID and length.
-    assert_eq!(layout.payload_len, (1 + 1 + 2 + 1 + 5) + (1 + 1 + 1) + 1);
-}
-
-#[test]
-fn stream_frames_that_fill_the_packet_omit_the_length() {
-    let data = [0x5d_u8; 2000];
-    let id = StreamId::from_varint(v(3));
-    let mut slot = [0u8; 1452];
-    let mut w = short_writer(&mut slot);
-    let room = w.remaining();
-    // Type, a 1-byte ID and a 2-byte offset; the data runs to the end of the packet.
-    let fit = w.stream(id, v(16_383), &data, true).unwrap();
-    assert_eq!(
-        fit,
-        StreamFit {
-            len: room - 4,
-            fin: false
-        }
-    );
-    assert_eq!(w.remaining(), 0);
-    let layout = w.finish();
-    assert_eq!(slot[layout.hdr_len] & 0x02, 0, "no LEN bit");
-    assert_eq!(
-        frames_of(&slot, layout),
-        [Frame::Stream {
-            id,
-            offset: v(16_383),
-            data: &data[..room - 4],
-            fin: false
-        }]
-    );
-
-    // Exactly the room left: all of the data fits, so FIN is carried too.
-    let mut slot = [0u8; 1452];
-    let mut w = short_writer(&mut slot);
-    let room = w.remaining();
-    let fit = w.stream(id, VarInt::ZERO, &data[..room - 2], true).unwrap();
-    assert_eq!(
-        fit,
-        StreamFit {
-            len: room - 2,
-            fin: true
-        }
-    );
-    let layout = w.finish();
-    assert_eq!(
-        frames_of(&slot, layout),
-        [Frame::Stream {
-            id,
-            offset: VarInt::ZERO,
-            data: &data[..room - 2],
-            fin: true
-        }]
-    );
-}
-
-#[test]
-fn stream_data_that_fits_only_without_a_length_is_padded_to_the_end() {
-    // 200 - 11 - 16 = 173 bytes: type and ID leave 171, so 170 bytes fit without a Length field
-    // but not behind a 2-byte one. One PADDING byte before the frame lets it end the packet and
-    // carry all of the data and FIN.
-    let data = [0x5d_u8; 170];
-    let id = StreamId::from_varint(v(0));
-    let mut slot = [0u8; 200];
-    let mut w = short_writer(&mut slot);
-    assert_eq!(w.remaining(), 173);
-    {
-        let _unfinished = w.begin_stream(id, VarInt::ZERO, 170, true).unwrap();
-    }
-    assert_eq!(w.remaining(), 173);
-    assert!(w.is_empty());
-    assert_eq!(
-        w.stream(id, VarInt::ZERO, &data, true),
-        Ok(StreamFit {
-            len: 170,
-            fin: true
-        })
-    );
-    assert_eq!(w.remaining(), 0);
-    let layout = w.finish();
-    assert_eq!(
-        frames_of(&slot, layout),
-        [
-            Frame::Padding { len: 1 },
-            Frame::Stream {
-                id,
-                offset: VarInt::ZERO,
-                data: &data,
-                fin: true
-            }
-        ]
-    );
-}
-
-#[test]
-fn stream_is_full_when_neither_data_nor_a_bare_fin_fits() {
-    let id = StreamId::from_varint(v(0x4000));
-    let mut slot = [0u8; 80];
-    let mut w = short_writer(&mut slot);
-    w.frame(&Frame::Padding { len: 48 }).unwrap();
-    // Five bytes left: the type and a 4-byte ID fill them, so data does not fit.
-    assert_eq!(w.remaining(), 5);
-    assert_eq!(w.stream(id, VarInt::ZERO, b"data", false), Err(Full));
-    assert_eq!(w.stream(id, v(1), b"", true), Err(Full));
-    assert_eq!(w.remaining(), 5);
-    // A FIN with empty data fits exactly, without a Length field.
-    assert_eq!(
-        w.stream(id, VarInt::ZERO, b"", true),
-        Ok(StreamFit { len: 0, fin: true })
-    );
-    assert_eq!(w.remaining(), 0);
-    let layout = w.finish();
-    assert_eq!(
-        frames_of(&slot, layout)[1],
-        Frame::Stream {
-            id,
-            offset: VarInt::ZERO,
-            data: b"",
-            fin: true
-        }
-    );
-}
-
-#[test]
-fn stream_data_never_ends_beyond_the_largest_offset() {
-    // RFC 9000 does not allow stream data to end beyond 2^62 - 1, however much room is left.
-    let max = VarInt::MAX.into_inner();
-    let id = StreamId::from_varint(v(4));
-    let mut slot = [0u8; 200];
-    let mut w = short_writer(&mut slot);
-    let room = w.remaining();
-    assert_eq!(w.stream(id, v(max - 9), &[7; 20], true), Err(Full));
-    assert_eq!(w.stream(id, v(max), &[7; 3], false), Err(Full));
-    assert_eq!(w.stream(id, v(max), &[7; 3], true), Err(Full));
-    assert!(w.begin_stream(id, v(max - 9), usize::MAX, false).is_err());
-    assert_eq!(w.remaining(), room);
-    assert!(w.is_empty());
-    // Data ending exactly at 2^62 - 1 is fine, and so is a bare FIN there.
-    assert_eq!(
-        w.stream(id, v(max - 9), &[7; 9], true),
-        Ok(StreamFit { len: 9, fin: true })
-    );
-    assert_eq!(
-        w.stream(id, v(max), b"", true),
-        Ok(StreamFit { len: 0, fin: true })
-    );
-    let layout = w.finish();
-    assert_eq!(
-        frames_of(&slot, layout),
-        [
-            Frame::Stream {
-                id,
-                offset: v(max - 9),
-                data: &[7; 9],
-                fin: true
-            },
-            Frame::Stream {
-                id,
-                offset: v(max),
-                data: b"",
-                fin: true
-            },
-        ]
-    );
-}
-
-#[test]
-fn stream_payload_comes_from_shared_buffers() {
-    // A per-stream header and a payload shared by many streams, as `send_parts` keeps them.
-    let header = Bytes::from_static(b"HDR:");
-    let shared = Bytes::from(vec![0x42_u8; 1000]);
-    let id = StreamId::from_varint(v(0));
-    let mut slot = [0u8; 200];
-    let mut w = short_writer(&mut slot);
-    let mut payload = w.begin_stream(id, VarInt::ZERO, 4 + 50, true).unwrap();
-    assert_eq!(payload.fit(), StreamFit { len: 54, fin: true });
-    payload.put_payload(&header, 0..4).unwrap();
-    payload.put_payload(&shared, 100..130).unwrap();
-    assert_eq!(payload.due(), 20);
-    payload.put_payload(&shared, 900..920).unwrap();
-    assert_eq!(payload.finish(), Ok(StreamFit { len: 54, fin: true }));
-    let layout = w.finish();
-    let mut expected = b"HDR:".to_vec();
-    expected.extend_from_slice(&[0x42; 50]);
-    assert_eq!(
-        frames_of(&slot, layout)[0],
-        Frame::Stream {
-            id,
-            offset: VarInt::ZERO,
-            data: &expected,
-            fin: true
-        }
-    );
-}
-
-#[test]
-fn unfinished_frame_payloads_are_removed() {
-    let data = Bytes::from_static(b"0123456789");
-    let id = StreamId::from_varint(v(0));
-    let mut slot = [0u8; 200];
-    let mut w = short_writer(&mut slot);
-    let room = w.remaining();
-    {
-        let mut payload = w.begin_crypto(VarInt::ZERO, 8).unwrap();
-        assert_eq!(
-            payload.put_payload(&data, 5..11),
-            Err(PayloadError::OutOfBounds)
-        );
-        #[allow(clippy::reversed_empty_ranges)]
-        let backwards = 6..5;
-        assert_eq!(
-            payload.put_payload(&data, backwards),
-            Err(PayloadError::OutOfBounds)
-        );
-        assert_eq!(payload.put_payload(&data, 0..9), Err(PayloadError::TooLong));
-        assert_eq!(payload.due(), 8);
-        payload.put_payload(&data, 0..4).unwrap();
-        assert_eq!(payload.finish(), Err(PayloadError::Incomplete));
-    }
-    assert_eq!(w.remaining(), room);
-    assert!(w.is_empty());
-    assert!(!w.is_ack_eliciting());
-    {
-        let mut payload = w.begin_stream(id, VarInt::ZERO, 10, false).unwrap();
-        payload.put_payload(&data, 0..3).unwrap();
-        // Dropped without finishing.
-    }
-    assert_eq!(w.remaining(), room);
-    assert!(w.is_empty());
-    w.frame(&Frame::Ping).unwrap();
-    let layout = w.finish();
-    assert_eq!(frames_of(&slot, layout)[0], Frame::Ping);
-}
-
-#[test]
 fn frames_encoded_by_the_caller_are_appended_in_pieces() {
     // A CRYPTO frame (type 0x06, offset 0, length 5) written as its header, then its data.
     let mut slot = [0u8; 60];
@@ -894,7 +564,10 @@ fn pad_to_stops_at_the_buffer_and_never_shrinks_the_packet() {
 #[test]
 fn long_header_length_field_is_sized_for_the_buffer() {
     // A buffer over 16,383 bytes needs a 4-byte Length field; one up to that, 2 bytes.
-    let data = vec![0x33_u8; 20_000];
+    let crypto = Frame::Crypto {
+        offset: v(0),
+        data: &[0x33; 1000],
+    };
     for (buf_len, length_size) in [(1200, 2), (16_383, 2), (16_384, 4), (20_000, 4)] {
         let mut slot = vec![0xaa_u8; buf_len];
         let spec = HeaderSpec::Handshake {
@@ -908,19 +581,18 @@ fn long_header_length_field_is_sized_for_the_buffer() {
             1 + 4 + 1 + 8 + 1 + 8 + length_size,
             "{buf_len}"
         );
-        let taken = w.crypto(v(0), &data).unwrap();
+        w.frame(&crypto).unwrap();
+        w.pad_to(buf_len).unwrap();
         assert_eq!(w.remaining(), 0, "{buf_len}");
         let layout = w.finish();
         assert_eq!(layout.len, buf_len);
         let header = parse(&slot, 8);
         assert_eq!(header.packet_len(), buf_len);
-        assert_eq!(
-            frames_of(&slot, layout),
-            [Frame::Crypto {
-                offset: v(0),
-                data: &data[..taken]
-            }]
-        );
+        // The CRYPTO frame's type, offset and 2-byte Length precede its data.
+        let padding = Frame::Padding {
+            len: layout.payload_len - (4 + 1000),
+        };
+        assert_eq!(frames_of(&slot, layout), [crypto, padding]);
     }
 }
 

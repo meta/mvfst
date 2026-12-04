@@ -12,8 +12,8 @@
 //! contents, holds RFC 9000's rules for it (which packet types may carry it, whether it is
 //! ack-eliciting, whether it is a probing frame), and gives the connection's frame sources an
 //! exhaustive `match` over every frame type. [`Frame::encode`] writes whole frames and refuses
-//! contents that [`Frames`] would reject; [`PacketWriter`](crate::PacketWriter) adds the encoders
-//! that split or fit frames to a packet.
+//! contents that [`Frames`] would reject; [`PacketWriter`](crate::PacketWriter) writes frames
+//! into a packet, with an ACK encoder that fits as many ranges as the packet holds.
 //!
 //! DATAGRAM frames (RFC 9221, types 0x30 and 0x31) decode and encode here too; whether a
 //! connection takes them is its max_datagram_frame_size transport parameter's business.
