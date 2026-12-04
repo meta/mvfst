@@ -302,7 +302,9 @@ impl SendQueue {
 ///
 /// A received datagram is copied once, out of the packet decrypted in place in the backend's
 /// buffer, into a page this queue owns, and handed out as a slice of it, so many small datagrams
-/// share one allocation. A page is freed once every slice of it has been dropped.
+/// share one allocation. A page too full for the next datagram is reused from its start if every
+/// slice of it has been dropped and the page is large enough, and replaced otherwise; a replaced
+/// page is freed once every slice of it has been dropped.
 #[derive(Debug)]
 pub(crate) struct RecvQueue {
     queue: VecDeque<Bytes>,
@@ -328,7 +330,7 @@ impl RecvQueue {
 
     /// Queues a copy of `data`.
     pub(crate) fn push(&mut self, data: &[u8]) {
-        if self.page.capacity() < data.len() {
+        if self.page.capacity() < data.len() && !self.page.try_reclaim(data.len()) {
             self.page = BytesMut::with_capacity(PAGE_SIZE.max(data.len()));
         }
         self.page.extend_from_slice(data);
@@ -556,5 +558,44 @@ mod tests {
             "datagram_push_full_single_key pushes={iterations} cap={cap} ns_per_push={:.1}",
             elapsed.as_nanos() as f64 / iterations as f64
         );
+    }
+
+    /// Queues a received datagram of 1,200 bytes of the value `label` and reads it back.
+    fn receive(queue: &mut RecvQueue, label: u8) -> Bytes {
+        queue.push(&[label; 1200]);
+        queue.pop().expect("the datagram just received")
+    }
+
+    #[test]
+    fn a_full_page_is_replaced_while_a_datagram_is_held_and_reused_once_all_are_dropped() {
+        assert_eq!(PAGE_SIZE / 1200, 13, "datagrams a page holds");
+        let mut queue = RecvQueue::new(TransportConfig::default().datagram_recv_queue());
+        let held = receive(&mut queue, 0);
+        let first_page = held.as_ptr() as usize..held.as_ptr() as usize + PAGE_SIZE;
+        for label in 1..13 {
+            drop(receive(&mut queue, label));
+        }
+        let fourteenth = receive(&mut queue, 13);
+        assert!(
+            !first_page.contains(&(fourteenth.as_ptr() as usize)),
+            "the fourteenth datagram goes to a new page while the first is held"
+        );
+        assert_eq!(&held[..], [0; 1200], "the held datagram keeps its bytes");
+        assert_eq!(&fourteenth[..], [13; 1200]);
+
+        // The second page holds the fourteenth datagram and 12 more, all dropped before the next
+        // one arrives.
+        let second_page = fourteenth.as_ptr();
+        drop((held, fourteenth));
+        for label in 14..26 {
+            drop(receive(&mut queue, label));
+        }
+        let next = receive(&mut queue, 26);
+        assert_eq!(
+            next.as_ptr(),
+            second_page,
+            "a full page whose datagrams are all dropped is reused from its start"
+        );
+        assert_eq!(&next[..], [26; 1200]);
     }
 }

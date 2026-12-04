@@ -1779,11 +1779,13 @@ fn census_datagram_receive() {
         quiet(pair)
     });
     assert_eq!(app.read, 1200, "every datagram arrives");
-    // The receive queue copies each datagram into a 16 KiB page, which holds 13 of them. Each time
-    // a page is used up, it allocates a new page and the page's shared header, without reclaiming
-    // a page whose datagrams the application has dropped.
+    // The receive queue copies each datagram into a 16 KiB page, which holds 13 of them, and reuses
+    // a used-up page once the application has dropped all of its datagrams. The client reads only
+    // after all of an instant's datagrams are queued, about six pages of them, so a page used up
+    // during an instant still holds unread datagrams. 76 of the 77 used-up pages are replaced by a
+    // new page and its shared header; the one used up by an instant's last datagram is reused.
     assert!(
-        driver.census.allocations <= 154,
+        driver.census.allocations <= 152,
         "DATAGRAM receive: {}",
         driver.census.allocations
     );
