@@ -74,16 +74,19 @@ def _compute_header_namespace():
 # build so mvfst's private deps stay private to its consumers.
 _FBCODE_LIBRARY_KWARGS = {"fbcode_reexport_all_header_dependencies": False}
 
-def _add_fbcode_only_deps(kwargs):
-    """Fold `fbcode_only_deps` / `fbcode_only_exported_deps` into the deps.
+def _add_fbcode_only_args(kwargs):
+    """Fold `fbcode_only_deps` / `fbcode_only_exported_deps` /
+    `fbcode_only_preprocessor_flags` into the plain arguments.
 
     Deps on fbcode-only projects (`fbcode//justknobs`, `fbcode//xsec_crypto`)
     cannot resolve on macOS hosts, where the fbcode cell is not usable, and
     `uquery` over the Android graph is checked with a macOS host. They are
     only added when the host can build fbcode at all, like `fbcode_deps` in
-    `fb_xplat`; `select()`s are fine here.
+    `fb_xplat`; `select()`s are fine here. A define that includes a header from
+    one of those deps goes in `fbcode_only_preprocessor_flags`, so that it is
+    set under the same condition as the dep.
     """
-    for kind in ("deps", "exported_deps"):
+    for kind in ("deps", "exported_deps", "preprocessor_flags"):
         extra = kwargs.pop("fbcode_only_" + kind, None)
         if extra != None and is_fbcode_compatible():
             kwargs[kind] = kwargs.get(kind, []) + extra
@@ -102,7 +105,7 @@ def fbcode_only_target_compatible_with():
     return [] if is_fbcode_compatible() else ["ovr_config//:none"]
 
 def mvfst_cpp_library(name, compiler_flags = [], **kwargs):
-    kwargs = _add_fbcode_only_deps(kwargs)
+    kwargs = _add_fbcode_only_args(kwargs)
     fb_dirsync_cpp_library(
         name = name,
         compiler_flags = select({

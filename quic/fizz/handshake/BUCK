@@ -137,10 +137,7 @@ mvfst_cpp_library(
             "ovr_config//runtime/constraints:android-host-test": [],  # @fb-only
         }),  # @fb-only
     }),
-    preprocessor_flags = select({
-        "DEFAULT": [],
-        "fbsource//xplat/fizz/constraints:profile[mnscrypto-only]": ["-DMVFST_MBED"],  # @fb-only
-    }) + select({
+    fbcode_only_preprocessor_flags = select({
         "DEFAULT": [],
         "ovr_config//runtime/constraints:fbcode": select({  # @fb-only
             "DEFAULT": select({  # @fb-only
@@ -151,6 +148,10 @@ mvfst_cpp_library(
             "ovr_config//build_mode:arvr_mode[enabled]": [],  # @fb-only
             "ovr_config//runtime/constraints:android-host-test": [],  # @fb-only
         }),  # @fb-only
+    }),
+    preprocessor_flags = select({
+        "DEFAULT": [],
+        "fbsource//xplat/fizz/constraints:profile[mnscrypto-only]": ["-DMVFST_MBED"],  # @fb-only
     }),
     deps = [
         "fbsource//xplat/fizz/crypto:crypto",
