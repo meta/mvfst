@@ -467,12 +467,12 @@ pub(crate) fn closed_line(
     )
 }
 
-/// Returns the line with the server's sending setup, logged at startup: its connections'
-/// controller and pacing, its socket's kernel release and send buffer, and the endpoint's build
-/// horizon, capped by the socket's release horizon. A connection may build less far ahead than
-/// the endpoint allows, to keep its advertised max_ack_delay in range. Then come
-/// `--initial_rtt_ms`, only when the server is given it, and the release hold in µs, which ends
-/// the line: 0 when off and `max` without a bound.
+/// Returns the line with the server's sending setup, logged at startup: its connections' controller
+/// and pacing, its socket's kernel release, segments per send (1 without GSO) and send buffer, and
+/// the endpoint's build horizon, capped by the socket's release horizon. A connection may build
+/// less far ahead than the endpoint allows, to keep its advertised max_ack_delay in range. Then
+/// come `--initial_rtt_ms`, only when the server is given it, and the release hold in µs, which
+/// ends the line: 0 when off and `max` without a bound.
 pub(crate) fn startup_line(
     transport: &TransportConfig,
     build_horizon: Duration,
@@ -487,13 +487,14 @@ pub(crate) fn startup_line(
     };
     let mut line = format!(
         "Server: congestion={congestion} pacing={} pacing_granularity_us={} pacing_min_burst={} \
-         pacing_max_burst={} txtime={} endpoint_horizon_us={} so_sndbuf={}",
+         pacing_max_burst={} txtime={} endpoint_horizon_us={} max_segments={} so_sndbuf={}",
         transport.pacing(),
         transport.pacing_granularity().as_micros(),
         transport.pacing_min_burst(),
         transport.pacing_max_burst(),
         caps.release != ReleaseSupport::None,
         build_horizon.min(caps.release.horizon()).as_micros(),
+        caps.max_segments,
         caps.send_buffer,
     );
     if let Some(ms) = initial_rtt_ms {
@@ -862,8 +863,8 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
         assert_eq!(
             startup_line(&bbr3, ms(5), &caps(kernel(ms(100))), None, None),
             "Server: congestion=bbr3 pacing=true pacing_granularity_us=200 pacing_min_burst=5 \
-             pacing_max_burst=44 txtime=true endpoint_horizon_us=5000 so_sndbuf=14544416 \
-             release_hold_us=0"
+             pacing_max_burst=44 txtime=true endpoint_horizon_us=5000 max_segments=64 \
+             so_sndbuf=14544416 release_hold_us=0"
         );
         let capped = startup_line(&bbr3, ms(5), &caps(kernel(ms(2))), None, None);
         assert!(
@@ -880,8 +881,8 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
                 None
             ),
             "Server: congestion=cubic pacing=false pacing_granularity_us=1000 pacing_min_burst=5 \
-             pacing_max_burst=44 txtime=false endpoint_horizon_us=0 so_sndbuf=14544416 \
-             release_hold_us=0"
+             pacing_max_burst=44 txtime=false endpoint_horizon_us=0 max_segments=64 \
+             so_sndbuf=14544416 release_hold_us=0"
         );
     }
 
@@ -898,7 +899,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
         };
         let without = "Server: congestion=cubic pacing=false pacing_granularity_us=1000 \
                        pacing_min_burst=5 pacing_max_burst=44 txtime=false endpoint_horizon_us=0 \
-                       so_sndbuf=212992";
+                       max_segments=64 so_sndbuf=212992";
         let lowered = server_transport(&Flags {
             initial_rtt_ms: Some(100),
             ..Flags::default()
@@ -952,7 +953,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
         .unwrap();
         let setup = "Server: congestion=cubic pacing=false pacing_granularity_us=1000 \
                      pacing_min_burst=5 pacing_max_burst=44 txtime=true endpoint_horizon_us=5000 \
-                     so_sndbuf=212992";
+                     max_segments=64 so_sndbuf=212992";
         let line = |initial_rtt_ms, release_hold| {
             startup_line(
                 &unpaced,

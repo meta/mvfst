@@ -207,7 +207,8 @@ const WAITING_INITIAL_BYTES: usize = 4 * 1024 * 1024;
 /// The per-turn caps and the transmit batch limit; tests lower them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
-    /// The most datagrams of one transmit attempt, below the backend's own limit.
+    /// The most datagrams of one transmit attempt. The socket also caps an attempt: at its
+    /// segments per GSO send, or at [`NO_GSO_SEGMENTS`] without GSO.
     pub(crate) max_segments: u16,
     /// Transmit attempts that may go back to the tail of one transmit phase.
     pub(crate) requeues: u64,
@@ -266,6 +267,10 @@ impl Default for Limits {
 
 /// The most datagrams of one transmit attempt, and of one receive chunk, under a work budget.
 const BUDGET_BATCH: usize = 64;
+
+/// The most datagrams of one transmit attempt on a socket without GSO, where the backend sends
+/// each datagram as a message of its own: one `sendmmsg` call at the backend's default batch.
+const NO_GSO_SEGMENTS: u16 = 64;
 
 /// The most stale transmit slots one unit of work skips, slab entries one walks in a quiesce
 /// sweep, and parked connections one marks for another attempt, under a work budget.
@@ -5242,9 +5247,14 @@ fn attempt<B: Backend>(
     max_segments: u16,
 ) -> TxOutcome {
     let caps = *backend.caps();
+    let segments = if caps.max_segments == 1 {
+        NO_GSO_SEGMENTS
+    } else {
+        caps.max_segments
+    };
     let limits = TxLimits {
         now,
-        max_segments: caps.max_segments.min(max_segments),
+        max_segments: segments.min(max_segments),
         max_datagram: caps.max_datagram,
         max_bytes: u32::MAX,
         epoch: caps.release.epoch(),

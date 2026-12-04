@@ -12733,3 +12733,210 @@ fn a_visit_the_receive_phase_queues_runs_in_its_turn_at_a_reading_taken_after_th
             .collect::<Vec<_>>()
     );
 }
+
+/// The most datagrams one transmit attempt builds on a socket without GSO when the embedder sets
+/// no lower cap: one transmit batch of messages, as a work budget caps an attempt.
+const NO_GSO_ATTEMPT: u16 = 64;
+
+/// The bytes of each stream a [`SegmentLab`] server session opens.
+const SEGMENT_LAB_STREAM: usize = 256 * 1024;
+
+/// A lab server driver whose socket sends a given number of datagrams at most per send, and a lab
+/// client driver with connections to it. Each server session opens streams only when its test
+/// asks, and sends [`SEGMENT_LAB_STREAM`] bytes and the FIN on each.
+struct SegmentLab {
+    server: EndpointHandle<LabApp, MemBackend>,
+    /// The client driver, kept running.
+    _client: EndpointHandle<LabApp, MemBackend>,
+    /// The server sessions' probes, in accept order, which is the order of their slots.
+    accepted: Rc<RefCell<Vec<Rc<Probe>>>>,
+    /// The client connections' probes, in connect order.
+    clients: Vec<Rc<Probe>>,
+    lab: Lab,
+}
+
+impl SegmentLab {
+    /// Starts the server on a socket of `segments` datagrams per send, its connections paced if
+    /// `pacing` and its transmit attempts capped at `cap` if given, and the client with `conns`
+    /// connections, and runs until every handshake is confirmed and the lab is quiet.
+    fn start(segments: u16, cap: Option<u16>, pacing: bool, conns: usize) -> Self {
+        let lab = Lab::new();
+        let (client_config, server_config, endpoint) = lab_configs();
+        let server_socket = MemOptions {
+            net: Some(lab.net.clone()),
+            max_segments: Some(segments),
+            ..MemOptions::default()
+        };
+        let accepted: Rc<RefCell<Vec<Rc<Probe>>>> = Rc::default();
+        let (net, probes) = (lab.net.clone(), Rc::clone(&accepted));
+        let app = LabApp::new(&lab.net, move |_, options| {
+            options.transport = Some(lab_transport(pacing));
+            let (session, probe) = LabBulk::new(&net, 0, Some(SEGMENT_LAB_STREAM));
+            probes.borrow_mut().push(probe);
+            session
+        });
+        let socket = MemBackend::bind(SERVER, &server_socket).expect("the lab binds");
+        let mut server = EndpointDriver::builder(Arc::clone(&endpoint), app);
+        if let Some(cap) = cap {
+            server = server.max_segments(cap);
+        }
+        let server = server
+            .serve(socket, server_config)
+            .backend_options(server_socket)
+            .host_timers(Lab::timers())
+            .spawn(lab.ctx())
+            .expect("the server starts");
+        let client = EndpointDriver::builder(endpoint, LabApp::client(&lab.net))
+            .backend_options(MemOptions {
+                net: Some(lab.net.clone()),
+                ..MemOptions::default()
+            })
+            .host_timers(Lab::timers())
+            .spawn(lab.ctx())
+            .expect("the client starts");
+        let clients: Vec<Rc<Probe>> = (0..conns)
+            .map(|_| {
+                let (session, probe) = LabBulk::new(&lab.net, 0, Some(0));
+                let options = ConnOptions {
+                    transport: Some(lab_transport(false)),
+                };
+                let name = ServerName::try_from("localhost").expect("a name");
+                client
+                    .connect(SERVER, name, Arc::clone(&client_config), options, session)
+                    .expect("the client connects");
+                probe
+            })
+            .collect();
+        lab.run_until(|| {
+            accepted.borrow().len() == conns && clients.iter().all(|probe| probe.confirmed.get())
+        });
+        lab.run_quiet(Duration::from_secs(1));
+        Self {
+            server,
+            _client: client,
+            accepted,
+            clients,
+            lab,
+        }
+    }
+
+    /// Clears the lab's events, has every server session open `streams` streams, and settles the
+    /// lab without moving its clock. Returns the server's transmit record from before.
+    fn send_on(&self, streams: usize) -> TxRecord {
+        self.lab.net.clear_events();
+        let before = self.server.tx_record();
+        for probe in self.accepted.borrow().iter() {
+            probe.open_streams(streams);
+        }
+        self.lab.settle();
+        before
+    }
+
+    /// Returns the server's transmit attempts since `before` that built datagrams, each with its
+    /// transmit phase, its connection's slot and its datagrams, which the lab logged in the same
+    /// order since its events were cleared.
+    fn built_attempts(&self, before: &TxRecord) -> Vec<(u64, u32, u16)> {
+        let events = self.lab.net.events();
+        let mut built = events.iter().filter_map(|event| match *event {
+            crate::lab::NetEvent::Built(SERVER, key, built) if key.index != u32::MAX => Some(built),
+            _ => None,
+        });
+        self.server.tx_record().attempts[before.attempts.len()..]
+            .iter()
+            .filter_map(|attempt| {
+                let datagrams = built.next().expect("each attempt logs what it built");
+                (datagrams > 0).then_some((attempt.phase, attempt.key.index, datagrams))
+            })
+            .collect()
+    }
+}
+
+/// Returns how many attempts `attempts` holds and the datagrams they built, with the first few, for
+/// an assertion message.
+fn attempts_summary(attempts: &[(u64, u32, u16)]) -> String {
+    let datagrams: u64 = attempts.iter().map(|&(_, _, n)| u64::from(n)).sum();
+    format!(
+        "{} attempts built {datagrams} datagrams; (phase, slot, datagrams) of the first: {:?}",
+        attempts.len(),
+        &attempts[..attempts.len().min(8)]
+    )
+}
+
+#[test]
+fn without_gso_a_backlogged_connection_fills_an_attempt_and_the_next_connection_still_attempts() {
+    let lab = SegmentLab::start(1, None, false, 2);
+    let before = lab.send_on(4);
+    let attempts = lab.built_attempts(&before);
+    let summary = attempts_summary(&attempts);
+    let [(phase, first, a), (next_phase, second, b), ..] = attempts[..] else {
+        panic!("the server made fewer than two attempts with data: {summary}");
+    };
+    assert_eq!(
+        (a, b),
+        (NO_GSO_ATTEMPT, NO_GSO_ATTEMPT),
+        "a backlogged connection's attempt builds a full transmit batch on a one-segment socket: \
+         {summary}"
+    );
+    assert!(
+        next_phase == phase && second != first,
+        "the other connection attempts right after the first full attempt, in its transmit phase: \
+         {summary}"
+    );
+    assert!(
+        attempts.iter().all(|&(_, _, n)| n <= NO_GSO_ATTEMPT),
+        "no attempt builds more than a transmit batch: {summary}"
+    );
+}
+
+#[test]
+fn without_gso_the_embedders_cap_still_bounds_an_attempt() {
+    const CAP: u16 = 8;
+    let lab = SegmentLab::start(1, Some(CAP), false, 1);
+    let before = lab.send_on(1);
+    let attempts = lab.built_attempts(&before);
+    let summary = attempts_summary(&attempts);
+    assert!(
+        attempts.first().is_some_and(|&(_, _, n)| n == CAP)
+            && attempts.iter().all(|&(_, _, n)| n <= CAP),
+        "attempts build up to the embedder's {CAP} datagrams on a one-segment socket: {summary}"
+    );
+}
+
+#[test]
+fn without_gso_a_paced_run_holds_the_pacers_burst_under_one_release_and_one_flush() {
+    let burst = usize::from(lab_transport(true).pacing_max_burst());
+    let lab = SegmentLab::start(1, None, true, 1);
+    lab.lab.net.clear_events();
+    let before = lab.server.tx_record();
+    lab.accepted.borrow()[0].open_streams(1);
+    lab.lab
+        .run_until(|| lab.clients[0].received.get() == SEGMENT_LAB_STREAM as u64);
+    let attempts = lab.built_attempts(&before);
+    let flushes: Vec<Vec<usize>> = lab
+        .lab
+        .net
+        .flushes()
+        .iter()
+        .filter(|flush| flush.addr == SERVER && flush.datagrams() > 0)
+        .map(|flush| flush.runs.iter().map(|&(_, _, n)| n).collect())
+        .collect();
+    let runs: usize = flushes.iter().map(Vec::len).sum();
+    let datagrams: usize = flushes.iter().flatten().sum();
+    let summary = format!(
+        "{datagrams} datagrams left in {runs} runs and {} flushes after {} attempts; the first \
+         flushes' runs: {:?}",
+        flushes.len(),
+        attempts.len(),
+        &flushes[..flushes.len().min(8)]
+    );
+    assert_eq!(
+        flushes.first(),
+        Some(&vec![burst]),
+        "the first paced run holds the pacer's burst of {burst} datagrams under one release, and \
+         one flush sends it alone: {summary}"
+    );
+    assert!(
+        runs <= datagrams.div_ceil(burst) + 1 && flushes.len() == runs,
+        "each paced run holds a burst and leaves in its own flush: {summary}"
+    );
+}

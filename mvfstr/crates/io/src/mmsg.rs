@@ -119,6 +119,10 @@ pub struct MmsgOptions {
     /// included, fails one send of whichever connection comes next. Sockets opened by
     /// [`Backend::connect`] never set it. Default off.
     pub recv_errors: bool,
+    /// Sends a run of datagrams as UDP GSO sends where the kernel supports them. Off, the backend
+    /// sends every datagram as a message of its own and reports a
+    /// [`max_segments`](crate::TxCaps::max_segments) of 1, as on a kernel without GSO. Default on.
+    pub gso: bool,
 }
 
 impl Default for MmsgOptions {
@@ -135,6 +139,7 @@ impl Default for MmsgOptions {
             txtime: false,
             txtime_horizon: Duration::from_millis(100),
             recv_errors: false,
+            gso: true,
         }
     }
 }
@@ -408,6 +413,9 @@ pub(crate) fn ready(
     socket.set_nonblocking(true)?;
     socket::prepare(socket, &options.socket, options.recv_errors);
     let mut caps = socket::probe(socket, options.max_datagram);
+    if !options.gso {
+        caps.max_segments = 1;
+    }
     let mut sampling = false;
     if options.txtime {
         caps.release = socket::kernel_release(socket, options.txtime_horizon)?;
@@ -1275,6 +1283,60 @@ mod tests {
                 Some(io::ErrorKind::InvalidInput),
                 "{asked:?}"
             );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn without_gso_a_run_leaves_as_one_message_per_datagram_in_one_call() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let options = MmsgOptions {
+            gso: false,
+            ..MmsgOptions::default()
+        };
+        let mut backend =
+            MmsgBackend::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), &options).unwrap();
+        assert_eq!(
+            backend.caps().max_segments,
+            1,
+            "the backend reports what a socket without GSO does"
+        );
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut sink = backend.sink(ConnKey {
+            index: 1,
+            generation: 1,
+        });
+        for id in 0..3 {
+            let (_, slot) = sink.next_segment(100, TxClass::Data).expect("a slot");
+            slot[..100].fill(id);
+            sink.end_segment(100);
+        }
+        sink.end_run(TxMeta {
+            path: PathId(0),
+            dst: peer.local_addr().unwrap(),
+            src_ip: None,
+            tos: 0,
+            segment_size: 100,
+            segments: 3,
+            release: Release::Asap,
+            class: TxClass::Data,
+            tx: TxSeqRange { start: 0, end: 3 },
+            sealed: true,
+        });
+        drop(sink);
+        assert_eq!(backend.flush(Instant::now()).datagrams, 3);
+        let counters = backend.take_counters();
+        assert_eq!(
+            (counters.calls, counters.messages),
+            (1, 3),
+            "one sendmmsg call carries the run's datagrams as three messages"
+        );
+        peer.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        for id in 0..3 {
+            let mut buf = [0; 200];
+            let len = peer.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..len], &[id; 100], "datagram {id} arrives on its own");
         }
     }
 }

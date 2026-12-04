@@ -185,9 +185,9 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
         self
     }
 
-    /// Caps the datagrams one transmit attempt builds at `segments`, at least 1, which bounds the
-    /// segments of one GSO send below the backend's own limit, as `--writes_per_loop` does in
-    /// mvfst's tperf. Default: the backend's limit, which is 1 without GSO.
+    /// Caps the datagrams one transmit attempt builds at `segments`, at least 1, and at most the
+    /// backend's limit with GSO or 64 without (the default), as `--writes_per_loop` does in
+    /// mvfst's tperf. Without GSO, each datagram is a message of its own.
     pub fn max_segments(mut self, segments: u16) -> Self {
         self.limits.max_segments = segments.max(1);
         self
@@ -906,7 +906,11 @@ mod tests {
                 NoApp,
             )
         };
-        assert_eq!(builder().limits.max_segments, u16::MAX, "no cap by default");
+        assert_eq!(
+            builder().limits.max_segments,
+            u16::MAX,
+            "by default, only the backend's limit with GSO or 64 without caps an attempt"
+        );
         assert_eq!(builder().max_segments(44).limits.max_segments, 44);
         assert_eq!(
             builder().max_segments(0).limits.max_segments,
