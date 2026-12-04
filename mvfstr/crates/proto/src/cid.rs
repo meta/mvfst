@@ -1074,6 +1074,13 @@ pub(crate) mod lookups {
     pub(super) fn count() {
         COUNT.set(COUNT.get() + 1);
     }
+
+    /// Sets the count of this thread back to `count`, which [`read`] returned, so that the
+    /// searches in between are not counted.
+    #[cfg(debug_assertions)]
+    pub(crate) fn restore(count: u64) {
+        COUNT.set(count);
+    }
 }
 
 /// What the connection ID part of the Control source writes.
