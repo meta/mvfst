@@ -3427,9 +3427,16 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     .borrow_mut()
                     .hold(hold_until.map(|bound| bound.until));
                 self.set_pacing(key, entry, outcome.pacing_at);
-                // A ready datagram producer is polled again once the attempt frees allowance,
-                // which it does without sending when it drops expired or oversize datagrams.
-                if outcome.datagrams > 0
+                // An attempt that sends queues a visit only if the session has work on the
+                // connection (`Connection::wants_app`), a ready datagram producer has an
+                // allowance, or `poll_session` or `on_quiesce` is due. A ready datagram producer is
+                // also polled again once the attempt frees allowance, which it does without
+                // sending when it drops expired or oversize datagrams.
+                if (outcome.datagrams > 0
+                    && (entry.app_due
+                        || entry.quiesce_due
+                        || entry.conn.wants_app()
+                        || (entry.datagrams_ready && entry.conn.datagram_allowance() > 0)))
                     || allowance.is_some_and(|before| entry.conn.datagram_allowance() > before)
                 {
                     self.queue_app(key, entry);

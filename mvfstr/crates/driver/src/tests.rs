@@ -11252,8 +11252,8 @@ fn a_request_answered_in_its_turn_computes_each_connections_deadline_once() {
     );
     let marks = lab.server.tx_record().marks[marks..].to_vec();
     let after = lab.server.stats();
-    // An attempt that sends queues its connection for an application phase, so the answers
-    // sent in the second transmit phase bring a turn that visits each connection again.
+    // The poll's turns are counted, since each computes the deadline timer of each connection it
+    // touches.
     let turns = marks.iter().filter(|&&mark| mark == Mark::Turn).count();
     let first_turn = marks
         .iter()
@@ -11635,11 +11635,11 @@ fn sending_lab() -> (DeadlineLab<Sending>, Rc<SendingState>) {
 }
 
 #[test]
-fn a_send_only_exchange_records_one_empty_app_visit() {
+fn a_send_only_exchange_does_not_record_an_empty_app_visit() {
     // The server session sends an object from `poll_session` and receives nothing, as a relay
-    // sends an object to a subscriber. The visit that sends it runs `poll_session`, and the
-    // attempt that sends it queues another visit, which has nothing to deliver, no producer to
-    // poll and no `poll_session` to run.
+    // sends an object to a subscriber. The visit that sends it runs `poll_session`. After the
+    // attempt that sends it, the connection does not have an event or edge to deliver, a producer
+    // to poll or a `poll_session` to run, so the attempt does not queue another visit.
     let (lab, state) = sending_lab();
     let before = lab.server.stats();
     state.send(Outgoing::Object);
@@ -11653,8 +11653,8 @@ fn a_send_only_exchange_records_one_empty_app_visit() {
     );
     assert_eq!(
         after.empty_app_visits - before.empty_app_visits,
-        1,
-        "only the visit the sending attempt queued is empty: {after:?}"
+        0,
+        "the sending attempt does not queue an empty visit: {after:?}"
     );
 }
 
@@ -11906,4 +11906,555 @@ fn a_paused_predecessors_echoes_finish_through_a_successor_on_a_duplicate_of_its
         "the later connection is B's"
     );
     harness.shutdown();
+}
+
+#[test]
+fn an_answer_sent_without_a_source_ends_its_poll_after_one_turn() {
+    // The server session answers a request as it reads the request's end, so the turn that
+    // receives the request sends the answer from its second transmit phase. After that send the
+    // connection does not have an event, a readiness edge, a producer or session work due, so the
+    // attempt does not queue a visit, and the driver waits for a wake at the end of that turn.
+    let state = Rc::new(AnsweringState::default());
+    state.answers.set(true);
+    let shared = Rc::clone(&state);
+    let lab = DeadlineLab::start(1, lab_transport(false), move |_| {
+        Answering(Rc::clone(&shared))
+    });
+    lab.lab.net.hold(SERVER);
+    lab.clients[0].open_streams(1);
+    lab.lab.settle_except(Some(lab.server_task));
+    let requests = lab.lab.net.take_held();
+    assert_eq!(requests.len(), 1, "the request takes one datagram");
+    lab.lab.advance(DELAY);
+    let before = lab.server.stats();
+    for request in requests {
+        lab.lab.net.inject(SERVER, request);
+    }
+    assert!(
+        lab.lab.poll(lab.server_task),
+        "the request wakes the server"
+    );
+    let after = lab.server.stats();
+    assert_eq!(
+        (
+            state.requests.get(),
+            after.sent_datagrams - before.sent_datagrams
+        ),
+        (1, 1),
+        "(requests, datagrams): the server reads the request and sends its answer: {after:?}"
+    );
+    assert_eq!(
+        (
+            after.turns - before.turns,
+            after.empty_app_visits - before.empty_app_visits
+        ),
+        (1, 0),
+        "(turns, empty visits): the turn that sends the answer is the poll's last, and a visit \
+         does not follow it: {after:?}"
+    );
+    assert!(
+        !lab.lab.queued(lab.server_task),
+        "the server waits for a wake"
+    );
+}
+
+/// What a [`Sourcing`] session does in its next `poll_session`, each on a unidirectional stream of
+/// its own.
+#[derive(Clone, Copy, Debug)]
+enum Source {
+    /// Pushes [`ANSWER`] bytes and the FIN.
+    Object,
+    /// Pushes [`ANSWER`] bytes and the FIN, and tracks the FIN so that the stream gets its `Sent`
+    /// edge once the FIN is sent.
+    TrackedObject,
+    /// Pushes this many bytes and the FIN: what the stream takes at once, and more on each
+    /// `Writable` edge.
+    Push(usize),
+    /// Starts a producer that stages this many bytes and then the FIN, as much as each poll takes.
+    Pull(usize),
+}
+
+/// What a [`Sourcing`] session shares with its test.
+#[derive(Default)]
+struct SourcingState {
+    /// The connection's handle, once it is connected.
+    handle: RefCell<Option<ConnHandle>>,
+    /// The connection's datagram waker, once it is connected.
+    datagram_waker: RefCell<Option<Waker>>,
+    /// What the session does in its next `poll_session`.
+    next: Cell<Option<Source>>,
+    /// The bytes of the [`Source::Push`] stream that it has not taken yet.
+    unpushed: RefCell<VecDeque<Bytes>>,
+    /// The bytes the [`Source::Pull`] producer has left to stage.
+    unpulled: Cell<usize>,
+    /// The [`Source::Push`] or [`Source::Pull`] stream has its FIN staged.
+    finished: Cell<bool>,
+    /// The datagram producer's polls.
+    datagram_polls: Cell<usize>,
+    /// The session's `poll_session` calls.
+    session_polls: Cell<usize>,
+    /// The events the session was handed, in order.
+    events: RefCell<Vec<ConnEvent>>,
+    /// The readiness edges the session was handed, in order.
+    edges: RefCell<Vec<StreamReady>>,
+    /// `on_quiesce` has run.
+    quiesced: Cell<bool>,
+}
+
+impl SourcingState {
+    /// Wakes the session to start `what` in its next `poll_session`.
+    fn send(&self, what: Source) {
+        self.next.set(Some(what));
+        self.wake();
+    }
+
+    /// Wakes the session.
+    fn wake(&self) {
+        self.handle
+            .borrow()
+            .as_ref()
+            .expect("the connection is connected")
+            .wake()
+            .expect("the connection is open");
+    }
+
+    /// Fires the datagram producer's waker.
+    fn wake_datagrams(&self) {
+        self.datagram_waker
+            .borrow()
+            .as_ref()
+            .expect("the connection is connected")
+            .wake_by_ref();
+    }
+}
+
+/// A server session that starts the sources its test names. Its datagram producer does not push
+/// a datagram on its first poll, and pushes one [`ANSWER`]-byte datagram on its second.
+struct Sourcing(Rc<SourcingState>);
+
+impl QuicSession for Sourcing {
+    fn on_event(&mut self, conn: &mut Conn<'_>, event: ConnEvent) {
+        if event == ConnEvent::Connected {
+            *self.0.handle.borrow_mut() = Some(conn.handle());
+            *self.0.datagram_waker.borrow_mut() = Some(conn.datagram_waker());
+        }
+        self.0.events.borrow_mut().push(event);
+    }
+
+    fn on_stream(&mut self, conn: &mut Conn<'_>, id: StreamId, ready: StreamReady) {
+        self.0.edges.borrow_mut().push(ready);
+        if ready == StreamReady::Writable {
+            let finished = push_all(conn, id, &mut self.0.unpushed.borrow_mut(), true);
+            self.0.finished.set(finished);
+        }
+    }
+
+    fn poll_send(&mut self, _: &mut Context<'_>, _: StreamId, sink: &mut SendSink<'_>) -> Poll<()> {
+        let left = self.0.unpulled.get();
+        let take = left.min(sink.allowance());
+        sink.push(payload(take))
+            .expect("the sink takes its allowance");
+        self.0.unpulled.set(left - take);
+        if take == left {
+            sink.finish().expect("the stream ends");
+            self.0.finished.set(true);
+        }
+        Poll::Ready(())
+    }
+
+    fn poll_datagrams(&mut self, _: &mut Context<'_>, sink: &mut DatagramSink<'_>) -> Poll<()> {
+        let polls = self.0.datagram_polls.get() + 1;
+        self.0.datagram_polls.set(polls);
+        if polls == 1 {
+            return Poll::Ready(());
+        }
+        sink.push_parts(&[payload(ANSWER)], ORDER, None)
+            .expect("the sink takes the datagram");
+        Poll::Pending
+    }
+
+    fn poll_session(&mut self, _: &mut Context<'_>, conn: &mut Conn<'_>) -> Poll<()> {
+        self.0.session_polls.set(self.0.session_polls.get() + 1);
+        let Some(source) = self.0.next.take() else {
+            return Poll::Pending;
+        };
+        let id = conn.open_stream(Dir::Uni, ORDER).expect("a stream opens");
+        match source {
+            Source::Object | Source::TrackedObject => {
+                let mut queue = VecDeque::from([payload(ANSWER)]);
+                assert!(
+                    push_all(conn, id, &mut queue, true),
+                    "the stream takes it all"
+                );
+                if matches!(source, Source::TrackedObject) {
+                    // The FIN counts as the byte at the final size.
+                    conn.stream(id)
+                        .expect("the stream is open")
+                        .track_sent(ANSWER as u64 + 1)
+                        .expect("the stream tracks its FIN");
+                }
+            }
+            Source::Push(len) => {
+                let mut unpushed = self.0.unpushed.borrow_mut();
+                *unpushed = VecDeque::from([payload(len)]);
+                self.0.finished.set(push_all(conn, id, &mut unpushed, true));
+            }
+            Source::Pull(len) => {
+                self.0.unpulled.set(len);
+                conn.stream(id).expect("the stream is open").wake_producer();
+            }
+        }
+        Poll::Pending
+    }
+
+    fn on_quiesce(&mut self, _: &mut Conn<'_>) {
+        self.0.quiesced.set(true);
+    }
+}
+
+/// Starts a lab whose server session is a [`Sourcing`] one, with the lab's transport settings
+/// paced or not, and returns the lab and the session's state.
+fn sourcing_lab(pacing: bool) -> (DeadlineLab<Sourcing>, Rc<SourcingState>) {
+    let state = Rc::new(SourcingState::default());
+    let shared = Rc::clone(&state);
+    let lab = DeadlineLab::start(1, lab_transport(pacing), move |_| {
+        Sourcing(Rc::clone(&shared))
+    });
+    (lab, state)
+}
+
+/// Starts a lab as [`sourcing_lab`] does, unpaced, whose client connection has the transport
+/// settings `client` and whose server serves with `server` if given.
+fn sourcing_lab_with(
+    client: Arc<TransportConfig>,
+    server: Option<Arc<ServerConfig>>,
+) -> (DeadlineLab<Sourcing>, Rc<SourcingState>) {
+    let state = Rc::new(SourcingState::default());
+    let shared = Rc::clone(&state);
+    let lab = Lab::new();
+    let (client_config, server_config, endpoint) = lab_configs();
+    let sockets = MemOptions {
+        net: Some(lab.net.clone()),
+        ..MemOptions::default()
+    };
+    let mut app = App::new(move |_| Ok(Sourcing(Rc::clone(&shared))));
+    app.transport = Some(lab_transport(false));
+    let socket = MemBackend::bind(SERVER, &sockets).expect("the lab binds");
+    let server = EndpointDriver::builder(Arc::clone(&endpoint), app)
+        .serve(socket, server.unwrap_or(server_config))
+        .backend_options(sockets.clone())
+        .host_timers(Lab::timers())
+        .spawn(lab.ctx())
+        .expect("the server starts");
+    let server_task = lab.last_spawned();
+    let client_driver = EndpointDriver::builder(endpoint, LabApp::client(&lab.net))
+        .backend_options(sockets)
+        .host_timers(Lab::timers())
+        .spawn(lab.ctx())
+        .expect("the client starts");
+    let (session, probe) = LabBulk::new(&lab.net, 0, Some(REQUEST));
+    let options = ConnOptions {
+        transport: Some(client),
+    };
+    let name = ServerName::try_from("localhost").expect("a name");
+    client_driver
+        .connect(SERVER, name, client_config, options, session)
+        .expect("the client connects");
+    lab.run_until(|| probe.confirmed.get());
+    lab.run_quiet(Duration::from_secs(1));
+    let lab = DeadlineLab {
+        server,
+        server_task,
+        client: client_driver,
+        clients: vec![probe],
+        lab,
+    };
+    (lab, state)
+}
+
+/// The packets each 1-RTT write key of a [`limited_server_config`] server may seal: enough for the
+/// handshake, and far fewer than a 60,000-byte object takes.
+const SEAL_LIMIT: u64 = 20;
+
+/// A packet key that seals and opens as the key it wraps, with a confidentiality limit of
+/// [`SEAL_LIMIT`] packets.
+struct Limited(Box<dyn rustls::quic::PacketKey>);
+
+impl rustls::quic::PacketKey for Limited {
+    fn encrypt_in_place(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<rustls::quic::Tag, rustls::Error> {
+        self.0.encrypt_in_place(packet_number, header, payload)
+    }
+
+    fn decrypt_in_place<'a>(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        payload: &'a mut [u8],
+    ) -> Result<&'a [u8], rustls::Error> {
+        self.0.decrypt_in_place(packet_number, header, payload)
+    }
+
+    fn tag_len(&self) -> usize {
+        self.0.tag_len()
+    }
+
+    fn confidentiality_limit(&self) -> u64 {
+        SEAL_LIMIT
+    }
+
+    fn integrity_limit(&self) -> u64 {
+        self.0.integrity_limit()
+    }
+}
+
+/// mvfstr's AES-128-GCM with [`Limited`] packet keys.
+struct LimitedAes;
+
+impl rustls::quic::Algorithm for LimitedAes {
+    fn packet_key(
+        &self,
+        key: rustls::crypto::cipher::AeadKey,
+        iv: rustls::crypto::cipher::Iv,
+    ) -> Box<dyn rustls::quic::PacketKey> {
+        let inner = rustls::quic::Algorithm::packet_key(&mvfstr_crypto::AES_128_GCM, key, iv);
+        Box::new(Limited(inner))
+    }
+
+    fn header_protection_key(
+        &self,
+        key: rustls::crypto::cipher::AeadKey,
+    ) -> Box<dyn rustls::quic::HeaderProtectionKey> {
+        rustls::quic::Algorithm::header_protection_key(&mvfstr_crypto::AES_128_GCM, key)
+    }
+
+    fn aead_key_len(&self) -> usize {
+        rustls::quic::Algorithm::aead_key_len(&mvfstr_crypto::AES_128_GCM)
+    }
+}
+
+/// Returns a server config for the lab's `localhost` whose only cipher suite is
+/// TLS_AES_128_GCM_SHA256 with [`LimitedAes`] as its QUIC algorithm. It is built without
+/// mvfstr_tls's suite rewrite, which would put mvfstr's algorithm back.
+fn limited_server_config() -> Arc<ServerConfig> {
+    use rustls::CipherSuiteCommon;
+    use rustls::SupportedCipherSuite;
+    use rustls::Tls13CipherSuite;
+
+    static SUITE: std::sync::LazyLock<Tls13CipherSuite> = std::sync::LazyLock::new(|| {
+        let base = &mvfstr_crypto::cipher_suite::TLS13_AES_128_GCM_SHA256;
+        Tls13CipherSuite {
+            common: CipherSuiteCommon {
+                suite: base.common.suite,
+                hash_provider: base.common.hash_provider,
+                confidentiality_limit: base.common.confidentiality_limit,
+            },
+            hkdf_provider: base.hkdf_provider,
+            aead_alg: base.aead_alg,
+            quic: Some(&LimitedAes),
+        }
+    });
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("rcgen makes a key");
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .expect("rcgen takes the name")
+        .self_signed(&key)
+        .expect("rcgen makes a certificate");
+    let mut provider = mvfstr_crypto::default_provider();
+    provider.cipher_suites = vec![SupportedCipherSuite::Tls13(&SUITE)];
+    provider
+        .kx_groups
+        .retain(|group| group.name() == NamedGroup::X25519);
+    let time = Arc::new(mvfstr_tls::ManualTimeProvider::new(UnixTime::now()));
+    let mut tls = rustls::ServerConfig::builder_with_details(Arc::new(provider), time)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("the provider has a TLS 1.3 suite and a group")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .expect("the key matches the certificate");
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    ServerConfig::builder(Arc::new(tls))
+        .build()
+        .expect("a server config")
+}
+
+#[test]
+fn a_close_that_a_send_makes_is_handed_over_after_the_send() {
+    // The server's 1-RTT write keys may seal only `SEAL_LIMIT` packets each, and the clock stands
+    // still, so the client does not acknowledge any of the object's packets. They take the keys
+    // past what they may seal before a packet sealed with them is acknowledged, so the attempt
+    // that sends them closes the connection with AEAD_LIMIT_REACHED (RFC 9001). Only that attempt
+    // queues the `Closed` event, and the session receives it in the visit after the attempt.
+    let (lab, state) = sourcing_lab_with(lab_transport(false), Some(limited_server_config()));
+    state.events.take();
+    let before = lab.server.stats();
+    state.send(Source::Push(60_000));
+    lab.lab.settle();
+    let after = lab.server.stats();
+    assert!(
+        after.sent_datagrams - before.sent_datagrams > SEAL_LIMIT,
+        "the object takes more packets than one key may seal: {after:?}"
+    );
+    let events = state.events.take();
+    assert!(
+        matches!(
+            events[..],
+            [ConnEvent::Closed {
+                reason: CloseReason::Transport { code, .. },
+                initiator: Initiator::Local,
+            }] if code == mvfstr_proto::TransportErrorCode::AEAD_LIMIT_REACHED
+        ),
+        "the session receives the close the attempt made: {events:?}"
+    );
+}
+
+#[test]
+fn a_push_sender_whose_allowance_a_send_returns_gets_writable_after_the_send() {
+    // The session pushes four times what one stream stages, so the stream refuses the rest. An
+    // attempt that sends enough staged bytes marks the stream's `Writable` edge, and the clock
+    // stands still, so the server does not receive any datagram: only the visits after those
+    // attempts hand the edges over and let the session push the rest.
+    const LEN: usize = 4 * 64 * 1024;
+    let (lab, state) = sourcing_lab(false);
+    state.send(Source::Push(LEN));
+    lab.lab.settle();
+    let edges = state.edges.take();
+    assert!(
+        state.finished.get() && edges.contains(&StreamReady::Writable),
+        "the stream takes every byte and the FIN after its `Writable` edges: {edges:?}"
+    );
+    let sent = lab.core().read_conns(|conn| conn.stats().sent_bytes)[0];
+    assert!(sent > LEN as u64, "every byte leaves: {sent} bytes sent");
+}
+
+#[test]
+fn a_pull_producer_whose_allowance_a_send_returns_is_polled_after_the_send() {
+    // The producer stages four times what one stream stages, so each poll fills the stream up to
+    // its cap and the stream then waits for room. An attempt that sends the staged bytes gives the
+    // room back, and the clock stands still, so the server does not receive any datagram: only the
+    // visits after those attempts poll the producer again.
+    const LEN: usize = 4 * 64 * 1024;
+    let (lab, state) = sourcing_lab(false);
+    state.send(Source::Pull(LEN));
+    lab.lab.settle();
+    assert_eq!(
+        (state.unpulled.get(), state.finished.get()),
+        (0, true),
+        "(bytes left, FIN staged): the producer stages every byte and the FIN"
+    );
+    let sent = lab.core().read_conns(|conn| conn.stats().sent_bytes)[0];
+    assert!(sent > LEN as u64, "every byte leaves: {sent} bytes sent");
+}
+
+#[test]
+fn a_ready_datagram_producer_with_an_allowance_is_polled_again_after_a_send() {
+    // The session's datagram producer and `poll_session` are both woken. In that visit the
+    // producer does not push a datagram and stays ready with room for any datagram, and
+    // `poll_session` pushes an object. The clock stands still, so the server does not receive any
+    // datagram: only the visit after the attempt that sends the object polls the producer again,
+    // and its datagram leaves.
+    let client = TransportConfig::builder()
+        .initial_window(1_000)
+        .initial_rtt(Duration::from_millis(1))
+        .max_data(1 << 30)
+        .max_stream_data_uni(1 << 26)
+        .max_streams_uni(1 << 20)
+        .max_datagram_frame_size(65535)
+        .build()
+        .expect("a transport config");
+    let (lab, state) = sourcing_lab_with(client, None);
+    let before = lab.server.stats();
+    state.wake_datagrams();
+    state.send(Source::Object);
+    lab.lab.settle();
+    let after = lab.server.stats();
+    assert_eq!(
+        (
+            state.datagram_polls.get(),
+            after.sent_datagrams - before.sent_datagrams
+        ),
+        (2, 2),
+        "(producer polls, datagrams): the producer is polled again after the object leaves, and \
+         its datagram follows: {after:?}"
+    );
+}
+
+#[test]
+fn a_sent_edge_that_a_send_marks_is_handed_over_after_the_send() {
+    // The session tracks its stream's FIN, so the stream gets its `Sent` edge once the FIN is
+    // sent. The attempt that sends the object marks the edge, and the clock stands still, so the
+    // server does not receive any datagram: only the visit after that attempt hands the edge over.
+    let (lab, state) = sourcing_lab(false);
+    state.send(Source::TrackedObject);
+    lab.lab.settle();
+    assert_eq!(
+        state.edges.take(),
+        vec![StreamReady::Sent],
+        "the session gets the stream's `Sent` edge"
+    );
+}
+
+/// Starts a paced [`sourcing_lab`] whose session pushes an object of more packets than the
+/// server's first burst, so the rest leaves in attempts that pacing wakes make without a visit
+/// before them. Returns the lab and the session's state once the first burst has left, with the
+/// server's stats then.
+fn paced_object() -> (
+    DeadlineLab<Sourcing>,
+    Rc<SourcingState>,
+    crate::EndpointStats,
+) {
+    const LEN: usize = 60_000;
+    let (lab, state) = sourcing_lab(true);
+    state.send(Source::Push(LEN));
+    lab.lab.settle();
+    let sent = lab.core().read_conns(|conn| conn.stats().sent_bytes)[0];
+    assert!(
+        sent < LEN as u64,
+        "the first burst leaves part of the object: {sent} bytes sent"
+    );
+    let first = lab.server.stats();
+    (lab, state, first)
+}
+
+/// Runs a [`paced_object`] lab until the server's next attempt sends, and checks that the server
+/// has not received any datagram since `first`, its stats after the first burst.
+fn run_to_the_next_paced_attempt(lab: &DeadlineLab<Sourcing>, first: &crate::EndpointStats) {
+    lab.lab
+        .run_until(|| lab.server.stats().sent_datagrams > first.sent_datagrams);
+    let after = lab.server.stats();
+    assert_eq!(
+        after.receive_passes, first.receive_passes,
+        "the server has not received any datagram since the first burst: {after:?}"
+    );
+}
+
+#[test]
+fn a_quiesce_during_a_paced_send_runs_on_quiesce_by_the_next_attempt() {
+    // The server quiesces between two paced attempts, before any acknowledgment reaches it.
+    let (lab, state, first) = paced_object();
+    lab.server.quiesce(Duration::from_secs(60));
+    lab.lab.settle();
+    run_to_the_next_paced_attempt(&lab, &first);
+    assert!(state.quiesced.get(), "the session's `on_quiesce` runs");
+}
+
+#[test]
+fn a_wake_during_a_paced_send_runs_poll_session_by_the_next_attempt() {
+    // The session is woken between two paced attempts, before any acknowledgment reaches the
+    // server.
+    let (lab, state, first) = paced_object();
+    let polls = state.session_polls.get();
+    state.wake();
+    lab.lab.settle();
+    run_to_the_next_paced_attempt(&lab, &first);
+    assert!(
+        state.session_polls.get() > polls,
+        "the session's `poll_session` runs"
+    );
 }

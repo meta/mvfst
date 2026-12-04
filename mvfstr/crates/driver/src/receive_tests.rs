@@ -947,7 +947,6 @@ fn a_full_probe_batch_reads_on_to_the_call_bound_and_the_next_turn_reads_the_res
             Rx::Pending,
             Rx::Recv(10),
             Rx::Pending,
-            Rx::Pending,
         ],
         "probes all the way, with no empty one"
     );
@@ -1342,7 +1341,7 @@ fn with_the_probe_off_and_four_calls_the_driver_reads_as_before() {
     }
     assert_eq!(
         (events.len(), fnv1a(&text)),
-        (829, 0x239d_623e_3b8d_573e),
+        (804, 0x8423_fd01_319a_a2a8),
         "the log of the busy script"
     );
     assert_eq!(RxCounts::of(&rig.server).since(run.before).probes, 0);

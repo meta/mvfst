@@ -5032,3 +5032,54 @@ fn the_sent_end_with_the_fin_counts_a_fin_sent_and_keeps_it_through_a_stop_sendi
     );
     assert_eq!(conn.stream(b).unwrap().sent_end_with_fin(), 5);
 }
+
+#[test]
+fn wants_app_holds_while_an_event_an_edge_a_producer_a_refused_sender_or_a_rewake_waits() {
+    let setup = Setup {
+        server_transport: config(|c| c.max_stream_data_bidi_remote(8_000)),
+        ..Setup::default()
+    };
+    let (_, mut pair) = handshake(setup.pair());
+    // The pair takes each side's events as it runs.
+    let conn = pair.client.conn_mut();
+    assert!(!conn.wants_app(), "nothing waits after the handshake");
+
+    let [a, b] = [(); 2].map(|()| conn.open_stream(Dir::Bi, ORDER).unwrap());
+    conn.stream(b).unwrap().wake_producer();
+    assert!(conn.wants_app(), "a pull-ready stream");
+    conn.stream(b).unwrap().park_producer();
+    assert!(!conn.wants_app(), "the producer is parked");
+
+    let mut rest = Bytes::from(pattern(10_000));
+    assert_eq!(conn.stream(a).unwrap().send(&mut rest), Ok(8_000));
+    assert!(conn.wants_app(), "a push sender refused bytes");
+
+    pair.run(pair.now + 2 * RTT);
+    let server = pair.server.conn_mut();
+    assert!(server.wants_app(), "the stream's edges wait at the server");
+    assert_eq!(read_all(server, a), CreditDue::Due);
+    edges(server);
+    assert!(!server.wants_app(), "the server's edges are taken");
+
+    pair.run(pair.now + 2 * RTT);
+    let conn = pair.client.conn_mut();
+    assert_eq!(conn.readiness().next(), Some((a, StreamReady::Writable)));
+    assert!(
+        conn.wants_app(),
+        "the senders after the `Writable` edge are not woken again yet"
+    );
+    assert_eq!(conn.readiness().next(), None);
+    assert!(!conn.wants_app(), "the rewake is done");
+
+    // The pair does not run on after the forged PING, whose packet number the server has not
+    // used.
+    let now = pair.now;
+    let server = pair.server.conn();
+    let pn = server.recovery.space(Space::Data).next_pn() + 10;
+    let packet = Forge::of(server, Space::Data, pn, &[Frame::Ping]).seal(server);
+    let conn = pair.client.conn_mut();
+    deliver(conn, now, server_addr(), packet);
+    assert!(conn.wants_app(), "a PingReceived event waits");
+    while conn.poll_event().is_some() {}
+    assert!(!conn.wants_app(), "the event is taken");
+}

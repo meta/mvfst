@@ -1182,6 +1182,17 @@ impl<P: Prioritizer> Connection<P> {
         self.events.pop_front()
     }
 
+    /// Returns whether the application has work on this connection: an event waits to be taken,
+    /// a stream has a readiness edge or is pull-ready, a push sender refused bytes beyond its
+    /// staging allowance waits for `Writable`, or a `Writable` edge was taken since the refused
+    /// senders were last woken. A refused sender counts even though a visit cannot serve it until
+    /// its allowance is back and its stream gets `Writable`. The last term is always clear after
+    /// [`poll_transmit`](Self::poll_transmit), which ends by waking the refused senders whose
+    /// allowance is back. It reads only counters and list heads.
+    pub fn wants_app(&self) -> bool {
+        !self.events.is_empty() || self.sources.streams.wants_app()
+    }
+
     /// Takes the next growth of a local send half's acknowledged prefix, oldest first: the stream
     /// and the bytes from offset 0 the peer has acknowledged without a gap, the FIN not counted.
     /// Growths of one stream not yet polled coalesce into one entry with the latest value. A

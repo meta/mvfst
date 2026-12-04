@@ -826,6 +826,16 @@ impl<P: Prioritizer> StreamState<P> {
         self.streams.first(List::PullReady).is_some()
     }
 
+    /// Returns whether the streams have work for the application: a readiness edge, a pull-ready
+    /// stream, a refused push sender, or a `Writable` edge delivered since the last wake. It reads
+    /// only counters and list heads.
+    pub(crate) fn wants_app(&self) -> bool {
+        self.streams.first(List::Readiness).is_some()
+            || self.has_pull_ready()
+            || self.push_blocked > 0
+            || self.rewake
+    }
+
     /// Collects every pull-ready stream with an allowance (see
     /// [`collect_pull_ready_limited`](Self::collect_pull_ready_limited)).
     #[cfg(test)]
