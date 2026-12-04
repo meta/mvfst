@@ -38,6 +38,8 @@ pub enum ConfigError {
         /// The builder method that set the value.
         field: &'static str,
     },
+    /// [`CongestionControl::Bbr3`] with pacing off; BBRv3 needs pacing.
+    Bbr3WithoutPacing,
     /// The version list is empty.
     NoVersions,
     /// The version list names a version mvfstr does not implement.
@@ -64,6 +66,7 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::OutOfRange { field } => write!(f, "`{field}` is out of range"),
+            Self::Bbr3WithoutPacing => f.write_str("BBRv3 congestion control needs pacing"),
             Self::NoVersions => f.write_str("no QUIC versions configured"),
             Self::UnsupportedVersion(version) => write!(f, "unsupported QUIC version {version:?}"),
             Self::DuplicateVersion(version) => write!(f, "QUIC version {version:?} listed twice"),
@@ -427,7 +430,8 @@ pub enum CongestionControl {
     /// CUBIC (RFC 9438), the default of mvfst's tperf.
     #[default]
     Cubic,
-    /// BBRv3 as mvfst's BBR3 behaves ([`crate::cc::bbr3`]); it needs pacing.
+    /// BBRv3 as mvfst's BBR3 behaves ([`crate::cc::bbr3`]). It needs pacing, so
+    /// [`TransportConfigBuilder::build`] refuses it with pacing off.
     Bbr3,
 }
 
@@ -1078,7 +1082,8 @@ impl TransportConfigBuilder {
         self
     }
 
-    /// Sets the congestion controller. Default CUBIC.
+    /// Sets the congestion controller. Default CUBIC. [`build`](Self::build) refuses
+    /// [`CongestionControl::Bbr3`] unless [`pacing`](Self::pacing) is on.
     pub fn congestion_control(mut self, controller: CongestionControl) -> Self {
         self.config.congestion_control = controller;
         self
@@ -1086,7 +1091,8 @@ impl TransportConfigBuilder {
 
     /// Sets whether to pace datagrams at the congestion controller's pacing rate, once the 1-RTT
     /// keys exist and the path has an RTT sample. ACK-only and probe datagrams do not take pacing
-    /// tokens. Default off, as in mvfst's tperf.
+    /// tokens. Default off, as in mvfst's tperf. [`build`](Self::build) refuses
+    /// [`CongestionControl::Bbr3`] with pacing off.
     pub fn pacing(mut self, enabled: bool) -> Self {
         self.config.pacing = enabled;
         self
@@ -1406,6 +1412,9 @@ impl TransportConfigBuilder {
         )?;
         check(c.pacing_min_burst >= 1, "pacing_min_burst")?;
         check(c.pacing_max_burst >= c.pacing_min_burst, "pacing_max_burst")?;
+        if c.congestion_control == CongestionControl::Bbr3 && !c.pacing {
+            return Err(ConfigError::Bbr3WithoutPacing);
+        }
         // The encoder fails on an id that RFC 9000 defines or that repeats, which decoders reject,
         // and max_datagram_frame_size comes from its own setting.
         let extra_ids_ok = c.extra_params.iter().enumerate().all(|(i, (id, _))| {
@@ -2428,6 +2437,44 @@ mod tests {
         ];
         for builder in edges {
             assert!(builder.clone().build().is_ok(), "{builder:?}");
+        }
+    }
+
+    #[test]
+    fn bbr3_without_pacing_is_refused() {
+        let bbr3 = TransportConfig::builder().congestion_control(CongestionControl::Bbr3);
+        // Pacing is off by default, and the last pacing setting counts.
+        let unpaced = [bbr3.clone(), bbr3.clone().pacing(true).pacing(false)];
+        for builder in unpaced {
+            assert_eq!(
+                builder.clone().build(),
+                Err(ConfigError::Bbr3WithoutPacing),
+                "{builder:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bbr3_with_pacing_builds() {
+        let config = TransportConfig::builder()
+            .congestion_control(CongestionControl::Bbr3)
+            .pacing(true)
+            .build()
+            .expect("paced BBRv3 is a valid config");
+        assert_eq!(config.congestion_control(), CongestionControl::Bbr3);
+        assert!(config.pacing());
+    }
+
+    #[test]
+    fn cubic_and_newreno_build_without_pacing() {
+        for controller in [CongestionControl::Cubic, CongestionControl::NewReno] {
+            let config = TransportConfig::builder()
+                .congestion_control(controller)
+                .pacing(false)
+                .build()
+                .unwrap_or_else(|error| panic!("unpaced {controller:?} is refused: {error}"));
+            assert_eq!(config.congestion_control(), controller);
+            assert!(!config.pacing(), "{controller:?}");
         }
     }
 

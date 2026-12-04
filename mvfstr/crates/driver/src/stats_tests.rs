@@ -1185,6 +1185,7 @@ fn each_new_connection_counts_its_congestion_controller() {
     });
     let bbr = config(Settings {
         congestion_control: Some(CongestionControl::Bbr3),
+        pacing: true,
         ..Settings::default()
     });
     let (client, _) = rig.connect(bbr, 0, Some(0));
@@ -2760,6 +2761,7 @@ fn each_connection_with_a_bandwidth_estimate_gives_a_bandwidth_sample() {
     let with = |controller| {
         config(Settings {
             congestion_control: Some(controller),
+            pacing: controller == CongestionControl::Bbr3,
             ..Settings::default()
         })
     };
