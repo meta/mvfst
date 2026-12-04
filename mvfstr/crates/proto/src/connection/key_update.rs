@@ -245,12 +245,16 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    use mvfstr_crypto::AES_128_GCM;
     use mvfstr_crypto::AES_256_GCM;
     use mvfstr_crypto::AeadHeaderKey;
     use mvfstr_crypto::AeadPacketKey;
+    use mvfstr_crypto::CHACHA20_POLY1305;
+    use mvfstr_crypto::QuicAlgorithm;
     use mvfstr_tls::testing::RustlsHost;
     use mvfstr_wire::Side;
     use rustls::CipherSuite;
+    use rustls::Tls13CipherSuite;
     use rustls::crypto::tls13::OkmBlock;
     use rustls::quic::HeaderProtectionKey;
     use rustls::quic::PacketKey;
@@ -326,6 +330,35 @@ mod tests {
         (pair, log)
     }
 
+    /// Returns the cipher suite that the handshake of a pair from [`raw_and_rustls`] negotiated,
+    /// as the side that is not `external` reports it, from the default provider.
+    fn negotiated_suite(pair: &Pair, external: Side) -> &'static Tls13CipherSuite {
+        let inline = match external {
+            Side::Server => pair.client.conn(),
+            Side::Client => pair.server.conn(),
+        };
+        let negotiated = inline
+            .tls_info()
+            .and_then(|info| info.suite)
+            .expect("rustls reports the negotiated suite");
+        mvfstr_crypto::default_provider()
+            .cipher_suites
+            .into_iter()
+            .find(|suite| suite.suite() == negotiated)
+            .and_then(|suite| suite.tls13())
+            .expect("the default provider has the negotiated suite")
+    }
+
+    /// Returns the AEAD that protects QUIC packets under `suite` (RFC 9001).
+    fn algorithm(suite: &Tls13CipherSuite) -> &'static QuicAlgorithm {
+        match suite.common.suite {
+            CipherSuite::TLS13_AES_128_GCM_SHA256 => &AES_128_GCM,
+            CipherSuite::TLS13_AES_256_GCM_SHA384 => &AES_256_GCM,
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => &CHACHA20_POLY1305,
+            other => panic!("no QUIC AEAD for {other:?}"),
+        }
+    }
+
     /// Has `conn` send a PING at `now`; returns its datagrams.
     fn ping(conn: &mut Connection, now: Instant) -> Vec<Vec<u8>> {
         conn.ping();
@@ -368,15 +401,9 @@ mod tests {
         }
     }
 
-    /// Fills `out` with HKDF-Expand-Label of a TLS13_AES_256_GCM_SHA384 secret, with rustls's
-    /// HKDF over SHA-384 (RFC 8446).
-    fn expand_label(secret: &[u8], label: &[u8], out: &mut [u8]) {
-        let suite = mvfstr_crypto::default_provider()
-            .cipher_suites
-            .into_iter()
-            .find(|suite| suite.suite() == CipherSuite::TLS13_AES_256_GCM_SHA384)
-            .and_then(|suite| suite.tls13())
-            .expect("the default provider has TLS13_AES_256_GCM_SHA384");
+    /// Fills `out` with HKDF-Expand-Label of a secret of `suite`, with the suite's rustls HKDF
+    /// (RFC 8446).
+    fn expand_label(suite: &Tls13CipherSuite, secret: &[u8], label: &[u8], out: &mut [u8]) {
         let label = [&b"tls13 "[..], label].concat();
         let len = u16::try_from(out.len()).unwrap().to_be_bytes();
         let label_len = [u8::try_from(label.len()).unwrap()];
@@ -388,27 +415,29 @@ mod tests {
     }
 
     /// Returns the packet key of key phase `generation` for the first 1-RTT traffic secret
-    /// `secret`, derived apart from mvfstr's key schedule: "quic ku" `generation` times, then
-    /// "quic key" and "quic iv" (RFC 9001).
-    fn packet_key(secret: &[u8], generation: u64) -> AeadPacketKey {
+    /// `secret` of `suite`, derived apart from mvfstr's key schedule: "quic ku" `generation` times,
+    /// then "quic key" and "quic iv" (RFC 9001).
+    fn packet_key(suite: &Tls13CipherSuite, secret: &[u8], generation: u64) -> AeadPacketKey {
         let mut secret = secret.to_vec();
         for _ in 0..generation {
             let mut next = vec![0; secret.len()];
-            expand_label(&secret, b"quic ku", &mut next);
+            expand_label(suite, &secret, b"quic ku", &mut next);
             secret = next;
         }
-        let (mut key, mut iv) = ([0; 32], [0; 12]);
-        expand_label(&secret, b"quic key", &mut key);
-        expand_label(&secret, b"quic iv", &mut iv);
-        AeadPacketKey::new(&AES_256_GCM, &key, iv).unwrap()
+        let aead = algorithm(suite);
+        let (mut key, mut iv) = (vec![0; aead.key_len()], [0; 12]);
+        expand_label(suite, &secret, b"quic key", &mut key);
+        expand_label(suite, &secret, b"quic iv", &mut iv);
+        AeadPacketKey::new(aead, &key, iv).unwrap()
     }
 
-    /// Returns the header-protection key of the first 1-RTT traffic secret `secret`, which every
-    /// key phase keeps.
-    fn header_key(secret: &[u8]) -> AeadHeaderKey {
-        let mut hp = [0; 32];
-        expand_label(secret, b"quic hp", &mut hp);
-        AeadHeaderKey::new(&AES_256_GCM, &hp).unwrap()
+    /// Returns the header-protection key of the first 1-RTT traffic secret `secret` of `suite`,
+    /// which every key phase keeps.
+    fn header_key(suite: &Tls13CipherSuite, secret: &[u8]) -> AeadHeaderKey {
+        let aead = algorithm(suite);
+        let mut hp = vec![0; aead.key_len()];
+        expand_label(suite, secret, b"quic hp", &mut hp);
+        AeadHeaderKey::new(aead, &hp).unwrap()
     }
 
     /// Seals a fixed payload under a fixed short header with `key`.
@@ -428,13 +457,22 @@ mod tests {
     }
 
     /// Checks that the current 1-RTT keys of `conn`, the endpoint of `side`, and the next read keys
-    /// it holds are those of key phase `generation`, as derived from the logged secrets.
-    fn check_keys(conn: &Connection, side: Side, log: &SecretLog, generation: u64) {
+    /// it holds are those of key phase `generation`, as derived with `suite`, the negotiated one,
+    /// from the logged secrets.
+    fn check_keys(
+        conn: &Connection,
+        side: Side,
+        log: &SecretLog,
+        suite: &Tls13CipherSuite,
+        generation: u64,
+    ) {
         let (local, remote) = match side {
             Side::Client => (log.one_rtt(Side::Client), log.one_rtt(Side::Server)),
             Side::Server => (log.one_rtt(Side::Server), log.one_rtt(Side::Client)),
         };
-        assert_eq!(local.len(), 48, "a TLS13_AES_256_GCM_SHA384 secret");
+        let name = suite.common.suite;
+        let hash_len = suite.common.hash_provider.output_len();
+        assert_eq!(local.len(), hash_len, "a {name:?} secret");
         let context = format!("{side:?} in key phase {generation}");
         let phases = conn.key_phases.as_ref().unwrap();
         assert_eq!(phases.generation, generation, "{context}");
@@ -442,9 +480,9 @@ mod tests {
         let next = phases.remote(ReadKey::Next, &keys.remote).unwrap();
         let held = [&keys.local, &keys.remote, next].map(|keys| sealed(keys.packet()));
         let derived = [
-            packet_key(&local, generation),
-            packet_key(&remote, generation),
-            packet_key(&remote, generation + 1),
+            packet_key(suite, &local, generation),
+            packet_key(suite, &remote, generation),
+            packet_key(suite, &remote, generation + 1),
         ]
         .map(|key| sealed(&key));
         assert_eq!(
@@ -452,7 +490,7 @@ mod tests {
             "{context}: write, read and next read packet keys"
         );
         let held = [&keys.local, &keys.remote, next].map(|keys| masked(keys.header()));
-        let derived = [&local, &remote, &remote].map(|secret| masked(&header_key(secret)));
+        let derived = [&local, &remote, &remote].map(|secret| masked(&header_key(suite, secret)));
         assert_eq!(held, derived, "{context}: header-protection keys");
     }
 
@@ -469,17 +507,18 @@ mod tests {
         ];
         for external in [Side::Server, Side::Client] {
             let (mut pair, log) = raw_and_rustls(external);
+            let suite = negotiated_suite(&pair, external);
             let now = pair.now;
             let (client, server) = (
                 pair.client.conn.as_mut().unwrap(),
                 pair.server.conn.as_mut().unwrap(),
             );
-            check_keys(client, Side::Client, &log, 0);
-            check_keys(server, Side::Server, &log, 0);
+            check_keys(client, Side::Client, &log, suite, 0);
+            check_keys(server, Side::Server, &log, suite, 0);
             for (generation, initiator) in (1..).zip(initiators) {
                 update(initiator, client, server, now);
-                check_keys(client, Side::Client, &log, generation);
-                check_keys(server, Side::Server, &log, generation);
+                check_keys(client, Side::Client, &log, suite, generation);
+                check_keys(server, Side::Server, &log, suite, generation);
             }
         }
     }

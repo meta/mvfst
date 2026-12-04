@@ -24,10 +24,8 @@ use mvfstr_proto::TransportConfig;
 use mvfstr_proto::Version;
 use mvfstr_proto::config::TransportConfigBuilder;
 use mvfstr_tls::ServerVerification;
-use rustls::CipherSuite;
 use rustls::NamedGroup;
 use rustls::client::Resumption;
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::PrivatePkcs8KeyDer;
@@ -178,7 +176,7 @@ pub(crate) fn server_config(
     let (cert, key) = self_signed()?;
     let tls = |alpn: &[&[u8]]| {
         mvfstr_tls::server_config(
-            provider(),
+            mvfstr_crypto::default_provider(),
             Arc::new(DefaultTimeProvider),
             vec![cert.clone()],
             key.clone_key(),
@@ -224,7 +222,7 @@ pub(crate) fn build_horizon(flags: &Flags) -> Duration {
 /// `--cid_format=v2`, mvfst's version 2 connection IDs with host ID 1.
 pub(crate) fn endpoint_config(flags: &Flags) -> Result<Arc<EndpointConfig>, SetupError> {
     let mut reset_key = [0; 32];
-    provider()
+    mvfstr_crypto::default_provider()
         .secure_random
         .fill(&mut reset_key)
         .map_err(rustls::Error::from)?;
@@ -242,15 +240,6 @@ pub(crate) fn endpoint_config(flags: &Flags) -> Result<Arc<EndpointConfig>, Setu
         .build()?)
 }
 
-/// Returns mvfstr_crypto's default provider, preferring AES-128-GCM as mvfst's tperf peers do.
-pub(crate) fn provider() -> CryptoProvider {
-    let mut provider = mvfstr_crypto::default_provider();
-    provider
-        .cipher_suites
-        .sort_by_key(|suite| suite.suite() != CipherSuite::TLS13_AES_128_GCM_SHA256);
-    provider
-}
-
 /// Returns the client's settings: version 1 with ALPN `quic_test`, or with `--quic_version=mvfst`
 /// MVFST without ALPN, as mvfst's tperf client offers. The client accepts any server certificate,
 /// as that client does. Under `--handshakes` it offers only X25519, the group every server of the
@@ -261,7 +250,7 @@ pub(crate) fn client_config(flags: &Flags, peer: IpAddr) -> Result<Arc<ClientCon
         QuicVersion::V1 => (Version::V1, &[ALPN], AlpnPolicy::Required),
         QuicVersion::Mvfst => (Version::MVFST, &[], AlpnPolicy::AllowMissing),
     };
-    let mut provider = provider();
+    let mut provider = mvfstr_crypto::default_provider();
     if flags.handshakes.is_some() {
         provider
             .kx_groups
@@ -342,6 +331,7 @@ mod tests {
     use std::net::Ipv6Addr;
 
     use mvfstr_proto::CongestionControl;
+    use rustls::CipherSuite;
     use rustls::SignatureAlgorithm;
     use rustls::SignatureScheme;
     use rustls::sign::CertifiedKey;

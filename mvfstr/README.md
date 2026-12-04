@@ -112,12 +112,12 @@ Take rustls without its default features too, because they turn on aws-lc-rs.
 mvfstr uses aws-lc-rs whenever its feature is on, even if `ring` is on too,
 and a build with only `ring` on does not compile aws-lc-rs. A build with
 neither feature fails to compile. `mvfstr_crypto::default_provider` returns
-the rustls provider of the library in use; with aws-lc-rs it offers the
-post-quantum key exchange X25519MLKEM768 first, and ring's provider does not
-have it. The config helpers of `mvfstr_tls` take any rustls provider and
-replace its TLS 1.3 cipher suites with ones that carry mvfstr's packet
-protection. Key exchange, signature verification and randomness stay with
-that provider.
+the rustls provider of the library in use, offering AES-128-GCM first; with
+aws-lc-rs it also offers the post-quantum key exchange X25519MLKEM768 first,
+and ring's provider does not have it. The config helpers of `mvfstr_tls`
+take any rustls provider and replace its TLS 1.3 cipher suites with ones
+that carry mvfstr's packet protection. Key exchange, signature verification
+and randomness stay with that provider.
 
 To build and test the workspace with ring:
 

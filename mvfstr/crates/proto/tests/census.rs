@@ -124,17 +124,17 @@ fn pages() -> u64 {
 /// The most heap that an idle server holds after a handshake without session tickets.
 const IDLE_SERVER: usize = 2_882;
 /// The most heap that an idle client holds after a handshake without session tickets.
-const IDLE_CLIENT: usize = 6_348;
+const IDLE_CLIENT: usize = 6_332;
 /// The most heap that a server holds after one request and response.
 const REQUEST_SERVER: usize = 6_530;
 /// The most heap that a client holds after one request and response.
-const REQUEST_CLIENT: usize = 10_156;
+const REQUEST_CLIENT: usize = 10_140;
 /// The most heap that a server holds after an HTTP/3-shaped flight.
 const H3_SERVER: usize = 10_338;
 /// The most heap that a client holds after an HTTP/3-shaped flight.
-const H3_CLIENT: usize = 14_284;
+const H3_CLIENT: usize = 14_268;
 /// The most heap that an idle client holds after its session tickets arrive.
-const TICKETS_CLIENT: usize = 6_508;
+const TICKETS_CLIENT: usize = 6_492;
 /// The most heap that an idle server holds after a handshake with a production-size chain: no
 /// more than with a small certificate, since the server keeps nothing of its flight.
 const CHAIN_IDLE_SERVER: usize = IDLE_SERVER;

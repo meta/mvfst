@@ -177,14 +177,34 @@ fn derived_suite(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use std::time::Instant;
+
     use mvfstr_wire::Side;
     use mvfstr_wire::Version;
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use rustls::pki_types::ServerName;
+    use rustls::pki_types::UnixTime;
+    use rustls::time_provider::TimeProvider;
 
     use super::*;
     use crate::backend::cipher_suite as rustls_suite;
     use crate::default_provider;
+    use crate::header::unprotect_header;
+    use crate::hkdf::SHA256_LEN;
     use crate::initial::initial_keys;
+    use crate::keys::PacketKeys;
+    use crate::packet::TAG_LEN;
+    use crate::seal::InlineSealer;
+    use crate::seal::SealJob;
+    use crate::seal::Sealer;
+    use crate::seal::SlotId;
     use crate::testdata::RFC9001_DCID;
+    use crate::testdata::TEST_CERT;
+    use crate::testdata::TEST_KEY;
+    use crate::testdata::unhex;
 
     /// Seals a short packet with `tx` and opens it with `rx`.
     fn seal_open(tx: &dyn quic::PacketKey, rx: &dyn quic::PacketKey) -> Vec<u8> {
@@ -325,8 +345,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                Some("AES-256-GCM"),
                 Some("AES-128-GCM"),
+                Some("AES-256-GCM"),
                 Some("ChaCha20-Poly1305")
             ]
         );
@@ -395,5 +415,186 @@ mod tests {
             rewritten_twice.cipher_suites[0].tls13().unwrap(),
             derived
         ));
+    }
+
+    /// A fixed clock inside [`TEST_CERT`]'s validity.
+    #[derive(Debug)]
+    struct FixedTime;
+
+    impl TimeProvider for FixedTime {
+        fn current_time(&self) -> Option<UnixTime> {
+            Some(UnixTime::since_unix_epoch(Duration::from_secs(
+                1_790_000_000,
+            )))
+        }
+    }
+
+    /// Passes the handshake bytes `from` writes to `to`, one encryption level per read as rustls
+    /// requires; true if there were any.
+    fn deliver(from: &mut quic::Connection, to: &mut quic::Connection) -> bool {
+        let mut delivered = false;
+        loop {
+            let mut level = Vec::new();
+            let change = from.write_hs(&mut level);
+            if !level.is_empty() {
+                to.read_hs(&level).unwrap();
+                delivered = true;
+            }
+            if change.is_none() {
+                return delivered;
+            }
+        }
+    }
+
+    /// Runs an in-memory rustls QUIC handshake between a client and a server that both use
+    /// `provider`, and returns the suites the client and the server negotiated, in that order.
+    fn negotiated_suites(provider: CryptoProvider) -> [&'static Tls13CipherSuite; 2] {
+        // The provider over an app's OpenSSL does not load private keys. Key loading does not
+        // affect which suite is negotiated.
+        #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+        let provider = CryptoProvider {
+            key_provider: rustls::crypto::ring::default_provider().key_provider,
+            ..provider
+        };
+        let provider = Arc::new(provider);
+        let time: Arc<dyn TimeProvider> = Arc::new(FixedTime);
+        let tls13 = &[&rustls::version::TLS13];
+        let cert = CertificateDer::from(unhex(TEST_CERT));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let client = rustls::ClientConfig::builder_with_details(provider.clone(), time.clone())
+            .with_protocol_versions(tls13)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let key = PrivatePkcs8KeyDer::from(unhex(TEST_KEY));
+        let server = rustls::ServerConfig::builder_with_details(provider, time)
+            .with_protocol_versions(tls13)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key.into())
+            .unwrap();
+
+        let name = ServerName::try_from("localhost").unwrap();
+        let version = quic::Version::V1;
+        let client = quic::ClientConnection::new(Arc::new(client), version, name, Vec::new());
+        let server = quic::ServerConnection::new(Arc::new(server), version, Vec::new());
+        let mut client = quic::Connection::Client(client.unwrap());
+        let mut server = quic::Connection::Server(server.unwrap());
+        while deliver(&mut client, &mut server) | deliver(&mut server, &mut client) {}
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        [&client, &server].map(|conn| {
+            conn.negotiated_cipher_suite()
+                .and_then(|suite| suite.tls13())
+                .expect("a TLS 1.3 suite")
+        })
+    }
+
+    #[test]
+    fn a_client_and_a_server_on_the_default_provider_negotiate_aes_128_gcm() {
+        for suite in negotiated_suites(with_quic_suites(default_provider())) {
+            assert_eq!(suite.common.suite, CipherSuite::TLS13_AES_128_GCM_SHA256);
+            assert_eq!(mvfstr_algorithm(suite), Some("AES-128-GCM"));
+        }
+    }
+
+    #[test]
+    fn a_callers_own_suite_order_is_kept_and_negotiated() {
+        let provider = CryptoProvider {
+            cipher_suites: vec![
+                rustls_suite::TLS13_AES_256_GCM_SHA384,
+                rustls_suite::TLS13_AES_128_GCM_SHA256,
+                rustls_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            ],
+            ..default_provider()
+        };
+        let rewritten = with_quic_suites(provider);
+        let names: Vec<_> = rewritten
+            .cipher_suites
+            .iter()
+            .map(|s| mvfstr_algorithm(s.tls13().unwrap()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                Some("AES-256-GCM"),
+                Some("AES-128-GCM"),
+                Some("ChaCha20-Poly1305")
+            ],
+            "the caller's order"
+        );
+        for suite in negotiated_suites(rewritten) {
+            assert_eq!(mvfstr_algorithm(suite), Some("AES-256-GCM"));
+        }
+    }
+
+    /// Seals and opens 1,452-byte short-header packets with each suite's mvfstr keys, as a
+    /// connection does with each packet it sends and receives, and prints the wall time per
+    /// packet for each suite. `MVFSTR_CRYPTO_LOOP_ITERATIONS` sets the packets per suite
+    /// (100,000 by default), and `MVFSTR_CRYPTO_LOOP_SUITE`, an algorithm name such as
+    /// `AES-128-GCM`, runs that suite alone. Under an instruction counter, the cost of one packet
+    /// is the difference between two runs of one suite divided by the difference of their counts.
+    #[test]
+    #[ignore = "a microbenchmark, run alone under an instruction counter"]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a microbenchmark that times its own loop and runs only when asked"
+    )]
+    fn seals_and_opens_full_packets_with_each_suite() {
+        const PACKET_LEN: usize = 1452;
+        // A 1-RTT short header: the first byte, which gives a 2-byte packet number, an 8-byte
+        // connection ID and the packet number.
+        const HEADER: [u8; 11] = [0x41, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0];
+        let iterations = std::env::var("MVFSTR_CRYPTO_LOOP_ITERATIONS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(100_000u64);
+        let only = std::env::var("MVFSTR_CRYPTO_LOOP_SUITE").ok();
+        let hdr_len = HEADER.len();
+        let suites = [
+            &cipher_suite::TLS13_AES_128_GCM_SHA256,
+            &cipher_suite::TLS13_AES_256_GCM_SHA384,
+            &cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ];
+        for suite in suites {
+            let alg = quic_algorithm(suite).expect("the static suites carry mvfstr algorithms");
+            if only.as_deref().is_some_and(|name| name != alg.name()) {
+                continue;
+            }
+            let keys = PacketKeys::from_secret(alg, &[0x5a; SHA256_LEN]);
+            let mut packet = [0x42; PACKET_LEN];
+            packet[..hdr_len].copy_from_slice(&HEADER);
+            let start = Instant::now();
+            for pn in 0..iterations {
+                let job = SealJob {
+                    slot: SlotId(0),
+                    keys: &keys,
+                    pn,
+                    hdr_len: hdr_len as u16,
+                    len: PACKET_LEN as u16,
+                };
+                InlineSealer
+                    .seal(job, &mut packet)
+                    .expect("the packet fits");
+                unprotect_header(keys.header(), &mut packet, hdr_len - 2).expect("a sample");
+                let (header, payload) = packet.split_at_mut(hdr_len);
+                keys.packet()
+                    .decrypt_in_place(pn, header, payload)
+                    .expect("the packet opens");
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(packet[..hdr_len], HEADER, "the header opens as it was");
+            assert!(
+                packet[hdr_len..PACKET_LEN - TAG_LEN]
+                    .iter()
+                    .all(|&b| b == 0x42),
+                "the payload opens as it was"
+            );
+            println!(
+                "crypto_seal_open suite={} packet_bytes={PACKET_LEN} packets={iterations} ns_per_packet={:.1}",
+                alg.name(),
+                elapsed.as_nanos() as f64 / iterations as f64
+            );
+        }
     }
 }

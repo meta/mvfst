@@ -3142,7 +3142,7 @@ mod tests {
             let counted = Arc::clone(&inputs);
             let (cert, key) = config::self_signed().unwrap();
             let tls = mvfstr_tls::server_config(
-                config::provider(),
+                mvfstr_crypto::default_provider(),
                 Arc::new(DefaultTimeProvider),
                 vec![cert],
                 key,

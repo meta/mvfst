@@ -2230,8 +2230,19 @@ fn a_closing_connection_sends_no_packet_without_its_close() {
 /// unidirectional stream, as an HTTP/3 server writes its control streams. Its certificate has
 /// `cert_names` names, which set the length of its flight.
 fn stream_data_at_write_keys(cert_names: usize) -> (Instant, Connection) {
+    stream_data_at_write_keys_with(&[b"h3"], cert_names)
+}
+
+/// [`stream_data_at_write_keys`] with `alpn` as both sides' only protocol. The selected protocol
+/// is part of the flight, so its length adds to the flight's.
+fn stream_data_at_write_keys_with(
+    alpn: &'static [&'static [u8]],
+    cert_names: usize,
+) -> (Instant, Connection) {
     let setup = Setup {
         cert_names,
+        client_alpn: alpn,
+        server_alpn: alpn,
         ..Setup::default()
     };
     let Accepted {
@@ -2404,35 +2415,41 @@ fn a_server_flight_in_one_datagram_takes_its_stream_data_along() {
 
 #[test]
 fn a_server_pads_a_flight_that_leaves_too_little_room_for_its_stream_data() {
-    // A certificate name lengthens the flight by about as much as the smallest 1-RTT packet, so
-    // one of these flights ends in its first datagram with too little room left for the stream
-    // data. The stream data then goes in the next datagram, and the first one is still padded to
-    // 1,200 bytes.
+    // A certificate name lengthens the flight by 35 to 40 bytes, a little more than the smallest
+    // 1-RTT packet, and the longer protocol name lengthens it by 20 bytes. Between the two, one of
+    // these flights ends in its first datagram with too little room left for the stream data,
+    // whatever length the negotiated suite's hash gives the Finished message. The stream data then
+    // goes in the next datagram, and the first one is still padded to 1,200 bytes.
     let mut ends_without_stream_data = false;
-    for cert_names in 1..=20 {
-        let (now, mut server) = stream_data_at_write_keys(cert_names);
-        let (_, datagrams) = attempt(&mut server, now);
-        for datagram in &datagrams {
-            if packet_types(datagram).contains(&PacketType::Initial) {
-                assert_eq!(
-                    datagram.len(),
-                    1200,
-                    "{cert_names} names: a datagram with an Initial packet is padded"
-                );
+    let alpns: [&'static [&'static [u8]]; 2] = [&[b"h3"], &[b"h3-and-20-more-bytes!!"]];
+    for alpn in alpns {
+        let protocol = alpn[0].len();
+        for cert_names in 1..=20 {
+            let (now, mut server) = stream_data_at_write_keys_with(alpn, cert_names);
+            let (_, datagrams) = attempt(&mut server, now);
+            for datagram in &datagrams {
+                if packet_types(datagram).contains(&PacketType::Initial) {
+                    assert_eq!(
+                        datagram.len(),
+                        1200,
+                        "{cert_names} names, {protocol}-byte protocol: a datagram with an Initial \
+                         packet is padded"
+                    );
+                }
             }
+            let (end, first, _) = crypto_end_and_joiner(
+                &server,
+                &datagrams,
+                PacketType::Handshake,
+                PacketType::OneRtt,
+            );
+            assert!(
+                first > end,
+                "{cert_names} names, {protocol}-byte protocol: a OneRtt packet at {first:?}, ahead \
+                 of the end of the flight at {end:?}"
+            );
+            ends_without_stream_data |= end.0 == 0 && first.0 > 0;
         }
-        let (end, first, _) = crypto_end_and_joiner(
-            &server,
-            &datagrams,
-            PacketType::Handshake,
-            PacketType::OneRtt,
-        );
-        assert!(
-            first > end,
-            "{cert_names} names: a OneRtt packet at {first:?}, ahead of the end of the flight at \
-             {end:?}"
-        );
-        ends_without_stream_data |= end.0 == 0 && first.0 > 0;
     }
     assert!(
         ends_without_stream_data,

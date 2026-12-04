@@ -20,6 +20,7 @@ compile_error!("mvfstr_crypto needs the `aws-lc-rs`, `ring` or `openssl` feature
 use aws_lc_rs as library;
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring as library;
+use rustls::CipherSuite;
 #[cfg(feature = "aws-lc-rs")]
 use rustls::crypto::aws_lc_rs as provider;
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
@@ -39,12 +40,21 @@ use crate::native::provider;
 /// when the `aws-lc-rs` feature is on, as it is by default, even if another is on too, ring when
 /// `ring` is on without it, and mvfstr's provider over OpenSSL when only `openssl` is on.
 ///
+/// Its cipher suites are the library provider's with TLS_AES_128_GCM_SHA256 moved to the front,
+/// so the TLS 1.3 suites come in the order AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, and a
+/// client and a rustls server on this provider negotiate AES-128-GCM. AES-128-GCM takes fewer AES
+/// rounds per packet than AES-256-GCM, and mvfst offers it first too.
+///
 /// The aws-lc-rs provider offers the post-quantum X25519MLKEM768 key exchange first, and the
 /// others do not have it. The cipher suites of the aws-lc-rs and ring providers are rustls's own,
 /// which [`with_quic_suites`](crate::with_quic_suites) replaces with suites carrying mvfstr's
 /// packet protection; the OpenSSL provider's suites already carry it.
 pub fn default_provider() -> rustls::crypto::CryptoProvider {
-    provider::default_provider()
+    let mut provider = provider::default_provider();
+    provider
+        .cipher_suites
+        .sort_by_key(|suite| suite.suite() != CipherSuite::TLS13_AES_128_GCM_SHA256);
+    provider
 }
 
 #[cfg(test)]
@@ -63,6 +73,31 @@ mod tests {
         )
     }
 
+    /// Returns a provider's cipher suites in code point order, which ignores its preference
+    /// among them, and its key exchange groups in its order of preference.
+    #[cfg(feature = "ring")]
+    fn suite_set_and_groups(provider: &CryptoProvider) -> (Vec<CipherSuite>, Vec<NamedGroup>) {
+        let (mut suites, groups) = suites_and_groups(provider);
+        suites.sort_by_key(|suite| u16::from(*suite));
+        (suites, groups)
+    }
+
+    /// Asserts that `ours` offers `backend`'s cipher suites with TLS_AES_128_GCM_SHA256 first and
+    /// the others in `backend`'s order, and `backend`'s key exchange groups in its order.
+    fn assert_aes_128_first(ours: &CryptoProvider, backend: &CryptoProvider) {
+        let aes_128 = CipherSuite::TLS13_AES_128_GCM_SHA256;
+        let (suites, groups) = suites_and_groups(ours);
+        let (backend_suites, backend_groups) = suites_and_groups(backend);
+        let expected: Vec<CipherSuite> = std::iter::once(aes_128)
+            .chain(backend_suites.into_iter().filter(|suite| *suite != aes_128))
+            .collect();
+        assert_eq!(
+            suites, expected,
+            "AES-128-GCM first, the other suites in the backend's order"
+        );
+        assert_eq!(groups, backend_groups, "the backend's key exchange order");
+    }
+
     #[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
     #[test]
     fn aws_lc_rs_is_used_when_both_backends_are_built() {
@@ -77,15 +112,24 @@ mod tests {
             TypeId::of::<aead::Algorithm>(),
             TypeId::of::<ring::aead::Algorithm>()
         );
-        let provider = suites_and_groups(&default_provider());
+        let provider = suite_set_and_groups(&default_provider());
         assert_eq!(
             provider,
-            suites_and_groups(&rustls::crypto::aws_lc_rs::default_provider()),
+            suite_set_and_groups(&rustls::crypto::aws_lc_rs::default_provider()),
             "the default provider is aws-lc-rs's",
         );
         assert_ne!(
             provider,
-            suites_and_groups(&rustls::crypto::ring::default_provider())
+            suite_set_and_groups(&rustls::crypto::ring::default_provider())
+        );
+    }
+
+    #[cfg(feature = "aws-lc-rs")]
+    #[test]
+    fn default_provider_offers_aes_128_first() {
+        assert_aes_128_first(
+            &default_provider(),
+            &rustls::crypto::aws_lc_rs::default_provider(),
         );
     }
 
@@ -109,9 +153,18 @@ mod tests {
             "packet protection runs on ring",
         );
         assert_eq!(
-            suites_and_groups(&default_provider()),
-            suites_and_groups(&rustls::crypto::ring::default_provider()),
+            suite_set_and_groups(&default_provider()),
+            suite_set_and_groups(&rustls::crypto::ring::default_provider()),
             "the default provider is ring's",
+        );
+    }
+
+    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+    #[test]
+    fn default_provider_offers_aes_128_first() {
+        assert_aes_128_first(
+            &default_provider(),
+            &rustls::crypto::ring::default_provider(),
         );
     }
 
@@ -128,11 +181,20 @@ mod tests {
         assert_eq!(
             suites_and_groups(&default_provider()).0,
             [
-                CipherSuite::TLS13_AES_256_GCM_SHA384,
                 CipherSuite::TLS13_AES_128_GCM_SHA256,
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
                 CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
             ],
             "the default provider is mvfstr's OpenSSL provider",
+        );
+    }
+
+    #[cfg(all(feature = "openssl", not(any(feature = "aws-lc-rs", feature = "ring"))))]
+    #[test]
+    fn default_provider_offers_aes_128_first() {
+        assert_aes_128_first(
+            &default_provider(),
+            &crate::native::provider::default_provider(),
         );
     }
 }
