@@ -1,9 +1,20 @@
 load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
-load("@fbsource//xplat/quic:defs.bzl", "mvfst_cpp_benchmark", "mvfst_cpp_test")
+load("@fbsource//xplat/quic:defs.bzl", "mvfst_cpp_benchmark", "mvfst_cpp_library", "mvfst_cpp_test")
 
 # Common library
 
 oncall("traffic_protocols")
+
+mvfst_cpp_library(
+    name = "competing_urgency_gate",
+    headers = [
+        "CompetingUrgencyGate.h",
+    ],
+    exported_deps = [
+        "fbsource//xplat/quic/priority:http_priority_queue",
+        "fbsource//xplat/quic/priority:http_priority_queue_with_broker",
+    ],
+)
 
 mvfst_cpp_test(
     name = "priority_queue_test",
@@ -52,6 +63,7 @@ mvfst_cpp_test(
         "fbsource//xplat/folly/portability:gtest",
         "fbsource//xplat/quic/priority:http_priority_queue",
         "fbsource//xplat/quic/priority:http_priority_queue_with_broker",
+        ":competing_urgency_gate",
     ],
 )
 

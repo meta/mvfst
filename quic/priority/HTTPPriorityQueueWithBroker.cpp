@@ -9,8 +9,6 @@
 
 #include <folly/chrono/Clock.h>
 
-#include <optional>
-
 namespace quic {
 
 HTTPPriorityQueueWithBroker::HTTPPriorityQueueWithBroker()
@@ -91,27 +89,58 @@ bool HTTPPriorityQueueWithBroker::needsPriority(
     StreamGate& gate,
     Identifier id,
     const Priority& priority,
+    const std::optional<Priority>& competing,
     TimePoint now) const {
   StreamGate::WriteOpportunity opportunity;
   opportunity.id = id.asStreamID();
   opportunity.streamPriority = priority;
+  if (competing) {
+    opportunity.competingPriority = *competing;
+  }
   opportunity.now = now;
   return gate.needsPriority(opportunity);
 }
 
 HTTPPriorityQueueWithBroker::Head HTTPPriorityQueueWithBroker::head() const {
   const auto now = clock_->now();
-  // The first stream, in the base queue's order, that is ungated or whose
-  // gate says yes.
+
+  struct GatedStream {
+    Head head;
+    StreamGate* gate;
+  };
+
+  // The gated streams ahead of the first ungated one, in the base queue's
+  // order, and that ungated stream.
+  SmallVec<GatedStream, 4> gated;
   std::optional<Head> writer;
   std::ignore = peekFirstMatching([&](Identifier id, const Priority& priority) {
-    auto* gate = gateOf(id);
-    if (gate && !needsPriority(*gate, id, priority, now)) {
+    if (auto* gate = gateOf(id)) {
+      gated.push_back(
+          GatedStream{
+              .head = Head{.id = id, .priority = priority}, .gate = gate});
       return false;
     }
     writer = Head{.id = id, .priority = priority};
     return true;
   });
+  // From the back, each gated stream is asked against the stream that writes
+  // if it says no, and takes the writer's place after a yes, so the frontmost
+  // yes writes.
+  for (size_t i = gated.size(); i-- > 0;) {
+    const auto& stream = gated[i];
+    std::optional<Priority> competing;
+    if (writer) {
+      competing = writer->priority;
+    }
+    if (needsPriority(
+            *stream.gate,
+            stream.head.id,
+            stream.head.priority,
+            competing,
+            now)) {
+      writer = stream.head;
+    }
+  }
   if (writer) {
     return *writer;
   }

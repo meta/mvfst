@@ -181,6 +181,7 @@ mvfst_cpp_test(
         "fbsource//xplat/quic/flowcontrol:flow_control",
         "fbsource//xplat/quic/priority:http_priority_queue",
         "fbsource//xplat/quic/priority:http_priority_queue_with_broker",
+        "fbsource//xplat/quic/priority/test:competing_urgency_gate",
         "fbsource//xplat/quic/state:stream_functions",
     ],
 )

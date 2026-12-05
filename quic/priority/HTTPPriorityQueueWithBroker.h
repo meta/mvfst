@@ -15,6 +15,7 @@
 #include <quic/priority/PriorityQueue.h>
 
 #include <memory>
+#include <optional>
 
 namespace quic {
 
@@ -25,15 +26,22 @@ namespace quic {
  *
  * Every stream keeps its own priority in the base queue; this subclass only
  * chooses which of them it presents. Its head is the first stream, in the
- * base queue's order, that is ungated or whose gate says it needs its
- * priority now; the gated streams ahead of the first ungated one are asked in
- * that order, each once, until one says yes. When none of them says yes and
- * no stream is ungated, the base queue's own head, a gated stream, gets the
- * room. Lost bytes aren't the queue's to decide: the connection needs
+ * base queue's order, that is ungated, unless a gated stream ahead of it says
+ * it needs its priority now: those are asked from the back, each once, and
+ * the frontmost yes goes first. When no stream is ungated and no gate says
+ * yes, the base queue's own head, a gated stream, gets the room. Lost bytes
+ * aren't the queue's to decide: the connection needs
  * TransportSettings::lossWriteOrder set to LossWriteOrder::ByLevelBeforeHead,
  * so the scheduler sends them by priority level ahead of new data, gated
  * streams' included. Without it, a gated stream that says no also holds back
  * its lost bytes until it's the head again.
+ *
+ * Each gate is asked against the stream that writes instead after a no: the
+ * first ungated stream after it, or a gated stream between them whose gate
+ * takes that room in turn. Asking from the back makes every question name the
+ * stream that really writes after a no. As those streams run out of data, the
+ * gate is asked against the next, level by level, so it can decide at each
+ * urgency whether its stream needs to go first.
  *
  * Nothing is stored between calls: peekNextScheduledID asks the gates, which
  * keep their own state, and changes nothing in the queue. Consuming tells the
@@ -59,6 +67,11 @@ class HTTPPriorityQueueWithBroker : public HTTPPriorityQueue {
    * data only: the scheduler sends lost bytes by priority level before new
    * data.
    *
+   * Each question names the stream that writes instead after a no, so a gate
+   * can answer per level: no ahead of a stream at its own urgency, say, and
+   * yes ahead of a lower one. As those streams finish, the queue asks again
+   * with the next one, down to room nobody else wants.
+   *
    * The queue asks while it chooses its head, which can be many times per
    * packet, with its clock's time; a gate keeps whatever state it needs, such
    * as a token bucket, and must leave it unchanged when asked again with the
@@ -80,6 +93,11 @@ class HTTPPriorityQueueWithBroker : public HTTPPriorityQueue {
       StreamId id{0};
       // The stream's own priority, as the transport gave it to the queue.
       PriorityQueue::Priority streamPriority{};
+      // The priority of the stream that writes if this one says no: the first
+      // ungated stream after it, or a gated stream between them that would
+      // take the room in its place. Nothing when no stream after it would
+      // write.
+      quic::Optional<PriorityQueue::Priority> competingPriority;
       TimePoint now;
     };
 
@@ -125,6 +143,7 @@ class HTTPPriorityQueueWithBroker : public HTTPPriorityQueue {
       StreamGate& gate,
       Identifier id,
       const Priority& priority,
+      const std::optional<Priority>& competing,
       TimePoint now) const;
   [[nodiscard]] Head head() const;
 

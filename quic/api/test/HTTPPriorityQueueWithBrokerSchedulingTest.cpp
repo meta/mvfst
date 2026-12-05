@@ -19,6 +19,7 @@
 #include <quic/flowcontrol/QuicFlowController.h>
 #include <quic/priority/HTTPPriorityQueue.h>
 #include <quic/priority/HTTPPriorityQueueWithBroker.h>
+#include <quic/priority/test/CompetingUrgencyGate.h>
 #include <quic/state/QuicStreamFunctions.h>
 
 #include <algorithm>
@@ -1323,6 +1324,167 @@ TEST_F(
       EXPECT_NE(peerTurns[i], peerTurns[i - 1]);
     }
   }
+}
+
+// A yes ahead of a stream at the gated stream's own urgency lets it fill the
+// packet, and the next packet asks it again against that stream.
+TEST_F(HTTPPriorityQueueWithBrokerSchedulingTest, YesAtOwnLevelFillsThePacket) {
+  auto gate = std::make_shared<CompetingUrgencyGate>(
+      [](CompetingUrgencyGate::Urgency competing) { return competing == 0; });
+  auto [conn, broker, ids] = gatedConn(
+      {HTTPPriorityQueue::Priority(0, /*incremental=*/false),
+       HTTPPriorityQueue::Priority(0, /*incremental=*/false),
+       HTTPPriorityQueue::Priority(6, /*incremental=*/true)},
+      gate);
+  for (auto id : ids) {
+    queueData(*conn, id, 100000);
+  }
+
+  for (int p = 0; p < 2; ++p) {
+    SCOPED_TRACE(p);
+    gate->questions.clear();
+    const auto packet = sendPacket(*conn);
+    ASSERT_EQ(packet.streamFrames.size(), 1);
+    EXPECT_EQ(packet.streamFrames.front().streamId, ids[0]);
+    EXPECT_EQ(gate->questions, CompetingUrgencyGate::Questions{0});
+  }
+}
+
+// Asked no ahead of a stream at its own urgency and yes ahead of a lower one,
+// the gated stream lets the first write and then takes the rest of the packet
+// ahead of the lower one, whose round robin doesn't move.
+TEST_F(
+    HTTPPriorityQueueWithBrokerSchedulingTest,
+    YesBelowOwnLevelGoesAheadOfIt) {
+  auto gate = std::make_shared<CompetingUrgencyGate>(
+      [](CompetingUrgencyGate::Urgency competing) { return competing == 6; });
+  auto [conn, broker, ids] = gatedConn(
+      {HTTPPriorityQueue::Priority(0, /*incremental=*/false),
+       HTTPPriorityQueue::Priority(0, /*incremental=*/false),
+       HTTPPriorityQueue::Priority(6, /*incremental=*/true),
+       HTTPPriorityQueue::Priority(6, /*incremental=*/true)},
+      gate);
+  queueData(*conn, ids[0], 100000);
+  queueData(*conn, ids[1], 300);
+  queueData(*conn, ids[2], 100000);
+  queueData(*conn, ids[3], 100000);
+
+  const auto packet = sendPacket(*conn);
+  const auto questions = gate->questions;
+  gate->answer = [](CompetingUrgencyGate::Urgency) { return false; };
+  const auto next = sendPacket(*conn);
+
+  ASSERT_EQ(packet.streamFrames.size(), 2);
+  EXPECT_EQ(packet.streamFrames[0].streamId, ids[1]);
+  EXPECT_EQ(packet.streamFrames[1].streamId, ids[0]);
+  EXPECT_EQ(questions, (CompetingUrgencyGate::Questions{0, 6}));
+  // The urgency 6 round robin starts where it would have.
+  EXPECT_EQ(next.streamFrames.front().streamId, ids[2]);
+}
+
+// A gated stream that runs out of data partway through a packet isn't asked
+// again in it; the stream below it fills the rest.
+TEST_F(
+    HTTPPriorityQueueWithBrokerSchedulingTest,
+    DrainedStreamIsNotAskedAgain) {
+  auto gate = std::make_shared<CompetingUrgencyGate>(
+      [](CompetingUrgencyGate::Urgency competing) { return competing == 6; });
+  auto [conn, broker, ids] = gatedConn(
+      {HTTPPriorityQueue::Priority(0, /*incremental=*/false),
+       HTTPPriorityQueue::Priority(6, /*incremental=*/true)},
+      gate);
+  queueData(*conn, ids[0], 300);
+  queueData(*conn, ids[1], 100000);
+
+  const auto packet = sendPacket(*conn);
+
+  EXPECT_EQ(packet.bytesOf(ids[0]), 300);
+  EXPECT_GT(packet.bytesOf(ids[1]), 0);
+  EXPECT_EQ(gate->questions, CompetingUrgencyGate::Questions{6});
+}
+
+// G at urgency 0 goes first only ahead of urgency 6, and gated X at urgency 1
+// ahead of anything, above ungated C at urgency 6. G is asked against X,
+// which writes if G says no, so X goes first; with lost bytes, G sends only
+// those, and its new data still waits behind X.
+TEST_F(
+    HTTPPriorityQueueWithBrokerSchedulingTest,
+    GateIsAskedAgainstTheStreamThatWrites) {
+  for (const bool lost : {false, true}) {
+    SCOPED_TRACE(lost);
+    auto gate = std::make_shared<CompetingUrgencyGate>(
+        [](CompetingUrgencyGate::Urgency competing) { return competing == 6; });
+    auto [conn, broker, ids] = gatedConn(
+        {HTTPPriorityQueue::Priority(0, /*incremental=*/false),
+         HTTPPriorityQueue::Priority(1, /*incremental=*/false),
+         HTTPPriorityQueue::Priority(6, /*incremental=*/false)},
+        gate);
+    broker->setStreamGate(ids[1], std::make_shared<FixedGate>(/*yes=*/true));
+    BufPtr lossData;
+    if (lost) {
+      auto& stream = streamState(*conn, ids[0]);
+      lossData = exactBuffer(100);
+      stream.currentWriteOffset = 101;
+      stream.lossBuffer.emplace_back(
+          ChainedByteRangeHead(lossData), 0, /*eofIn=*/false);
+    }
+    for (auto id : ids) {
+      queueData(*conn, id, 100000);
+    }
+
+    const auto packet = sendPacket(*conn);
+    const auto questions = gate->questions;
+    const auto next = sendPacket(*conn);
+
+    ASSERT_FALSE(packet.streamFrames.empty());
+    if (lost) {
+      ASSERT_EQ(packet.streamFrames.size(), 2);
+      EXPECT_EQ(packet.streamFrames[0].streamId, ids[0]);
+      EXPECT_EQ(packet.streamFrames[0].offset, 0);
+      EXPECT_EQ(packet.streamFrames[1].streamId, ids[1]);
+    } else {
+      EXPECT_EQ(packet.streamFrames.front().streamId, ids[1]);
+    }
+    EXPECT_EQ(packet.bytesOf(ids[0]), lost ? 100 : 0);
+    // Asked once, against X: at its turn, or, with lost bytes, for its new
+    // data after them.
+    EXPECT_EQ(questions, CompetingUrgencyGate::Questions{1});
+    ASSERT_FALSE(next.streamFrames.empty());
+    EXPECT_EQ(next.streamFrames.front().streamId, ids[1]);
+    EXPECT_EQ(next.bytesOf(ids[0]), 0);
+  }
+}
+
+// G1 at urgency 0 goes first ahead of urgency 2 or lower, G2 at urgency 1
+// only ahead of urgency 6, and G3 at urgency 2 ahead of urgency 6, above
+// ungated C at urgency 6. If G1 said no, G2 would too, and G3 would write,
+// so G1 is asked against G3 and goes first.
+TEST_F(HTTPPriorityQueueWithBrokerSchedulingTest, GatesAreAskedFromTheBack) {
+  auto g1 = std::make_shared<CompetingUrgencyGate>(
+      [](CompetingUrgencyGate::Urgency competing) { return competing >= 2; });
+  auto g2 = std::make_shared<CompetingUrgencyGate>(
+      [](CompetingUrgencyGate::Urgency competing) { return competing == 6; });
+  auto g3 = std::make_shared<CompetingUrgencyGate>(
+      [](CompetingUrgencyGate::Urgency competing) { return competing == 6; });
+  auto [conn, broker, ids] = gatedConn(
+      {HTTPPriorityQueue::Priority(0, /*incremental=*/false),
+       HTTPPriorityQueue::Priority(1, /*incremental=*/false),
+       HTTPPriorityQueue::Priority(2, /*incremental=*/false),
+       HTTPPriorityQueue::Priority(6, /*incremental=*/false)},
+      g1);
+  broker->setStreamGate(ids[1], g2);
+  broker->setStreamGate(ids[2], g3);
+  for (auto id : ids) {
+    queueData(*conn, id, 100000);
+  }
+
+  const auto packet = sendPacket(*conn);
+
+  ASSERT_FALSE(packet.streamFrames.empty());
+  EXPECT_EQ(packet.streamFrames.front().streamId, ids[0]);
+  EXPECT_EQ(g3->questions, CompetingUrgencyGate::Questions{6});
+  EXPECT_EQ(g2->questions, CompetingUrgencyGate::Questions{2});
+  EXPECT_EQ(g1->questions, CompetingUrgencyGate::Questions{2});
 }
 
 // Under constant load from a stream below it, a gated stream that was passed

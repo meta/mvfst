@@ -10,8 +10,10 @@
 #include <folly/portability/GTest.h>
 #include <quic/priority/HTTPPriorityQueue.h>
 #include <quic/priority/HTTPPriorityQueueWithBroker.h>
+#include <quic/priority/test/CompetingUrgencyGate.h>
 
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -19,6 +21,7 @@ namespace {
 using namespace quic;
 using namespace std::chrono_literals;
 using Identifier = PriorityQueue::Identifier;
+using quic::test::CompetingUrgencyGate;
 
 Identifier sid(uint64_t id) {
   return Identifier::fromStreamID(id);
@@ -148,9 +151,33 @@ TEST_F(HTTPPriorityQueueWithBrokerTest, NoPassesTheStreamOver) {
   const auto& asked = gate_->opportunities[0];
   EXPECT_EQ(asked.id, 0);
   EXPECT_TRUE(queue_.equalPriority(asked.streamPriority, urgency(0)));
+  ASSERT_TRUE(asked.competingPriority.has_value());
+  EXPECT_TRUE(queue_.equalPriority(*asked.competingPriority, urgency(5)));
   EXPECT_EQ(asked.now, clock_->time);
   EXPECT_TRUE(queue_.equalPriority(queue_.headPriority(), urgency(5)));
   EXPECT_EQ(drain(), (std::vector<uint64_t>{4, 0}));
+}
+
+// Each question names the stream that writes instead after a no, and nothing
+// once no other stream has anything to send.
+TEST_F(
+    HTTPPriorityQueueWithBrokerTest,
+    QuestionsNameTheStreamThatWritesInstead) {
+  queueGatedAndUngated();
+  queue_.insertOrUpdate(sid(8), urgency(3));
+
+  ASSERT_EQ(queue_.peekNextScheduledID(), sid(8));
+  queue_.erase(sid(8));
+  ASSERT_EQ(queue_.peekNextScheduledID(), sid(4));
+  queue_.erase(sid(4));
+  ASSERT_EQ(queue_.peekNextScheduledID(), sid(0));
+
+  ASSERT_EQ(gate_->opportunities.size(), 3);
+  EXPECT_TRUE(queue_.equalPriority(
+      *gate_->opportunities[0].competingPriority, urgency(3)));
+  EXPECT_TRUE(queue_.equalPriority(
+      *gate_->opportunities[1].competingPriority, urgency(5)));
+  EXPECT_FALSE(gate_->opportunities[2].competingPriority.has_value());
 }
 
 TEST_F(HTTPPriorityQueueWithBrokerTest, YesKeepsOwnPriority) {
@@ -178,8 +205,8 @@ TEST_F(
   EXPECT_TRUE(gate8->opportunities.empty());
 }
 
-// Gated streams ahead of the first ungated one are asked in the base queue's
-// order until one says yes, which writes; those behind it aren't asked.
+// Gated streams ahead of the first ungated one are asked from the back, each
+// once, and the frontmost yes writes.
 TEST_F(HTTPPriorityQueueWithBrokerTest, FirstYesInOrderWrites) {
   auto gate4 = std::make_shared<FakeGate>();
   auto gate8 = std::make_shared<FakeGate>();
@@ -197,7 +224,7 @@ TEST_F(HTTPPriorityQueueWithBrokerTest, FirstYesInOrderWrites) {
 
   EXPECT_EQ(gate_->opportunities.size(), 1);
   EXPECT_EQ(gate4->opportunities.size(), 1);
-  EXPECT_TRUE(gate8->opportunities.empty());
+  EXPECT_EQ(gate8->opportunities.size(), 1);
 }
 
 // With nothing else to send, a gated stream that says no gets the room.
@@ -208,6 +235,60 @@ TEST_F(
   queue_.insertOrUpdate(sid(0), urgency(0));
 
   EXPECT_EQ(queue_.peekNextScheduledID(), sid(0));
+}
+
+// With several gated streams ahead of the first ungated one, each gate is
+// asked against the stream that really writes if it says no.
+TEST_F(
+    HTTPPriorityQueueWithBrokerTest,
+    EachGateIsAskedAgainstTheStreamThatWrites) {
+  using Urgency = CompetingUrgencyGate::Urgency;
+  using Questions = CompetingUrgencyGate::Questions;
+  {
+    SCOPED_TRACE("X takes the room G holds back for");
+    // G at urgency 0 goes first only ahead of urgency 6; X at urgency 1
+    // goes first ahead of anything; C at urgency 6 isn't gated.
+    auto g = std::make_shared<CompetingUrgencyGate>(
+        [](Urgency c) { return c == 6; });
+    auto x =
+        std::make_shared<CompetingUrgencyGate>([](Urgency) { return true; });
+    HTTPPriorityQueueWithBroker queue;
+    queue.setStreamGate(0, g);
+    queue.setStreamGate(4, x);
+    queue.insertOrUpdate(sid(0), urgency(0));
+    queue.insertOrUpdate(sid(4), urgency(1));
+    queue.insertOrUpdate(sid(8), urgency(6));
+
+    EXPECT_EQ(queue.peekNextScheduledID(), sid(4));
+    EXPECT_EQ(g->questions, Questions{1});
+    EXPECT_EQ(x->questions, Questions{6});
+  }
+  {
+    SCOPED_TRACE("G1 goes ahead of G3, which writes if G1 says no");
+    // G1 at urgency 0 goes first ahead of urgency 2 or lower; G2 at urgency 1
+    // only ahead of urgency 6; G3 at urgency 2 ahead of urgency 6. C at
+    // urgency 6 isn't gated. If G1 said no, G2 would too, and G3 would
+    // write, so G1 is asked against G3's urgency.
+    auto g1 = std::make_shared<CompetingUrgencyGate>(
+        [](Urgency c) { return c >= 2; });
+    auto g2 = std::make_shared<CompetingUrgencyGate>(
+        [](Urgency c) { return c == 6; });
+    auto g3 = std::make_shared<CompetingUrgencyGate>(
+        [](Urgency c) { return c == 6; });
+    HTTPPriorityQueueWithBroker queue;
+    queue.setStreamGate(0, g1);
+    queue.setStreamGate(4, g2);
+    queue.setStreamGate(8, g3);
+    queue.insertOrUpdate(sid(0), urgency(0));
+    queue.insertOrUpdate(sid(4), urgency(1));
+    queue.insertOrUpdate(sid(8), urgency(2));
+    queue.insertOrUpdate(sid(12), urgency(6));
+
+    EXPECT_EQ(queue.peekNextScheduledID(), sid(0));
+    EXPECT_EQ(g3->questions, Questions{6});
+    EXPECT_EQ(g2->questions, Questions{2});
+    EXPECT_EQ(g1->questions, Questions{2});
+  }
 }
 
 TEST_F(
