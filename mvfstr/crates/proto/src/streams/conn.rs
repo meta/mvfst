@@ -1579,7 +1579,8 @@ impl<P: Prioritizer> StreamState<P> {
     }
 
     /// Records that a packet carrying a control frame of `kind` about `key` with `value` was
-    /// acknowledged.
+    /// acknowledged. Cold, and out of line so that it does not grow every packet's ACK handling.
+    #[inline(never)]
     pub(crate) fn on_control_acked(&mut self, kind: ControlKind, key: u64, value: u64) {
         match kind {
             ControlKind::MaxData => self.conn_recv.on_update_acked(value),
@@ -1635,7 +1636,9 @@ impl<P: Prioritizer> StreamState<P> {
 
     /// Records that a packet carrying a control frame of `kind` about `key` with `value` was
     /// lost, or never sealed: the frame is pending again only while `value` is current.
-    /// Returns whether it became pending again.
+    /// Returns whether it became pending again. Cold, and out of line like
+    /// [`Self::on_control_acked`].
+    #[inline(never)]
     pub(crate) fn on_control_lost(&mut self, kind: ControlKind, key: u64, value: u64) -> bool {
         let dir = |bidi: bool| if bidi { Dir::Bi } else { Dir::Uni };
         match kind {
