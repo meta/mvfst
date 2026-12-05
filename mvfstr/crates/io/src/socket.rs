@@ -218,10 +218,10 @@ pub(crate) fn prepare(socket: &Socket, options: &SocketOptions, recv_errors: boo
     // which a socket from elsewhere may have set.
     set(libc::IPPROTO_IP, libc::IP_TOS, 0);
     // With IP_RECVERR, a send that a qdisc drops fails with ENOBUFS, where UDP otherwise counts a
-    // send buffer error and reports success, and the kernel queues the ICMP errors from every
-    // peer, not only a connected one's, on the socket's error queue, which the receive half
-    // drains. IPv4-mapped sends and their ICMP errors on a dual-stack socket obey this option, not
-    // IPV6_RECVERR.
+    // send buffer error and reports success, and the kernel queues the ICMP errors from every peer,
+    // not only a connected one's, on the socket's error queue, which the receive half drains, as
+    // does a send that takes a pending error. IPv4-mapped sends and their ICMP errors on a
+    // dual-stack socket obey this option, not IPV6_RECVERR.
     if recv_errors {
         on(libc::IPPROTO_IP, libc::IP_RECVERR);
     }

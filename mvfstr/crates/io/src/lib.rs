@@ -22,14 +22,14 @@
 //! tokio runtime; [`ManualHost`] is an epoll host run by hand. [`socket`] holds the socket setup
 //! both use. With [`MmsgOptions::recv_errors`], a server socket gets IP_RECVERR: a send whose
 //! datagram a qdisc drops fails with ENOBUFS, so the datagram is not reported sent, and the receive
-//! half drains the ICMP errors that the kernel queues. On a kernel-release socket, [`HostBackend`]
-//! samples how late messages leave from their software TX timestamps, which it reads from the
-//! socket's error queue in the same reads that count the ICMP errors there; [`MmsgBackend`] does
-//! not, since tokio takes a report on that queue for the socket's write side closing. A
-//! [`HostBackend`] opened [`with_pools`](HostBackend::with_pools) takes its buffers from the
-//! [`IoPools`] of its thread: it starts small and grows from budgets that the thread's backends
-//! share, so a thread of many sockets holds a bounded amount however busy they are. Backends do
-//! not support userspace or NIC release or recalling queued datagrams.
+//! half drains the ICMP errors that the kernel queues, as does a send that takes a pending error.
+//! On a kernel-release socket, [`HostBackend`] samples how late messages leave from their software
+//! TX timestamps, which it reads from the socket's error queue in the same reads that count the
+//! ICMP errors there; [`MmsgBackend`] does not, since tokio takes a report on that queue for the
+//! socket's write side closing. A [`HostBackend`] opened [`with_pools`](HostBackend::with_pools)
+//! takes its buffers from the [`IoPools`] of its thread: it starts small and grows from budgets
+//! that the thread's backends share, so a thread of many sockets holds a bounded amount however
+//! busy they are. Backends do not support userspace or NIC release or recalling queued datagrams.
 
 pub mod backend;
 #[cfg(target_os = "linux")]

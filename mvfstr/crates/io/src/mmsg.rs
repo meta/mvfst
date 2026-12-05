@@ -114,10 +114,10 @@ pub struct MmsgOptions {
     /// Sets IP_RECVERR on the backend's socket, and IPV6_RECVERR too on an AF_INET6 one. A send
     /// whose datagram a qdisc drops then fails with ENOBUFS, and its datagrams are reported dropped
     /// instead of flushed. The kernel queues the ICMP errors from every peer, and the receive half
-    /// drains them. Each such error also sets the socket's pending error, which the next send or
-    /// receive returns once, so on a socket shared by many connections one ICMP error, a forged one
-    /// included, fails one send of whichever connection comes next. Sockets opened by
-    /// [`Backend::connect`] never set it. Default off.
+    /// drains them, as does a send that fails with one. Each such error also sets the socket's
+    /// pending error, which the next send or receive returns once, so on a socket shared by many
+    /// connections one ICMP error, a forged one included, fails one send of whichever connection
+    /// comes next. Sockets opened by [`Backend::connect`] never set it. Default off.
     pub recv_errors: bool,
     /// Sends a run of datagrams as UDP GSO sends where the kernel supports them. Off, the backend
     /// sends every datagram as a message of its own and reports a
@@ -191,7 +191,7 @@ impl MmsgBackend {
     /// [`recv_errors`](MmsgOptions::recv_errors), IP_RECVERR. A datagram whose control data does
     /// not fit the backend's buffer is discarded, so the socket must not have other receive control
     /// messages turned on. A socket that already has IP_RECVERR or IPV6_RECVERR keeps it, and the
-    /// receive half drains its error queue.
+    /// backend drains its error queue.
     ///
     /// Fails with `InvalidInput` when `options` are invalid, and with an error when the thread is
     /// not running a tokio runtime. Panics if the thread's runtime does not have I/O enabled.
@@ -512,6 +512,7 @@ mod tests {
     use std::net::UdpSocket;
     use std::ops::Range;
 
+    use mvfstr_proto::DropReason;
     use mvfstr_proto::PathId;
     use mvfstr_proto::Release;
     use mvfstr_proto::SegmentSink;
@@ -1093,6 +1094,100 @@ mod tests {
             (1, 2, 2),
             "the first recvmmsg took the pending error, the error queue was read for the queued \
              error and found empty, and the second recvmmsg delivered the datagram"
+        );
+    }
+
+    /// Returns whether `backend`'s socket reports an error within `wait`.
+    fn reports_error(backend: &MmsgBackend, wait: Duration) -> bool {
+        let mut ready = libc::pollfd {
+            fd: backend.io.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one live `pollfd`; the timeout only bounds the wait.
+        let n = unsafe { libc::poll(&raw mut ready, 1, wait.as_millis() as libc::c_int) };
+        n == 1 && ready.revents & libc::POLLERR != 0
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_send_that_takes_an_icmp_error_drains_it_so_a_short_batch_leaves_no_error_queued() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let mut backend = bind_queueing_errors(32);
+        let closed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let to = closed.local_addr().unwrap();
+        drop(closed);
+        backend.io.get_ref().send_to(&[1; 10], &to.into()).unwrap();
+        assert!(
+            reports_error(&backend, Duration::from_secs(2)),
+            "the port unreachable never reached the socket; without IP_RECVERR an unconnected \
+             socket ignores it"
+        );
+
+        // The flush's send takes the pending error and fails with it, so its datagram is reported
+        // dropped, and the send reads the queued error.
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let conn = ConnKey {
+            index: 1,
+            generation: 1,
+        };
+        let one = TxSeqRange { start: 0, end: 1 };
+        let mut sink = backend.sink(conn);
+        let (_, slot) = sink.next_segment(100, TxClass::Data).expect("a slot");
+        slot.fill(2);
+        sink.end_segment(100);
+        sink.end_run(TxMeta {
+            path: PathId(0),
+            dst: peer.local_addr().unwrap(),
+            src_ip: None,
+            tos: 0,
+            segment_size: 100,
+            segments: 1,
+            release: Release::Asap,
+            class: TxClass::Data,
+            tx: one,
+            sealed: true,
+        });
+        drop(sink);
+        let outcome = backend.flush(Instant::now());
+        assert_eq!((outcome.datagrams, outcome.blocked), (0, false));
+        let mut reports = Vec::new();
+        backend.drain_reports(|conn, report| reports.push((conn, report)));
+        assert_eq!(
+            reports,
+            [(
+                conn,
+                TxReport::Dropped {
+                    tx: one,
+                    reason: DropReason::Error,
+                }
+            )]
+        );
+        assert_eq!(
+            (
+                backend.tx.icmp_errors,
+                backend.tx.errqueue_reads,
+                reports_error(&backend, Duration::ZERO)
+            ),
+            (1, 2, false),
+            "the send read the queued error and then the empty queue"
+        );
+
+        // One datagram makes a short batch, which ends the reads without a call that meets EAGAIN,
+        // so only the send could have read the error.
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let sent = send(&sender, &backend, 0..1);
+        assert_eq!(recv(&rt, &mut backend, |_| {}).0, sent);
+        assert!(!backend.last_full());
+        assert_eq!(
+            (
+                backend.tx.icmp_errors,
+                backend.rx.calls,
+                reports_error(&backend, Duration::ZERO)
+            ),
+            (1, 1, false),
+            "the error counts once, and the socket does not report an error"
         );
     }
 

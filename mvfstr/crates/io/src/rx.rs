@@ -394,10 +394,12 @@ impl Rx {
     /// On a socket that queues errors, an ICMP error from `recvmmsg` or EAGAIN first drains the
     /// error queue, since a queued error keeps the socket reported readable until it is read. An
     /// ICMP error both sets the socket's pending error, which the next send or receive returns
-    /// once, and queues it; EAGAIN is how a queued error shows once a send or an earlier receive
-    /// took the pending error. A batch of datagrams costs no read of the error queue. The drain is
-    /// that of `tx`, the socket's transmit half, which holds whether the socket queues errors,
-    /// counts each error and takes the TX timestamp reports that share the queue.
+    /// once, and queues it. A send that fails with the pending error drains the queue itself, so
+    /// EAGAIN is how a queued error shows once its pending error was taken otherwise, such as by a
+    /// later message of a `sendmmsg` call, which then loses the error. A batch of datagrams costs
+    /// no read of the error queue. The drain is that of `tx`, the socket's transmit half, which
+    /// holds whether the socket queues errors, counts each error and takes the TX timestamp
+    /// reports that share the queue.
     pub(crate) fn recv(&mut self, fd: RawFd, tx: &mut Tx) -> io::Result<usize> {
         self.acquire();
         self.storage.rearm();
@@ -629,14 +631,14 @@ fn absorbed(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::EINTR) || icmp_error(error)
 }
 
-/// Returns whether a receive error is an ICMP error the socket reports on the next call, which that
-/// call consumes. Without IP_RECVERR, only a connected socket reports one, and only for the fatal
-/// unreachable codes, parameter problems (EPROTO), and frag-needed or packet too big (EMSGSIZE)
-/// while path MTU discovery is on. With IP_RECVERR or IPV6_RECVERR, every socket reports every ICMP
-/// error, which adds a failed source route (EOPNOTSUPP) and the soft unreachable codes and time
-/// exceeded, whose errors are among those above. An unreachable peer is left to the connection's
-/// own timers.
-fn icmp_error(error: &io::Error) -> bool {
+/// Returns whether a send or receive error is an ICMP error the socket reports on the next call,
+/// send or receive, which that call consumes. Without IP_RECVERR, only a connected socket reports
+/// one, and only for the fatal unreachable codes, parameter problems (EPROTO), and frag-needed or
+/// packet too big (EMSGSIZE) while path MTU discovery is on. With IP_RECVERR or IPV6_RECVERR, every
+/// socket reports every ICMP error, which adds a failed source route (EOPNOTSUPP) and the soft
+/// unreachable codes and time exceeded, whose errors are among those above. An unreachable peer is
+/// left to the connection's own timers.
+pub(crate) fn icmp_error(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
         Some(

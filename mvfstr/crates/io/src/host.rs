@@ -17,9 +17,9 @@
 //! backend reads until then or until its caller's batch budget runs out; with a level-triggered
 //! host, a socket left readable is reported again on the loop's next iteration. On a socket with
 //! IP_RECVERR, a queued ICMP error keeps the socket reported until it is read, so a receive that
-//! meets an ICMP error or EAGAIN drains the socket's error queue. Write interest is requested only
-//! after a send returned EAGAIN. [`ManualHost`] is such a host on an epoll instance that its owner
-//! runs by hand.
+//! meets an ICMP error or EAGAIN, and a send that fails with an ICMP error, drain the socket's
+//! error queue. Write interest is requested only after a send returned EAGAIN. [`ManualHost`] is
+//! such a host on an epoll instance that its owner runs by hand.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -348,7 +348,8 @@ impl<H: IoHost> RxBackend for HostBackend<H> {
     /// readiness set, so the caller reads on while its budget lasts. A shorter one, which ends at
     /// the socket's last datagram or at an ICMP error, clears it, and so does EAGAIN. On a socket
     /// that queues errors, an ICMP error from `recvmmsg`, which the call retries past, and EAGAIN
-    /// first drain the socket's error queue, which counts in [`icmp_errors`](Self::icmp_errors).
+    /// first drain the socket's error queue, as a send that fails with an ICMP error does, and each
+    /// error counts in [`icmp_errors`](Self::icmp_errors).
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         self.rx.release();
         if self.readiness.is_set(Interest::Read) {
@@ -728,6 +729,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::task::Wake;
 
+    use mvfstr_proto::DropReason;
     use mvfstr_proto::PathId;
     use mvfstr_proto::Release;
     use mvfstr_proto::SegmentSink;
@@ -2129,8 +2131,8 @@ mod tests {
             "the socket fell quiet"
         );
 
-        // A send takes the pending error first, so the receive meets EAGAIN, then reads the queued
-        // error and the empty queue.
+        // A raw send takes the pending error first, so the receive meets EAGAIN, then reads the
+        // queued error and the empty queue.
         draw_port_unreachable(&backend);
         let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let refused = backend
@@ -2154,6 +2156,63 @@ mod tests {
             0,
             "the socket fell quiet"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_flush_whose_send_takes_an_icmp_error_drains_it_before_any_receive() {
+        let host = ManualHost::new().unwrap();
+        let mut backend = bind_queueing_errors(&host, 32);
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        draw_port_unreachable(&backend);
+
+        // The flush's send takes the pending error and fails with it, so its datagram is reported
+        // dropped, and the send reads the queued error instead of leaving it to the next receive.
+        let conn = ConnKey {
+            index: 1,
+            generation: 1,
+        };
+        let one = TxSeqRange { start: 0, end: 1 };
+        let mut sink = backend.sink(conn);
+        let (_, slot) = sink.next_segment(100, TxClass::Data).expect("a slot");
+        slot.fill(2);
+        sink.end_segment(100);
+        sink.end_run(TxMeta {
+            path: PathId(0),
+            dst: peer.local_addr().unwrap(),
+            src_ip: None,
+            tos: 0,
+            segment_size: 100,
+            segments: 1,
+            release: Release::Asap,
+            class: TxClass::Data,
+            tx: one,
+            sealed: true,
+        });
+        drop(sink);
+        assert_eq!(backend.flush(Instant::now()).datagrams, 0);
+        let mut reports = Vec::new();
+        backend.drain_reports(|conn, report| reports.push((conn, report)));
+        assert_eq!(
+            reports,
+            [(
+                conn,
+                TxReport::Dropped {
+                    tx: one,
+                    reason: DropReason::Error,
+                }
+            )]
+        );
+        assert_eq!(
+            (
+                backend.icmp_errors(),
+                backend.tx.errqueue_reads,
+                host.poll(Some(Duration::ZERO)).unwrap()
+            ),
+            (1, 2, 0),
+            "the send read the queued error and then the empty queue, so the socket fell quiet"
+        );
+        assert_eq!(backend.rx.calls, 0, "before any receive");
     }
 
     #[test]
@@ -2373,7 +2432,7 @@ mod tests {
         let host = ManualHost::new().unwrap();
         let mut backend = bind_sampling_with_recv_errors(&host);
         let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        // A port unreachable queues an error and sets the pending error, which a send takes, so
+        // A port unreachable queues an error and sets the pending error, which a raw send takes, so
         // the receive below meets neither and only the due drain reads the queued error.
         draw_port_unreachable(&backend);
         let refused = backend

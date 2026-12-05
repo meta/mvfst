@@ -42,6 +42,7 @@ use crate::cmsg::CmsgSpace;
 use crate::cmsg::Decoder;
 use crate::cmsg::Encoder;
 use crate::pool::bytes_of;
+use crate::rx::icmp_error;
 use crate::sys;
 
 /// The most payload one UDP send carries over IPv4: 65,535 bytes less the IPv4 and UDP headers.
@@ -538,15 +539,17 @@ impl Tx {
         }
     }
 
-    /// Marks the socket as one that queues errors, so that the receive half drains its error queue
-    /// and every drain reads to the end of it. Only for one: on a socket without an error queue,
-    /// such as a Unix datagram socket, a read of the error queue takes an ordinary datagram.
+    /// Marks the socket as one that queues errors, so that the receive half and a send that fails
+    /// with an ICMP error drain its error queue, and every drain reads to the end of it. Only for
+    /// one: on a socket without an error queue, such as a Unix datagram socket, a read of the error
+    /// queue takes an ordinary datagram.
     pub(crate) fn with_error_queue(mut self, queues_errors: bool) -> Self {
         self.error_queue = queues_errors;
         self
     }
 
-    /// Returns whether the socket queues errors, so that the receive half drains its error queue.
+    /// Returns whether the socket queues errors, so that the receive half and a send that fails
+    /// with an ICMP error drain its error queue.
     pub(crate) fn queues_errors(&self) -> bool {
         self.error_queue
     }
@@ -640,6 +643,11 @@ impl Tx {
                                 None => Retire::Unknown,
                             });
                             self.give_back(segments);
+                            // The error queue holds a copy of the ICMP error this send took, or
+                            // its own EMSGSIZE, which keeps the socket reported until it is read.
+                            if icmp_error(&e) {
+                                self.drain_queue(fd.as_raw_fd());
+                            }
                         }
                     }
                 }
@@ -870,9 +878,9 @@ impl Tx {
     }
 
     /// Reads every entry of the socket's error queue, for the receive half of a socket that queues
-    /// errors, which a queued entry keeps reported readable until it is read. Does nothing on a
-    /// socket that does not queue errors. A read restarts the wait of the due drain, as in
-    /// [`drain_errors`](Self::drain_errors).
+    /// errors, which a queued entry keeps reported readable until it is read, and for a send that
+    /// failed with an ICMP error. Does nothing on a socket that does not queue errors. A read
+    /// restarts the wait of the due drain, as in [`drain_errors`](Self::drain_errors).
     pub(crate) fn drain_queue(&mut self, fd: RawFd) {
         if !self.error_queue {
             return;
@@ -3769,6 +3777,185 @@ mod tests {
             "the report, the error, then the read that finds the queue empty"
         );
         assert_eq!(tx.lateness().samples(), [0]);
+    }
+
+    /// The errnos of a send that took a pending ICMP error, the set that a receive retries past.
+    const ICMP_ERRNOS: [c_int; 10] = [
+        libc::ECONNREFUSED,
+        libc::EHOSTUNREACH,
+        libc::ENETUNREACH,
+        libc::EHOSTDOWN,
+        libc::ENOPROTOOPT,
+        libc::EACCES,
+        libc::ENONET,
+        libc::EPROTO,
+        libc::EMSGSIZE,
+        libc::EOPNOTSUPP,
+    ];
+
+    /// Returns a transmit half like [`tx`] on `socket`, which gets IP_RECVERR, so that it queues
+    /// errors.
+    fn tx_queueing_errors(socket: &UdpSocket) -> Tx {
+        sys::set_int(socket, libc::IPPROTO_IP, libc::IP_RECVERR, 1).unwrap();
+        tx(4, ReleaseSupport::None).with_error_queue(true)
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_send_that_fails_with_an_icmp_error_reads_the_error_queue_to_its_end() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let to = peer.local_addr().unwrap();
+        let conn = ConnKey {
+            index: 5,
+            generation: 1,
+        };
+        for errno in ICMP_ERRNOS {
+            let mut tx = tx_queueing_errors(&socket);
+            // The failed send took the pending error of the entry that waits on the queue. A send
+            // the kernel refuses as too big queues a local error of its own.
+            let origin = if errno == libc::EMSGSIZE {
+                libc::SO_EE_ORIGIN_LOCAL
+            } else {
+                libc::SO_EE_ORIGIN_ICMP
+            };
+            tx.injected.push_back(errno);
+            tx.injected_reports.push_back(error_report(
+                libc::SOL_IP,
+                libc::IP_RECVERR,
+                origin,
+                errno,
+            ));
+            queue_run(&mut tx, fd, conn, to, &[100]);
+            assert_eq!(tx.send(fd), 0, "errno {errno}");
+            assert_eq!(
+                (tx.icmp_errors, tx.errqueue_reads, tx.injected_reports.len()),
+                (1, 2, 0),
+                "errno {errno}: the send read the queued error, then the queue empty"
+            );
+            assert_eq!(
+                tx.queued_datagrams(),
+                0,
+                "errno {errno}: the datagram retired"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn on_a_socket_that_queues_errors_sends_that_succeed_read_no_error_queue() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let to = peer.local_addr().unwrap();
+        let mut tx = tx_queueing_errors(&socket);
+        let (one, other) = (
+            ConnKey {
+                index: 5,
+                generation: 1,
+            },
+            ConnKey {
+                index: 6,
+                generation: 1,
+            },
+        );
+        // A single datagram, then a GSO send and a single datagram in one call.
+        queue_run(&mut tx, fd, one, to, &[100]);
+        assert_eq!(tx.send(fd), 1);
+        queue_run(&mut tx, fd, one, to, &[100, 100, 100]);
+        queue_run(&mut tx, fd, other, to, &[40]);
+        assert_eq!(tx.send(fd), 4);
+        assert_eq!(
+            (tx.errqueue_reads, tx.icmp_errors),
+            (0, 0),
+            "a send that succeeds does not read the error queue"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn on_a_socket_that_queues_errors_a_send_failing_without_an_icmp_error_reads_none() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let to = peer.local_addr().unwrap();
+        let conn = ConnKey {
+            index: 5,
+            generation: 1,
+        };
+        // EAGAIN blocks until the next flush, EINTR goes again, and a refused GSO send goes again
+        // as single datagrams. ENOBUFS is a qdisc drop on a socket with IP_RECVERR. The others
+        // retire the datagram, as one that did not leave or whose fate is unknown, and are not
+        // errnos of a pending ICMP error.
+        let cases: [(c_int, usize); 16] = [
+            (libc::EAGAIN, 1),
+            (libc::EINTR, 1),
+            (libc::EIO, 3),
+            (libc::EINVAL, 3),
+            (libc::ENOBUFS, 1),
+            (libc::ENOMEM, 1),
+            (libc::EIO, 1),
+            (libc::EINVAL, 1),
+            (libc::EPERM, 1),
+            (libc::EADDRNOTAVAIL, 1),
+            (libc::EAFNOSUPPORT, 1),
+            (libc::EDESTADDRREQ, 1),
+            (libc::ENOTCONN, 1),
+            (libc::EBADF, 1),
+            (libc::EFAULT, 1),
+            (libc::ENOSPC, 1),
+        ];
+        for (errno, datagrams) in cases {
+            let mut tx = tx_queueing_errors(&socket);
+            tx.injected.push_back(errno);
+            queue_run(&mut tx, fd, conn, to, &[100; 3][..datagrams]);
+            tx.send(fd);
+            if tx.blocked() {
+                assert_eq!(
+                    tx.send(fd),
+                    1,
+                    "errno {errno}: the next flush sends the datagram"
+                );
+            }
+            assert_eq!(
+                tx.queued_datagrams(),
+                0,
+                "errno {errno}, {datagrams} datagrams"
+            );
+            assert_eq!(
+                (tx.errqueue_reads, tx.icmp_errors),
+                (0, 0),
+                "errno {errno}, {datagrams} datagrams: the send did not read the error queue"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn on_a_socket_without_an_error_queue_a_send_that_fails_with_an_icmp_error_reads_none() {
+        // A connected socket, or one without IP_RECVERR, fails a send with a pending ICMP error
+        // that it does not queue.
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = socket.as_fd();
+        let to = peer.local_addr().unwrap();
+        let mut tx = tx(4, ReleaseSupport::None);
+        assert!(!tx.queues_errors());
+        let conn = ConnKey {
+            index: 5,
+            generation: 1,
+        };
+        for errno in ICMP_ERRNOS {
+            tx.injected.push_back(errno);
+            queue_run(&mut tx, fd, conn, to, &[100]);
+            assert_eq!(tx.send(fd), 0, "errno {errno}");
+        }
+        assert_eq!(
+            (tx.errqueue_reads, tx.icmp_errors),
+            (0, 0),
+            "a socket without an error queue does not have one to read"
+        );
     }
 
     #[test]

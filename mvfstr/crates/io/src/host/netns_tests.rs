@@ -570,7 +570,8 @@ struct IcmpRun {
     reached: bool,
     /// The reports of each attempt of the send that took the error.
     attempts: Vec<Vec<TxReport>>,
-    /// `icmp_errors()` after the send that took the error, before any receive.
+    /// `icmp_errors()` before any receive: the errors a send read from the error queue after it
+    /// took the pending error.
     icmp_errors_before_receive: u64,
     received: Vec<(SocketAddr, Vec<u8>)>,
     /// Whether a host poll then did not report the socket for `QUIET`, within `MAX_ROUNDS` receive
@@ -698,15 +699,14 @@ fn an_icmp_error_the_next_receive_takes_is_drained_once(family: Family) {
     assert!(run.received.is_empty(), "{family:?}: {:?}", run.received);
 }
 
-/// An ICMP port unreachable whose pending error a send takes first is drained once by the receive
-/// whose `recvmmsg` then meets EAGAIN, after which the read readiness stops being reported. The send
-/// path does not read the error queue.
-fn an_icmp_error_a_send_takes_is_drained_once_at_eagain(family: Family) {
+/// An ICMP port unreachable whose pending error a send takes first is drained once by that send,
+/// after which the read readiness stops being reported.
+fn an_icmp_error_a_send_takes_is_drained_once_by_that_send(family: Family) {
     let run = icmp_run(family, Taker::Send(SINK_PORT));
     assert_drained_once(family, &run);
     assert_eq!(
-        run.icmp_errors_before_receive, 0,
-        "{family:?}: the send path reads no error queue"
+        run.icmp_errors_before_receive, 1,
+        "{family:?}: the send that took the pending error read the queued error"
     );
     assert!(run.received.is_empty(), "{family:?}: {:?}", run.received);
     assert!(
@@ -842,20 +842,20 @@ fn an_icmp_error_the_next_receive_takes_is_drained_once_on_a_dual_stack_socket()
 
 #[test]
 #[ignore = "needs the netns rig: crates/io/tests/netns/run.sh"]
-fn an_icmp_error_a_send_takes_is_drained_once_at_eagain_on_an_ipv4_socket() {
-    an_icmp_error_a_send_takes_is_drained_once_at_eagain(Family::V4);
+fn an_icmp_error_a_send_takes_is_drained_once_by_that_send_on_an_ipv4_socket() {
+    an_icmp_error_a_send_takes_is_drained_once_by_that_send(Family::V4);
 }
 
 #[test]
 #[ignore = "needs the netns rig: crates/io/tests/netns/run.sh"]
-fn an_icmp_error_a_send_takes_is_drained_once_at_eagain_on_an_ipv6_socket() {
-    an_icmp_error_a_send_takes_is_drained_once_at_eagain(Family::V6);
+fn an_icmp_error_a_send_takes_is_drained_once_by_that_send_on_an_ipv6_socket() {
+    an_icmp_error_a_send_takes_is_drained_once_by_that_send(Family::V6);
 }
 
 #[test]
 #[ignore = "needs the netns rig: crates/io/tests/netns/run.sh"]
-fn an_icmp_error_a_send_takes_is_drained_once_at_eagain_on_a_dual_stack_socket() {
-    an_icmp_error_a_send_takes_is_drained_once_at_eagain(Family::Dual);
+fn an_icmp_error_a_send_takes_is_drained_once_by_that_send_on_a_dual_stack_socket() {
+    an_icmp_error_a_send_takes_is_drained_once_by_that_send(Family::Dual);
 }
 
 #[test]
