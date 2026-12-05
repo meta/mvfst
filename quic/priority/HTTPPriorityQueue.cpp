@@ -63,6 +63,21 @@ PriorityQueue::PriorityLogFields HTTPPriorityQueue::toLogFields(
   return result;
 }
 
+PriorityQueue::ServiceOrder HTTPPriorityQueue::compareServiceOrder(
+    const PriorityQueue::Priority& p1,
+    const PriorityQueue::Priority& p2) const {
+  // Converting gives an uninitialized priority the default urgency.
+  const auto urgency1 = Priority(p1)->urgency;
+  const auto urgency2 = Priority(p2)->urgency;
+  if (urgency1 < urgency2) {
+    return ServiceOrder::Before;
+  }
+  if (urgency1 > urgency2) {
+    return ServiceOrder::After;
+  }
+  return ServiceOrder::SharesTurns;
+}
+
 quic::Optional<HTTPPriorityQueue::FindResult> HTTPPriorityQueue::find(
     Identifier id) const {
   auto it = indexMap_.find(id);

@@ -124,6 +124,13 @@ class HTTPPriorityQueue : public quic::PriorityQueue {
         static_cast<const HTTPPriorityQueue::Priority&>(p2);
   }
 
+  // Urgency is this queue's coarsest order: a more urgent priority is served
+  // before a less urgent one, and priorities at one urgency share turns,
+  // whatever their incremental flag and order.
+  [[nodiscard]] ServiceOrder compareServiceOrder(
+      const PriorityQueue::Priority& p1,
+      const PriorityQueue::Priority& p2) const override;
+
   [[nodiscard]] PriorityLogFields toLogFields(
       const PriorityQueue::Priority& pri) const override;
 
@@ -149,6 +156,16 @@ class HTTPPriorityQueue : public quic::PriorityQueue {
   [[nodiscard]] Identifier peekNextScheduledID() const override;
 
   void consume(quic::Optional<uint64_t> consumed) override;
+
+  // This queue serves in its own order, so this is consume(consumed).
+  void consume(Identifier /* id */, quic::Optional<uint64_t> consumed)
+      override {
+    HTTPPriorityQueue::consume(consumed);
+  }
+
+  // Removal changes nothing here; the transport erases or clears the stream
+  // from the queue itself.
+  void onStreamRemoved(Identifier /* id */) override {}
 
   // Note: transactions only reinsert erased transactions at previous priority
   // they don't undo inserts, updates, or consume.

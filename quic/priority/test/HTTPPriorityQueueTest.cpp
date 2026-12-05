@@ -1082,4 +1082,71 @@ TEST(
   }
 }
 
+// The stream scheduler's hooks keep today's behavior on this queue: consume
+// told any ID is consume, and a removed stream changes nothing.
+TEST(HTTPPriorityQueueModelTest, SchedulerHooksMatchTheModel) {
+  for (uint32_t seed = 0; seed < 200; ++seed) {
+    SCOPED_TRACE(seed);
+    RandomOps ops(seed, seed % 2 == 0 ? 8 : 40);
+    HTTPPriorityQueue queue;
+    std::optional<PriorityQueue::Transaction> transaction;
+    QueueModel model;
+
+    for (int step = 0; step < 400; ++step) {
+      const auto id = ops.randomId();
+      switch (ops.below(5)) {
+        case 0:
+          if (!model.empty()) {
+            queue.consume(id, std::nullopt);
+            model.consume();
+          }
+          break;
+        case 1:
+          queue.onStreamRemoved(id);
+          break;
+        default:
+          ASSERT_NO_FATAL_FAILURE(apply(ops.next(), queue, transaction, model));
+      }
+      ASSERT_NO_FATAL_FAILURE(expectSameState(queue, model, ops.idCount()));
+    }
+    ASSERT_NO_FATAL_FAILURE(expectSameDrain(queue, model));
+  }
+}
+
+// Only urgency orders service: incremental, order and pause don't change the
+// result, and an uninitialized priority is at the default urgency.
+TEST(HTTPPriorityQueueServiceOrderTest, ServiceOrderComparesUrgencies) {
+  using ServiceOrder = PriorityQueue::ServiceOrder;
+  using Priority = HTTPPriorityQueue::Priority;
+  const HTTPPriorityQueue queue;
+
+  EXPECT_EQ(
+      queue.compareServiceOrder(
+          Priority(0, /*incremental=*/false),
+          Priority(1, /*incremental=*/true)),
+      ServiceOrder::Before);
+  EXPECT_EQ(
+      queue.compareServiceOrder(
+          Priority(5, /*incremental=*/true),
+          Priority(2, /*incremental=*/false)),
+      ServiceOrder::After);
+  EXPECT_EQ(
+      queue.compareServiceOrder(
+          Priority(2, /*incremental=*/false, /*order=*/9),
+          Priority(2, /*incremental=*/true)),
+      ServiceOrder::SharesTurns);
+  EXPECT_EQ(
+      queue.compareServiceOrder(
+          Priority(Priority::PAUSED), Priority(7, /*incremental=*/true)),
+      ServiceOrder::SharesTurns);
+  EXPECT_EQ(
+      queue.compareServiceOrder(
+          PriorityQueue::Priority{}, Priority(3, /*incremental=*/false)),
+      ServiceOrder::SharesTurns);
+  EXPECT_EQ(
+      queue.compareServiceOrder(
+          PriorityQueue::Priority{}, Priority(4, /*incremental=*/true)),
+      ServiceOrder::Before);
+}
+
 } // namespace

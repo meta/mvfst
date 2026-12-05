@@ -179,6 +179,17 @@ class PriorityQueue {
       const Priority& p1,
       const Priority& p2) const = 0;
 
+  // How this queue serves two priorities' elements relative to each other.
+  enum class ServiceOrder : uint8_t { Before, SharesTurns, After };
+
+  // Whether this queue serves elements of priority `p1` before those of `p2`,
+  // shares turns between them, or serves them after, at the coarsest
+  // granularity it orders by; any finer order among priorities that share
+  // turns is the queue's own. The scheduler uses it to order retransmissions.
+  [[nodiscard]] virtual ServiceOrder compareServiceOrder(
+      const Priority& p1,
+      const Priority& p2) const = 0;
+
   // Add the given id to the priority queue with the given priority.  If it
   // already exists in the queue, update it to the specified priority.
   virtual void insertOrUpdate(Identifier id, Priority priority) = 0;
@@ -212,6 +223,14 @@ class PriorityQueue {
   [[nodiscard]] virtual Identifier peekNextScheduledID() const = 0;
 
   virtual void consume(quic::Optional<uint64_t> consumed) = 0;
+
+  // Like consume(consumed), told which element was served. A queue that
+  // presents a different element than its own order would gives the turn to
+  // the right one.
+  virtual void consume(Identifier id, quic::Optional<uint64_t> consumed) = 0;
+
+  // The stream is gone for good; the queue may drop anything it keeps for it.
+  virtual void onStreamRemoved(Identifier id) = 0;
 
   class Transaction;
 

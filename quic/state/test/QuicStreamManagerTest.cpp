@@ -45,6 +45,12 @@ class FakePriorityQueue : public PriorityQueue {
     return true;
   }
 
+  [[nodiscard]] ServiceOrder compareServiceOrder(
+      const Priority&,
+      const Priority&) const override {
+    return ServiceOrder::SharesTurns;
+  }
+
   void insertOrUpdate(Identifier id, Priority priority) override {
     inserts.push_back({id, priority});
   }
@@ -68,6 +74,10 @@ class FakePriorityQueue : public PriorityQueue {
   }
 
   void consume(quic::Optional<uint64_t>) override {}
+
+  void consume(Identifier, quic::Optional<uint64_t>) override {}
+
+  void onStreamRemoved(Identifier) override {}
 
   Transaction beginTransaction() override {
     return makeTransaction();
