@@ -462,6 +462,10 @@ CodecResult QuicReadCodec::parsePacket(
   }
 
   auto data = queue.move();
+  // A stateless reset cannot decrypt, so compare the tokens only when parsing
+  // fails. Decryption runs in place, so save the trailing bytes first.
+  StatelessResetToken trailingBytes;
+  bool mayBeStatelessReset = false;
   if (nodeType_ == QuicNodeType::Client &&
       initialByte & ShortHeader::kFixedBitMask) {
     auto dataLength = data->length();
@@ -472,19 +476,27 @@ CodecResult QuicReadCodec::parsePacket(
             QuicErrorCode(LocalErrorCode::INTERNAL_ERROR),
             "crypto constant time comparison function is not set.")));
       }
-      ByteRange tokenSource(
+      memcpy(
+          trailingBytes.data(),
           data->data() + (dataLength - sizeof(StatelessResetToken)),
           sizeof(StatelessResetToken));
-      for (const auto& resetToken : statelessResetTokens_) {
-        if (cryptoEqual_(
-                tokenSource, ByteRange(resetToken.data(), resetToken.size()))) {
-          return StatelessReset(resetToken);
-        }
+      mayBeStatelessReset = true;
+    }
+  }
+  auto result = tryParseShortHeaderPacket(
+      std::move(data), ackStates, dstConnIdSize, cursor);
+  if (mayBeStatelessReset &&
+      result.type() != CodecResult::Type::REGULAR_PACKET) {
+    ByteRange tokenSource(trailingBytes.data(), trailingBytes.size());
+    for (const auto& resetToken : statelessResetTokens_) {
+      if (cryptoEqual_(
+              tokenSource, ByteRange(resetToken.data(), resetToken.size()))) {
+        result = CodecResult(StatelessReset(resetToken));
+        break;
       }
     }
   }
-  return tryParseShortHeaderPacket(
-      std::move(data), ackStates, dstConnIdSize, cursor);
+  return result;
 }
 
 bool QuicReadCodec::canInitiateKeyUpdate() const {

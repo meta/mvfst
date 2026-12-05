@@ -526,6 +526,38 @@ TEST_F(QuicReadCodecTest, RandomizedShortHeaderLeadsToReset) {
   EXPECT_TRUE(isReset(std::move(packet)));
 }
 
+TEST_F(QuicReadCodecTest, DecryptedPacketEndingWithTokenIsNotReset) {
+  auto connId = getTestConnectionId();
+  StatelessResetToken tok = {
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  auto codec = makeEncryptedCodec(
+      connId,
+      createNoOpAead(),
+      nullptr /* 0-rtt aead */,
+      std::make_unique<StatelessResetToken>(tok),
+      QuicNodeType::Client);
+  PacketNum packetNum = 1;
+  StreamId streamId = 2;
+  auto data = folly::IOBuf::create(30);
+  data->append(30);
+  auto streamPacket = createStreamPacket(
+      connId,
+      connId,
+      packetNum,
+      streamId,
+      *data,
+      0 /* cipherOverhead */,
+      0 /* largestAcked */,
+      std::nullopt,
+      true,
+      ProtectionType::KeyPhaseZero);
+  overridePacketWithToken(streamPacket, tok);
+  AckStates ackStates;
+  auto packetQueue = bufToQueue(packetToBuf(streamPacket));
+  auto packet = codec->parsePacket(packetQueue, ackStates);
+  EXPECT_TRUE(parseSuccess(std::move(packet)));
+}
+
 TEST_F(QuicReadCodecTest, StatelessResetTokenMismatch) {
   auto connId = getTestConnectionId();
   auto aead = std::make_unique<MockAead>();
