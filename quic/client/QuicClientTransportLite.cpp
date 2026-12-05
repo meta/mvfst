@@ -216,8 +216,8 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacket(
   }
 
   // Process any deferred pending 1RTT and handshake packets if we have keys.
-  if (conn_->readCodec->getOneRttReadCipher() &&
-      !clientConn_->pendingOneRttData.empty()) {
+  if (!clientConn_->pendingOneRttData.empty() &&
+      conn_->readCodec->getOneRttReadCipher()) {
     for (auto& pendingPacket : clientConn_->pendingOneRttData) {
       // The first loop should try to process any leftover data in the incoming
       // buffer.
@@ -232,8 +232,8 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacket(
     }
     clientConn_->pendingOneRttData.clear();
   }
-  if (conn_->readCodec->getHandshakeReadCipher() &&
-      !clientConn_->pendingHandshakeData.empty()) {
+  if (!clientConn_->pendingHandshakeData.empty() &&
+      conn_->readCodec->getHandshakeReadCipher()) {
     for (auto& pendingPacket : clientConn_->pendingHandshakeData) {
       // The first loop should try to process any leftover data in the incoming
       // buffer.
@@ -920,9 +920,14 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
     return quic::make_unexpected(handleKeyUpdate.error());
   }
 
-  // Try reading bytes off of crypto, and performing a handshake.
-  auto cryptoData = readDataFromCryptoStream(
-      *getCryptoStream(*conn_->cryptoState, encryptionLevel));
+  // Try reading bytes off of crypto, and performing a handshake. Earlier
+  // packets leave no readable crypto data behind, so only a packet with
+  // CRYPTO frames can make new data readable.
+  BufPtr cryptoData;
+  if (pktHasCryptoData) {
+    cryptoData = readDataFromCryptoStream(
+        *getCryptoStream(*conn_->cryptoState, encryptionLevel));
+  }
   if (cryptoData) {
     bool hadOneRttKey = conn_->oneRttWriteCipher != nullptr;
     auto handshakeResult =
