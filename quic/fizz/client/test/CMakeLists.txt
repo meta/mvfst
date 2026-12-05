@@ -16,6 +16,7 @@ quic_add_test(TARGET QuicClientTransportTest
   mvfst_fizz_client_handshake
   mvfst_codec_types
   mvfst_folly_utils
+  mvfst_priority_http_priority_queue_with_broker
   mvfst_server_server
   mvfst_test_utils
 )

@@ -55,3 +55,24 @@ mvfst_cpp_library(
         ":round_robin",
     ],
 )
+
+mvfst_cpp_library(
+    name = "http_priority_queue_with_broker",
+    srcs = [
+        "HTTPPriorityQueueWithBroker.cpp",
+    ],
+    headers = [
+        "HTTPPriorityQueueWithBroker.h",
+    ],
+    deps = [
+        "fbsource//xplat/folly/chrono:clock",
+    ],
+    exported_deps = [
+        "fbsource//xplat/folly:cpp_attributes",
+        "fbsource//xplat/quic:config",
+        "fbsource//xplat/quic:constants",
+        "fbsource//xplat/quic/codec:types",
+        ":http_priority_queue",
+        ":priority_queue",
+    ],
+)

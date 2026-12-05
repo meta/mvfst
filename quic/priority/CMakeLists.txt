@@ -38,4 +38,18 @@ mvfst_add_library(mvfst_priority_http_priority_queue
     Folly::folly_cpp_attributes
 )
 
+mvfst_add_library(mvfst_priority_http_priority_queue_with_broker
+  SRCS
+    HTTPPriorityQueueWithBroker.cpp
+  DEPS
+    Folly::folly_chrono_clock
+  EXPORTED_DEPS
+    mvfst_codec_types
+    mvfst_config
+    mvfst_constants
+    mvfst_priority_http_priority_queue
+    mvfst_priority_priority_queue
+    Folly::folly_cpp_attributes
+)
+
 add_subdirectory(test)

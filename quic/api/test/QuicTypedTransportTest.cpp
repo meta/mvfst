@@ -11,6 +11,8 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <map>
 #include <string>
 #include <string_view>
@@ -23,6 +25,7 @@
 #include <quic/congestion_control/StaticCwndCongestionController.h>
 #include <quic/fizz/client/test/QuicClientTransportTestUtil.h>
 #include <quic/priority/HTTPPriorityQueue.h>
+#include <quic/priority/HTTPPriorityQueueWithBroker.h>
 #include <quic/server/test/QuicServerTransportTestUtil.h>
 #include <quic/state/AckEvent.h>
 #include <quic/state/OutstandingPacket.h>
@@ -208,6 +211,31 @@ TYPED_TEST(QuicTypedTransportTest, UnifiedSendBufferRetransmitsDeclaredLoss) {
   EXPECT_EQ(
       conn.lossState.totalBytesRetransmitted - retransmittedBefore,
       kData.size());
+
+  this->destroyTransport();
+}
+
+/**
+ * A broker the application installs with setPriorityQueue before the
+ * transport starts is the queue its streams are written from.
+ */
+TYPED_TEST(QuicTypedTransportTest, BrokerInstalledBeforeStartHoldsStreams) {
+  auto broker = std::make_unique<HTTPPriorityQueueWithBroker>();
+  auto* installed = broker.get();
+  ASSERT_FALSE(
+      this->getTransport()->setPriorityQueue(std::move(broker)).hasError());
+
+  TestFixture::startTransport();
+
+  EXPECT_EQ(&this->getNonConstConn().streamManager->writeQueue(), installed);
+  const auto streamId =
+      this->getTransport()->createBidirectionalStream().value();
+  ASSERT_FALSE(
+      this->getTransport()
+          ->writeChain(streamId, IOBuf::copyBuffer("data"), /*eof=*/false)
+          .hasError());
+  EXPECT_TRUE(
+      installed->contains(PriorityQueue::Identifier::fromStreamID(streamId)));
 
   this->destroyTransport();
 }
@@ -8842,6 +8870,323 @@ TYPED_TEST(QuicTypedTransportCloneAckAfterLossTest, LegacySendBuffer) {
 
 TYPED_TEST(QuicTypedTransportCloneAckAfterLossTest, UnifiedSendBuffer) {
   this->verifyBytesCreditedOnce(true /* useUnifiedSendBuffer */);
+}
+
+// Answers what yes() returns.
+class RecordingStreamGate : public HTTPPriorityQueueWithBroker::StreamGate {
+ public:
+  explicit RecordingStreamGate(std::function<bool()> yes)
+      : yes_(std::move(yes)) {}
+
+  bool needsPriority(const WriteOpportunity&) noexcept override {
+    return yes_();
+  }
+
+ private:
+  std::function<bool()> yes_;
+};
+
+template <typename T>
+class QuicTypedTransportAfterStartTestBrokerQueue
+    : public QuicTypedTransportAfterStartTest<T> {
+ public:
+  using SentPackets = std::vector<std::vector<WriteStreamFrame>>;
+
+  ~QuicTypedTransportAfterStartTestBrokerQueue() override = default;
+
+  void SetUp() override {
+    QuicTypedTransportAfterStartTest<T>::SetUp();
+    this->getNonConstConn().outstandings.reset();
+    // The order the broker needs.
+    this->getNonConstConn().transportSettings.lossWriteOrder =
+        LossWriteOrder::ByLevelBeforeHead;
+    auto broker = std::make_unique<HTTPPriorityQueueWithBroker>();
+    broker_ = broker.get();
+    ASSERT_FALSE(
+        this->getTransport()->setPriorityQueue(std::move(broker)).hasError());
+  }
+
+  HTTPPriorityQueueWithBroker& broker() {
+    return *CHECK_NOTNULL(broker_);
+  }
+
+  StreamId createStream(uint8_t urgency) {
+    const auto id = this->getTransport()->createBidirectionalStream().value();
+    EXPECT_FALSE(
+        this->getTransport()
+            ->setStreamPriority(
+                id, HTTPPriorityQueue::Priority(urgency, /*incremental=*/false))
+            .hasError());
+    return id;
+  }
+
+  void writeData(StreamId id, size_t len) {
+    EXPECT_FALSE(
+        this->getTransport()
+            ->writeChain(
+                id, IOBuf::copyBuffer(std::string(len, 'x')), /*eof=*/false)
+            .hasError());
+  }
+
+  // Lets the transport write, then returns the STREAM frames of each packet
+  // it sent, in send order, and ACKs them all so the congestion window never
+  // holds the next write back.
+  SentPackets writeAndAck() {
+    this->loopForWrites();
+    SentPackets packets;
+    for (const auto& packet : this->getConn().outstandings.packets) {
+      std::vector<WriteStreamFrame> frames;
+      for (const auto& frame : packet.packet.frames) {
+        if (const auto* streamFrame = frame.asWriteStreamFrame()) {
+          frames.push_back(*streamFrame);
+        }
+      }
+      if (!frames.empty()) {
+        packets.push_back(std::move(frames));
+      }
+    }
+    this->ackAllOutstandingPackets();
+    return packets;
+  }
+
+  // Writes until no stream in `ids` has new data left.
+  SentPackets writeAll(const std::vector<StreamId>& ids) {
+    SentPackets packets;
+    for (int i = 0; i < 50 && hasNewData(ids); ++i) {
+      auto sent = writeAndAck();
+      packets.insert(
+          packets.end(),
+          std::make_move_iterator(sent.begin()),
+          std::make_move_iterator(sent.end()));
+    }
+    EXPECT_FALSE(hasNewData(ids));
+    return packets;
+  }
+
+  static uint64_t bytesOf(
+      const std::vector<WriteStreamFrame>& frames,
+      StreamId id) {
+    uint64_t bytes = 0;
+    for (const auto& frame : frames) {
+      if (frame.streamId == id) {
+        bytes += frame.len;
+      }
+    }
+    return bytes;
+  }
+
+  static uint64_t bytesOf(const SentPackets& packets, StreamId id) {
+    uint64_t bytes = 0;
+    for (const auto& frames : packets) {
+      bytes += bytesOf(frames, id);
+    }
+    return bytes;
+  }
+
+ private:
+  bool hasNewData(const std::vector<StreamId>& ids) {
+    return std::ranges::any_of(ids, [this](StreamId id) {
+      const auto* stream = this->getConn().streamManager->findStream(id);
+      return stream && stream->pendingWriteBytes() > 0;
+    });
+  }
+
+  // The queue the transport writes from, which the transport owns.
+  HTTPPriorityQueueWithBroker* broker_{nullptr};
+};
+
+TYPED_TEST_SUITE(
+    QuicTypedTransportAfterStartTestBrokerQueue,
+    ::TransportTypes,
+    ::TransportTypeNames);
+
+/**
+ * A gate that says no holds its stream's new bytes behind a stream at a lower
+ * urgency, and the held stream still takes the room that stream leaves, so
+ * none of its bytes are withheld.
+ */
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestBrokerQueue,
+    HoldsStreamBehindLowerUrgencyStream) {
+  constexpr size_t kDataLen = 3000;
+  const auto gated = this->createStream(1);
+  const auto other = this->createStream(5);
+  auto gate = std::make_shared<RecordingStreamGate>([] { return false; });
+  this->broker().setStreamGate(gated, gate);
+  this->writeData(gated, kDataLen);
+  this->writeData(other, kDataLen);
+
+  const auto packets = this->writeAll({gated, other});
+
+  // `other` goes first, though it's at the lower urgency. `gated` takes the
+  // rest of the packet in which `other` runs out, after it, and the packets
+  // after that.
+  size_t lastOther = 0;
+  for (size_t i = 0; i < packets.size(); ++i) {
+    if (TestFixture::bytesOf(packets[i], other) > 0) {
+      lastOther = i;
+    }
+  }
+  ASSERT_LT(lastOther, packets.size());
+  for (size_t i = 0; i < lastOther; ++i) {
+    EXPECT_EQ(TestFixture::bytesOf(packets[i], gated), 0) << "packet " << i;
+  }
+  EXPECT_GT(TestFixture::bytesOf(packets[lastOther], gated), 0);
+  EXPECT_EQ(packets[lastOther].back().streamId, gated);
+  EXPECT_EQ(TestFixture::bytesOf(packets, gated), kDataLen);
+  EXPECT_EQ(TestFixture::bytesOf(packets, other), kDataLen);
+
+  this->destroyTransport();
+}
+
+/**
+ * Once its gate says yes, a held stream writes at its own priority again,
+ * ahead of the lower-urgency stream it was held behind.
+ */
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestBrokerQueue,
+    ReleasedStreamWritesAtItsPriority) {
+  // One packet per write, so each write shows what goes first.
+  this->getNonConstConn().transportSettings.writeConnectionDataPacketsLimit = 1;
+  const auto gated = this->createStream(1);
+  const auto other = this->createStream(5);
+  bool yes = false;
+  auto gate = std::make_shared<RecordingStreamGate>([&yes] { return yes; });
+  this->broker().setStreamGate(gated, gate);
+  this->writeData(gated, 3000);
+  this->writeData(other, 20000);
+
+  const auto held = this->writeAndAck();
+  ASSERT_FALSE(held.empty());
+  EXPECT_EQ(TestFixture::bytesOf(held.front(), gated), 0);
+  EXPECT_GT(TestFixture::bytesOf(held.front(), other), 0);
+
+  yes = true;
+  const auto released = this->writeAndAck();
+  ASSERT_FALSE(released.empty());
+  EXPECT_EQ(released.front().front().streamId, gated);
+  EXPECT_EQ(TestFixture::bytesOf(released.front(), other), 0);
+
+  this->destroyTransport();
+}
+
+/**
+ * Brandon's case, through the transport's write loop with one packet per
+ * write: G at urgency 0 is gated above incremental peers P1 and P2 at urgency
+ * 6. Whether G holds, writes or moves back up, the peers' round robin neither
+ * advances nor resets for it, so after P1's turn the next peer turn is P2's,
+ * even when a write stops after one packet and the next resumes.
+ */
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestBrokerQueue,
+    GatedStreamKeepsPeersRoundRobin) {
+  this->getNonConstConn().transportSettings.writeConnectionDataPacketsLimit = 1;
+  const auto gated = this->createStream(0);
+  std::vector<StreamId> peers;
+  for (int i = 0; i < 2; ++i) {
+    const auto id = this->getTransport()->createBidirectionalStream().value();
+    EXPECT_FALSE(
+        this->getTransport()
+            ->setStreamPriority(
+                id, HTTPPriorityQueue::Priority(6, /*incremental=*/true))
+            .hasError());
+    peers.push_back(id);
+  }
+  bool yes = false;
+  this->broker().setStreamGate(
+      gated, std::make_shared<RecordingStreamGate>([&yes] { return yes; }));
+  this->writeData(gated, 100000);
+  for (auto id : peers) {
+    this->writeData(id, 100000);
+  }
+
+  std::vector<StreamId> peerTurns;
+  for (const bool answer :
+       {false, true, false, false, true, true, false, false, false}) {
+    yes = answer;
+    const auto packets = this->writeAndAck();
+    ASSERT_EQ(packets.size(), 1);
+    const auto writer = packets.front().front().streamId;
+    EXPECT_EQ(writer == gated, answer);
+    if (writer != gated) {
+      peerTurns.push_back(writer);
+    }
+  }
+
+  ASSERT_EQ(peerTurns.size(), 6);
+  for (size_t i = 1; i < peerTurns.size(); ++i) {
+    EXPECT_NE(peerTurns[i], peerTurns[i - 1]) << "peer turn " << i;
+  }
+
+  this->destroyTransport();
+}
+
+/**
+ * A gated stream's gate goes when the transport removes the stream, whether
+ * its data was all acknowledged or it was reset, and no gate is asked once
+ * none is left.
+ */
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestBrokerQueue,
+    RemovedStreamLosesItsGate) {
+  for (const bool reset : {false, true}) {
+    SCOPED_TRACE(reset);
+    const auto gated = this->createUnidirectionalStream();
+    bool asked = false;
+    this->broker().setStreamGate(
+        gated, std::make_shared<RecordingStreamGate>([&asked] {
+          asked = true;
+          return true;
+        }));
+    if (reset) {
+      this->writeData(gated, 1000);
+      ASSERT_FALSE(
+          this->getTransport()
+              ->resetStream(gated, GenericApplicationErrorCode::UNKNOWN)
+              .hasError());
+    } else {
+      ASSERT_FALSE(this->getTransport()
+                       ->writeChain(
+                           gated,
+                           IOBuf::copyBuffer(std::string(1000, 'x')),
+                           /*eof=*/true)
+                       .hasError());
+    }
+
+    this->writeAndAck();
+
+    ASSERT_EQ(this->getConn().streamManager->findStream(gated), nullptr);
+    EXPECT_FALSE(this->broker().clearStreamGate(gated));
+    const auto other = this->createStream(1);
+    this->writeData(other, 1000);
+    asked = false;
+    this->writeAndAck();
+    EXPECT_FALSE(asked);
+  }
+
+  this->destroyTransport();
+}
+
+/**
+ * Closing the connection drops every gate, since the transport clears the
+ * priority queue as it closes.
+ */
+TYPED_TEST(QuicTypedTransportAfterStartTestBrokerQueue, CloseDropsEveryGate) {
+  std::vector<std::weak_ptr<HTTPPriorityQueueWithBroker::StreamGate>> gates;
+  for (const uint8_t urgency : {1, 5}) {
+    const auto id = this->createStream(urgency);
+    auto gate = std::make_shared<RecordingStreamGate>([] { return false; });
+    gates.emplace_back(gate);
+    this->broker().setStreamGate(id, std::move(gate));
+    this->writeData(id, 3000);
+  }
+
+  this->getTransport()->close(std::nullopt);
+
+  for (const auto& gate : gates) {
+    EXPECT_TRUE(gate.expired());
+  }
+  this->destroyTransport();
 }
 
 } // namespace quic::test

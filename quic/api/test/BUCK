@@ -163,6 +163,29 @@ mvfst_cpp_test(
 )
 
 mvfst_cpp_test(
+    name = "HTTPPriorityQueueWithBrokerSchedulingTest",
+    srcs = [
+        "HTTPPriorityQueueWithBrokerSchedulingTest.cpp",
+    ],
+    supports_static_listing = False,
+    deps = [
+        "fbsource//third-party/fmt:fmt",
+        "fbsource//xplat/folly/portability:gtest",
+        "fbsource//xplat/quic/api:transport_helpers",
+        "fbsource//xplat/quic/client:state_and_handshake",
+        "fbsource//xplat/quic/codec:pktbuilder",
+        "fbsource//xplat/quic/codec:types",
+        "fbsource//xplat/quic/common:mvfst_logging",
+        "fbsource//xplat/quic/common/test:test_utils",
+        "fbsource//xplat/quic/fizz/client/handshake:fizz_client_handshake",
+        "fbsource//xplat/quic/flowcontrol:flow_control",
+        "fbsource//xplat/quic/priority:http_priority_queue",
+        "fbsource//xplat/quic/priority:http_priority_queue_with_broker",
+        "fbsource//xplat/quic/state:stream_functions",
+    ],
+)
+
+mvfst_cpp_test(
     name = "IoBufQuicBatchTest",
     srcs = [
         "IoBufQuicBatchTest.cpp",
@@ -235,6 +258,7 @@ mvfst_cpp_test(
         "fbsource//xplat/quic/congestion_control:static_cwnd_congestion_controller",
         "fbsource//xplat/quic/fizz/client/test:quic_client_transport_test_util",
         "fbsource//xplat/quic/priority:http_priority_queue",
+        "fbsource//xplat/quic/priority:http_priority_queue_with_broker",
         "fbsource//xplat/quic/server/test:quic_server_transport_test_util",
         "fbsource//xplat/quic/state:ack_event",
         "fbsource//xplat/quic/state:outstanding_packet",

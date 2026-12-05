@@ -80,6 +80,18 @@ quic_add_test(TARGET QuicPacketSchedulerTest
   mvfst_test_utils
 )
 
+quic_add_test(TARGET HTTPPriorityQueueWithBrokerSchedulingTest
+  SOURCES
+  HTTPPriorityQueueWithBrokerSchedulingTest.cpp
+  DEPENDS
+  Folly::folly
+  mvfst_fizz_client_handshake
+  mvfst_codec_pktbuilder
+  mvfst_api_transport
+  mvfst_priority_http_priority_queue_with_broker
+  mvfst_test_utils
+)
+
 quic_add_test(TARGET IoBufQuicBatchTest
   SOURCES
   IoBufQuicBatchTest.cpp

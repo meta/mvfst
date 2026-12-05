@@ -29,6 +29,7 @@
 #include <quic/happyeyeballs/QuicHappyEyeballsFunctions.h>
 #include <quic/logging/FileQLogger.h>
 #include <quic/logging/test/Mocks.h>
+#include <quic/priority/HTTPPriorityQueueWithBroker.h>
 #include <quic/samples/echo/EchoHandler.h>
 #include <quic/samples/echo/EchoServer.h>
 #include <quic/server/QuicServer.h>
@@ -7112,6 +7113,50 @@ class QuicZeroRttClientTest : public QuicClientTransportAfterStartTestBase {
   std::shared_ptr<MockQuicPskCache> mockQuicPskCache_;
   TestEarlyDataAppParamsHandler earlyDataHandler_;
 };
+
+// A broker the application installs before start() holds the streams it
+// opens for 0-RTT.
+TEST_F(QuicZeroRttClientTest, InstalledBrokerHoldsZeroRttStreams) {
+  EXPECT_CALL(*mockQuicPskCache_, getPsk(hostname_))
+      .WillOnce([](const std::string&) {
+        QuicCachedPsk quicCachedPsk;
+        quicCachedPsk.transportParams.initialMaxStreamDataBidiLocal =
+            kDefaultStreamFlowControlWindow;
+        quicCachedPsk.transportParams.initialMaxStreamDataBidiRemote =
+            kDefaultStreamFlowControlWindow;
+        quicCachedPsk.transportParams.initialMaxStreamDataUni =
+            kDefaultStreamFlowControlWindow;
+        quicCachedPsk.transportParams.initialMaxData =
+            kDefaultConnectionFlowControlWindow;
+        quicCachedPsk.transportParams.idleTimeout = kDefaultIdleTimeout.count();
+        quicCachedPsk.transportParams.maxRecvPacketSize =
+            kDefaultUDPReadBufferSize;
+        quicCachedPsk.transportParams.initialMaxStreamsBidi =
+            std::numeric_limits<uint32_t>::max();
+        quicCachedPsk.transportParams.initialMaxStreamsUni =
+            std::numeric_limits<uint32_t>::max();
+        return Optional<QuicCachedPsk>(std::move(quicCachedPsk));
+      });
+  earlyDataHandler_.validateFn = [](const Optional<std::string>&,
+                                    const BufPtr&) { return true; };
+  earlyDataHandler_.getFn = []() -> BufPtr { return nullptr; };
+  client->setEarlyDataAppParamsHandler(&earlyDataHandler_);
+  auto broker = std::make_unique<HTTPPriorityQueueWithBroker>();
+  auto* installed = broker.get();
+  ASSERT_FALSE(client->setPriorityQueue(std::move(broker)).hasError());
+
+  startClient();
+  socketWrites.clear();
+  const auto streamId = client->createBidirectionalStream().value();
+  ASSERT_FALSE(client->writeChain(streamId, IOBuf::copyBuffer("hello"), true)
+                   .hasError());
+
+  EXPECT_EQ(&client->getConn().streamManager->writeQueue(), installed);
+  EXPECT_TRUE(
+      installed->contains(PriorityQueue::Identifier::fromStreamID(streamId)));
+  loopForWrites();
+  EXPECT_TRUE(zeroRttPacketsOutstanding());
+}
 
 TEST_F(QuicZeroRttClientTest, TestReplaySafeCallback) {
   EXPECT_CALL(*mockQuicPskCache_, getPsk(hostname_))

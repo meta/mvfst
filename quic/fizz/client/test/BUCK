@@ -56,6 +56,7 @@ mvfst_cpp_test(
         "fbsource//xplat/quic/happyeyeballs:happyeyeballs",
         "fbsource//xplat/quic/logging:file_qlogger",
         "fbsource//xplat/quic/logging/test:mocks",
+        "fbsource//xplat/quic/priority:http_priority_queue_with_broker",
         "fbsource//xplat/quic/samples/echo:echo_handler",
         "fbsource//xplat/quic/server:server",
         ":quic_client_transport_test_util",

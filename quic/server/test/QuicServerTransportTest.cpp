@@ -13,6 +13,7 @@
 #include <quic/fizz/handshake/FizzCryptoFactory.h>
 #include <quic/fizz/server/handshake/AppToken.h>
 #include <quic/logging/FileQLogger.h>
+#include <quic/priority/HTTPPriorityQueueWithBroker.h>
 #include <quic/server/handshake/ServerHandshake.h>
 #include <quic/server/state/ServerStateMachine.h>
 #include <quic/state/QuicStreamFunctions.h>
@@ -2746,6 +2747,61 @@ TEST_F(QuicUnencryptedServerTransportTest, FirstPacketProcessedCallback) {
       *aead,
       *headerCipher,
       clientNextInitialPacketNum));
+}
+
+// Installs a broker the way an application's transport factory does: on the
+// new transport, before the worker applies its settings and calls accept().
+class QuicServerTransportInstalledBrokerTest
+    : public QuicUnencryptedServerTransportTest {
+ public:
+  void SetUpChild() override {
+    auto broker = std::make_unique<HTTPPriorityQueueWithBroker>();
+    installed = broker.get();
+    ASSERT_FALSE(server->setPriorityQueue(std::move(broker)).hasError());
+    // As the worker's configureForAccept does.
+    server->setTransportSettings(server->getTransportSettings());
+    QuicUnencryptedServerTransportTest::SetUpChild();
+  }
+
+  HTTPPriorityQueueWithBroker* installed{nullptr};
+};
+
+TEST_F(
+    QuicServerTransportInstalledBrokerTest,
+    InstalledBrokerHoldsZeroRttStreams) {
+  ASSERT_NE(installed, nullptr);
+  EXPECT_EQ(&server->getConn().streamManager->writeQueue(), installed);
+  EXPECT_TRUE(installed->empty());
+
+  getFakeHandshakeLayer()->allowZeroRttKeys();
+  recvClientHello();
+  const StreamId streamId = 0;
+  deliverData(
+      packetToBuf(createStreamPacket(
+          *clientConnectionId,
+          *server->getConn().serverConnectionId,
+          clientNextAppDataPacketNum++,
+          streamId,
+          *IOBuf::copyBuffer("request"),
+          0 /* cipherOverhead */,
+          0 /* largestAcked */,
+          std::make_pair(
+              LongHeader::Types::ZeroRtt,
+              server->getConn().supportedVersions[0]),
+          /*eof=*/false)),
+      /*writes=*/false);
+  loopForWrites();
+  ASSERT_EQ(server->getConn().streamManager->streamCount(), 1);
+  ASSERT_FALSE(server
+                   ->writeChain(
+                       streamId,
+                       IOBuf::copyBuffer("response"),
+                       /*eof=*/false)
+                   .hasError());
+
+  EXPECT_EQ(&server->getConn().streamManager->writeQueue(), installed);
+  EXPECT_TRUE(
+      installed->contains(PriorityQueue::Identifier::fromStreamID(streamId)));
 }
 
 TEST_F(QuicUnencryptedServerTransportTest, QLogOriginalDstConnIdAfterRetry) {

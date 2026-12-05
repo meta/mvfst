@@ -15,8 +15,10 @@ quic_add_test(TARGET PriorityQueueTest
   PriorityQueueTest.cpp
   RoundRobinTests.cpp
   HTTPPriorityQueueTest.cpp
+  HTTPPriorityQueueWithBrokerTest.cpp
   DEPENDS
   Folly::folly
   mvfst_priority_round_robin
   mvfst_priority_http_priority_queue
+  mvfst_priority_http_priority_queue_with_broker
 )
