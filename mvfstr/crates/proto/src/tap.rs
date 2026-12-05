@@ -22,10 +22,23 @@
 //! 8, header included), its kind, its flags and its packet number space. A reader skips a group
 //! whose kind it does not know by its length. An [`Outcome`] rides inside its AckFrame or LossEvent
 //! group, after the group's leading record. The Sent records of one transmit attempt share a
-//! group. Every field is little-endian at the offset of its `#[repr(C)]` struct, which
-//! [`LAYOUTS`] lists. Times are signed microseconds from the buffer's epoch, the time of the first
-//! record after the last drain; a time that does not fit saturates and sets
-//! [`flags::TIME_SATURATED`].
+//! group. One ACK frame's groups come in this order: AckFrame, StreamProgress, StreamAck; one
+//! transmit attempt's: Sent, StreamTx, TxSummary, then its AppLimited record. Every field is
+//! little-endian at the offset of its `#[repr(C)]` struct, which [`LAYOUTS`] lists. Times are
+//! signed microseconds from the buffer's epoch, the time of the first record after the last drain;
+//! a time that does not fit saturates and sets [`flags::TIME_SATURATED`].
+//!
+//! Under bit 9, each Sent, AckFrame, Outcome and AppLimited record is followed by its DETAIL
+//! extension, and its group's header carries [`flags::DETAIL`]: an AckFrame group's Outcomes then
+//! start after its [`AckFrameDetail`], and each Outcome takes 16 bytes with its [`OutcomeDetail`].
+//! A [`SentDetail`]'s application-limited time is mvfst's getTotalAppLimitedTime, counted while the
+//! mask is not 0 by a tracker that, after the set, only the connection's writes move. The
+//! AppLimited records, under bit 3, start at the first group after the bit turns on, from the
+//! connection's reason, which an attempt that sent nothing may have changed, so the time they give
+//! can differ from the tracker's. The write count and the
+//! ack-eliciting packets that the TxSummary records and the DETAIL extensions carry count only
+//! while bit 8 or 9 is set, and a [`StreamProgress`]'s `retx_acked` only while bit 5 is: no count
+//! is kept that no bit reads.
 //!
 //! # Mask bits
 //!
@@ -35,13 +48,14 @@
 //! | 3 ([`mask::APP_LIMITED`]) | [`AppLimited`] on each change of the application-limited reason |
 //! | 0-3 | any of them: a [`Dropped`] group when a space's keys are discarded |
 //! | 4 ([`mask::SENT`]) | a [`Sent`] record per sealed ack-eliciting packet |
-//! | 5 ([`mask::STREAM_PROGRESS`]) | [`StreamProgress`], written by the stream tap |
-//! | 6 ([`mask::VERBOSE`]) | [`StreamTx`] and [`StreamAck`], written by the stream tap |
+//! | 5 ([`mask::STREAM_PROGRESS`]) | a [`StreamProgress`] group per ACK frame, one record per stream it acknowledged |
+//! | 6 ([`mask::VERBOSE`]) | a [`StreamTx`] group per transmit attempt, one record per STREAM frame sent, and a [`StreamAck`] group per ACK frame, one record per interval it newly delivered |
 //! | 7 ([`mask::RECV_TS`]) | [`RecvTsHeader`] and its [`RecvTsEntry`] records |
 //! | 8 ([`mask::TX_SUMMARY`]) | a [`TxSummary`] per transmit attempt that sent a datagram |
 //! | 9 ([`mask::DETAIL`]) | the DETAIL extensions ([`SentDetail`], [`AckFrameDetail`], [`OutcomeDetail`], [`AppLimitedDetail`]) |
 //!
-//! Bits 0-3 are the base mask, [`mask::BASE`]. A mask change from 0 sets the gap flag on the
+//! Bits 0-3 are the base mask, [`mask::BASE`]. The stream groups of bits 5 and 6 are written
+//! without the ACK bits too. A mask change from 0 sets the gap flag on the
 //! connection's next group, and a change between two non-zero masks does not set it. The first
 //! group a connection writes with bit 3 set comes after an AppLimited record with its current
 //! reason.
@@ -56,6 +70,7 @@
 
 use std::mem::offset_of;
 use std::mem::size_of;
+use std::ops::Range;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -64,7 +79,9 @@ use crate::Connection;
 use crate::recovery::Space;
 use crate::recovery::sent::PacketEvent;
 use crate::recovery::sent::SentFlags;
+use crate::recovery::sent::SentFrame;
 use crate::recovery::sent::SentPacket;
+use crate::streams::conn::Delivery;
 
 /// The mask bits of [`Connection::set_tap_mask`].
 pub mod mask {
@@ -166,6 +183,9 @@ pub mod flags {
     pub const NO_RTT_SAMPLE: u8 = 1 << 2;
     /// AckFrame under DETAIL: the controller has no bandwidth estimate, so `bandwidth_bps` is 0.
     pub const NO_BANDWIDTH: u8 = 1 << 3;
+    /// AckFrame under DETAIL: the frame was a plain ACK frame without ECN counts, so the counts
+    /// are 0.
+    pub const NO_ECN: u8 = 1 << 4;
     /// Each record of the group carries its DETAIL extension.
     pub const DETAIL: u8 = 1 << 6;
     /// A time in the group did not fit and saturated.
@@ -183,6 +203,26 @@ pub mod outcome {
     /// [`Outcome::flags`](super::Outcome::flags): the packet's datagram did not leave (a
     /// dropped datagram), now or before an acknowledgment after loss.
     pub const DROPPED: u8 = 1 << 0;
+}
+
+/// The bits of [`StreamProgress::flags`].
+pub mod progress {
+    /// The stream's FIN is acknowledged.
+    pub const FIN_ACKED: u8 = 1 << 0;
+    /// A frame of the stream was in a packet the ACK frame newly acknowledged, not one it
+    /// acknowledged after loss.
+    pub const NEWLY_ACKED: u8 = 1 << 1;
+}
+
+/// The bits of [`StreamTx::flags`] and [`StreamAck::flags`].
+pub mod stream {
+    /// StreamTx: the frame carried the FIN. StreamAck: the run reached the FIN; only its last
+    /// record carries the bit.
+    pub const FIN: u8 = 1 << 0;
+    /// The frames had the retransmission bit.
+    pub const RETX: u8 = 1 << 1;
+    /// StreamAck: the packet was acknowledged after it was declared lost.
+    pub const AFTER_LOSS: u8 = 1 << 2;
 }
 
 /// The values of [`LossEvent::cause`].
@@ -476,7 +516,7 @@ record! {
         acked_end: u64,
         /// The end of the bytes sent.
         sent_end: u64,
-        /// The bytes acknowledged that a retransmission delivered.
+        /// The bytes acknowledged that a retransmission delivered, counted while bit 5 is set.
         retx_acked: u64,
         /// When the frame arrived.
         t_recv: i32,
@@ -560,7 +600,8 @@ record! {
 record! {
     /// One transmit attempt that sent a datagram, with mvfst's per-write totals.
     TxSummary = kind::TX_SUMMARY, 40 {
-        /// The connection's attempts that sent a datagram so far: mvfst's `writeCount`.
+        /// The connection's attempts that sent a datagram so far, counted while bit 8 or 9 is
+        /// set: mvfst's `writeCount`.
         write_count: u64,
         /// The congestion window.
         cwnd: u64,
@@ -586,13 +627,14 @@ record! {
         inflight: u64,
         /// The bytes of every packet sent so far.
         total_bytes_sent: u64,
-        /// The ack-eliciting packets sent so far.
+        /// The ack-eliciting packets sent so far, counted while bit 8 or 9 is set.
         total_ack_eliciting: u32,
         /// The packet's encoded body size.
         body_size: u16,
         /// Zero.
         reserved: u16,
-        /// The time the connection was application-limited so far, in µs.
+        /// The time the connection was application-limited so far while its mask was not 0, in
+        /// µs.
         total_app_limited_us: u64,
     }
 }
@@ -620,9 +662,9 @@ record! {
 record! {
     /// The DETAIL extension of an Outcome; both fields are 0 for an acknowledged packet.
     OutcomeDetail = kind::OUTCOME_DETAIL, 8 {
-        /// The loss timeout dividend.
+        /// For a packet lost by the time threshold, the threshold's dividend in force.
         timeout_dividend: u32,
-        /// The reorder distance.
+        /// For a packet lost by the packet threshold, the largest acknowledged less its number.
         reorder_distance: u32,
     }
 }
@@ -630,7 +672,7 @@ record! {
 record! {
     /// The DETAIL extension of an AppLimited record.
     AppLimitedDetail = kind::APP_LIMITED_DETAIL, 32 {
-        /// The connection's write count.
+        /// The connection's write count, as TxSummary's.
         write_count: u64,
         /// The congestion window.
         cwnd: u64,
@@ -694,6 +736,87 @@ pub struct TapBuf {
     over: bool,
     /// Whether a time of the group being written saturated.
     saturated: bool,
+    /// The stream tap's records waiting for their group.
+    stage: StreamStage,
+}
+
+/// The stream tap's records waiting for their group, beside the buffer's bytes rather than in
+/// them, so that the groups written meanwhile do not cut them. The lists keep their capacity.
+#[derive(Debug, Default)]
+pub(crate) struct StreamStage {
+    /// The [`mask::STREAM_PROGRESS`] and [`mask::VERBOSE`] bits of the connection staging.
+    pub(crate) mask: u16,
+    /// One record per stream acknowledged in the ACK frame, without its time.
+    pub(crate) progress: Vec<StreamProgress>,
+    /// The intervals the ACK frame newly delivered, without their times.
+    pub(crate) acks: Vec<StreamAck>,
+    /// The STREAM frames of the transmit attempt's sealed packets, with their send times.
+    pub(crate) tx: Vec<(StreamTx, Instant)>,
+    /// The runs of the ACK frame that reach their streams after its others.
+    pub(crate) deferred: Vec<Delivery>,
+}
+
+impl StreamStage {
+    /// Records stream `record.id`'s progress after one of its runs: its entry at index `mark`, if
+    /// the list holds it there, takes `record`'s values and keeps its
+    /// [`progress::NEWLY_ACKED`] bit; otherwise `record` is added. Returns the entry's index.
+    pub(crate) fn progress(&mut self, mark: u32, record: StreamProgress) -> u32 {
+        if let Some(entry) = self.progress.get_mut(mark as usize)
+            && entry.id == record.id
+        {
+            let newly = entry.flags & progress::NEWLY_ACKED;
+            *entry = record;
+            entry.flags |= newly;
+            return mark;
+        }
+        self.progress.push(record);
+        u32::try_from(self.progress.len() - 1).unwrap_or(u32::MAX)
+    }
+
+    /// Stages the StreamAck records of `interval`, which a run newly delivered: consecutive
+    /// records of at most 65,535 bytes, in ascending offset. `run` holds the run's id, packet
+    /// number and flags.
+    pub(crate) fn newly_delivered(&mut self, run: StreamAck, interval: Range<u64>) {
+        let mut offset = interval.start;
+        while offset < interval.end {
+            let len = u16::try_from(interval.end - offset).unwrap_or(u16::MAX);
+            self.acks.push(StreamAck { offset, len, ..run });
+            offset += u64::from(len);
+        }
+    }
+
+    /// Stages a StreamTx record for each STREAM frame in `frames`, those of packet `pn` sent at
+    /// `time_sent`.
+    pub(crate) fn sent<'a>(
+        &mut self,
+        frames: impl Iterator<Item = &'a SentFrame>,
+        pn: u64,
+        time_sent: Instant,
+    ) {
+        for frame in frames {
+            if let SentFrame::Stream {
+                id,
+                offset,
+                len,
+                fin,
+                retx,
+            } = *frame
+            {
+                let fin = if fin { stream::FIN } else { 0 };
+                let retx = if retx { stream::RETX } else { 0 };
+                let record = StreamTx {
+                    id: id.into_inner(),
+                    offset,
+                    pn,
+                    len,
+                    flags: fin | retx,
+                    reserved: 0,
+                    time: 0,
+                };
+                self.tx.push((record, time_sent));
+            }
+        }
+    }
 }
 
 impl Default for TapBuf {
@@ -720,6 +843,7 @@ impl TapBuf {
             sent: None,
             over: false,
             saturated: false,
+            stage: StreamStage::default(),
         }
     }
 
@@ -781,6 +905,36 @@ impl TapBuf {
         self.clear();
     }
 
+    /// Stages a StreamTx record for each STREAM frame of packet `pn`, sent at `time_sent`, for
+    /// the transmit attempt's StreamTx group.
+    pub(crate) fn stage_sent<'a>(
+        &mut self,
+        frames: impl Iterator<Item = &'a SentFrame>,
+        pn: u64,
+        time_sent: Instant,
+    ) {
+        self.stage.sent(frames, pn, time_sent);
+    }
+
+    /// Takes the staging lists for one ACK frame of a connection whose mask is `mask`, empty,
+    /// with the mask's stream bits; [`put_stage`](Self::put_stage) gives them back.
+    pub(crate) fn take_stage(&mut self, mask: u16) -> StreamStage {
+        let mut stage = std::mem::take(&mut self.stage);
+        stage.progress.clear();
+        stage.acks.clear();
+        stage.deferred.clear();
+        stage.mask = mask & (mask::STREAM_PROGRESS | mask::VERBOSE);
+        stage
+    }
+
+    /// Gives back the staging lists [`take_stage`](Self::take_stage) took, emptied, keeping their
+    /// storage.
+    pub(crate) fn put_stage(&mut self, mut stage: StreamStage) {
+        stage.progress.clear();
+        stage.acks.clear();
+        self.stage = stage;
+    }
+
     /// Empties the buffer, keeping its capacity, and resets the epoch.
     pub fn clear(&mut self) {
         self.end = 0;
@@ -830,14 +984,27 @@ impl<'a> TapGroup<'a> {
             .map(R::decode)
     }
 
-    /// Returns the Outcomes of an AckFrame or LossEvent group.
+    /// Returns the Outcomes of an AckFrame or LossEvent group. Under [`flags::DETAIL`], an
+    /// AckFrame group's start after its [`AckFrameDetail`], and each is followed by its
+    /// [`OutcomeDetail`].
     pub fn outcomes(&self) -> impl Iterator<Item = Outcome> + 'a {
+        let detail = self.header.flags & flags::DETAIL != 0;
         let lead = match self.header.kind {
+            kind::ACK_FRAME if detail => AckFrame::SIZE + AckFrameDetail::SIZE,
             kind::ACK_FRAME => AckFrame::SIZE,
             kind::LOSS_EVENT => LossEvent::SIZE,
             _ => self.payload.len(),
         };
-        self.records::<Outcome>(lead)
+        let stride = if detail {
+            Outcome::SIZE + OutcomeDetail::SIZE
+        } else {
+            Outcome::SIZE
+        };
+        self.payload
+            .get(lead..)
+            .unwrap_or_default()
+            .chunks_exact(stride)
+            .map(Outcome::decode)
     }
 }
 
@@ -878,6 +1045,13 @@ const WRITE_START: u8 = 1 << 2;
 /// [`TapState::last_reason`] before the connection writes an AppLimited record.
 const UNKNOWN: u8 = 0xff;
 
+/// The mask bits under which a transmit attempt hands the tap each packet it seals.
+const SENDS: u16 = mask::SENT | mask::VERBOSE | mask::TX_SUMMARY | mask::DETAIL;
+
+/// The mask bits under which the connection counts its writes and its ack-eliciting packets, which
+/// the TxSummary records and the DETAIL extensions carry.
+const COUNTS: u16 = mask::TX_SUMMARY | mask::DETAIL;
+
 /// What a connection keeps for its tap: the mask and the state its records continue from.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TapState {
@@ -892,10 +1066,26 @@ pub(crate) struct TapState {
     /// The records skipped since the connection's counters last took them: one per skipped write
     /// (a start or write-start record skipped with its group counts once).
     overflows: u32,
-    /// The time and first tx_seq of the connection's transmit attempt running, under bit 3. It is
-    /// the connection's, not the shared buffer's, so an attempt that a contained panic cut short
+    /// The connection's state at the start of its transmit attempt running, which the records
+    /// written ahead of the attempt's first group and the tracker's write take. It is the
+    /// connection's, not the shared buffer's, so an attempt that a contained panic cut short
     /// leaves nothing that another connection's records read.
-    attempt: Option<(Instant, u64)>,
+    attempt: Option<Moment>,
+    /// The application-limited time, while the mask is not 0. Only the connection's writes, a
+    /// change of the mask from or to 0 and the Retry and migration resets move it; the AppLimited
+    /// records, their overflows and rollbacks do not.
+    tracker: Tracker,
+    /// The release time of the connection's last packet of any kind, kept while a bit of
+    /// [`SENDS`] is set.
+    last_sent: Option<Instant>,
+    /// The connection's totals before its transmit attempt running.
+    written: Written,
+    /// The transmit attempts that sent a datagram while a bit of [`COUNTS`] was set: mvfst's
+    /// writeCount, from the first set.
+    write_count: u64,
+    /// The ack-eliciting packets sent while a bit of [`COUNTS`] was set: mvfst's
+    /// totalAckElicitingPacketsSent, from the first set.
+    ack_eliciting: u64,
 }
 
 impl Default for TapState {
@@ -907,6 +1097,11 @@ impl Default for TapState {
             bytes_acked: 0,
             overflows: 0,
             attempt: None,
+            tracker: Tracker::default(),
+            last_sent: None,
+            written: Written::default(),
+            write_count: 0,
+            ack_eliciting: 0,
         }
     }
 }
@@ -918,6 +1113,92 @@ pub(crate) struct Cx {
     pub(crate) now: Instant,
     pub(crate) tx_seq: u64,
     pub(crate) reason: u8,
+    /// The write count and congestion state, read under [`mask::TX_SUMMARY`] or
+    /// [`mask::DETAIL`]; zero otherwise.
+    pub(crate) cc: CcFacts,
+}
+
+/// The write count and congestion state that TxSummary and the DETAIL extensions record.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CcFacts {
+    /// The connection's transmit attempts that sent a datagram while bit 8 or 9 was set, mvfst's
+    /// writeCount.
+    pub(crate) write_count: u64,
+    /// The congestion window.
+    pub(crate) cwnd: u64,
+    /// The bytes the window leaves.
+    pub(crate) writable: u64,
+}
+
+/// A connection's totals that a TxSummary takes its attempt's share of.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Written {
+    /// The packets sent, ACK-only ones included.
+    pub(crate) packets: u64,
+    /// The ack-eliciting packets sent while bit 8 or 9 was set.
+    pub(crate) ack_eliciting: u64,
+}
+
+/// What an AppLimited record takes from its connection at its transition.
+#[derive(Clone, Copy, Debug)]
+struct Moment {
+    now: Instant,
+    tx_seq: u64,
+    cc: CcFacts,
+    last_sent: Option<Instant>,
+}
+
+/// mvfst's AppLimitedTracker: the application-limited time, from each write that ends with the
+/// idle bit to the start of the next write. An attempt that sends nothing is no write, as mvfst
+/// makes none when it has nothing to send, so it leaves the tracker though it changes the
+/// connection's reason.
+#[derive(Clone, Copy, Debug, Default)]
+struct Tracker {
+    /// When the reason the tracker follows turned the idle bit on, while it is on. The time
+    /// depends on no other bit, so the tracker keeps no other reason.
+    since: Option<Instant>,
+    /// The time of the intervals that ended, each truncated to µs, as mvfst's setNotAppLimited
+    /// adds them.
+    total_us: u64,
+}
+
+impl Tracker {
+    /// Follows the reason `bits` from `now`.
+    fn follow(&mut self, now: Instant, bits: u8) {
+        if bits & reason::IDLE != 0 {
+            self.since.get_or_insert(now);
+        } else {
+            self.stop(now);
+        }
+    }
+
+    /// Takes a write that started at `start` and ended at `end` with the reason `bits`: mvfst's
+    /// write loop clears its tracker when the write starts and sets it again if the write ends
+    /// application-limited.
+    fn write(&mut self, start: Instant, end: Instant, bits: u8) {
+        self.stop(start);
+        self.follow(end, bits);
+    }
+
+    /// Ends the interval running, if there is one, at `now`.
+    fn stop(&mut self, now: Instant) {
+        if let Some(since) = self.since.take() {
+            self.total_us = self.total_us.saturating_add(micros_between(since, now));
+        }
+    }
+
+    /// Returns the time at `now` in µs, the interval running included, as mvfst's
+    /// getTotalAppLimitedTime counts it.
+    fn micros_at(&self, now: Instant) -> u64 {
+        let running = self.since.map_or(0, |since| micros_between(since, now));
+        self.total_us.saturating_add(running)
+    }
+}
+
+/// Returns the whole µs from `since` to `now`, or 0 if `now` is earlier.
+fn micros_between(since: Instant, now: Instant) -> u64 {
+    let elapsed = now.saturating_duration_since(since);
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
 impl TapState {
@@ -926,15 +1207,23 @@ impl TapState {
         self.mask
     }
 
-    /// Sets the mask. A change from 0 makes the next group carry the gap flag, since totals do
-    /// not continue across the time the mask was 0, and turning bit 3 on makes it follow an
-    /// AppLimited record with the connection's reason.
-    pub(crate) fn set_mask(&mut self, mask: u16) {
+    /// Sets the mask at `now`, the connection's latest time, while the connection's reason is
+    /// `reason`. A change from 0 makes the next group carry the gap flag, since totals do not
+    /// continue across the time the mask was 0, and starts the application-limited tracker from
+    /// `reason` at `now`; a change to 0 stops it, so an interval running ends at `now`. Turning
+    /// bit 3 on makes the next group follow an AppLimited record with the connection's reason,
+    /// and moves the tracker no more than any other bit does. Returns whether a bit under which
+    /// transmit attempts hand the tap their packets turned on, after which the connection gives
+    /// it its last send time ([`note_sent`](Self::note_sent)).
+    pub(crate) fn set_mask(&mut self, mask: u16, now: Instant, reason: u8) -> bool {
         let old = self.mask;
         self.mask = mask;
         if old == 0 && mask != 0 {
             self.pending |= GAP;
             self.last_reason = UNKNOWN;
+            self.tracker.follow(now, reason);
+        } else if mask == 0 {
+            self.tracker.stop(now);
         }
         if mask & mask::APP_LIMITED == 0 {
             self.pending &= !START;
@@ -942,6 +1231,12 @@ impl TapState {
             self.pending |= START;
             self.last_reason = UNKNOWN;
         }
+        old & SENDS == 0 && mask & SENDS != 0
+    }
+
+    /// Notes the release time of the connection's last packet of any kind.
+    pub(crate) fn note_sent(&mut self, release: Option<Instant>) {
+        self.last_sent = release;
     }
 
     /// Returns the records skipped since the last call, one per skipped write (a start or
@@ -952,7 +1247,8 @@ impl TapState {
     }
 
     /// Returns what a transmit attempt reads of the mask, once for the attempt: `tap` when the
-    /// mask is not 0, else `None`, and whether the send bit is set.
+    /// mask is not 0, else `None`, and whether a bit is set under which the tap takes each sealed
+    /// packet.
     pub(crate) fn for_attempt<'a>(
         &self,
         tap: Option<&'a mut TapBuf>,
@@ -960,13 +1256,26 @@ impl TapState {
         if self.mask == 0 {
             (None, false)
         } else {
-            (tap, self.mask & mask::SENT != 0)
+            (tap, self.mask & SENDS != 0)
         }
     }
 
     /// Returns `tap` when an ACK bit of the mask is set, else `None`.
     pub(crate) fn acks<'a>(&self, tap: Option<&'a mut TapBuf>) -> Option<&'a mut TapBuf> {
         if self.mask & mask::ACK == 0 {
+            None
+        } else {
+            tap
+        }
+    }
+
+    /// Returns `tap` when an ACK bit or a stream bit of the mask is set, else `None`: what an ACK
+    /// frame reads of the mask.
+    pub(crate) fn acks_or_streams<'a>(
+        &self,
+        tap: Option<&'a mut TapBuf>,
+    ) -> Option<&'a mut TapBuf> {
+        if self.mask & (mask::ACK | mask::STREAM_PROGRESS | mask::VERBOSE) == 0 {
             None
         } else {
             tap
@@ -982,63 +1291,113 @@ impl TapState {
         }
     }
 
-    /// Returns `tap` when bit 3 of the mask is set, else `None`.
+    /// Returns `tap` when the mask is not 0, under which the application-limited tracker runs,
+    /// else `None`.
     pub(crate) fn app<'a>(&self, tap: Option<&'a mut TapBuf>) -> Option<&'a mut TapBuf> {
-        if self.mask & mask::APP_LIMITED == 0 {
-            None
-        } else {
-            tap
+        if self.mask == 0 { None } else { tap }
+    }
+
+    /// Returns the transmit attempts that sent a datagram while bit 8 or 9 was set.
+    pub(crate) fn write_count(&self) -> u64 {
+        self.write_count
+    }
+
+    /// Returns the ack-eliciting packets sent while bit 8 or 9 was set.
+    pub(crate) fn ack_eliciting(&self) -> u64 {
+        self.ack_eliciting
+    }
+
+    /// Counts, under bit 8 or 9, a transmit attempt that sent a datagram.
+    pub(crate) fn count_write(&mut self) {
+        if self.mask & COUNTS != 0 {
+            self.write_count += 1;
         }
     }
 
-    /// Notes a transmit attempt starting at `now`, whose first datagram would be `tx_seq`, by a
-    /// connection whose reason is `reason`; its Sent records go in a new group. Under bit 3, if
-    /// the last reason written has the idle bit, the attempt owes a write-start record ahead of
-    /// its first group, as mvfst's write loop clears its tracker at the start of every write.
-    pub(crate) fn attempt_start(
-        &mut self,
-        buf: &mut TapBuf,
-        now: Instant,
-        tx_seq: u64,
-        reason: u8,
-    ) {
-        buf.sent = None;
-        if self.mask & mask::APP_LIMITED == 0 {
-            return;
+    /// Counts, under bit 8 or 9, an ack-eliciting packet sent.
+    pub(crate) fn count_ack_eliciting(&mut self) {
+        if self.mask & COUNTS != 0 {
+            self.ack_eliciting += 1;
         }
-        self.attempt = Some((now, tx_seq));
-        if self.start_reason(reason) & reason::IDLE != 0 {
+    }
+
+    /// Notes a transmit attempt starting at `cx.now`, whose first datagram would be `cx.tx_seq`,
+    /// by a connection whose reason is `cx.reason` and whose totals are `written`; its Sent
+    /// records go in a new group. Under bit 3, if the last reason has the idle bit, the attempt
+    /// owes a write-start record ahead of its first group, as mvfst's write loop clears its
+    /// tracker at the start of every write.
+    pub(crate) fn attempt_start(&mut self, buf: &mut TapBuf, cx: Cx, written: Written) {
+        buf.sent = None;
+        buf.stage.tx.clear();
+        self.written = written;
+        // Records are written ahead of the attempt's first group only if it sends a datagram,
+        // which its write count then counts, as mvfst counts a write when it starts.
+        let cc = CcFacts {
+            write_count: cx.cc.write_count + 1,
+            ..cx.cc
+        };
+        self.attempt = Some(Moment {
+            now: cx.now,
+            tx_seq: cx.tx_seq,
+            cc,
+            last_sent: self.last_sent,
+        });
+        if self.mask & mask::APP_LIMITED != 0 && self.start_reason(cx.reason) & reason::IDLE != 0 {
             self.pending |= WRITE_START;
         }
     }
 
-    /// Ends the transmit attempt and its Sent group. Under bit 3, one that sent a datagram writes
-    /// the records it still owes, then an AppLimited record if its end reason `reason` differs
-    /// from the last one written; one that sent nothing writes neither, as mvfst makes no write
-    /// when it has nothing to send.
-    pub(crate) fn attempt_end(&mut self, buf: &mut TapBuf, cx: Cx, reason: u8, sent: bool) {
+    /// Ends the transmit attempt and its Sent group, and writes its StreamTx group. One that sent
+    /// a datagram, `bytes` in all, writes under bit 8 its TxSummary, with its share of the
+    /// connection's totals, now `written`. It is a write, which the application-limited tracker
+    /// takes, ending with `reason`, and under bit 3 it then writes the records it still owes and
+    /// an AppLimited record if `reason` differs from the last one. One that sent nothing does
+    /// neither, as mvfst makes no write when it has nothing to send.
+    pub(crate) fn attempt_end(
+        &mut self,
+        buf: &mut TapBuf,
+        cx: Cx,
+        reason: u8,
+        bytes: u32,
+        written: Written,
+    ) {
         buf.sent = None;
-        if self.mask & mask::APP_LIMITED == 0 {
-            return;
+        self.stream_tx(buf, cx);
+        let sent = bytes > 0;
+        if sent && self.mask & mask::TX_SUMMARY != 0 {
+            self.tx_summary(buf, cx, bytes, written);
         }
         if sent {
-            self.change(buf, cx, reason);
+            let start = self.attempt.map_or(cx.now, |at| at.now);
+            self.tracker.write(start, cx.now, reason);
+            self.record_change(buf, cx, reason);
         }
         self.pending &= !WRITE_START;
         self.attempt = None;
     }
 
-    /// Writes the records the connection owes, then an AppLimited record if `reason`, the reason
-    /// it changes to from `cx.reason`, differs from the last one written.
+    /// Notes the connection's reason changing to `reason` at `cx.now` outside a transmit attempt,
+    /// as the Retry and migration resets change it: the application-limited tracker follows it,
+    /// and under bit 3 so do the records.
     pub(crate) fn change(&mut self, buf: &mut TapBuf, cx: Cx, reason: u8) {
-        if self.pending & (START | WRITE_START) == 0 && reason == self.last_reason {
+        self.tracker.follow(cx.now, reason);
+        self.record_change(buf, cx, reason);
+    }
+
+    /// Under bit 3, writes the records the connection owes, then an AppLimited record if
+    /// `reason`, the reason it changes to from `cx.reason`, differs from the last one written.
+    fn record_change(&mut self, buf: &mut TapBuf, cx: Cx, reason: u8) {
+        if self.mask & mask::APP_LIMITED == 0
+            || (self.pending & (START | WRITE_START) == 0 && reason == self.last_reason)
+        {
             return;
         }
         buf.start(cx.now);
         let saved = (self.pending, self.last_reason);
         self.prefix(buf, cx, saved);
         if reason != self.last_reason {
-            self.app_record(buf, cx.now, cx.tx_seq, reason, saved);
+            let at = self.moment(cx);
+            self.app_record(buf, at, reason, saved);
         }
         if buf.over {
             self.overflow(buf, saved);
@@ -1060,49 +1419,94 @@ impl TapState {
     /// Writes the start record and the write-start record the connection owes, at the start of
     /// the running transmit attempt if there is one.
     fn prefix(&mut self, buf: &mut TapBuf, cx: Cx, saved: (u8, u8)) {
-        let (now, tx_seq) = self.attempt.unwrap_or((cx.now, cx.tx_seq));
+        let at = self.attempt.unwrap_or_else(|| self.moment(cx));
         if self.pending & START != 0 {
             self.pending &= !START;
             let reason = self.start_reason(cx.reason);
-            self.app_record(buf, now, tx_seq, reason, saved);
+            self.app_record(buf, at, reason, saved);
         }
         if self.pending & WRITE_START != 0 {
             self.pending &= !WRITE_START;
             let reason = self.last_reason & !reason::IDLE;
-            self.app_record(buf, now, tx_seq, reason, saved);
+            self.app_record(buf, at, reason, saved);
         }
     }
 
-    /// Writes an AppLimited group, which becomes visible with the group that follows it.
-    fn app_record(
-        &mut self,
-        buf: &mut TapBuf,
-        now: Instant,
-        tx_seq: u64,
-        reason: u8,
-        saved: (u8, u8),
-    ) {
-        let open = self.open(buf, kind::APP_LIMITED, NO_SPACE, saved);
+    /// Returns what an AppLimited record written now takes from the connection, whose state `cx`
+    /// holds.
+    fn moment(&self, cx: Cx) -> Moment {
+        Moment {
+            now: cx.now,
+            tx_seq: cx.tx_seq,
+            cc: cx.cc,
+            last_sent: self.last_sent,
+        }
+    }
+
+    /// Writes an AppLimited group of `reason` at `at`, with its DETAIL extension under bit 9, which
+    /// becomes visible with the group that follows it.
+    fn app_record(&mut self, buf: &mut TapBuf, at: Moment, reason: u8, saved: (u8, u8)) {
+        let mut open = self.open(buf, kind::APP_LIMITED, NO_SPACE, saved);
         let record = AppLimited {
-            tx_seq,
-            time: buf.time(now),
+            tx_seq: at.tx_seq,
+            time: buf.time(at.now),
             reason,
             reserved: [0; 3],
         };
         buf.push_record(&record);
+        if self.mask & mask::DETAIL != 0 {
+            open.flags |= flags::DETAIL;
+            let detail = AppLimitedDetail {
+                write_count: at.cc.write_count,
+                cwnd: at.cc.cwnd,
+                writable: at.cc.writable,
+                last_sent: buf.time_of(at.last_sent),
+                reserved: 0,
+            };
+            buf.push_record(&detail);
+        }
         self.seal(buf, &open);
         self.last_reason = reason;
     }
 
-    /// Appends the Sent record of a packet sent at `time_sent` to the attempt's Sent group,
-    /// starting the group if another group came after it or the attempt has none yet. Each record
-    /// is visible once appended.
-    pub(crate) fn sent(&mut self, buf: &mut TapBuf, cx: Cx, time_sent: Instant, mut record: Sent) {
+    /// Writes the TxSummary group of a transmit attempt that sent `bytes`, after which the
+    /// connection's totals are `written`.
+    fn tx_summary(&mut self, buf: &mut TapBuf, cx: Cx, bytes: u32, written: Written) {
+        let open = self.begin(buf, cx, kind::TX_SUMMARY, NO_SPACE);
+        let count = |now: u64, before: u64| u16::try_from(now - before).unwrap_or(u16::MAX);
+        let record = TxSummary {
+            write_count: cx.cc.write_count,
+            cwnd: cx.cc.cwnd,
+            writable: cx.cc.writable,
+            bytes,
+            time: buf.time(cx.now),
+            last_sent: buf.time_of(self.last_sent),
+            packets: count(written.packets, self.written.packets),
+            ack_eliciting: count(written.ack_eliciting, self.written.ack_eliciting),
+        };
+        buf.push_record(&record);
+        self.close(buf, open);
+    }
+
+    /// Appends the Sent record of a packet sent at `time_sent` to the attempt's Sent group, with
+    /// `detail`, its DETAIL extension under bit 9, starting the group if another group came after
+    /// it or the attempt has none yet. Each record is visible once appended.
+    pub(crate) fn sent(
+        &mut self,
+        buf: &mut TapBuf,
+        cx: Cx,
+        time_sent: Instant,
+        mut record: Sent,
+        detail: Option<SentDetail>,
+    ) {
         if let Some(start) = buf.sent {
             buf.start(cx.now);
             buf.saturated = false;
             record.time_sent = buf.time(time_sent);
             buf.push_record(&record);
+            if let Some(detail) = detail {
+                buf.push_record(&self.app_limited_time(detail, cx.now));
+            }
             if buf.over {
                 let saved = (self.pending, self.last_reason);
                 self.overflow(buf, saved);
@@ -1115,13 +1519,73 @@ impl TapState {
             buf.commit();
             return;
         }
-        let open = self.begin(buf, cx, kind::SENT, NO_SPACE);
+        let mut open = self.begin(buf, cx, kind::SENT, NO_SPACE);
         record.time_sent = buf.time(time_sent);
         buf.push_record(&record);
+        if let Some(detail) = detail {
+            open.flags |= flags::DETAIL;
+            buf.push_record(&self.app_limited_time(detail, cx.now));
+        }
         let start = open.start;
         if self.close(buf, open) {
             buf.sent = Some(start);
         }
+    }
+
+    /// Returns `detail` with the application-limited time of a packet the transmit attempt running
+    /// sends: the tracker's at the attempt's start, where mvfst's write clears it, or at `now`
+    /// outside an attempt.
+    fn app_limited_time(&self, detail: SentDetail, now: Instant) -> SentDetail {
+        let start = self.attempt.map_or(now, |at| at.now);
+        SentDetail {
+            total_app_limited_us: self.tracker.micros_at(start),
+            ..detail
+        }
+    }
+
+    /// Writes the stream groups of an ACK frame received in `space` at `t_recv` from the records
+    /// `stage` holds: StreamProgress, then StreamAck. A group with no record is not written.
+    pub(crate) fn ack_streams(
+        &mut self,
+        buf: &mut TapBuf,
+        cx: Cx,
+        space: u8,
+        t_recv: Instant,
+        stage: &StreamStage,
+    ) {
+        if !stage.progress.is_empty() {
+            let open = self.begin(buf, cx, kind::STREAM_PROGRESS, space);
+            let t_recv = buf.time(t_recv);
+            for record in &stage.progress {
+                buf.push_record(&StreamProgress { t_recv, ..*record });
+            }
+            self.close(buf, open);
+        }
+        if !stage.acks.is_empty() {
+            let open = self.begin(buf, cx, kind::STREAM_ACK, space);
+            let time = buf.time(t_recv);
+            for record in &stage.acks {
+                buf.push_record(&StreamAck { time, ..*record });
+            }
+            self.close(buf, open);
+        }
+    }
+
+    /// Writes the StreamTx group of the transmit attempt from the records its packets staged, if
+    /// any, keeping the list's storage.
+    fn stream_tx(&mut self, buf: &mut TapBuf, cx: Cx) {
+        if buf.stage.tx.is_empty() {
+            return;
+        }
+        let mut staged = std::mem::take(&mut buf.stage.tx);
+        let open = self.begin(buf, cx, kind::STREAM_TX, NO_SPACE);
+        for (record, time_sent) in &staged {
+            let time = buf.time(*time_sent);
+            buf.push_record(&StreamTx { time, ..*record });
+        }
+        self.close(buf, open);
+        staged.clear();
+        buf.stage.tx = staged;
     }
 
     /// Writes the Dropped group of `space`, whose keys were discarded at `cx.now` with `bytes` of
@@ -1307,10 +1771,10 @@ impl TapBuf {
         self.push(&record.to_bytes()[..R::SIZE]);
     }
 
-    /// Writes `record` at the start of the open group's payload, over the bytes pushed for it.
-    fn put_lead<R: TapRecord>(&mut self, open: &Open, record: &R) {
+    /// Writes `record` `at` bytes into the open group's payload, over the bytes pushed for it.
+    fn put_at<R: TapRecord>(&mut self, open: &Open, at: usize, record: &R) {
         if !self.over {
-            record.encode(&mut self.bytes[open.start + GroupHeader::SIZE..]);
+            record.encode(&mut self.bytes[open.start + GroupHeader::SIZE + at..]);
         }
     }
 
@@ -1318,6 +1782,11 @@ impl TapBuf {
     fn commit(&mut self) {
         self.committed = self.end;
         self.high_water = self.high_water.max(self.committed);
+    }
+
+    /// Returns `t` as a record time, or 0 for `None`.
+    fn time_of(&mut self, t: Option<Instant>) -> i32 {
+        t.map_or(0, |t| self.time(t))
     }
 
     /// Returns `t` as a record time: signed microseconds from the epoch. A time that does not
@@ -1363,6 +1832,8 @@ pub(crate) struct AckTap<'a> {
     largest: Option<(u64, Instant, u64)>,
     /// The bytes of the packets newly acknowledged.
     bytes: u64,
+    /// Whether the records carry their DETAIL extensions.
+    detail: bool,
 }
 
 /// What the AckFrame record takes from the connection once the frame is processed.
@@ -1377,6 +1848,14 @@ pub(crate) struct AckFacts {
     pub(crate) tx_seq: u64,
     /// The smallest tx_seq of the sent rings' front records, or `tx_seq` when they are empty.
     pub(crate) oldest_tx_seq: u64,
+    /// The congestion window after the frame.
+    pub(crate) cwnd: u64,
+    /// The bytes the window leaves after the frame.
+    pub(crate) writable: u64,
+    /// The controller's bandwidth estimate in bytes per second, if it keeps one.
+    pub(crate) bandwidth: Option<u64>,
+    /// The ECT(0), ECT(1) and ECN-CE counts of an ACK_ECN frame.
+    pub(crate) ecn: Option<[u32; 3]>,
 }
 
 impl<'a> AckTap<'a> {
@@ -1393,12 +1872,17 @@ impl<'a> AckTap<'a> {
     ) -> Self {
         let open = state.begin(buf, cx, kind::ACK_FRAME, space);
         buf.push_record(&AckFrame::default());
+        let detail = state.mask & mask::DETAIL != 0;
+        if detail {
+            buf.push_record(&AckFrameDetail::default());
+        }
         Self {
             buf,
             open,
             largest_pn,
             largest: None,
             bytes: 0,
+            detail,
         }
     }
 
@@ -1415,6 +1899,7 @@ impl<'a> AckTap<'a> {
             largest_pn,
             largest,
             bytes,
+            detail,
         } = self;
         state.bytes_acked += bytes;
         let (newly_acked_tx_seq, newly_acked_time_sent) = match largest {
@@ -1443,7 +1928,27 @@ impl<'a> AckTap<'a> {
             newly_acked_time_sent,
             rtt_sample_us: rtt_sample.map_or(0, micros),
         };
-        buf.put_lead(&open, &record);
+        buf.put_at(&open, 0, &record);
+        if detail {
+            open.flags |= flags::DETAIL;
+            if facts.bandwidth.is_none() {
+                open.flags |= flags::NO_BANDWIDTH;
+            }
+            if facts.ecn.is_none() {
+                open.flags |= flags::NO_ECN;
+            }
+            let [ecn_ect0, ecn_ect1, ecn_ce] = facts.ecn.unwrap_or_default();
+            let extension = AckFrameDetail {
+                cwnd: facts.cwnd,
+                writable: facts.writable,
+                bandwidth_bps: facts.bandwidth.map_or(0, |bw| bw.saturating_mul(8)),
+                ecn_ect0,
+                ecn_ect1,
+                ecn_ce,
+                reserved: 0,
+            };
+            buf.put_at(&open, AckFrame::SIZE, &extension);
+        }
         state.close(buf, open);
     }
 }
@@ -1477,6 +1982,9 @@ impl AckWriter for AckTap<'_> {
             flags,
         };
         self.buf.push_word(outcome.word());
+        if self.detail {
+            self.buf.push_record(&outcome_detail(packet));
+        }
     }
 }
 
@@ -1489,17 +1997,21 @@ pub(crate) struct LossTap<'a> {
     cause: u8,
     /// The open group and its reference packet number, the first Outcome's.
     open: Option<(Open, u64)>,
+    /// Whether the records carry their DETAIL extensions.
+    detail: bool,
 }
 
 impl<'a> LossTap<'a> {
     /// Returns a writer of groups with `cause` at `cx.now`.
     pub(crate) fn new(state: &'a mut TapState, buf: &'a mut TapBuf, cx: Cx, cause: u8) -> Self {
+        let detail = state.mask & mask::DETAIL != 0;
         Self {
             state,
             buf,
             cx,
             cause,
             open: None,
+            detail,
         }
     }
 
@@ -1525,6 +2037,9 @@ impl<'a> LossTap<'a> {
             flags: outcome_flags(packet),
         };
         self.buf.push_record(&outcome);
+        if self.detail {
+            self.buf.push_record(&outcome_detail(packet));
+        }
     }
 
     /// Commits the group, if any, as one of `space`.
@@ -1533,13 +2048,16 @@ impl<'a> LossTap<'a> {
             return;
         };
         open.space = space.index() as u8;
+        if self.detail {
+            open.flags |= flags::DETAIL;
+        }
         let record = LossEvent {
             ref_pn,
             time: self.buf.time(self.cx.now),
             cause: self.cause,
             reserved: [0; 3],
         };
-        self.buf.put_lead(&open, &record);
+        self.buf.put_at(&open, 0, &record);
         self.state.close(self.buf, open);
     }
 }
@@ -1552,6 +2070,15 @@ fn saturated(saturated: bool) -> u8 {
 /// Returns the flags of `packet`'s Outcome.
 fn outcome_flags(packet: &SentPacket<'_>) -> u8 {
     if packet.dropped { outcome::DROPPED } else { 0 }
+}
+
+/// Returns the DETAIL extension of `packet`'s Outcome: the thresholds' values if loss detection
+/// declared the packet lost by them, else 0.
+fn outcome_detail(packet: &SentPacket<'_>) -> OutcomeDetail {
+    OutcomeDetail {
+        timeout_dividend: packet.timeout_dividend,
+        reorder_distance: packet.reorder_distance,
+    }
 }
 
 /// Returns `reference` less `pn`, saturating. Packet numbers are below 2^62, so the difference
@@ -1822,14 +2349,15 @@ mod tests {
     #[test]
     fn a_time_that_does_not_fit_saturates_and_marks_its_group() {
         let mut state = TapState::default();
-        state.set_mask(mask::ACK_FRAME);
         let mut buf = TapBuf::default();
         let t0 = crate::recovery::test_epoch() + Duration::from_secs(3600);
+        state.set_mask(mask::ACK_FRAME, t0, 0);
         let far = Duration::from_secs(40 * 60);
         let cx = |now| Cx {
             now,
             tx_seq: 0,
             reason: 0,
+            cc: CcFacts::default(),
         };
         state.dropped(&mut buf, cx(t0), Space::Initial, 100);
         state.dropped(&mut buf, cx(t0 + far), Space::Handshake, 100);

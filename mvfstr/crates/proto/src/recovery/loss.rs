@@ -1058,8 +1058,10 @@ impl LossRecovery {
     fn loss_params(&self) -> LossParams {
         // The persistent congestion duration includes max_ack_delay whatever the space (RFC 9002).
         let pto = self.rtt.pto_base(self.config.granularity) + self.peer_max_ack_delay;
+        let (time_dividend, _) = self.config.time_threshold;
         LossParams {
             loss_delay: self.loss_delay(),
+            time_dividend,
             packet_threshold: u64::from(self.config.packet_threshold),
             first_rtt_sample: self.rtt.first_sample_time(),
             persistent_congestion: pto * self.config.persistent_congestion_threshold,

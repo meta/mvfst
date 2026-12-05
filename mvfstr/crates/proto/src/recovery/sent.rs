@@ -85,6 +85,9 @@ pub enum SentFrame {
         len: u16,
         /// Whether the frame carried the FIN bit.
         fin: bool,
+        /// Whether its bytes, or its FIN, were sent before and declared lost, or resent by a
+        /// probe.
+        retx: bool,
     },
     /// A CRYPTO frame.
     Crypto {
@@ -293,6 +296,8 @@ pub struct LossParams {
     /// `max(kTimeThreshold * max(smoothed_rtt, latest_rtt), kGranularity)`: packets sent this
     /// long before `now` are lost once a later packet is acknowledged.
     pub loss_delay: Duration,
+    /// kTimeThreshold's dividend, which a packet lost by the time threshold reports.
+    pub time_dividend: u32,
     /// kPacketThreshold: packets this many numbers below the largest acknowledged are lost.
     pub packet_threshold: u64,
     /// When the first RTT sample was taken. Only packets sent after it count toward persistent
@@ -409,6 +414,12 @@ pub struct SentPacket<'a> {
     /// Whether the backend reported its datagram dropped: on the `Lost` event of a dropped
     /// datagram, and on the `AckedAfterLoss` event of such a packet.
     pub dropped: bool,
+    /// On a `Lost` event of loss detection, if the packet passed the time threshold: the
+    /// dividend of the threshold in force, [`LossParams::time_dividend`]; 0 otherwise.
+    pub timeout_dividend: u32,
+    /// On a `Lost` event of loss detection, if the packet passed the packet threshold: the
+    /// largest acknowledged less its packet number, mvfst's lossReorderDistance; 0 otherwise.
+    pub reorder_distance: u32,
     frames: vec_deque::Iter<'a, SentFrame>,
     /// The epoch of the ring that holds it, from which `sent_offset` counts.
     epoch: Instant,
@@ -883,7 +894,15 @@ impl SentPackets {
                     run = Some((start, pkt.time_sent));
                     summary.persistent_congestion |= pkt.time_sent - start > pc_duration;
                 }
-                on_event(PacketEvent::Lost(self.view(i)));
+                let mut view = self.view(i);
+                if by_time {
+                    view.timeout_dividend = params.time_dividend;
+                }
+                if by_reorder {
+                    view.reorder_distance =
+                        u32::try_from(largest_acked - pkt.pn).unwrap_or(u32::MAX);
+                }
+                on_event(PacketEvent::Lost(view));
             } else {
                 let at = pkt.time_sent.saturating_add(loss_delay);
                 self.loss_time = Some(self.loss_time.map_or(at, |t| t.min(at)));
@@ -1153,6 +1172,8 @@ impl SentPackets {
                 .get(pkt.pn.wrapping_sub(self.snapshots_from) as usize)
                 .and_then(Option::as_ref),
             dropped: false,
+            timeout_dividend: 0,
+            reorder_distance: 0,
             frames: frames_of(
                 &self.pkts,
                 &self.frames,
@@ -1217,6 +1238,14 @@ impl SentPackets {
         self.last_ack_eliciting.map(|t| self.instant(t))
     }
 
+    /// Returns when the last packet the ring holds was sent, whatever its kind, or once pruning
+    /// emptied the ring, the last ack-eliciting packet: the space's last packet unless an ACK-only
+    /// packet followed that one and was pruned too, or the space's keys were discarded.
+    pub fn last_sent(&self) -> Option<Instant> {
+        let last = self.pkts.back().map(|pkt| pkt.time_sent);
+        last.or(self.last_ack_eliciting).map(|t| self.instant(t))
+    }
+
     /// Returns the `Instant` `offset` nanoseconds after the ring's epoch: the send time of a
     /// packet whose [`SentPacket::sent_offset`] is `offset`.
     pub(crate) fn instant(&self, offset: u64) -> Instant {
@@ -1272,6 +1301,7 @@ mod tests {
             offset,
             len: 1000,
             fin: false,
+            retx: false,
         }
     }
 
@@ -1624,6 +1654,7 @@ mod tests {
     fn params(loss_delay: Duration) -> LossParams {
         LossParams {
             loss_delay,
+            time_dividend: 9,
             packet_threshold: 3,
             first_rtt_sample: None,
             persistent_congestion: Duration::from_secs(3600),
@@ -1681,6 +1712,34 @@ mod tests {
         assert_eq!(splits(&merged), (2, 2, 0));
         merged.merge(first);
         assert_eq!(splits(&merged), (5, 4, 3));
+    }
+
+    #[test]
+    fn a_lost_packet_carries_the_time_thresholds_dividend_and_its_reorder_distance() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = ring(t0, 10);
+        ack(&mut s, &[5..=5], t0 + 6 * MS).unwrap();
+        let params = LossParams {
+            time_dividend: 7,
+            ..params(MS * 9 / 2)
+        };
+        let mut lost = Vec::new();
+        let mut pass = |s: &mut SentPackets, now| {
+            s.detect_lost(now, &params, |e| {
+                if let PacketEvent::Lost(p) = e {
+                    lost.push((p.pn, p.timeout_dividend, p.reorder_distance));
+                }
+            });
+        };
+        // 0 and 1 are past both thresholds and 2 only past the packet threshold. 3 and 4 pass only
+        // the time threshold, at a pass that runs late: they carry the dividend in force, not
+        // their age over the RTT.
+        pass(&mut s, t0 + 6 * MS);
+        pass(&mut s, t0 + 30 * MS);
+        assert_eq!(
+            lost,
+            [(0, 7, 5), (1, 7, 4), (2, 0, 3), (3, 7, 0), (4, 7, 0)]
+        );
     }
 
     #[test]
@@ -1774,6 +1833,7 @@ mod tests {
         ack(&mut s, &ranges, t0 + unit * 122 / 10).unwrap();
         let params = LossParams {
             loss_delay: unit,
+            time_dividend: 9,
             packet_threshold: 3,
             first_rtt_sample: Some(t0 + unit * first_sample / 10),
             persistent_congestion: 6 * unit,

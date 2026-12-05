@@ -61,10 +61,12 @@ use crate::recovery::sent::ControlKind;
 use crate::recovery::sent::PacketEvent;
 use crate::recovery::sent::SentFrame;
 use crate::recovery::sent::SentPacket;
+use crate::streams::conn::Delivery;
 use crate::streams::conn::StreamState;
 use crate::streams::prioritizer::MvfstOrder;
 use crate::streams::prioritizer::Prioritizer;
 use crate::streams::send_buf::FrameWriter;
+use crate::tap::StreamStage;
 use crate::transmit::admission::Class;
 
 /// A frame source, in the order the attempt tries them.
@@ -324,15 +326,33 @@ pub(crate) struct Sources<P: Prioritizer = MvfstOrder> {
     /// The calls of [`Sources::fill`] into a packet without room left.
     #[cfg(test)]
     pub(crate) fills_without_room: u64,
-    /// Whether [`Sources::on_packet_event`] ignores the run it is given and applies each STREAM
-    /// frame on its own: the reference that coalesced runs are checked against.
+    /// Whether [`Sources::on_packet_event`] flushes the run it is given after each STREAM frame,
+    /// so that each reaches its stream on its own (on the tapped path, a frame with the
+    /// retransmission bit in a packet newly acknowledged still at the end of the ACK frame): the
+    /// reference that coalesced runs are checked against.
     #[cfg(test)]
     pub(crate) per_frame_acks: bool,
 }
 
-/// STREAM bytes that one ACK frame acknowledged and that have not reached their stream yet: a
-/// run of contiguous ranges of one stream, applied to it at once when the run ends. The holder
-/// flushes it once the ACK frame is processed.
+/// What collects the STREAM bytes that one ACK frame acknowledges and that have not reached their
+/// stream yet: runs of contiguous ranges of one stream, each applied to it at once when it ends.
+/// The holder settles it once the ACK frame is processed.
+pub(crate) trait AckRun {
+    /// Adds the acknowledged frame `frame`. Unless it continues the run, the run goes to its
+    /// stream first and a new one starts.
+    fn add<P: Prioritizer>(&mut self, streams: &mut StreamState<P>, frame: Delivery);
+
+    /// Applies the run to its stream, if it holds one, and empties it.
+    fn flush<P: Prioritizer>(&mut self, streams: &mut StreamState<P>);
+
+    /// Applies every byte the ACK frame acknowledged so far to its stream.
+    fn settle<P: Prioritizer>(&mut self, streams: &mut StreamState<P>) {
+        self.flush(streams);
+    }
+}
+
+/// The run of an ACK frame on the plain path, which the frame takes when the mask has no ACK bit
+/// and no stream bit: a frame's retransmission bit and event do not matter.
 #[derive(Debug, Default)]
 pub(crate) struct AckedRun {
     /// The stream, or `None` while the run is empty.
@@ -345,33 +365,93 @@ pub(crate) struct AckedRun {
     fin: bool,
 }
 
-impl AckedRun {
-    /// Adds the acknowledged frame `(offset, len, fin)` of stream `id`. Unless the frame continues
-    /// the run, the run goes to its stream first and a new one starts.
-    fn add<P: Prioritizer>(
-        &mut self,
-        streams: &mut StreamState<P>,
-        id: StreamId,
-        offset: u64,
-        len: u16,
-        fin: bool,
-    ) {
-        if self.id != Some(id) || offset != self.end {
+impl AckRun for AckedRun {
+    fn add<P: Prioritizer>(&mut self, streams: &mut StreamState<P>, frame: Delivery) {
+        if self.id != Some(frame.id) || frame.offset != self.end {
             self.flush(streams);
-            self.id = Some(id);
-            self.start = offset;
-            self.end = offset;
+            self.id = Some(frame.id);
+            self.start = frame.offset;
+            self.end = frame.offset;
         }
-        self.end += u64::from(len);
-        self.fin |= fin;
+        self.end += frame.len;
+        self.fin |= frame.fin;
     }
 
-    /// Applies the run to its stream, if it holds one, and empties it.
-    pub(crate) fn flush<P: Prioritizer>(&mut self, streams: &mut StreamState<P>) {
+    fn flush<P: Prioritizer>(&mut self, streams: &mut StreamState<P>) {
         let run = std::mem::take(self);
         if let Some(id) = run.id {
             streams.on_stream_acked(id, run.start, run.end - run.start, run.fin);
         }
+    }
+}
+
+/// The run of an ACK frame on the tapped path, which the frame takes under an ACK bit or a stream
+/// bit: a run's frames share their retransmission bit and event, and a run with the bit in packets
+/// newly acknowledged is deferred, whatever bits `stage` has. Under [`mask::STREAM_PROGRESS`] or
+/// [`mask::VERBOSE`](crate::tap::mask), its stream stages the records of the run in `stage`.
+///
+/// [`mask::STREAM_PROGRESS`]: crate::tap::mask::STREAM_PROGRESS
+#[derive(Debug)]
+pub(crate) struct StagedRun<'a> {
+    /// The run, while it holds one.
+    run: Option<Delivery>,
+    /// Where the stream tap stages the records, with the runs deferred to the end of the ACK
+    /// frame.
+    stage: &'a mut StreamStage,
+}
+
+impl<'a> StagedRun<'a> {
+    /// Returns an empty run whose streams stage their tap records in `stage`.
+    pub(crate) fn new(stage: &'a mut StreamStage) -> Self {
+        Self { run: None, stage }
+    }
+}
+
+impl AckRun for StagedRun<'_> {
+    fn add<P: Prioritizer>(&mut self, streams: &mut StreamState<P>, frame: Delivery) {
+        if let Some(run) = &mut self.run
+            && run.id == frame.id
+            && run.offset + run.len == frame.offset
+            && run.retx == frame.retx
+            && run.after_loss == frame.after_loss
+        {
+            run.len += frame.len;
+            run.fin |= frame.fin;
+            return;
+        }
+        self.flush(streams);
+        self.run = Some(frame);
+    }
+
+    /// Applies the run to its stream, if it holds one, and empties it. A run with the
+    /// retransmission bit in packets newly acknowledged is deferred instead, so that every other
+    /// run of the ACK frame delivers its bytes first, as mvfst's two passes over the frame's
+    /// packets do: those acknowledged after loss, then the rest in ascending packet number, where
+    /// a retransmission's first copy comes before it.
+    fn flush<P: Prioritizer>(&mut self, streams: &mut StreamState<P>) {
+        let Some(run) = self.run.take() else {
+            return;
+        };
+        if run.retx && !run.after_loss {
+            self.stage.deferred.push(run);
+        } else {
+            streams.on_stream_acked_staged(&run, self.stage);
+        }
+    }
+
+    /// Applies the run, then the runs deferred so far, in the order they were deferred: the last
+    /// deliveries of the frame's acknowledgments. The list keeps its storage.
+    fn settle<P: Prioritizer>(&mut self, streams: &mut StreamState<P>) {
+        self.flush(streams);
+        if self.stage.deferred.is_empty() {
+            return;
+        }
+        let mut deferred = std::mem::take(&mut self.stage.deferred);
+        for run in &deferred {
+            streams.on_stream_acked_staged(run, self.stage);
+        }
+        deferred.clear();
+        self.stage.deferred = deferred;
     }
 }
 
@@ -527,6 +607,7 @@ impl<P: Prioritizer> Sources<P> {
                     offset,
                     len,
                     fin,
+                    ..
                 } => {
                     self.streams.on_stream_lost(id, offset, len, fin, false);
                 }
@@ -558,18 +639,14 @@ impl<P: Prioritizer> Sources<P> {
     /// acknowledgment ignores it. `run` is given while one ACK frame is processed and collects
     /// the STREAM bytes it acknowledges; without it, each STREAM frame reaches its stream at
     /// once. Returns whether a loss made any of its frames pending again.
-    pub(crate) fn on_packet_event(
+    pub(crate) fn on_packet_event<R: AckRun>(
         &mut self,
         space: Option<Space>,
         event: PacketEvent<'_>,
         cause: LossCause,
-        run: Option<&mut AckedRun>,
+        mut run: Option<&mut R>,
     ) -> bool {
-        let mut run = run;
-        #[cfg(test)]
-        if self.per_frame_acks {
-            run = None;
-        }
+        let after_loss = matches!(event, PacketEvent::AckedAfterLoss(_));
         let (packet, delivered) = match event {
             PacketEvent::Acked(packet) | PacketEvent::AckedAfterLoss(packet) => (packet, true),
             PacketEvent::Lost(packet) => (packet, false),
@@ -579,7 +656,7 @@ impl<P: Prioritizer> Sources<P> {
             self.loss_counted.clear();
             // Loss handling depends on the acknowledged bytes, so the run reaches its stream first.
             if let Some(run) = run.as_deref_mut() {
-                run.flush(&mut self.streams);
+                run.settle(&mut self.streams);
             }
         }
         let mut pending = false;
@@ -617,6 +694,7 @@ impl<P: Prioritizer> Sources<P> {
                         offset,
                         len,
                         fin,
+                        retx,
                     },
                 ) => {
                     if !delivered {
@@ -629,7 +707,20 @@ impl<P: Prioritizer> Sources<P> {
                             }
                         }
                     } else if let Some(run) = run.as_deref_mut() {
-                        run.add(&mut self.streams, id, offset, len, fin);
+                        let frame = Delivery {
+                            id,
+                            offset,
+                            len: u64::from(len),
+                            fin,
+                            retx,
+                            after_loss,
+                            pn: packet.pn,
+                        };
+                        run.add(&mut self.streams, frame);
+                        #[cfg(test)]
+                        if self.per_frame_acks {
+                            run.flush(&mut self.streams);
+                        }
                     } else {
                         self.streams
                             .on_stream_acked(id, offset, u64::from(len), fin);
@@ -686,7 +777,7 @@ impl<P: Prioritizer> Sources<P> {
             Some(Space::Data),
             PacketEvent::Lost(packet),
             LossCause::Requeued,
-            None,
+            None::<&mut AckedRun>,
         )
     }
 
@@ -1501,6 +1592,7 @@ mod tests {
             offset,
             len,
             fin,
+            retx: false,
         };
         assert_eq!(
             write_all(&mut ScheduledSource(&mut s, None)),
@@ -1546,17 +1638,25 @@ mod tests {
         });
         let id = s.open(Dir::Uni, ORDER).unwrap();
         assert_eq!(s.send(id, &mut Bytes::from(vec![7; 100]), 1 << 20), Ok(100));
-        let frame = SentFrame::Stream {
+        let frame = |retx| SentFrame::Stream {
             id,
             offset: 0,
             len: 100,
             fin: false,
+            retx,
         };
-        assert_eq!(write_all(&mut ScheduledSource(&mut s, None)), [frame]);
+        assert_eq!(
+            write_all(&mut ScheduledSource(&mut s, None)),
+            [frame(false)]
+        );
         let mut sources = sources(s);
-        sources.on_unsealed(&[frame]);
+        sources.on_unsealed(&[frame(false)]);
         let resent = write_all(&mut ScheduledSource(&mut sources.streams, None));
-        assert_eq!(resent, [frame], "the bytes go again");
+        assert_eq!(
+            resent,
+            [frame(true)],
+            "the bytes go again, as a retransmission"
+        );
         sources.on_frames_sealed(&resent);
         let counts = sources.streams.send_counts(id).expect("a send half");
         assert_eq!(
@@ -1571,6 +1671,284 @@ mod tests {
             ),
             (1, 100),
             "the resend carries bytes that went before"
+        );
+    }
+
+    #[test]
+    fn a_stream_frame_of_lost_bytes_is_recorded_with_the_retransmission_bit() {
+        let mut s = server_streams(TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_uni: VarInt::from_u32(1 << 20),
+            initial_max_streams_uni: VarInt::from_u32(1),
+            ..TransportParameters::default()
+        });
+        let id = s.open(Dir::Uni, ORDER).unwrap();
+        assert_eq!(
+            s.send(id, &mut Bytes::from(vec![7; 1_000]), 1 << 20),
+            Ok(1_000)
+        );
+        let stream = |offset, len, retx| SentFrame::Stream {
+            id,
+            offset,
+            len,
+            fin: false,
+            retx,
+        };
+        assert_eq!(
+            write_all(&mut ScheduledSource(&mut s, None)),
+            [stream(0, 1_000, false)]
+        );
+        assert!(s.on_stream_lost(id, 200, 300, false, true));
+        assert_eq!(s.send(id, &mut Bytes::from(vec![7; 500]), 1 << 20), Ok(500));
+        assert_eq!(
+            write_all(&mut ScheduledSource(&mut s, None)),
+            [stream(200, 300, true), stream(1_000, 500, false)],
+            "the lost bytes go first, with the bit, and the new ones without it"
+        );
+    }
+
+    /// Applies `events`, those of one ACK frame, as ACK processing does: with one run, flushed
+    /// once they are all given.
+    fn ack_frame(sources: &mut Sources, events: Vec<PacketEvent<'_>>) {
+        let mut run = AckedRun::default();
+        for event in events {
+            sources.on_packet_event(
+                Some(Space::Data),
+                event,
+                LossCause::Detected,
+                Some(&mut run),
+            );
+        }
+        run.settle(&mut sources.streams);
+    }
+
+    /// Applies `events`, those of one ACK frame, as [`ack_frame`] does for a connection whose
+    /// stream tap counts `retx_acked`, under [`mask::STREAM_PROGRESS`](crate::tap::mask).
+    fn ack_frame_counted(sources: &mut Sources, events: Vec<PacketEvent<'_>>) {
+        let mut stage = StreamStage {
+            mask: crate::tap::mask::STREAM_PROGRESS,
+            ..StreamStage::default()
+        };
+        ack_frame_staged(sources, events, &mut stage);
+    }
+
+    /// Applies `events`, those of one ACK frame, as [`ack_frame`] does, staging the stream tap's
+    /// records in `stage`.
+    fn ack_frame_staged(
+        sources: &mut Sources,
+        events: Vec<PacketEvent<'_>>,
+        stage: &mut StreamStage,
+    ) {
+        let mut run = StagedRun::new(stage);
+        for event in events {
+            sources.on_packet_event(
+                Some(Space::Data),
+                event,
+                LossCause::Detected,
+                Some(&mut run),
+            );
+        }
+        run.settle(&mut sources.streams);
+    }
+
+    #[test]
+    fn a_retransmission_around_an_acknowledged_island_newly_delivers_its_two_sides() {
+        let (mut sources, id) = sent_stream();
+        let stream = |offset, len, retx| SentFrame::Stream {
+            id,
+            offset,
+            len,
+            fin: false,
+            retx,
+        };
+        let sent = sent_packets(&[&[stream(100, 100, false)], &[stream(0, 300, true)]]);
+        let packet = |pn| sent.get(pn).expect("a packet in the record");
+        let mut stage = StreamStage {
+            mask: crate::tap::mask::VERBOSE | crate::tap::mask::STREAM_PROGRESS,
+            ..StreamStage::default()
+        };
+        ack_frame_staged(
+            &mut sources,
+            vec![PacketEvent::Acked(packet(0))],
+            &mut stage,
+        );
+        stage.acks.clear();
+        ack_frame_staged(
+            &mut sources,
+            vec![PacketEvent::Acked(packet(1))],
+            &mut stage,
+        );
+        let intervals: Vec<(u64, u16, u64)> =
+            stage.acks.iter().map(|a| (a.offset, a.len, a.pn)).collect();
+        assert_eq!(intervals, [(0, 100, 1), (200, 100, 1)]);
+        assert_eq!(retx_acked(&sources, id), 200);
+    }
+
+    /// Returns the bytes of stream `id` that retransmissions newly acknowledged.
+    fn retx_acked(sources: &Sources, id: StreamId) -> u64 {
+        sources
+            .streams
+            .send_buf(id)
+            .expect("a send half")
+            .retx_acked()
+    }
+
+    #[test]
+    fn acking_a_retransmitted_range_adds_exactly_its_bytes() {
+        let (mut sources, id) = sent_stream();
+        let stream = |offset, len, retx| SentFrame::Stream {
+            id,
+            offset,
+            len,
+            fin: false,
+            retx,
+        };
+        // Bytes 200..500 of the first packet go again in the second, and the third sends new
+        // bytes.
+        let sent = sent_packets(&[
+            &[stream(0, 500, false)],
+            &[stream(200, 300, true)],
+            &[stream(500, 300, false)],
+        ]);
+        let packet = |pn| sent.get(pn).expect("a packet in the record");
+        ack_frame_counted(&mut sources, vec![PacketEvent::Acked(packet(1))]);
+        assert_eq!(retx_acked(&sources, id), 300, "the retransmission first");
+        ack_frame_counted(&mut sources, vec![PacketEvent::Acked(packet(2))]);
+        assert_eq!(retx_acked(&sources, id), 300, "new bytes");
+        ack_frame_counted(&mut sources, vec![PacketEvent::AckedAfterLoss(packet(0))]);
+        assert_eq!(retx_acked(&sources, id), 300, "the late original");
+        assert_eq!(send_view(&sources, id).0, 800);
+    }
+
+    #[test]
+    fn a_retransmission_acknowledged_after_the_late_original_adds_nothing() {
+        let (mut sources, id) = sent_stream();
+        let stream = |offset, len, retx| SentFrame::Stream {
+            id,
+            offset,
+            len,
+            fin: false,
+            retx,
+        };
+        let sent = sent_packets(&[&[stream(0, 500, false)], &[stream(200, 300, true)]]);
+        let packet = |pn| sent.get(pn).expect("a packet in the record");
+        ack_frame_counted(&mut sources, vec![PacketEvent::AckedAfterLoss(packet(0))]);
+        assert_eq!(
+            (send_view(&sources, id).0, retx_acked(&sources, id)),
+            (500, 0),
+            "the original delivers its bytes without the bit"
+        );
+        ack_frame_counted(&mut sources, vec![PacketEvent::Acked(packet(1))]);
+        assert_eq!(retx_acked(&sources, id), 0, "nothing left to deliver");
+    }
+
+    #[test]
+    fn a_retransmitted_frame_splits_a_run_of_contiguous_frames_only_on_the_tapped_path() {
+        use crate::tap::mask;
+        // On the plain path, which an ACK frame takes when no ACK bit or stream bit is set, the
+        // frame joins the run, as without the bit. The tapped path splits it whatever bits its
+        // stage has, none under the ACK bits alone.
+        let cases = [
+            (None, true, 1),
+            (Some(0), true, 3),
+            (Some(mask::STREAM_PROGRESS), false, 1),
+            (Some(mask::STREAM_PROGRESS), true, 3),
+        ];
+        for (stage_mask, retx, runs) in cases {
+            let (mut sources, id) = sent_stream();
+            let stream = |offset, retx| SentFrame::Stream {
+                id,
+                offset,
+                len: 300,
+                fin: false,
+                retx,
+            };
+            let sent = sent_packets(&[
+                &[stream(0, false)],
+                &[stream(300, retx)],
+                &[stream(600, false)],
+            ]);
+            let packet = |pn| sent.get(pn).expect("a packet in the record");
+            let acks =
+                |sources: &Sources| sources.streams.send_buf(id).expect("a send half").acks();
+            let before = acks(&sources);
+            let events = (0..3).map(|pn| PacketEvent::Acked(packet(pn))).collect();
+            match stage_mask {
+                None => ack_frame(&mut sources, events),
+                Some(mask) => {
+                    let mut stage = StreamStage {
+                        mask,
+                        ..StreamStage::default()
+                    };
+                    ack_frame_staged(&mut sources, events, &mut stage);
+                }
+            }
+            assert_eq!(
+                acks(&sources) - before,
+                runs,
+                "stage {stage_mask:?}, the middle frame with the retransmission bit {retx}"
+            );
+            assert_eq!(send_view(&sources, id).0, 900);
+        }
+    }
+
+    #[test]
+    fn retx_acked_counts_only_under_the_progress_bit() {
+        use crate::tap::mask;
+        for stage_mask in [None, Some(mask::VERBOSE), Some(mask::STREAM_PROGRESS)] {
+            let (mut sources, id) = sent_stream();
+            let stream = |offset, len, retx| SentFrame::Stream {
+                id,
+                offset,
+                len,
+                fin: false,
+                retx,
+            };
+            let sent = sent_packets(&[&[stream(0, 500, false)], &[stream(200, 300, true)]]);
+            let events = vec![PacketEvent::Acked(sent.get(1).expect("a packet"))];
+            match stage_mask {
+                None => ack_frame(&mut sources, events),
+                Some(mask) => {
+                    let mut stage = StreamStage {
+                        mask,
+                        ..StreamStage::default()
+                    };
+                    ack_frame_staged(&mut sources, events, &mut stage);
+                }
+            }
+            let counted = stage_mask == Some(mask::STREAM_PROGRESS);
+            assert_eq!(
+                (send_view(&sources, id).0, retx_acked(&sources, id)),
+                (0, if counted { 300 } else { 0 }),
+                "stage {stage_mask:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_retransmission_acknowledged_in_the_frame_of_its_late_original_adds_nothing() {
+        let (mut sources, id) = sent_stream();
+        let stream = |retx| SentFrame::Stream {
+            id,
+            offset: 0,
+            len: 300,
+            fin: false,
+            retx,
+        };
+        let sent = sent_packets(&[&[stream(false)], &[stream(true)]]);
+        let packet = |pn| sent.get(pn).expect("a packet in the record");
+        // The walk reaches the retransmission, above the previous largest acknowledged, before
+        // the original in a hole below it; mvfst delivers the original first.
+        ack_frame_counted(
+            &mut sources,
+            vec![
+                PacketEvent::Acked(packet(1)),
+                PacketEvent::AckedAfterLoss(packet(0)),
+            ],
+        );
+        assert_eq!(
+            (send_view(&sources, id).0, retx_acked(&sources, id)),
+            (300, 0)
         );
     }
 
@@ -1628,6 +2006,7 @@ mod tests {
             offset,
             len,
             fin,
+            retx: false,
         };
         // Each case acknowledges one packet and then declares lost another that carried the same
         // bytes again: a retransmission the run covers, one that reaches past it, and the FIN.
@@ -1645,13 +2024,13 @@ mod tests {
                 space,
                 PacketEvent::Acked(packet(0)),
                 LossCause::Detected,
-                None,
+                None::<&mut AckedRun>,
             );
             let want = reference.on_packet_event(
                 space,
                 PacketEvent::Lost(packet(1)),
                 LossCause::Detected,
-                None,
+                None::<&mut AckedRun>,
             );
 
             let (mut sources, _) = sent_stream();
@@ -1675,7 +2054,7 @@ mod tests {
                 Some(&mut run),
             );
             assert_eq!(pending, want, "{lost:?} after {acked:?}");
-            run.flush(&mut sources.streams);
+            run.settle(&mut sources.streams);
             assert_eq!(
                 send_view(&sources, id),
                 send_view(&reference, id),
@@ -1705,6 +2084,7 @@ mod tests {
             offset,
             len: 100,
             fin: false,
+            retx: false,
         };
         // Two ranges of the first stream on either side of one of the second's, as a packet that
         // sends earlier losses again may carry them.
@@ -1714,7 +2094,7 @@ mod tests {
             Some(Space::Data),
             PacketEvent::Lost(packet),
             LossCause::Detected,
-            None,
+            None::<&mut AckedRun>,
         ));
         let losses = |id| sources.streams.send_counts(id).expect("a send half").losses;
         assert_eq!((losses(ids[0]), losses(ids[1])), (1, 1));
@@ -1839,7 +2219,7 @@ mod tests {
             Some(Space::Data),
             PacketEvent::Acked(sent.get(0).unwrap()),
             LossCause::Detected,
-            None,
+            None::<&mut AckedRun>,
         );
         assert_eq!(sources.new_token.state(), (None, Delivery::Delivered));
         assert!(!requeue(&mut sources, &[record]), "acknowledged");

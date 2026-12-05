@@ -83,7 +83,9 @@ use crate::sources::SendCx;
 use crate::sources::SourceId;
 use crate::streams::guard::List;
 use crate::tap::Sent;
+use crate::tap::SentDetail;
 use crate::tap::TapBuf;
+use crate::tap::mask;
 use crate::tap::reason;
 use crate::transmit::admission::Blocked;
 use crate::transmit::admission::Class;
@@ -289,8 +291,7 @@ impl<P: Prioritizer> Connection<P> {
         };
         let (mut tap, sends) = self.tap.for_attempt(tap);
         if let Some(buf) = tap.as_deref_mut() {
-            self.tap
-                .attempt_start(buf, lim.now, self.tx_seq, self.app_limited);
+            self.tap_attempt_start(buf, lim.now);
         }
         let mut skipped = SourceSet::default();
         let mut empty = SourceSet::default();
@@ -466,8 +467,7 @@ impl<P: Prioritizer> Connection<P> {
         }
         let reason = self.is_app_limited(out.stop);
         if let Some(buf) = tap {
-            let cx = self.tap_cx(lim.now);
-            self.tap.attempt_end(buf, cx, reason, out.datagrams > 0);
+            self.tap_attempt_end(buf, lim.now, reason, out.bytes);
         }
         self.app_limited = reason;
         // Paced bytes that the backend still holds are pending transmissions, which keep the
@@ -939,7 +939,7 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Builds one datagram into `buf` and commits it once sealed, with `PACES` as in `attempt`,
-    /// writing its records into `tap` and, with `sends`, its Sent records.
+    /// writing its records into `tap` and, with `sends`, its packets' records.
     #[expect(
         clippy::too_many_arguments,
         reason = "one call site, all inputs of the datagram"
@@ -1081,7 +1081,7 @@ impl<P: Prioritizer> Connection<P> {
     /// Seals the datagram's packets, then records them: packet numbers, sent-frame records, the
     /// frames each source no longer has to send, the credit of `path` and the idle timer. Loss
     /// recovery and congestion control take the packets as sent at their run's release. With
-    /// `sends`, each ack-eliciting packet's Sent record goes into `tap`.
+    /// `sends`, the mask's bits for sealed packets, each packet goes to the tap with `tap`.
     #[expect(
         clippy::too_many_arguments,
         reason = "one call site, all inputs of the datagram"
@@ -1163,20 +1163,8 @@ impl<P: Prioritizer> Connection<P> {
             self.recovery
                 .on_packet_sent(packet.space, packet.pn, times.release, size, flags, tx)
                 .expect("should record the packet number it peeked");
-            if sends
-                && packet.ack_eliciting
-                && let Some(buf) = tap.as_deref_mut()
-            {
-                let record = Sent {
-                    pn: packet.pn,
-                    tx_seq: tx,
-                    time_sent: 0,
-                    size,
-                    space: packet.space.index() as u8,
-                    flags: flags.bits(),
-                };
-                let cx = self.tap_cx(times.now);
-                self.tap.sent(buf, cx, times.release, record);
+            if sends && let Some(buf) = tap.as_deref_mut() {
+                self.tap_packet(buf, times, *packet, tx, flags);
             }
             if let Some(bytes_in_flight) = in_flight_before {
                 self.cc.on_sent(&SentEvent {
@@ -1230,6 +1218,91 @@ impl<P: Prioritizer> Connection<P> {
             len: u16::try_from(len).unwrap_or(u16::MAX),
             paced: PACES && carries_paced && !carries_probe,
             streams_only,
+        }
+    }
+
+    /// Notes to the tap a transmit attempt starting at `now`, whose records go into `buf`.
+    #[cold]
+    #[inline(never)]
+    fn tap_attempt_start(&mut self, buf: &mut TapBuf, now: Instant) {
+        let cx = self.tap_cx(now);
+        let written = self.written();
+        self.tap.attempt_start(buf, cx, written);
+    }
+
+    /// Notes to the tap the end of the transmit attempt at `now`, whose records go into `buf`:
+    /// it sent `bytes`, counted as a write if it sent a datagram, and leaves the connection's
+    /// reason `reason`.
+    #[cold]
+    #[inline(never)]
+    fn tap_attempt_end(&mut self, buf: &mut TapBuf, now: Instant, reason: u8, bytes: u32) {
+        if bytes > 0 {
+            self.tap.count_write();
+        }
+        let cx = self.tap_cx(now);
+        let written = self.written();
+        self.tap.attempt_end(buf, cx, reason, bytes, written);
+    }
+
+    /// Writes into `buf`, under the mask's send bits, the records of `packet`, sealed in the
+    /// datagram with tx_seq `tx` and recorded with `flags`: an ack-eliciting packet's Sent record,
+    /// with its DETAIL extension under that bit, and its STREAM frames for the attempt's StreamTx
+    /// group. Every packet's release is the connection's last send time from then on, and an
+    /// ack-eliciting packet counts under bit 8 or 9.
+    #[cold]
+    #[inline(never)]
+    fn tap_packet(
+        &mut self,
+        buf: &mut TapBuf,
+        times: Times,
+        packet: Built,
+        tx: u64,
+        flags: SentFlags,
+    ) {
+        let bits = self.tap.mask();
+        if packet.ack_eliciting {
+            self.tap.count_ack_eliciting();
+        }
+        if packet.ack_eliciting && bits & mask::SENT != 0 {
+            let record = Sent {
+                pn: packet.pn,
+                tx_seq: tx,
+                time_sent: 0,
+                size: packet.layout.len as u16,
+                space: packet.space.index() as u8,
+                flags: flags.bits(),
+            };
+            let detail = (bits & mask::DETAIL != 0).then(|| self.sent_detail(&packet));
+            let cx = self.tap_cx(times.now);
+            self.tap.sent(buf, cx, times.release, record, detail);
+        }
+        if packet.ack_eliciting
+            && bits & mask::VERBOSE != 0
+            && let Some(sent) = self.recovery.space(packet.space).get(packet.pn)
+        {
+            buf.stage_sent(sent.frames(), packet.pn, times.release);
+        }
+        self.tap.note_sent(Some(times.release));
+    }
+
+    /// Returns the DETAIL extension of the Sent record of `packet`, just recorded, by mvfst's
+    /// definitions: the bytes of the ack-eliciting packets in flight, the bytes of every packet
+    /// sent, through this one, and the ack-eliciting packets sent. The tap adds the
+    /// application-limited time.
+    fn sent_detail(&self, packet: &Built) -> SentDetail {
+        let inflight = Space::ALL
+            .into_iter()
+            .map(|space| self.recovery.space(space).ack_eliciting_bytes_in_flight())
+            .sum();
+        // The datagram counts in `sent_bytes` once all of its packets are recorded.
+        let through = (packet.offset + packet.layout.len) as u64;
+        SentDetail {
+            inflight,
+            total_bytes_sent: self.stats.sent_bytes + through,
+            total_ack_eliciting: u32::try_from(self.tap.ack_eliciting()).unwrap_or(u32::MAX),
+            body_size: u16::try_from(packet.layout.payload_len).unwrap_or(u16::MAX),
+            reserved: 0,
+            total_app_limited_us: 0,
         }
     }
 

@@ -150,6 +150,11 @@ impl Pacer {
         self.last_release.map_or(now, |last| last.max(now))
     }
 
+    /// Returns the latest release stamped, paced or not.
+    pub(crate) fn last_release(&self) -> Option<Instant> {
+        self.last_release
+    }
+
     /// Records a run released at `release`: its `paced_bytes` move the clock once, and a run
     /// without paced bytes does not move it.
     pub fn on_run(&mut self, release: Instant, paced_bytes: u64) {

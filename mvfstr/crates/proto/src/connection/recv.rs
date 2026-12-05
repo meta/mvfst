@@ -78,8 +78,10 @@ use crate::recovery::RecoveryConfig;
 use crate::recovery::Space;
 use crate::recovery::sent::PacketEvent;
 use crate::recovery::sent::SentFlags;
+use crate::sources::AckRun;
 use crate::sources::AckedRun;
 use crate::sources::LossCause;
+use crate::sources::StagedRun;
 use crate::streams::conn::StreamState;
 use crate::streams::recv_buf::RecvError;
 use crate::tap::AckFacts;
@@ -87,6 +89,7 @@ use crate::tap::AckTap;
 use crate::tap::AckWriter;
 use crate::tap::NoTap;
 use crate::tap::TapBuf;
+use crate::tap::mask;
 use crate::token::NEW_TOKEN_LEN;
 
 /// The TLS no_application_protocol alert (RFC 9001).
@@ -362,7 +365,7 @@ impl<P: Prioritizer> Connection<P> {
                     Some(space),
                     PacketEvent::Lost(packet),
                     LossCause::Detected,
-                    None,
+                    None::<&mut AckedRun>,
                 );
             }
         }
@@ -1071,8 +1074,8 @@ impl<P: Prioritizer> Connection<P> {
     /// Processes an ACK frame that arrived at `ack_time`: newly acknowledged and lost packets go
     /// back to the sources that sent their frames. Loss detection runs as of that time too; a
     /// loss that falls due before the batch is processed sets a loss time `next_deadline`
-    /// already reports. With an ACK bit of the mask set, the frame writes its AckFrame group into
-    /// `tap`; a frame that fails leaves none. It stays out of line, so that the loop over a
+    /// already reports. With an ACK bit or a stream bit of the mask set, the frame writes its
+    /// groups into `tap`; a frame that fails leaves none. It stays out of line, so that the loop over a
     /// packet's frames does not carry its state.
     #[inline(never)]
     fn recv_ack(
@@ -1117,29 +1120,67 @@ impl<P: Prioritizer> Connection<P> {
         ack: &AckFrame<'_>,
         tap: Option<&mut TapBuf>,
     ) -> Result<(), ConnError> {
-        let Some(buf) = self.tap.acks(tap) else {
-            return self.process_ack(ack_time, space, ack, &mut NoTap).map(drop);
+        let Some(buf) = self.tap.acks_or_streams(tap) else {
+            return self
+                .process_ack(ack_time, space, ack, &mut NoTap, AckedRun::default())
+                .map(drop);
         };
-        let largest_pn = ack.largest().into_inner();
+        self.recv_ack_tapped(ack_time, space, ack, buf)
+    }
+
+    /// Processes an ACK frame as [`recv_ack`](Self::recv_ack) does with an ACK bit or a stream
+    /// bit of the mask set: an ACK bit writes the frame's AckFrame group into `buf`, and the stream
+    /// bits its StreamProgress and StreamAck groups.
+    #[inline(never)]
+    fn recv_ack_tapped(
+        &mut self,
+        ack_time: Instant,
+        space: Space,
+        ack: &AckFrame<'_>,
+        buf: &mut TapBuf,
+    ) -> Result<(), ConnError> {
+        let bits = self.tap.mask();
+        let mut stage = buf.take_stage(bits);
         let cx = self.tap_cx(self.now);
-        let mut writer = AckTap::begin(&mut self.tap, buf, cx, space.index() as u8, largest_pn);
-        match self.process_ack(ack_time, space, ack, &mut writer) {
-            Err(error) => {
-                writer.abandon(&mut self.tap);
-                Err(error)
+        let run = StagedRun::new(&mut stage);
+        let result = if bits & mask::ACK == 0 {
+            self.process_ack(ack_time, space, ack, &mut NoTap, run)
+                .map(drop)
+        } else {
+            let largest_pn = ack.largest().into_inner();
+            let mut writer = AckTap::begin(&mut self.tap, buf, cx, space.index() as u8, largest_pn);
+            match self.process_ack(ack_time, space, ack, &mut writer, run) {
+                Err(error) => {
+                    writer.abandon(&mut self.tap);
+                    Err(error)
+                }
+                Ok((delay, rtt_sample)) => {
+                    let cwnd = self.cc.cwnd();
+                    let count = |c: VarInt| u32::try_from(c.into_inner()).unwrap_or(u32::MAX);
+                    let facts = AckFacts {
+                        ack_time,
+                        delay,
+                        rtt_sample,
+                        tx_seq: self.tx_seq,
+                        oldest_tx_seq: self.oldest_tx_seq(),
+                        cwnd,
+                        writable: cwnd.saturating_sub(self.recovery.bytes_in_flight()),
+                        bandwidth: self.cc.bandwidth(),
+                        ecn: ack
+                            .ecn()
+                            .map(|e| [count(e.ect0), count(e.ect1), count(e.ce)]),
+                    };
+                    writer.commit(&mut self.tap, &facts);
+                    Ok(())
+                }
             }
-            Ok((delay, rtt_sample)) => {
-                let facts = AckFacts {
-                    ack_time,
-                    delay,
-                    rtt_sample,
-                    tx_seq: self.tx_seq,
-                    oldest_tx_seq: self.oldest_tx_seq(),
-                };
-                writer.commit(&mut self.tap, &facts);
-                Ok(())
-            }
+        };
+        if result.is_ok() && stage.mask != 0 {
+            self.tap
+                .ack_streams(buf, cx, space.index() as u8, ack_time, &stage);
         }
+        buf.put_stage(stage);
+        result
     }
 
     /// Returns the smallest tx_seq of the front records of the sent rings, or the connection's
@@ -1154,13 +1195,15 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Processes an ACK frame as [`recv_ack`](Self::recv_ack) describes, handing every packet
-    /// event to `writer` too. Returns the decoded ACK Delay and the frame's RTT sample.
-    fn process_ack<W: AckWriter>(
+    /// event to `writer` too and the STREAM bytes it acknowledges to `run`. Returns the decoded
+    /// ACK Delay and the frame's RTT sample.
+    fn process_ack<W: AckWriter, R: AckRun>(
         &mut self,
         ack_time: Instant,
         space: Space,
         ack: &AckFrame<'_>,
         writer: &mut W,
+        mut run: R,
     ) -> Result<(Duration, Option<Duration>), ConnError> {
         self.stats.acks_received += 1;
         let exponent = u32::from(self.peer_ack_delay_exponent);
@@ -1186,7 +1229,6 @@ impl<P: Prioritizer> Connection<P> {
             .and_then(|cutoff| recovery.space(space).offset_of(cutoff));
         let mut acked_in_recovery = 0;
         let mut acked_bytes = 0;
-        let mut run = AckedRun::default();
         let outcome = recovery.on_ack_received(space, ack.ranges(), delay, ack_time, |event| {
             if let PacketEvent::Acked(packet) = &event
                 && packet.flags.contains(SentFlags::IN_FLIGHT)
@@ -1202,7 +1244,7 @@ impl<P: Prioritizer> Connection<P> {
             sources.on_packet_event(Some(space), event, LossCause::Detected, Some(&mut run));
         });
         stats.bytes_acked += acked_bytes;
-        run.flush(&mut sources.streams);
+        run.settle(&mut sources.streams);
         let outcome = outcome.map_err(|e| ConnError {
             code: e.code(),
             frame_type: Some(ack_close_type(ack)),

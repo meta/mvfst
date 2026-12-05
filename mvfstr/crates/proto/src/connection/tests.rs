@@ -25,6 +25,7 @@ use mvfstr_tls::app_token::Verdict;
 use mvfstr_tls::testing::RustlsHost;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Dir;
+use mvfstr_wire::EcnCounts;
 use mvfstr_wire::Frame;
 use mvfstr_wire::Frames;
 use mvfstr_wire::Header;
@@ -315,6 +316,8 @@ pub(super) struct Forge<'a> {
     pub(super) older: &'a [RangeInclusive<u64>],
     /// The ACK Delay field of that frame.
     pub(super) ack_delay: VarInt,
+    /// The ECN counts of that frame, which make it an ACK_ECN frame.
+    pub(super) ecn: Option<EcnCounts>,
     frames: &'a [Frame<'a>],
     /// Bytes written as they are after the frames, for frames encoded as `frames` would not be.
     pub(super) raw: &'a [u8],
@@ -354,6 +357,7 @@ impl<'a> Forge<'a> {
             ack: None,
             older: &[],
             ack_delay: VarInt::ZERO,
+            ecn: None,
             frames,
             raw: &[],
             len: 0,
@@ -380,7 +384,7 @@ impl<'a> Forge<'a> {
         let mut buf = vec![0; 1500];
         let mut w = PacketWriter::new(&mut buf, self.header, self.pn, 4, TAG_LEN).unwrap();
         if let Some(range) = self.ack.clone() {
-            w.ack(range, self.older.iter().cloned(), self.ack_delay, None)
+            w.ack(range, self.older.iter().cloned(), self.ack_delay, self.ecn)
                 .unwrap();
         }
         for frame in self.frames {

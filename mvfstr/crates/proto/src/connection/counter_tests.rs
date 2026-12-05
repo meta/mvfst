@@ -911,6 +911,7 @@ impl TwoStreams {
                     offset,
                     len,
                     fin,
+                    ..
                 } if of == id => Some((offset, len, fin)),
                 _ => None,
             })

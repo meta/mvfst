@@ -57,6 +57,12 @@ mod send;
 #[cfg(test)]
 mod share_tests;
 #[cfg(test)]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "a one-element array of ranges is an ACK frame with one range"
+)]
+mod stream_tap_tests;
+#[cfg(test)]
 mod stream_tests;
 mod streams;
 #[cfg(test)]
@@ -164,6 +170,7 @@ use crate::recovery::RecoveryConfig;
 use crate::recovery::Space;
 use crate::recovery::loss::TimeoutOutcome;
 use crate::recovery::sent::LossSummary;
+use crate::sources::AckedRun;
 use crate::sources::CloseFrame;
 use crate::sources::LossCause;
 use crate::sources::Sources;
@@ -173,11 +180,14 @@ use crate::streams::conn::StreamState;
 use crate::streams::guard::StreamCounters;
 use crate::streams::recv_buf::PagePool;
 use crate::streams::recv_buf::RecvBuffer;
+use crate::tap::CcFacts;
 use crate::tap::Cx;
 use crate::tap::LossTap;
 use crate::tap::TapBuf;
 use crate::tap::TapState;
+use crate::tap::Written;
 use crate::tap::cause;
+use crate::tap::mask;
 use crate::token::TokenCipher;
 
 /// The smallest datagram every QUIC path carries, and the least a datagram carrying a client's
@@ -920,7 +930,7 @@ impl<P: Prioritizer> Connection<P> {
         } = self;
         let lost = match tap {
             None => recovery.on_tx_dropped(tx, |event| {
-                sources.on_packet_event(None, event, LossCause::Dropped, None);
+                sources.on_packet_event(None, event, LossCause::Dropped, None::<&mut AckedRun>);
             }),
             Some(buf) => {
                 let mut lost = LossSummary::default();
@@ -928,7 +938,12 @@ impl<P: Prioritizer> Connection<P> {
                     let mut writer = LossTap::new(state, buf, cx, cause::DROPPED);
                     lost.merge(recovery.on_tx_dropped_in(space, tx, |event| {
                         writer.on_event(&event);
-                        sources.on_packet_event(None, event, LossCause::Dropped, None);
+                        sources.on_packet_event(
+                            None,
+                            event,
+                            LossCause::Dropped,
+                            None::<&mut AckedRun>,
+                        );
                     }));
                     writer.finish(space);
                 }
@@ -974,21 +989,25 @@ impl<P: Prioritizer> Connection<P> {
                     .map(|(at, _)| at)
             })
             .flatten();
-        let acks = self.sources.ack.iter().filter_map(|ack| ack.deadline());
         let key_discard = self.key_phases.as_ref().and_then(KeyPhases::discard_at);
         let early_discard = self.early.as_ref().and_then(|early| early.discard_at);
-        [
+        let timers = [
             self.idle_deadline(),
             loss,
             key_discard,
             early_discard,
             self.path_deadline(),
             self.keepalive_deadline(),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(acks)
-        .min()
+        ];
+        // Plain loops: some builds outline `Iterator::min` over the chained timers.
+        let mut next = None;
+        for at in timers {
+            next = earliest(next, at);
+        }
+        for ack in &self.sources.ack {
+            next = earliest(next, ack.deadline());
+        }
+        next
     }
 
     /// Returns when the loss detection timer fires (RFC 9002), which
@@ -1080,13 +1099,18 @@ impl<P: Prioritizer> Connection<P> {
         } = self;
         let outcome = match tap {
             None => recovery.on_timeout(now, amplification_blocked, |event| {
-                sources.on_packet_event(None, event, LossCause::Detected, None);
+                sources.on_packet_event(None, event, LossCause::Detected, None::<&mut AckedRun>);
             }),
             Some(buf) => {
                 let mut writer = LossTap::new(state, buf, cx, cause::TIMEOUT);
                 let outcome = recovery.on_timeout(now, amplification_blocked, |event| {
                     writer.on_event(&event);
-                    sources.on_packet_event(None, event, LossCause::Detected, None);
+                    sources.on_packet_event(
+                        None,
+                        event,
+                        LossCause::Detected,
+                        None::<&mut AckedRun>,
+                    );
                 });
                 if let TimeoutOutcome::Lost(space, _) = outcome {
                     writer.finish(space);
@@ -1614,9 +1638,22 @@ impl<P: Prioritizer> Connection<P> {
 
     /// Sets the instrumentation mask, whose bits [`tap::mask`](crate::tap::mask) lists: the
     /// records the connection writes into the [`TapBuf`] its caller passes to an entry point. The
-    /// mask is 0 by default, and with mask 0 the connection writes nothing.
+    /// mask is 0 by default, and with mask 0 the connection writes nothing. The
+    /// application-limited time the records carry counts only while the mask is not 0: a change
+    /// from 0 starts it from the connection's reason and a change to 0 ends it, both at the
+    /// connection's latest time, which the stream API's calls also take.
     pub fn set_tap_mask(&mut self, mask: u16) {
-        self.tap.set_mask(mask);
+        if self.tap.set_mask(mask, self.now, self.app_limited) {
+            // The pacer stamps every run, ACK-only ones included, so it keeps the last send time
+            // once the rings have pruned that packet; a move to a new address restarts the pacer,
+            // and the rings then give it.
+            let last = Space::ALL
+                .into_iter()
+                .filter_map(|space| self.recovery.space(space).last_sent())
+                .chain(self.pacer.last_release())
+                .max();
+            self.tap.note_sent(last);
+        }
     }
 
     /// Returns the instrumentation mask.
@@ -1624,12 +1661,32 @@ impl<P: Prioritizer> Connection<P> {
         self.tap.mask()
     }
 
-    /// Returns what a start record written at `now` takes from the connection.
+    /// Returns what a start record written at `now` takes from the connection, with the write
+    /// count and congestion state under the TxSummary or DETAIL bit.
     fn tap_cx(&self, now: Instant) -> Cx {
+        let cc = if self.tap.mask() & (mask::TX_SUMMARY | mask::DETAIL) == 0 {
+            CcFacts::default()
+        } else {
+            let cwnd = self.cc.cwnd();
+            CcFacts {
+                write_count: self.tap.write_count(),
+                cwnd,
+                writable: cwnd.saturating_sub(self.recovery.bytes_in_flight()),
+            }
+        };
         Cx {
             now,
             tx_seq: self.tx_seq,
             reason: self.app_limited,
+            cc,
+        }
+    }
+
+    /// Returns the connection's totals that a TxSummary takes its attempt's share of.
+    fn written(&self) -> Written {
+        Written {
+            packets: self.stats.sent_packets,
+            ack_eliciting: self.tap.ack_eliciting(),
         }
     }
 
@@ -2261,6 +2318,14 @@ fn on_ack_or_loss(
     };
     if cc.on_ack_or_loss(&event) {
         recovery.mark_app_limited();
+    }
+}
+
+/// Returns the earlier of `a` and `b`, or the one given.
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 

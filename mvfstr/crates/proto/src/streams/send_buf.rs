@@ -225,6 +225,17 @@ pub struct SendBuffer {
     /// The acks that moved `acked` without touching `acked_above`.
     #[cfg(test)]
     direct_acks: usize,
+    /// The acknowledged runs applied, by [`on_ack`](Self::on_ack) or
+    /// [`on_ack_run`](Self::on_ack_run).
+    #[cfg(test)]
+    acks: usize,
+    /// The bytes acknowledged first by frames with the retransmission bit, in packets newly
+    /// acknowledged, while the stream tap's [`mask::STREAM_PROGRESS`](crate::tap::mask) is set:
+    /// mvfst's `streamBytesAckedByRetrans` from the bit's first set.
+    retx_acked: u64,
+    /// The stream's index in the tap's StreamProgress staging list, valid while the list holds
+    /// this stream's entry there.
+    mark: u32,
     /// The offset [`take_sent`](Self::take_sent) waits for, set by
     /// [`track_sent`](Self::track_sent); 0 when none is.
     tracked_sent: u64,
@@ -337,6 +348,10 @@ impl SendBuffer {
 
     /// Records the acknowledged run `(offset, len, fin)` of sent frames; returns the bytes freed.
     pub fn on_ack(&mut self, offset: u64, len: usize, fin: bool) -> usize {
+        #[cfg(test)]
+        {
+            self.acks += 1;
+        }
         if self.fin == FinState::Reset {
             return 0;
         }
@@ -371,6 +386,40 @@ impl SendBuffer {
             self.entries.pop_front();
         }
         (self.base - before) as usize
+    }
+
+    /// Records the acknowledged run `(offset, len, fin)` as [`on_ack`](Self::on_ack) does. First
+    /// hands `newly` each maximal interval of the run not acknowledged before, in ascending
+    /// order, and with `credit` adds those bytes to [`retx_acked`](Self::retx_acked). Returns the
+    /// bytes freed.
+    pub(crate) fn on_ack_run(
+        &mut self,
+        offset: u64,
+        len: usize,
+        fin: bool,
+        credit: bool,
+        newly: Option<&mut dyn FnMut(Range<u64>)>,
+    ) -> usize {
+        let end = offset + len as u64;
+        if self.fin != FinState::Reset {
+            if let Some(newly) = newly {
+                let mut from = offset.max(self.acked);
+                for acked in self.acked_above.overlapping(from..end) {
+                    if acked.start > from {
+                        newly(from..acked.start);
+                    }
+                    from = from.max(acked.end);
+                }
+                if from < end {
+                    newly(from..end);
+                }
+            }
+            let from = offset.max(self.acked);
+            if credit && from < end {
+                self.retx_acked += end - from - self.acked_above.covered(from..end);
+            }
+        }
+        self.on_ack(offset, len, fin)
     }
 
     /// Abandons the stream for a RESET_STREAM: drops every entry and lost range and both tracked
@@ -418,6 +467,42 @@ impl SendBuffer {
     /// Returns the offset after the highest byte ever sent: the stream's flow-control usage.
     pub fn sent_end(&self) -> u64 {
         self.sent
+    }
+
+    /// Returns the bytes acknowledged first by frames with the retransmission bit, in packets
+    /// newly acknowledged, while the stream tap's [`mask::STREAM_PROGRESS`](crate::tap::mask) is
+    /// set.
+    pub fn retx_acked(&self) -> u64 {
+        self.retx_acked
+    }
+
+    /// Returns whether the FIN is acknowledged.
+    pub(crate) fn fin_acked(&self) -> bool {
+        self.fin == FinState::Acked
+    }
+
+    /// Returns the stream's index in the tap's StreamProgress staging list, valid while the list
+    /// holds this stream's entry there.
+    pub(crate) fn mark(&self) -> u32 {
+        self.mark
+    }
+
+    /// Sets the stream's index in the tap's StreamProgress staging list.
+    pub(crate) fn set_mark(&mut self, mark: u32) {
+        self.mark = mark;
+    }
+
+    /// Returns the acknowledged runs applied so far.
+    #[cfg(test)]
+    pub(crate) fn acks(&self) -> usize {
+        self.acks
+    }
+
+    /// Returns the bytes acknowledged, `acked` and `acked_above`, as ranges in ascending order.
+    #[cfg(test)]
+    pub(crate) fn delivered(&self) -> Vec<Range<u64>> {
+        let below = (self.acked > 0).then_some(0..self.acked);
+        below.into_iter().chain(self.acked_above.iter()).collect()
     }
 
     /// Returns the number of frames [`emit`](Self::emit) wrote with new bytes or the FIN for the

@@ -286,6 +286,7 @@ impl<P: Prioritizer> FrameSource for ScheduledSource<'_, P> {
             // A frame fits in a datagram.
             len: u16::try_from(emitted.len).unwrap_or(u16::MAX),
             fin: emitted.fin,
+            retx: emitted.retransmit,
         });
         Ok(())
     }

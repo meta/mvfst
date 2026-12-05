@@ -9,7 +9,9 @@
 //! connection writes into its buffer under its mask, read back with the public reader.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::ops::RangeInclusive;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -19,7 +21,10 @@ use std::time::Instant;
 use bytes::Bytes;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Dir;
+use mvfstr_wire::EcnCounts;
 use mvfstr_wire::Frame;
+use mvfstr_wire::Header;
+use mvfstr_wire::PacketType;
 use mvfstr_wire::StreamId;
 use mvfstr_wire::VarInt;
 
@@ -53,22 +58,32 @@ use crate::TxClass;
 use crate::TxMeta;
 use crate::recovery::Space;
 use crate::recovery::sent::SentFlags;
+use crate::streams::send_buf::SendBuffer;
 use crate::tap::AckFrame;
+use crate::tap::AckFrameDetail;
 use crate::tap::AppLimited;
 use crate::tap::Dropped;
 use crate::tap::GroupHeader;
 use crate::tap::LossEvent;
 use crate::tap::NO_SPACE;
 use crate::tap::Outcome;
+use crate::tap::OutcomeDetail;
 use crate::tap::Sent;
+use crate::tap::SentDetail;
+use crate::tap::StreamAck;
+use crate::tap::StreamProgress;
+use crate::tap::StreamTx;
 use crate::tap::TapBuf;
 use crate::tap::TapRecord;
+use crate::tap::TxSummary;
 use crate::tap::cause;
 use crate::tap::flags;
 use crate::tap::kind;
 use crate::tap::mask;
 use crate::tap::outcome;
+use crate::tap::progress;
 use crate::tap::reason;
+use crate::tap::stream;
 use crate::testing::Loss;
 use crate::testing::Pair;
 use crate::testing::PairConfig;
@@ -81,17 +96,17 @@ use crate::transmit::DropReason;
 use crate::transmit::TxReport;
 use crate::transmit::TxSeqRange;
 
-const MS: Duration = Duration::from_millis(1);
+pub(super) const MS: Duration = Duration::from_millis(1);
 
 /// A group read back from a buffer: its header and its records.
 #[derive(Clone, Debug)]
-struct Group {
-    header: GroupHeader,
-    payload: Vec<u8>,
+pub(super) struct Group {
+    pub(super) header: GroupHeader,
+    pub(super) payload: Vec<u8>,
 }
 
 impl Group {
-    fn lead<R: TapRecord>(&self) -> R {
+    pub(super) fn lead<R: TapRecord>(&self) -> R {
         assert!(
             self.payload.len() >= R::SIZE,
             "a group too short for {}",
@@ -100,27 +115,33 @@ impl Group {
         R::decode(&self.payload)
     }
 
+    /// Returns the group's Outcomes, past their DETAIL extensions if the group carries them.
     fn outcomes(&self) -> Vec<Outcome> {
+        let detail = self.header.flags & flags::DETAIL != 0;
         let lead = match self.header.kind {
+            kind::ACK_FRAME if detail => AckFrame::SIZE + AckFrameDetail::SIZE,
             kind::ACK_FRAME => AckFrame::SIZE,
             kind::LOSS_EVENT => LossEvent::SIZE,
             other => panic!("kind {other} carries no Outcomes"),
         };
-        decode_all(&self.payload[lead..])
+        let stride = Outcome::SIZE + if detail { OutcomeDetail::SIZE } else { 0 };
+        let chunks = self.payload[lead..].chunks_exact(stride);
+        assert!(chunks.remainder().is_empty(), "{:?}", self.header);
+        chunks.map(Outcome::decode).collect()
     }
 }
 
+/// Returns the records of type `R` that fill `bytes`.
 #[allow(
     clippy::chunks_exact_to_as_chunks,
     reason = "R::SIZE is a generic constant, which as_chunks cannot take"
 )]
-/// Returns the records of type `R` that fill `bytes`.
-fn decode_all<R: TapRecord>(bytes: &[u8]) -> Vec<R> {
+pub(super) fn decode_all<R: TapRecord>(bytes: &[u8]) -> Vec<R> {
     bytes.chunks_exact(R::SIZE).map(R::decode).collect()
 }
 
 /// Returns every group in `tap`, in order.
-fn groups(tap: &TapBuf) -> Vec<Group> {
+pub(super) fn groups(tap: &TapBuf) -> Vec<Group> {
     tap.groups()
         .map(|group| Group {
             header: group.header,
@@ -130,7 +151,7 @@ fn groups(tap: &TapBuf) -> Vec<Group> {
 }
 
 /// Returns the groups of `kind` in `tap`.
-fn of_kind(tap: &TapBuf, kind: u8) -> Vec<Group> {
+pub(super) fn of_kind(tap: &TapBuf, kind: u8) -> Vec<Group> {
     groups(tap)
         .into_iter()
         .filter(|group| group.header.kind == kind)
@@ -138,7 +159,7 @@ fn of_kind(tap: &TapBuf, kind: u8) -> Vec<Group> {
 }
 
 /// Returns `t` as a record time of `tap`: signed microseconds from its epoch.
-fn record_time(tap: &TapBuf, t: Instant) -> i32 {
+pub(super) fn record_time(tap: &TapBuf, t: Instant) -> i32 {
     let epoch = tap.epoch().expect("a buffer with records has an epoch");
     let micros = if t >= epoch {
         i128::try_from((t - epoch).as_micros()).unwrap()
@@ -149,7 +170,7 @@ fn record_time(tap: &TapBuf, t: Instant) -> i32 {
 }
 
 /// Returns the connection of `peer` and its buffer, tagged with its key.
-fn split(peer: &mut Peer) -> (&mut Connection, &mut TapBuf) {
+pub(super) fn split(peer: &mut Peer) -> (&mut Connection, &mut TapBuf) {
     peer.tap.set_conn(peer.key.index, peer.key.generation);
     (
         peer.conn.as_mut().expect("the peer has a connection"),
@@ -170,21 +191,24 @@ fn oldest_tx_seq(conn: &Connection) -> u64 {
 /// A pair whose handshake and its acknowledgments are over, with the server's mask set. The pair
 /// does not run again: the tests run the server's transmit attempts by hand and hand it ACK frames
 /// in client packets that the client never sent.
-struct Scene {
-    pair: Pair,
-    stream: StreamId,
+pub(super) struct Scene {
+    pub(super) pair: Pair,
+    pub(super) stream: StreamId,
     /// The packet number of the next forged client packet.
     client_pn: u64,
 }
 
 impl Scene {
-    fn new(mask: u16) -> Self {
+    pub(super) fn new(mask: u16) -> Self {
         Self::with(&Setup::default(), mask)
     }
 
-    fn with(setup: &Setup, mask: u16) -> Self {
+    pub(super) fn with(setup: &Setup, mask: u16) -> Self {
         let (_, mut pair) = handshake(setup.pair());
         pair.run(pair.now + Duration::from_secs(1));
+        // The run ends at its last event; a step at its limit gives the connections the current
+        // time, at which the mask is set.
+        pair.step();
         assert_eq!(
             (pair.to_server.next_arrival(), pair.to_client.next_arrival()),
             (None, None),
@@ -201,21 +225,21 @@ impl Scene {
         }
     }
 
-    fn server(&self) -> &Connection {
+    pub(super) fn server(&self) -> &Connection {
         self.pair.server.conn()
     }
 
-    fn tap(&self) -> &TapBuf {
+    pub(super) fn tap(&self) -> &TapBuf {
         &self.pair.server.tap
     }
 
-    fn advance(&mut self, by: Duration) {
+    pub(super) fn advance(&mut self, by: Duration) {
         self.pair.now += by;
     }
 
     /// Has the server write `len` bytes on its stream and make one attempt at the current time.
     /// Returns the 1-RTT packet numbers it sent.
-    fn send(&mut self, len: usize) -> RangeInclusive<u64> {
+    pub(super) fn send(&mut self, len: usize) -> RangeInclusive<u64> {
         let now = self.pair.now;
         let limits = self.pair.limits();
         let (conn, tap) = split(&mut self.pair.server);
@@ -230,14 +254,14 @@ impl Scene {
 
     /// Has the server make one attempt at the current time without new data. Returns the 1-RTT
     /// packet numbers it sent.
-    fn flush(&mut self) -> Vec<u64> {
+    pub(super) fn flush(&mut self) -> Vec<u64> {
         let first = self.server().recovery.space(Space::Data).next_pn();
         self.attempt();
         (first..self.server().recovery.space(Space::Data).next_pn()).collect()
     }
 
     /// Has the server make one attempt at the current time, and returns its datagrams.
-    fn attempt(&mut self) -> Vec<SentDatagram> {
+    pub(super) fn attempt(&mut self) -> Vec<SentDatagram> {
         let limits = self.pair.limits();
         let (conn, tap) = split(&mut self.pair.server);
         let mut sink = VecSink::new(1500);
@@ -246,7 +270,7 @@ impl Scene {
     }
 
     /// Moves to the server's loss deadline and runs its loss timer there, with its buffer.
-    fn fire_loss(&mut self) {
+    pub(super) fn fire_loss(&mut self) {
         let at = self
             .server()
             .loss_deadline()
@@ -269,13 +293,25 @@ impl Scene {
 
     /// Hands the server, at the current time, a client packet holding one ACK frame of `ranges`,
     /// largest first, with ACK Delay `delay` in the peer's units.
-    fn ack(&mut self, ranges: &[RangeInclusive<u64>], delay: u64) -> RecvSummary {
+    pub(super) fn ack(&mut self, ranges: &[RangeInclusive<u64>], delay: u64) -> RecvSummary {
+        self.ack_ecn(ranges, delay, None)
+    }
+
+    /// Hands the server, as [`ack`](Self::ack) does, an ACK frame that is an ACK_ECN frame with
+    /// `ecn`'s counts if `ecn` is set.
+    pub(super) fn ack_ecn(
+        &mut self,
+        ranges: &[RangeInclusive<u64>],
+        delay: u64,
+        ecn: Option<EcnCounts>,
+    ) -> RecvSummary {
         let pn = self.client_pn;
         let client = self.pair.client.conn();
         let mut forge = Forge::of(client, Space::Data, pn, &[]);
         forge.ack = Some(ranges[0].clone());
         forge.older = &ranges[1..];
         forge.ack_delay = VarInt::from_u64(delay).unwrap();
+        forge.ecn = ecn;
         self.receive(&forge)
     }
 
@@ -581,7 +617,7 @@ fn threshold_loss_gives_a_lost_outcome_and_a_late_ack_one_acked_after_loss() {
 
 /// Has the scene's server, whose ACK policy acknowledges every other ack-eliciting packet, answer
 /// two client PINGs with one ACK-only packet, and returns it.
-fn send_ack_only(scene: &mut Scene) -> u64 {
+pub(super) fn send_ack_only(scene: &mut Scene) -> u64 {
     scene.ping();
     scene.ping();
     let sent = scene.flush();
@@ -1200,7 +1236,7 @@ fn app_limited_records_come_on_a_change_of_reason_with_the_tx_seq() {
 
 /// Has the scene's server send one write whose last datagram leaves less than a datagram of
 /// congestion window and no data behind, and returns its 1-RTT packet numbers.
-fn fill_window(scene: &mut Scene) -> RangeInclusive<u64> {
+pub(super) fn fill_window(scene: &mut Scene) -> RangeInclusive<u64> {
     let server = scene.server();
     let left = server.cc.cwnd() - server.recovery.bytes_in_flight();
     let sent = scene.send(left as usize - usize::from(scene.server().mtu) / 2);
@@ -1709,9 +1745,9 @@ fn untracked_packets_write_nothing_on_the_send_side() {
 }
 
 /// Returns whether `conn` has a padded packet in flight in the Initial space that is not
-#[cfg(feature = "aws-lc-rs")]
 /// ack-eliciting.
-fn padded_initial_in_flight(conn: &Connection) -> bool {
+#[cfg(feature = "aws-lc-rs")]
+pub(super) fn padded_initial_in_flight(conn: &Connection) -> bool {
     let sent = conn.recovery.space(Space::Initial);
     (0..sent.next_pn())
         .filter_map(|pn| sent.get(pn))
@@ -1749,12 +1785,94 @@ fn a_padded_ack_only_initial_adds_nothing_to_its_dropped_record() {
 }
 
 // The reconciliation suite: scripted scenarios on the pair, both connections writing the base
-// records and the Sent records from their first packet into buffers drained after every step.
-// Each step's groups are checked against the records before them, and the totals the records
-// give against the connection's own.
+// records and the Sent records from their first packet into buffers drained after every step,
+// and again with every record bit. Each step's groups are checked against the records before
+// them, and the totals the records give against the connection's own.
 
 /// The mask of the suite's connections.
 const SUITE_MASK: u16 = mask::BASE | mask::SENT;
+
+/// The bits of the stream records the suite reconciles.
+const STREAMS: u16 = mask::STREAM_PROGRESS | mask::VERBOSE;
+
+/// [`SUITE_MASK`] with every other record bit: the stream records, the TxSummary records and the
+/// DETAIL extensions.
+const FULL_MASK: u16 = SUITE_MASK | STREAMS | mask::RECV_TS | mask::TX_SUMMARY | mask::DETAIL;
+
+/// The masks each scenario runs with.
+const MASKS: [u16; 2] = [SUITE_MASK, FULL_MASK];
+
+/// Byte ranges of one stream, merged, in ascending order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Ranges(Vec<Range<u64>>);
+
+impl Ranges {
+    /// Returns the parts of `range` the set does not hold, in ascending order.
+    fn missing(&self, range: Range<u64>) -> Vec<Range<u64>> {
+        let mut parts = Vec::new();
+        let mut from = range.start;
+        for held in &self.0 {
+            if held.start >= range.end {
+                break;
+            }
+            if held.start > from {
+                parts.push(from..held.start);
+            }
+            from = from.max(held.end);
+        }
+        if from < range.end {
+            parts.push(from..range.end);
+        }
+        parts
+    }
+
+    /// Adds `range`, merged with the ranges it overlaps or touches.
+    fn add(&mut self, range: Range<u64>) {
+        if range.is_empty() {
+            return;
+        }
+        let mut merged = range;
+        self.0.retain(|held| {
+            if held.end < merged.start || held.start > merged.end {
+                return true;
+            }
+            merged = merged.start.min(held.start)..merged.end.max(held.end);
+            false
+        });
+        let at = self.0.partition_point(|held| held.start < merged.start);
+        self.0.insert(at, merged);
+    }
+
+    /// Returns the bytes `buf` holds acknowledged.
+    fn delivered(buf: &SendBuffer) -> Self {
+        let mut ranges = Self::default();
+        for range in buf.delivered() {
+            ranges.add(range);
+        }
+        ranges
+    }
+}
+
+/// Returns the offset after the packet of `space` in `datagram`, whose coalesced packets have
+/// long headers but for a last 1-RTT packet.
+fn packet_end(datagram: &[u8], space: Space) -> usize {
+    let mut end = 0;
+    while end < datagram.len() {
+        let Ok(Header::Protected(header)) = Header::parse(&datagram[end..], 8) else {
+            panic!("an unparsable packet at {end}");
+        };
+        end += header.packet_len();
+        let of = match header.ty() {
+            PacketType::Initial => Space::Initial,
+            PacketType::Handshake => Space::Handshake,
+            PacketType::ZeroRtt | PacketType::OneRtt => Space::Data,
+        };
+        if of == space {
+            return end;
+        }
+    }
+    panic!("no {space:?} packet in the datagram")
+}
 
 /// Returns the connection's application-limited reason, which the pair reads after each attempt.
 fn limited(conn: &Connection) -> u8 {
@@ -1778,7 +1896,7 @@ fn at(epoch: Instant, micros: i32) -> Instant {
 
 /// What a connection has done, as the suite reads it from the connection: the totals its records
 /// reconcile with.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Totals {
     /// The bytes of the ack-eliciting packets the sent rings marked acknowledged.
     acked: u64,
@@ -1791,9 +1909,21 @@ struct Totals {
     in_flight: u64,
     /// Each space's next packet number.
     next_pn: [u64; 3],
+    /// `stats().sent_packets`.
+    packets: u64,
+    /// `stats().sent_bytes`.
+    bytes: u64,
+    /// The ack-eliciting packets sent while bit 8 or 9 was set.
+    ack_eliciting: u64,
+    /// The write count, from bit 8 or 9.
+    write_count: u64,
+    /// Each of the suite's streams that still has its send buffer, by ID: the bytes acknowledged
+    /// and `retx_acked`.
+    streams: BTreeMap<u64, (Ranges, u64)>,
 }
 
-fn totals(conn: &Connection) -> Totals {
+/// Returns what `conn` has done, with the send state of `streams`.
+fn totals(conn: &Connection, streams: impl Iterator<Item = StreamId>) -> Totals {
     let rings = Space::ALL.map(|space| conn.recovery.space(space));
     let marked = rings.map(|ring| ring.marked());
     let padded: u64 = marked.iter().map(|m| m.acked_bytes[0]).sum();
@@ -1806,6 +1936,16 @@ fn totals(conn: &Connection) -> Totals {
             .map(|ring| ring.ack_eliciting_bytes_in_flight())
             .sum(),
         next_pn: rings.map(|ring| ring.next_pn()),
+        packets: conn.stats.sent_packets,
+        bytes: conn.stats.sent_bytes,
+        ack_eliciting: conn.tap.ack_eliciting(),
+        write_count: conn.tap.write_count(),
+        streams: streams
+            .filter_map(|id| {
+                let buf = conn.stream_send_buf(id)?;
+                Some((id.into_inner(), (Ranges::delivered(buf), buf.retx_acked())))
+            })
+            .collect(),
     }
 }
 
@@ -1852,9 +1992,60 @@ struct Life {
     late: bool,
 }
 
+/// One of the suite's streams, as its connection's records tell it.
+#[derive(Debug)]
+struct StreamBook {
+    id: StreamId,
+    /// The union of its StreamAck intervals, from the last gap's snapshot on.
+    delivered: Ranges,
+    /// Its last StreamProgress record since the last gap.
+    progress: Option<StreamProgress>,
+    /// Its `retx_acked` by the last StreamProgress record, or the last gap's snapshot.
+    retx_acked: u64,
+}
+
+impl StreamBook {
+    fn new(id: StreamId) -> Self {
+        Self {
+            id,
+            delivered: Ranges::default(),
+            progress: None,
+            retx_acked: 0,
+        }
+    }
+}
+
+/// An ACK frame's Outcomes and the stream records that followed its AckFrame group.
+#[derive(Debug)]
+struct FrameBook {
+    space: u8,
+    outcomes: Vec<(u64, Outcome)>,
+    progress: Vec<StreamProgress>,
+    acks: Vec<StreamAck>,
+}
+
+/// What the StreamTx records of an ACK frame's packets say it delivered, by mvfst's two passes:
+/// the packets acknowledged after loss first, then those newly acknowledged in ascending packet
+/// number, each frame delivering the bytes no record or earlier frame delivered.
+#[derive(Debug, Default)]
+struct Oracle {
+    /// The bytes first delivered, by stream.
+    fresh: BTreeMap<u64, Ranges>,
+    /// The bytes first delivered by a frame with the retransmission bit in a packet newly
+    /// acknowledged, by stream.
+    retx: BTreeMap<u64, u64>,
+    /// The streams with a frame in a packet newly acknowledged.
+    newly: BTreeSet<u64>,
+    /// Whether a packet acknowledged after loss first delivered bytes that a frame with the
+    /// retransmission bit in a later packet, newly acknowledged, also carried.
+    same_frame: bool,
+}
+
 /// What one connection's records say, read from each drain of its buffer.
 #[derive(Debug, Default)]
 struct Ledger {
+    /// The mask its connection writes.
+    mask: u16,
     /// The packets with a Sent record, by space index and packet number.
     sent: BTreeMap<(u8, u64), Life>,
     /// The spaces whose Dropped record came.
@@ -1888,6 +2079,28 @@ struct Ledger {
     frames: Vec<(u8, Instant, u64, u64, Option<u64>)>,
     /// Each Outcome's kind and flags.
     outcomes: Vec<(u8, u8)>,
+    /// The suite's streams of the connection, by ID.
+    streams: BTreeMap<u64, StreamBook>,
+    /// The StreamTx records of each 1-RTT packet, by packet number.
+    tx: BTreeMap<u64, Vec<StreamTx>>,
+    /// The last ACK frame, while its stream groups may follow.
+    frame: Option<FrameBook>,
+    /// Since the last gap: the Sent records.
+    sent_count: u64,
+    /// The Sent records since the last TxSummary.
+    unsummarized: u64,
+    /// Since the last gap: the sums of TxSummary's `packets`, `bytes` and `ack_eliciting`.
+    summed: [u64; 3],
+    /// The last TxSummary's write count since the last gap.
+    write_count: Option<u64>,
+    /// The TxSummary records with no ack-eliciting packet.
+    ack_only_summaries: usize,
+    /// The bytes of the datagrams the peer sent before each: prefix sums of their lengths.
+    sent_prefix: Vec<u64>,
+    /// The StreamAck records of 65,535 B that the next record of the run continued.
+    long_runs: usize,
+    /// The ACK frames whose oracle found [`Oracle::same_frame`].
+    same_frame: usize,
 }
 
 impl Ledger {
@@ -1895,19 +2108,55 @@ impl Ledger {
     /// `before` is what the connection had done before the step, and `model` holds the rule's
     /// time through the step.
     fn drain(&mut self, peer: &mut Peer, before: &Totals, model: &Model, now: Instant) {
+        if self.sent_prefix.is_empty() {
+            self.sent_prefix.push(0);
+        }
+        for (_, datagram) in &peer.sent[self.sent_prefix.len() - 1..] {
+            let last = self.sent_prefix[self.sent_prefix.len() - 1];
+            self.sent_prefix.push(last + datagram.data.len() as u64);
+        }
         let Some(epoch) = peer.tap.epoch() else {
             return;
         };
         let read = groups(&peer.tap);
         peer.tap.clear();
+        let peer = &*peer;
         let conn = peer.conn();
         for group in read {
-            if group.header.flags & flags::GAP != 0 && self.groups > 0 {
+            let header = group.header;
+            if !matches!(
+                header.kind,
+                kind::STREAM_PROGRESS | kind::STREAM_ACK | kind::RECV_TS
+            ) {
+                self.close_frame();
+            }
+            if header.flags & flags::GAP != 0 && self.groups > 0 {
                 self.gap(before, model.idle_until(now));
             }
             self.groups += 1;
-            let space = group.header.space;
-            match group.header.kind {
+            let space = header.space;
+            if matches!(
+                header.kind,
+                kind::SENT | kind::ACK_FRAME | kind::LOSS_EVENT | kind::APP_LIMITED
+            ) {
+                assert_eq!(
+                    header.flags & flags::DETAIL != 0,
+                    self.mask & mask::DETAIL != 0,
+                    "{header:?}"
+                );
+            }
+            match header.kind {
+                kind::SENT if header.flags & flags::DETAIL != 0 => {
+                    let (chunks, rest) = group
+                        .payload
+                        .as_chunks::<{ Sent::SIZE + SentDetail::SIZE }>();
+                    assert!(rest.is_empty(), "{header:?}");
+                    for chunk in chunks {
+                        let record = Sent::decode(chunk);
+                        self.sent_record(conn, &record);
+                        self.sent_detail(peer, &record, &SentDetail::decode(&chunk[Sent::SIZE..]));
+                    }
+                }
                 kind::SENT => {
                     for record in decode_all::<Sent>(&group.payload) {
                         self.sent_record(conn, &record);
@@ -1931,9 +2180,27 @@ impl Ledger {
                     *dropped = true;
                     self.in_flight -= i128::from(record.bytes);
                 }
+                kind::STREAM_PROGRESS => {
+                    let frame = self.frame.as_mut().expect("an AckFrame group before");
+                    frame
+                        .progress
+                        .extend(decode_all::<StreamProgress>(&group.payload));
+                }
+                kind::STREAM_ACK => {
+                    let frame = self.frame.as_mut().expect("an AckFrame group before");
+                    frame.acks.extend(decode_all::<StreamAck>(&group.payload));
+                }
+                kind::STREAM_TX => {
+                    for record in decode_all::<StreamTx>(&group.payload) {
+                        self.stream_tx(record);
+                    }
+                }
+                kind::TX_SUMMARY => self.tx_summary(&group.lead()),
+                kind::RECV_TS => {}
                 other => panic!("a group of kind {other}"),
             }
         }
+        self.close_frame();
     }
 
     /// Restarts the totals at a group with the gap flag: the connection had done `before` and
@@ -1942,13 +2209,23 @@ impl Ledger {
         assert!(self.pending_gap, "a gap flag without an overflow");
         self.pending_gap = false;
         self.gaps += 1;
-        self.base = *before;
+        self.base = before.clone();
         self.model_base = model_idle;
         self.bytes_acked.1 = true;
         self.in_flight = 0;
         self.lost = 0;
         self.reason = None;
         self.idle = Duration::ZERO;
+        for (id, book) in &mut self.streams {
+            let (delivered, retx_acked) = before.streams.get(id).cloned().unwrap_or_default();
+            book.delivered = delivered;
+            book.progress = None;
+            book.retx_acked = retx_acked;
+        }
+        self.sent_count = 0;
+        self.unsummarized = 0;
+        self.summed = [0; 3];
+        self.write_count = None;
     }
 
     fn sent_record(&mut self, conn: &Connection, record: &Sent) {
@@ -1985,6 +2262,77 @@ impl Ledger {
             "two Sent records of {record:?}"
         );
         self.in_flight += i128::from(record.size);
+        self.sent_count += 1;
+        self.unsummarized += 1;
+    }
+
+    /// Checks the DETAIL extension of Sent record `record`, just read, against the totals after
+    /// its packet: the bytes of the ack-eliciting packets in flight, the bytes of every packet
+    /// `peer` sent through this one, the ack-eliciting packets sent, and the application-limited
+    /// time the AppLimited records give since the last gap, after the model's at that gap.
+    fn sent_detail(&mut self, peer: &Peer, record: &Sent, detail: &SentDetail) {
+        assert_eq!(
+            i128::from(detail.inflight),
+            i128::from(self.base.in_flight) + self.in_flight,
+            "bytes in flight after {record:?}"
+        );
+        assert_eq!(
+            u64::from(detail.total_ack_eliciting),
+            self.base.ack_eliciting + self.sent_count,
+            "ack-eliciting packets sent through {record:?}"
+        );
+        let tx = usize::try_from(record.tx_seq).unwrap();
+        let through = packet_end(&peer.sent[tx].1.data, space_of(record.space));
+        assert_eq!(
+            detail.total_bytes_sent,
+            self.sent_prefix[tx] + through as u64,
+            "bytes sent through {record:?}"
+        );
+        // A write from idle wrote its write-start record before, so the records' time is whole.
+        // mvfst's tracker runs on whatever records a gap skipped, so the connection's time
+        // continues the model's at the gap.
+        let ours = i128::try_from(self.idle.as_micros()).unwrap();
+        let theirs = i128::from(detail.total_app_limited_us);
+        let offset = i128::try_from(self.model_base.as_micros()).unwrap();
+        let slack = 2 * self.app_limited as i128 + 2;
+        assert!(
+            (theirs - ours - offset).abs() <= slack,
+            "application-limited time through {record:?}: {theirs} µs against {ours} + {offset}"
+        );
+    }
+
+    /// Reads StreamTx record `record`, of a 1-RTT packet with a Sent record.
+    fn stream_tx(&mut self, record: StreamTx) {
+        let data = Space::Data.index() as u8;
+        assert!(
+            self.sent.contains_key(&(data, record.pn)),
+            "a StreamTx record of a packet without a Sent record: {record:?}"
+        );
+        self.tx.entry(record.pn).or_default().push(record);
+    }
+
+    /// Reads TxSummary record `record`: one write after the last, with an ack-eliciting packet for
+    /// each Sent record since the last.
+    fn tx_summary(&mut self, record: &TxSummary) {
+        let last = self.write_count.unwrap_or(self.base.write_count);
+        assert_eq!(record.write_count, last + 1, "{record:?}");
+        self.write_count = Some(record.write_count);
+        assert_eq!(
+            u64::from(record.ack_eliciting),
+            self.unsummarized,
+            "a TxSummary against the Sent records of its attempt: {record:?}"
+        );
+        assert!(record.packets >= record.ack_eliciting, "{record:?}");
+        self.unsummarized = 0;
+        self.ack_only_summaries += usize::from(record.ack_eliciting == 0);
+        let sums = [
+            u64::from(record.packets),
+            u64::from(record.bytes),
+            u64::from(record.ack_eliciting),
+        ];
+        for (sum, add) in self.summed.iter_mut().zip(sums) {
+            *sum += add;
+        }
     }
 
     fn ack_frame(&mut self, group: &Group, epoch: Instant) {
@@ -2060,6 +2408,158 @@ impl Ledger {
             frame.newly_acked_tx_seq,
             first_tx_seq,
         ));
+        self.frame = Some(FrameBook {
+            space,
+            outcomes,
+            progress: Vec::new(),
+            acks: Vec::new(),
+        });
+    }
+
+    /// Returns what the StreamTx records of `frame`'s packets say it delivered.
+    fn oracle(&self, frame: &FrameBook) -> Oracle {
+        let mut oracle = Oracle::default();
+        let mut late = Vec::new();
+        let mut newly = Vec::new();
+        for &(pn, o) in &frame.outcomes {
+            match o.kind {
+                outcome::ACKED_AFTER_LOSS => late.push(pn),
+                outcome::ACKED => newly.push(pn),
+                _ => {}
+            }
+        }
+        newly.sort_unstable();
+        let mut seen: BTreeMap<u64, Ranges> = BTreeMap::new();
+        // The bytes each packet acknowledged after loss first delivered, with its number.
+        let mut late_fresh: Vec<(u64, Range<u64>, u64)> = Vec::new();
+        let passes = late.iter().map(|&pn| (pn, true));
+        for (pn, after_loss) in passes.chain(newly.iter().map(|&pn| (pn, false))) {
+            for tx in self.tx.get(&pn).into_iter().flatten() {
+                let book = self
+                    .streams
+                    .get(&tx.id)
+                    .unwrap_or_else(|| panic!("a StreamTx record of another stream: {tx:?}"));
+                let range = tx.offset..tx.offset + u64::from(tx.len);
+                let retx = tx.flags & stream::RETX != 0;
+                if !after_loss {
+                    oracle.newly.insert(tx.id);
+                    oracle.same_frame |= retx
+                        && late_fresh.iter().any(|(id, r, late_pn)| {
+                            *id == tx.id
+                                && *late_pn < pn
+                                && r.start < range.end
+                                && range.start < r.end
+                        });
+                }
+                let seen = seen.entry(tx.id).or_insert_with(|| book.delivered.clone());
+                for part in seen.missing(range) {
+                    seen.add(part.clone());
+                    if after_loss {
+                        late_fresh.push((tx.id, part.clone(), pn));
+                    } else if retx {
+                        *oracle.retx.entry(tx.id).or_default() += part.end - part.start;
+                    }
+                    oracle.fresh.entry(tx.id).or_default().add(part);
+                }
+            }
+        }
+        oracle
+    }
+
+    /// Checks the stream records of the last ACK frame, if any, against what its Outcomes and the
+    /// StreamTx records of their packets say it delivered, then takes them into the streams'.
+    fn close_frame(&mut self) {
+        let Some(frame) = self.frame.take() else {
+            return;
+        };
+        if self.mask & mask::STREAM_PROGRESS == 0 {
+            assert!(frame.progress.is_empty(), "{frame:?}");
+        }
+        if self.mask & mask::VERBOSE == 0 {
+            assert!(frame.acks.is_empty(), "{frame:?}");
+        }
+        if frame.progress.is_empty() && frame.acks.is_empty() {
+            return;
+        }
+        assert_eq!(usize::from(frame.space), Space::Data.index(), "{frame:?}");
+        let data = Space::Data.index() as u8;
+        let kinds: BTreeMap<u64, u8> = frame
+            .outcomes
+            .iter()
+            .filter(|(_, o)| o.kind != outcome::LOST)
+            .map(|&(pn, o)| (pn, o.kind))
+            .collect();
+        // After a gap, a packet sent before it has no StreamTx records to compute from.
+        let known = self.mask & STREAMS == STREAMS
+            && kinds.keys().all(|&pn| self.sent.contains_key(&(data, pn)));
+        let oracle = known.then(|| self.oracle(&frame));
+        let mut fresh: BTreeMap<u64, Ranges> = BTreeMap::new();
+        for (i, ack) in frame.acks.iter().enumerate() {
+            let range = ack.offset..ack.offset + u64::from(ack.len);
+            assert!(ack.len > 0, "{ack:?}");
+            let book = self
+                .streams
+                .get_mut(&ack.id)
+                .unwrap_or_else(|| panic!("a StreamAck record of another stream: {ack:?}"));
+            assert_eq!(
+                book.delivered.missing(range.clone()),
+                vec![range.clone()],
+                "a StreamAck record of bytes delivered before: {ack:?}"
+            );
+            book.delivered.add(range.clone());
+            fresh.entry(ack.id).or_default().add(range);
+            if known {
+                let after_loss = ack.flags & stream::AFTER_LOSS != 0;
+                let expected = if after_loss {
+                    outcome::ACKED_AFTER_LOSS
+                } else {
+                    outcome::ACKED
+                };
+                assert_eq!(kinds.get(&ack.pn), Some(&expected), "{ack:?}");
+            }
+            if let Some(next) = frame.acks.get(i + 1)
+                && ack.len == u16::MAX
+                && (next.id, next.pn, next.offset) == (ack.id, ack.pn, ack.offset + 65_535)
+            {
+                self.long_runs += 1;
+            }
+        }
+        let mut ids = BTreeSet::new();
+        for record in &frame.progress {
+            assert!(
+                ids.insert(record.id),
+                "two StreamProgress records of one stream"
+            );
+            let book = self
+                .streams
+                .get_mut(&record.id)
+                .unwrap_or_else(|| panic!("a StreamProgress record of another stream: {record:?}"));
+            if let Some(oracle) = &oracle {
+                let retx = oracle.retx.get(&record.id).copied().unwrap_or(0);
+                assert_eq!(
+                    record.retx_acked - book.retx_acked,
+                    retx,
+                    "retransmitted bytes acknowledged by the frame, against the oracle: {record:?}"
+                );
+                assert_eq!(
+                    record.flags & progress::NEWLY_ACKED != 0,
+                    oracle.newly.contains(&record.id),
+                    "{record:?}"
+                );
+            }
+            book.retx_acked = record.retx_acked;
+            book.progress = Some(*record);
+        }
+        if let Some(oracle) = oracle {
+            assert_eq!(
+                fresh, oracle.fresh,
+                "the frame's StreamAck intervals against the bytes it first delivered"
+            );
+            for id in oracle.fresh.keys() {
+                assert!(ids.contains(id), "no StreamProgress record of stream {id}");
+            }
+            self.same_frame += usize::from(oracle.same_frame);
+        }
     }
 
     fn outcome(&mut self, space: u8, pn: u64, o: &Outcome) {
@@ -2116,13 +2616,30 @@ impl Ledger {
         }
     }
 
-    /// Checks the totals the records give against `conn`'s after the step at `now`, with `model`
-    /// through the step.
-    fn check(&self, conn: &Connection, model: &Model, now: Instant, scenario: &str) {
+    /// Checks the totals the records give against those of `peer`'s connection after the step at
+    /// `now`, with `model` through the step.
+    fn check(&self, peer: &Peer, model: &Model, now: Instant, scenario: &str) {
+        let conn = peer.conn();
+        assert_eq!(peer.sent.len() as u64, conn.tx_seq, "{scenario}: datagrams");
+        // The suite's connections count from their first packet, under bit 8 or 9.
+        let counts = self.mask & (mask::TX_SUMMARY | mask::DETAIL) != 0;
+        let writes = peer.probed.iter().filter(|a| a.datagrams > 0).count();
+        assert_eq!(
+            conn.tap.write_count(),
+            if counts { writes as u64 } else { 0 },
+            "{scenario}: the write count against the attempts that sent"
+        );
+        if !counts {
+            assert_eq!(
+                conn.tap.ack_eliciting(),
+                0,
+                "{scenario}: the send bit alone counts no ack-eliciting packet"
+            );
+        }
         if self.pending_gap {
             return;
         }
-        let totals = totals(conn);
+        let totals = totals(conn, self.streams.values().map(|book| book.id));
         let (bytes_acked, stale) = self.bytes_acked;
         if !stale {
             assert_eq!(bytes_acked, totals.acked, "{scenario}: bytes acknowledged");
@@ -2168,6 +2685,80 @@ impl Ledger {
                 }
             }
         }
+        if counts {
+            assert_eq!(
+                self.base.ack_eliciting + self.sent_count,
+                totals.ack_eliciting,
+                "{scenario}: ack-eliciting packets against the Sent records"
+            );
+        }
+        if self.mask & mask::DETAIL != 0 {
+            assert_eq!(
+                self.sent_prefix.last().copied().unwrap_or(0),
+                totals.bytes,
+                "{scenario}: the datagrams' bytes"
+            );
+        }
+        if self.mask & mask::TX_SUMMARY != 0 {
+            let base = [self.base.packets, self.base.bytes, self.base.ack_eliciting];
+            let summed: Vec<u64> = base.iter().zip(self.summed).map(|(b, s)| b + s).collect();
+            assert_eq!(
+                summed,
+                [totals.packets, totals.bytes, totals.ack_eliciting],
+                "{scenario}: the TxSummary records' packets, bytes and ack-eliciting packets"
+            );
+            assert_eq!(
+                self.write_count.unwrap_or(self.base.write_count),
+                totals.write_count,
+                "{scenario}: the last TxSummary's write count"
+            );
+            assert_eq!(self.unsummarized, 0, "{scenario}: Sent records after it");
+        }
+        if self.mask & STREAMS == STREAMS {
+            self.check_streams(conn, scenario);
+        }
+    }
+
+    /// Checks each of the suite's streams of `conn` against its records: the union of its
+    /// StreamAck intervals is the bytes it holds acknowledged, and its last StreamProgress record
+    /// has its `acked_end` and `retx_acked`; a released stream's says its FIN and every byte is
+    /// acknowledged.
+    fn check_streams(&self, conn: &Connection, scenario: &str) {
+        for (id, book) in &self.streams {
+            let Some(buf) = conn.stream_send_buf(book.id) else {
+                let Some(record) = book.progress else {
+                    assert!(
+                        self.gaps > 0,
+                        "{scenario}: stream {id} released without a record"
+                    );
+                    continue;
+                };
+                assert_ne!(
+                    record.flags & progress::FIN_ACKED,
+                    0,
+                    "{scenario}: {record:?}"
+                );
+                assert_eq!(record.acked_end, record.sent_end, "{scenario}: {record:?}");
+                assert_eq!(
+                    book.delivered,
+                    Ranges(vec![0..record.acked_end]),
+                    "{scenario}: stream {id}'s StreamAck intervals"
+                );
+                continue;
+            };
+            assert_eq!(
+                book.delivered,
+                Ranges::delivered(buf),
+                "{scenario}: stream {id}'s StreamAck intervals against its bytes acknowledged"
+            );
+            if let Some(record) = book.progress {
+                assert_eq!(
+                    (record.acked_end, record.retx_acked),
+                    (buf.acked_end(), buf.retx_acked()),
+                    "{scenario}: stream {id}'s last StreamProgress record"
+                );
+            }
+        }
     }
 }
 
@@ -2193,7 +2784,7 @@ struct Book {
     before: Totals,
 }
 
-/// A pair whose connections write [`SUITE_MASK`]'s records from their first packet, with an
+/// A pair whose connections write the records of a mask from their first packet, with an
 /// application on each side, reconciled after every step.
 struct Suite {
     name: &'static str,
@@ -2204,18 +2795,22 @@ struct Suite {
 }
 
 impl Suite {
-    fn new(name: &'static str, config: PairConfig) -> Self {
+    fn new(name: &'static str, config: PairConfig, mask: u16) -> Self {
         let (_, mut pair) = start(config);
         for peer in [&mut pair.client, &mut pair.server] {
-            peer.tap_mask = SUITE_MASK;
+            peer.tap_mask = mask;
             peer.probe = Some(limited);
         }
-        pair.client.conn_mut().set_tap_mask(SUITE_MASK);
+        pair.client.conn_mut().set_tap_mask(mask);
+        let mut books: [Book; 2] = Default::default();
+        for book in &mut books {
+            book.ledger.mask = mask;
+        }
         Self {
             name,
             pair,
             apps: Default::default(),
-            books: Default::default(),
+            books,
         }
     }
 
@@ -2244,9 +2839,9 @@ impl Suite {
             }
             book.model.advance(&peer.probed);
             book.ledger.drain(peer, &book.before, &book.model, now);
-            let conn = peer.conn();
-            book.ledger.check(conn, &book.model, now, self.name);
-            book.before = totals(conn);
+            book.ledger.check(peer, &book.model, now, self.name);
+            let streams = book.ledger.streams.values().map(|book| book.id);
+            book.before = totals(peer.conn(), streams);
         }
     }
 
@@ -2299,6 +2894,8 @@ impl Suite {
             .open_stream(Dir::Uni, ORDER)
             .unwrap();
         self.apps[1].write(id, pattern(len), true);
+        let streams = &mut self.books[1].ledger.streams;
+        streams.insert(id.into_inner(), StreamBook::new(id));
         id
     }
 
@@ -2311,6 +2908,8 @@ impl Suite {
             .open_stream(Dir::Uni, ORDER)
             .unwrap();
         self.apps[0].write(id, pattern(len), true);
+        let streams = &mut self.books[0].ledger.streams;
+        streams.insert(id.into_inner(), StreamBook::new(id));
         id
     }
 
@@ -2376,12 +2975,16 @@ fn turned_idle_without_sending(probed: &[Probed]) -> bool {
 
 #[test]
 fn the_records_reconcile_through_loss_and_reordering() {
+    MASKS.into_iter().for_each(loss_and_reordering);
+}
+
+fn loss_and_reordering(mask: u16) {
     let mut config = Setup::default().pair();
     // Jitter reorders the server's packets, so that the packet threshold declares some lost
     // before they arrive and are acknowledged, and reorders the client's ACKs.
     config.to_client.jitter = 15 * MS;
     config.to_server.jitter = 15 * MS;
-    let mut suite = Suite::new("loss and reorder", config);
+    let mut suite = Suite::new("loss and reorder", config, mask);
     suite.handshake();
     let lost = suite.pair.to_client.sent() + 20;
     suite.pair.to_client.set_loss(Loss::Drop(vec![lost]));
@@ -2396,10 +2999,36 @@ fn the_records_reconcile_through_loss_and_reordering() {
         "a late ACK of a lost packet"
     );
     assert!(suite.pair.to_server.reordered() > 0, "a reordered ACK");
+
+    // With a wider jitter on the server's packets, an original declared lost can arrive just
+    // before its retransmission, and one ACK frame then newly acknowledges the retransmission and
+    // acknowledges the original after loss.
+    let mut same_frame = 0;
+    for seed in 7..10 {
+        let mut config = Setup::default().pair();
+        config.seed = seed;
+        config.to_client.jitter = 30 * MS;
+        config.to_server.jitter = 15 * MS;
+        let mut suite = Suite::new("loss and wider reorder", config, mask);
+        suite.handshake();
+        let id = suite.server_writes(300_000);
+        suite.deliver(id, 300_000);
+        same_frame += suite.server().same_frame;
+    }
+    if mask & mask::VERBOSE != 0 {
+        assert!(
+            same_frame > 0,
+            "an ACK frame acknowledging a declared-lost original and its retransmission"
+        );
+    }
 }
 
 #[test]
 fn the_records_reconcile_through_a_handshake_pto_acknowledged_with_one_rtt_data() {
+    MASKS.into_iter().for_each(handshake_pto);
+}
+
+fn handshake_pto(mask: u16) {
     // The server's first flight is lost and the 1-RTT data it sends just after is not; its PTO
     // sends the flight again, and the client acknowledges the retransmitted Handshake packet and
     // the earlier 1-RTT packet in one datagram.
@@ -2411,7 +3040,7 @@ fn the_records_reconcile_through_a_handshake_pto_acknowledged_with_one_rtt_data(
     let flight = dry.server.sent.len();
     let mut config = config;
     config.to_client.loss = Loss::Drop((0..flight).collect());
-    let mut suite = Suite::new("handshake PTO", config);
+    let mut suite = Suite::new("handshake PTO", config, mask);
     let limit = suite.pair.now + Duration::from_secs(1);
     assert!(suite.run_until(limit, |pair| pair.server.conn.is_some()));
     suite.server_writes(3_000);
@@ -2435,7 +3064,11 @@ fn the_records_reconcile_through_a_handshake_pto_acknowledged_with_one_rtt_data(
 
 #[test]
 fn the_records_reconcile_through_app_limited_transitions() {
-    let mut suite = Suite::new("app-limited transitions", Setup::default().pair());
+    MASKS.into_iter().for_each(app_limited_transitions);
+}
+
+fn app_limited_transitions(mask: u16) {
+    let mut suite = Suite::new("app-limited transitions", Setup::default().pair(), mask);
     suite.handshake();
     suite.run(100 * MS);
     for _ in 0..2 {
@@ -2473,10 +3106,14 @@ fn the_records_reconcile_through_app_limited_transitions() {
 
 #[test]
 fn the_records_reconcile_through_ack_only_packets() {
+    MASKS.into_iter().for_each(ack_only_packets);
+}
+
+fn ack_only_packets(mask: u16) {
     let mut config = Setup::default().pair();
     // The upload arrives a packet at a time, so that the server acknowledges it often.
     config.to_server.rate = Some(2_000_000);
-    let mut suite = Suite::new("ACK-only packets", config);
+    let mut suite = Suite::new("ACK-only packets", config, mask);
     suite.handshake();
     // The server acknowledges the client's upload in ACK-only packets, one of them lost; a
     // server write then has the client acknowledge the rest.
@@ -2500,11 +3137,19 @@ fn the_records_reconcile_through_ack_only_packets() {
         "ACK-only datagrams: {datagrams} sent, {} with a Sent record",
         tracked.len()
     );
+    if mask & mask::TX_SUMMARY != 0 {
+        assert!(suite.server().ack_only_summaries > 0, "an ACK-only write");
+    }
 }
 
 #[cfg(feature = "aws-lc-rs")]
 #[test]
 fn the_records_reconcile_through_a_padded_ack_only_initial() {
+    MASKS.into_iter().for_each(padded_ack_only_initial);
+}
+
+#[cfg(feature = "aws-lc-rs")]
+fn padded_ack_only_initial(mask: u16) {
     // A ServerHello that takes two Initial packets, the second lost with the Handshake flight:
     // the client acknowledges the first in a padded ACK-only Initial packet, which the server
     // acknowledges.
@@ -2514,7 +3159,7 @@ fn the_records_reconcile_through_a_padded_ack_only_initial() {
     };
     let mut config = setup.pair();
     config.to_client.loss = Loss::Drop((1..4).collect());
-    let mut suite = Suite::new("a padded ACK-only Initial acknowledged", config);
+    let mut suite = Suite::new("a padded ACK-only Initial acknowledged", config, mask);
     suite.handshake();
     suite.run(Duration::from_secs(1));
     let initial = suite.pair.client.conn().recovery.space(Space::Initial);
@@ -2526,7 +3171,7 @@ fn the_records_reconcile_through_a_padded_ack_only_initial() {
     // One still in flight when the client's Initial keys go.
     let mut config = setup.pair();
     config.to_client.loss = Loss::Drop((1..20).collect());
-    let mut suite = Suite::new("a padded ACK-only Initial dropped", config);
+    let mut suite = Suite::new("a padded ACK-only Initial dropped", config, mask);
     let limit = suite.pair.now + Duration::from_secs(1);
     assert!(suite.run_until(limit, |pair| padded_initial_in_flight(pair.client.conn())));
     let now = suite.pair.now;
@@ -2538,12 +3183,16 @@ fn the_records_reconcile_through_a_padded_ack_only_initial() {
 
 #[test]
 fn the_records_reconcile_through_an_ack_frame_past_65535_bytes() {
+    MASKS.into_iter().for_each(ack_frame_past_65535_bytes);
+}
+
+fn ack_frame_past_65535_bytes(mask: u16) {
     let wide = config(|c| c.max_data(1 << 40).max_stream_data_uni(1 << 30));
     let setup = Setup {
         client_transport: wide,
         ..Setup::default()
     };
-    let mut suite = Suite::new("one frame past 65,535 B", setup.pair());
+    let mut suite = Suite::new("one frame past 65,535 B", setup.pair(), mask);
     suite.handshake();
     // The client acknowledges each flight, which arrives at once, in one ACK frame; once the
     // window is wide, a flight is more than 65,535 B of the stream.
@@ -2552,11 +3201,18 @@ fn the_records_reconcile_through_an_ack_frame_past_65535_bytes() {
     suite.deliver(id, len);
     let largest = suite.server().frames.iter().map(|frame| frame.2).max();
     assert!(largest > Some(65_535), "{largest:?}");
+    if mask & mask::VERBOSE != 0 {
+        assert!(suite.server().long_runs > 0, "a run past 65,535 B");
+    }
 }
 
 #[test]
 fn the_records_reconcile_after_an_overflow() {
-    let mut suite = Suite::new("overflow", Setup::default().pair());
+    MASKS.into_iter().for_each(overflow);
+}
+
+fn overflow(mask: u16) {
+    let mut suite = Suite::new("overflow", Setup::default().pair(), mask);
     suite.handshake();
     let len = 100_000;
     let id = suite.server_writes(len);
@@ -2591,7 +3247,7 @@ fn the_records_reconcile_after_an_overflow() {
     };
     let mut config = setup.pair();
     config.to_client.rate = Some(2_000_000);
-    let mut suite = Suite::new("overflow after an attempt that sent nothing", config);
+    let mut suite = Suite::new("overflow after an attempt that sent nothing", config, mask);
     suite.handshake();
     suite.run(100 * MS);
     let server = suite.pair.server.conn();

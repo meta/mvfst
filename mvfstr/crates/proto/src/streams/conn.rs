@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
+use std::ops::Range;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -70,6 +71,12 @@ use crate::flow_control::StreamRecvFlow;
 use crate::recovery::sent::ControlKind;
 use crate::recovery::sent::SentFrame;
 use crate::sources::delivery::IncrementalValue;
+use crate::tap::StreamAck;
+use crate::tap::StreamProgress;
+use crate::tap::StreamStage;
+use crate::tap::mask;
+use crate::tap::progress;
+use crate::tap::stream;
 
 /// The bytes an incremental stream is served per turn: about one packet's payload.
 const QUANTUM: u64 = 1200;
@@ -348,6 +355,80 @@ pub(crate) fn dir_index(dir: Dir) -> usize {
     match dir {
         Dir::Bi => 0,
         Dir::Uni => 1,
+    }
+}
+
+/// A run of one stream's bytes that one ACK frame acknowledged, as it reaches the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Delivery {
+    pub(crate) id: StreamId,
+    /// The first byte.
+    pub(crate) offset: u64,
+    /// The bytes.
+    pub(crate) len: u64,
+    /// Whether the run ends with the FIN.
+    pub(crate) fin: bool,
+    /// Whether its frames had the retransmission bit.
+    pub(crate) retx: bool,
+    /// Whether their packets were acknowledged after they were declared lost.
+    pub(crate) after_loss: bool,
+    /// The packet number of the packet whose frame started the run.
+    pub(crate) pn: u64,
+}
+
+/// Applies `run`, of `len` bytes, to `buf` as [`SendBuffer::on_ack_run`] does, and stages the
+/// stream tap's records of it in `stage` under its bits: under [`mask::STREAM_PROGRESS`], the
+/// bytes it credits to [`SendBuffer::retx_acked`] and the stream's StreamProgress values after it;
+/// under [`mask::VERBOSE`], a StreamAck record per interval it newly delivered.
+#[inline(never)]
+fn staged_ack(buf: &mut SendBuffer, run: &Delivery, len: usize, stage: &mut StreamStage) {
+    let credit = run.retx && !run.after_loss && stage.mask & mask::STREAM_PROGRESS != 0;
+    if stage.mask & mask::VERBOSE == 0 {
+        buf.on_ack_run(run.offset, len, run.fin, credit, None);
+    } else {
+        let first = stage.acks.len();
+        let flags = if run.retx { stream::RETX } else { 0 }
+            | if run.after_loss {
+                stream::AFTER_LOSS
+            } else {
+                0
+            };
+        let record = StreamAck {
+            id: run.id.into_inner(),
+            pn: run.pn,
+            flags,
+            ..StreamAck::default()
+        };
+        let mut newly = |interval: Range<u64>| stage.newly_delivered(record, interval);
+        buf.on_ack_run(run.offset, len, run.fin, credit, Some(&mut newly));
+        if run.fin
+            && let Some(last) = stage.acks.get_mut(first..).and_then(<[_]>::last_mut)
+        {
+            last.flags |= stream::FIN;
+        }
+    }
+    if stage.mask & mask::STREAM_PROGRESS != 0 {
+        let fin = if buf.fin_acked() {
+            progress::FIN_ACKED
+        } else {
+            0
+        };
+        let newly = if run.after_loss {
+            0
+        } else {
+            progress::NEWLY_ACKED
+        };
+        let record = StreamProgress {
+            id: run.id.into_inner(),
+            acked_end: buf.acked_end(),
+            sent_end: buf.sent_end(),
+            retx_acked: buf.retx_acked(),
+            t_recv: 0,
+            flags: fin | newly,
+            reserved: [0; 3],
+        };
+        let mark = stage.progress(buf.mark(), record);
+        buf.set_mark(mark);
     }
 }
 
@@ -1531,6 +1612,36 @@ impl<P: Prioritizer> StreamState<P> {
         let before = send.buf.acked_end();
         let len = usize::try_from(len).unwrap_or(usize::MAX);
         send.buf.on_ack(offset, len, fin);
+        let after = send.buf.acked_end();
+        let all_acked = send.buf.is_acked();
+        let progress = send.buf.take_progress();
+        if after > before
+            && let Some(acked) = &mut self.acked
+        {
+            acked.record(id, after);
+        }
+        if all_acked {
+            let _ = stream.on_all_acked();
+        }
+        if progress {
+            stream.mark(Edge::Progress);
+        }
+    }
+
+    /// Records that the packets carrying `run` were acknowledged, as
+    /// [`on_stream_acked`](Self::on_stream_acked) does, and stages the stream tap's records of
+    /// the run in `stage`.
+    pub(crate) fn on_stream_acked_staged(&mut self, run: &Delivery, stage: &mut StreamStage) {
+        let id = run.id;
+        let Some(mut stream) = self.streams.stream(id) else {
+            return;
+        };
+        let Some(send) = stream.data_mut().send.as_mut() else {
+            return;
+        };
+        let before = send.buf.acked_end();
+        let len = usize::try_from(run.len).unwrap_or(usize::MAX);
+        staged_ack(&mut send.buf, run, len, stage);
         let after = send.buf.acked_end();
         let all_acked = send.buf.is_acked();
         let progress = send.buf.take_progress();
@@ -2941,6 +3052,7 @@ mod tests {
                 offset,
                 len: 1200,
                 fin: false,
+                retx: false,
             }]);
         }
         let counted = census::read();

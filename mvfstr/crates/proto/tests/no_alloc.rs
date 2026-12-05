@@ -82,6 +82,7 @@ use mvfstr_proto::streams::send_buf::FrameKind;
 use mvfstr_proto::streams::send_buf::FrameWriter;
 use mvfstr_proto::streams::send_buf::SendBuffer;
 use mvfstr_proto::tap;
+use mvfstr_proto::tap::TapRecord;
 use mvfstr_proto::testing::Loss;
 use mvfstr_proto::testing::Pair;
 use mvfstr_proto::testing::PairConfig;
@@ -800,6 +801,8 @@ struct Driver {
     tap: TapBuf,
     /// The groups drained from it.
     drained: usize,
+    /// The records drained from it of runs an ACK frame deferred.
+    deferred: usize,
 }
 
 impl Driver {
@@ -816,6 +819,7 @@ impl Driver {
             paced: 0,
             tap: TapBuf::default(),
             drained: 0,
+            deferred: 0,
         }
     }
 
@@ -896,9 +900,16 @@ impl Driver {
                 }
             }
         }
-        let (tap, drained) = (&mut self.tap, &mut self.drained);
+        let (tap, drained, deferred) = (&mut self.tap, &mut self.drained, &mut self.deferred);
         self.census.count(Side::Server, || {
-            tap.drain(|records, _| *drained += tap::groups(records).count());
+            tap.drain(|records, _| {
+                for group in tap::groups(records) {
+                    *drained += 1;
+                    if group.header.kind == tap::kind::STREAM_ACK {
+                        *deferred += deferred_records(group.payload);
+                    }
+                }
+            });
         });
     }
 
@@ -1087,6 +1098,7 @@ impl Bulk {
         });
         driver.census.on = true;
         driver.drained = 0;
+        driver.deferred = 0;
         let (start, consumed, before) = (sent(&pair), self.consumed(), pair.server.conn().stats());
         let begun = pair.now;
         driver.run_until(&mut pair, &mut |side, conn| self.run(side, conn), |pair| {
@@ -1109,6 +1121,7 @@ impl Bulk {
             lost: after.lost_packets - before.lost_packets,
             elapsed: pair.now - begun,
             drained: driver.drained,
+            deferred: driver.deferred,
         }
     }
 }
@@ -1125,6 +1138,19 @@ fn open_bulk_streams(pair: &mut Pair, count: usize, order: SendOrder) -> Vec<Bul
             consumed: 0,
         })
         .collect()
+}
+
+/// Returns the StreamAck records in `payload` with the retransmission bit, of packets newly
+/// acknowledged: the records of runs that their ACK frame deferred.
+fn deferred_records(payload: &[u8]) -> usize {
+    let (records, _) = payload.as_chunks::<{ tap::StreamAck::SIZE }>();
+    records
+        .iter()
+        .filter(|record| {
+            let flags = tap::StreamAck::decode(*record).flags;
+            flags & (tap::stream::RETX | tap::stream::AFTER_LOSS) == tap::stream::RETX
+        })
+        .count()
 }
 
 /// Returns a pair whose handshake is complete and whose connections have gone quiet.
@@ -1153,10 +1179,19 @@ struct Window {
     elapsed: Duration,
     /// The instrumentation groups drained while it was on.
     drained: usize,
+    /// The records drained while it was on of runs an ACK frame deferred.
+    deferred: usize,
 }
 
 /// The mask of the census with instrumentation: the base bits and the send bit.
 const TAP_MASK: u16 = tap::mask::BASE | tap::mask::SENT;
+/// [`TAP_MASK`] with the stream records.
+const STREAM_MASK: u16 = TAP_MASK | tap::mask::STREAM_PROGRESS | tap::mask::VERBOSE;
+/// Every record bit: [`STREAM_MASK`] with the receive timestamps, the TxSummary records and the
+/// DETAIL extensions.
+const FULL_MASK: u16 = STREAM_MASK | tap::mask::RECV_TS | tap::mask::TX_SUMMARY | tap::mask::DETAIL;
+/// The masks of the bulk censuses.
+const CENSUS_MASKS: [u16; 4] = [0, TAP_MASK, STREAM_MASK, FULL_MASK];
 
 /// Runs the census of a bulk transfer on one stream, as [`Bulk::census`] does, with the server's
 /// instrumentation mask at `mask`.
@@ -1174,7 +1209,7 @@ fn lose_one_in_100(pair: &mut Pair) {
 
 #[test]
 fn census_bulk_send_with_ack_processing_allocates_nothing() {
-    for mask in [0, TAP_MASK] {
+    for mask in CENSUS_MASKS {
         let window = bulk_census(connected(census_config()), Side::Server, 2000, 2000, mask);
         assert!(window.acks > 0, "the server processes ACKs");
         assert_eq!(window.drained > 0, mask != 0, "records with mask {mask:#x}");
@@ -1198,7 +1233,7 @@ fn census_bulk_receive_with_consume_in_batches_of_64() {
 
 #[test]
 fn census_a_loss_and_retransmit_cycle_allocates_nothing() {
-    for mask in [0, TAP_MASK] {
+    for mask in CENSUS_MASKS {
         let mut pair = connected(census_config());
         // The losses run through the warm-up and the counted packets.
         lose_one_in_100(&mut pair);
@@ -1209,6 +1244,11 @@ fn census_a_loss_and_retransmit_cycle_allocates_nothing() {
             window.lost
         );
         assert_eq!(window.drained > 0, mask != 0, "records with mask {mask:#x}");
+        assert_eq!(
+            window.deferred > 0,
+            mask & tap::mask::VERBOSE != 0,
+            "retransmitted runs deferred and recorded, mask {mask:#x}"
+        );
         assert_eq!(
             window.allocations, 0,
             "a loss and retransmit cycle, mask {mask:#x}"
