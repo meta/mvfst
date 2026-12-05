@@ -1466,6 +1466,21 @@ QuicTransportBaseLite::getStreamTransportInfo(StreamId id) const {
   };
 }
 
+quic::Expected<uint64_t, LocalErrorCode>
+QuicTransportBaseLite::getStreamNextOffsetToWrite(StreamId id) const {
+  const auto* stream = conn_->streamManager->getStreamIfExists(id);
+  if (!stream) {
+    return quic::make_unexpected(LocalErrorCode::STREAM_NOT_EXISTS);
+  }
+  if (isReceivingStream(conn_->nodeType, id)) {
+    return quic::make_unexpected(LocalErrorCode::INVALID_OPERATION);
+  }
+  // Once the FIN is sent, the legacy send path counts it as one more offset.
+  return std::min(
+      stream->nextOffsetToWrite(),
+      stream->finalWriteOffset.value_or(std::numeric_limits<uint64_t>::max()));
+}
+
 const quic::SocketAddress& QuicTransportBaseLite::getPeerAddress() const {
   return conn_->peerAddress;
 }

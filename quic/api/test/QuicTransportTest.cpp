@@ -5583,6 +5583,73 @@ TEST_F(QuicTransportTest, GetStreamTransportInfoAckDeliveryOffset) {
   EXPECT_EQ(*streamInfo->maybeLargestDeliverableOffset, 10);
 }
 
+TEST_F(QuicTransportTest, GetStreamNextOffsetToWrite) {
+  const auto nextOffsetToWrite = [this](StreamId streamId) {
+    const auto offset = transport_->getStreamNextOffsetToWrite(streamId);
+    CHECK(!offset.hasError());
+    return *offset;
+  };
+  auto& conn = transport_->getConnectionState();
+
+  for (const bool useUnifiedSendBuffer : {false, true}) {
+    SCOPED_TRACE(useUnifiedSendBuffer ? "unified send buffer" : "legacy");
+    conn.transportSettings.useUnifiedAppStreamSendBuffer = useUnifiedSendBuffer;
+    const auto streamId = transport_->createBidirectionalStream().value();
+    auto* stream = conn.streamManager->findStream(streamId);
+    ASSERT_NE(stream, nullptr);
+    ASSERT_EQ(stream->usesUnifiedSendBuffer(), useUnifiedSendBuffer);
+    EXPECT_EQ(nextOffsetToWrite(streamId), 0);
+
+    // The peer allows 10 of the 20 bytes written, then all of them.
+    stream->flowControlState.peerAdvertisedMaxOffset = 10;
+    ASSERT_FALSE(
+        transport_->writeChain(streamId, buildRandomInputData(20), false)
+            .hasError());
+    loopForWrites();
+    EXPECT_EQ(nextOffsetToWrite(streamId), 10);
+    stream->flowControlState.peerAdvertisedMaxOffset = 20;
+    stream->flowControlState.pendingBlockedFrame = false;
+    conn.streamManager->updateWritableStreams(*stream);
+    transport_->updateWriteLooper(true);
+    loopForWrites();
+    EXPECT_EQ(nextOffsetToWrite(streamId), 20);
+
+    // The FIN isn't counted, before or after it's sent.
+    ASSERT_FALSE(transport_->writeChain(streamId, nullptr, true).hasError());
+    EXPECT_EQ(nextOffsetToWrite(streamId), 20);
+    loopForWrites();
+    EXPECT_EQ(nextOffsetToWrite(streamId), 20);
+
+    // A reset discards the unsent bytes.
+    const auto resetStreamId = transport_->createBidirectionalStream().value();
+    auto* resetStream = conn.streamManager->findStream(resetStreamId);
+    ASSERT_NE(resetStream, nullptr);
+    resetStream->flowControlState.peerAdvertisedMaxOffset = 10;
+    ASSERT_FALSE(
+        transport_->writeChain(resetStreamId, buildRandomInputData(20), true)
+            .hasError());
+    loopForWrites();
+    EXPECT_EQ(nextOffsetToWrite(resetStreamId), 10);
+    ASSERT_FALSE(
+        transport_
+            ->resetStream(resetStreamId, GenericApplicationErrorCode::UNKNOWN)
+            .hasError());
+    EXPECT_EQ(nextOffsetToWrite(resetStreamId), 10);
+  }
+
+  // A stream this endpoint cannot send on, and one that doesn't exist.
+  const StreamId peerUnidirectionalStreamId = 0x02;
+  ASSERT_FALSE(
+      conn.streamManager->getStream(peerUnidirectionalStreamId).hasError());
+  EXPECT_EQ(
+      transport_->getStreamNextOffsetToWrite(peerUnidirectionalStreamId)
+          .error(),
+      LocalErrorCode::INVALID_OPERATION);
+  EXPECT_EQ(
+      transport_->getStreamNextOffsetToWrite(1000).error(),
+      LocalErrorCode::STREAM_NOT_EXISTS);
+}
+
 TEST_F(QuicTransportTest, GetStreamPacketsTxedMultipleBytes) {
   const uint64_t streamBytes = 10;
   const uint64_t lastByte = streamBytes - 1;

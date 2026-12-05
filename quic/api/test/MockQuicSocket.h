@@ -77,6 +77,11 @@ class MockQuicSocket : public QuicSocket {
       getStreamTransportInfo,
       (StreamId),
       (const));
+  MOCK_METHOD(
+      (quic::Expected<uint64_t, LocalErrorCode>),
+      getStreamNextOffsetToWrite,
+      (StreamId),
+      (const));
   MOCK_METHOD(Optional<std::string>, getAppProtocol, (), (const));
   MOCK_METHOD(void, setReceiveWindow, (StreamId, size_t));
   MOCK_METHOD(void, setSendBuffer, (StreamId, size_t, size_t));

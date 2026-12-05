@@ -318,6 +318,9 @@ class QuicTransportBaseLite : virtual public QuicSocketLite,
   [[nodiscard]] quic::Expected<StreamTransportInfo, LocalErrorCode>
   getStreamTransportInfo(StreamId id) const override;
 
+  [[nodiscard]] quic::Expected<uint64_t, LocalErrorCode>
+  getStreamNextOffsetToWrite(StreamId id) const override;
+
   [[nodiscard]] const QuicConnectionStateBase* getState() const override {
     return conn_.get();
   }

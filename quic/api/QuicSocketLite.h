@@ -896,6 +896,20 @@ class QuicSocketLite {
   getStreamTransportInfo(StreamId id) const = 0;
 
   /**
+   * The stream offset below which every byte written to the stream has been
+   * sent at least once. Retransmissions don't move it and the FIN isn't
+   * counted, so it's the number of new stream bytes sent so far. It reads two
+   * fields of the stream's state, so it's cheap enough to call while a packet
+   * is built. Returns STREAM_NOT_EXISTS for an unknown stream and
+   * INVALID_OPERATION for one this endpoint can't send on, or on a socket
+   * that doesn't track it.
+   */
+  [[nodiscard]] virtual quic::Expected<uint64_t, LocalErrorCode>
+  getStreamNextOffsetToWrite(StreamId /*id*/) const {
+    return quic::make_unexpected(LocalErrorCode::INVALID_OPERATION);
+  }
+
+  /**
    * Get the peer socket address
    */
   [[nodiscard]] virtual const quic::SocketAddress& getPeerAddress() const = 0;
