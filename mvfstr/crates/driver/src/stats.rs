@@ -336,7 +336,8 @@ conn_totals! {
     ack_timestamps_extended,
     /// `ack_receive_timestamps_received_draft`.
     ack_timestamps_draft,
-    /// Instrumentation records skipped because their buffer was full.
+    /// Instrumentation records skipped because they would have passed the driver's buffer cap:
+    /// one per skipped write (a start or write-start record skipped with its group counts once).
     tap_overflows,
     /// Datagrams dropped unsent (`datagram_write_dropped`).
     datagram_send_dropped,

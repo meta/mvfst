@@ -575,6 +575,17 @@ impl LossRecovery {
         summary
     }
 
+    /// Declares lost the outstanding packets of `space` carried by datagrams `tx`, as
+    /// [`on_tx_dropped`](Self::on_tx_dropped) does in every space.
+    pub fn on_tx_dropped_in(
+        &mut self,
+        space: Space,
+        tx: TxSeqRange,
+        on_event: impl FnMut(PacketEvent<'_>),
+    ) -> LossSummary {
+        self.spaces[space.index()].on_tx_dropped(tx, on_event)
+    }
+
     /// Returns the bytes in flight across the spaces, as the current path's congestion controller
     /// counts them: without the Data packets sent before the last new path or to the alternate
     /// path's address.

@@ -16,6 +16,7 @@ use std::time::Duration;
 use mvfstr_driver::RxProbe;
 use mvfstr_proto::CongestionControl;
 use mvfstr_proto::recovery::RecoveryConfig;
+use mvfstr_proto::tap;
 
 use crate::object::HEADER_LEN;
 
@@ -80,6 +81,30 @@ pub(crate) enum HandshakeKind {
     Resumed,
     /// A resumption with early data, the request sent in 0-RTT.
     ZeroRtt,
+}
+
+/// Which instrumentation records a server's connections write, which a null drain counts and
+/// discards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Tap {
+    /// None: the driver's buffer is passed, and every mask is 0.
+    #[default]
+    Off,
+    /// The base records, mask `0x000f`.
+    Base,
+    /// The base records and the Sent records, mask `0x001f`.
+    Send,
+}
+
+impl Tap {
+    /// Returns the mask each accepted connection gets.
+    pub(crate) fn mask(self) -> u16 {
+        match self {
+            Self::Off => 0,
+            Self::Base => tap::mask::BASE,
+            Self::Send => tap::mask::BASE | tap::mask::SENT,
+        }
+    }
 }
 
 /// The parsed flags.
@@ -161,6 +186,8 @@ pub struct Flags {
     /// Whether the server issues session tickets that allow early data and accepts early data on
     /// them.
     pub(crate) tickets: bool,
+    /// The instrumentation records the server's connections write.
+    pub(crate) tap: Tap,
 }
 
 /// The pacing tick mvfst tperf's `--pacing` sets, in µs.
@@ -217,6 +244,7 @@ impl Default for Flags {
             handshakes: None,
             handshake_kind: None,
             tickets: false,
+            tap: Tap::Off,
         }
     }
 }
@@ -260,10 +288,10 @@ impl Flags {
             }
         }
         // Only the server opens and ends streams, as in mvfst tperf, and only it takes
-        // `--tls_backend`, `--tickets`, a forward-only group, and a release hold, since the client
-        // never builds ahead. Only the client takes `--handshake_kind`, the handshakes it makes.
-        // The client takes `--num_streams`, `--object_rate` and `--object_size` too, with the
-        // server's values, to read what it receives and label its summary line.
+        // `--tls_backend`, `--tickets`, a forward-only group, `--tap`, and a release hold, since the
+        // client never builds ahead. Only the client takes `--handshake_kind`, the handshakes it
+        // makes. The client takes `--num_streams`, `--object_rate` and `--object_size` too, with
+        // the server's values, to read what it receives and label its summary line.
         if flags.mode == Mode::Client {
             if flags.bytes_per_stream != 0 {
                 return Err(FlagError::ServerOnly("bytes_per_stream"));
@@ -285,6 +313,9 @@ impl Flags {
             }
             if flags.handshake_kind.is_some() && flags.handshakes.is_none() {
                 return Err(FlagError::HandshakeKindNeedsHandshakes);
+            }
+            if flags.tap != Tap::Off {
+                return Err(FlagError::ServerOnly("tap"));
             }
         } else if flags.num_conns != 1 {
             return Err(FlagError::ClientOnly("num_conns"));
@@ -461,6 +492,14 @@ impl Flags {
                 })
             }
             "tickets" => self.tickets = bool_value()?,
+            "tap" => {
+                self.tap = match value {
+                    "off" => Tap::Off,
+                    "base" => Tap::Base,
+                    "send" => Tap::Send,
+                    _ => return Err(bad()),
+                }
+            }
             // glog's flags, which mvfst tperf needs to print its results.
             "minloglevel" | "v" => {}
             "logtostderr" => {
@@ -488,7 +527,7 @@ const BOOL_FLAGS: [&str; 11] = [
 ];
 
 /// The flags that take a value, which gflags also takes from the next argument.
-const VALUE_FLAGS: [&str; 33] = [
+const VALUE_FLAGS: [&str; 34] = [
     "mode",
     "host",
     "port",
@@ -520,6 +559,7 @@ const VALUE_FLAGS: [&str; 33] = [
     "rx_probe_us",
     "handshakes",
     "handshake_kind",
+    "tap",
     "minloglevel",
     "v",
 ];
@@ -711,12 +751,42 @@ mod tests {
             handshakes: None,
             handshake_kind: None,
             tickets: false,
+            tap: Tap::Off,
         };
         assert_eq!(flags, expected);
     }
 
     fn parse(args: &[&str]) -> Result<Flags, FlagError> {
         Flags::parse(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn the_tap_flag_takes_off_base_or_send_on_the_server_only() {
+        assert_eq!(parse(&[]).map(|flags| flags.tap), Ok(Tap::Off));
+        assert_eq!(parse(&["--tap=off"]).map(|flags| flags.tap), Ok(Tap::Off));
+        assert_eq!(parse(&["--tap=base"]).map(|flags| flags.tap), Ok(Tap::Base));
+        assert_eq!(
+            parse(&["--tap", "send"]).map(|flags| flags.tap),
+            Ok(Tap::Send)
+        );
+        assert_eq!(
+            parse(&["--tap=all"]),
+            Err(FlagError::BadValue {
+                flag: "tap".to_owned(),
+                value: "all".to_owned(),
+            })
+        );
+        for value in ["base", "send"] {
+            assert_eq!(
+                parse(&["--mode=client", &format!("--tap={value}")]),
+                Err(FlagError::ServerOnly("tap"))
+            );
+        }
+        assert!(parse(&["--mode=client", "--tap=off"]).is_ok());
+        assert_eq!(
+            [Tap::Off, Tap::Base, Tap::Send].map(Tap::mask),
+            [0, 0x000f, 0x001f]
+        );
     }
 
     #[test]
@@ -787,6 +857,7 @@ mod tests {
                 handshakes: None,
                 handshake_kind: None,
                 tickets: false,
+                tap: Tap::Off,
             }
         );
         let server = parse(&[

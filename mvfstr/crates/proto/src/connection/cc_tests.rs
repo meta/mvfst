@@ -1385,7 +1385,7 @@ fn datagrams_the_backend_dropped_are_lost_with_no_congestion_response() {
             end: start + u64::from(sent.datagrams),
         };
         let reason = DropReason::LocalQueue;
-        conn.on_tx_report(now, TxReport::Dropped { tx, reason });
+        conn.on_tx_report(now, TxReport::Dropped { tx, reason }, None);
         let stats = conn.stats();
         assert_eq!(
             (stats.tx_dropped_packets, stats.lost_packets),

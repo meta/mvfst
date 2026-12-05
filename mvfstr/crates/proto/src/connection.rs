@@ -905,19 +905,36 @@ impl<P: Prioritizer> Connection<P> {
     /// Applies a backend's report about datagrams this connection built: the packets of dropped
     /// datagrams are declared lost at once, without a congestion response, and counted as
     /// dropped rather than lost.
-    pub fn on_tx_report(&mut self, _now: Instant, report: TxReport) {
+    pub fn on_tx_report(&mut self, now: Instant, report: TxReport, tap: Option<&mut TapBuf>) {
         let TxReport::Dropped { tx, .. } = report else {
             return;
         };
+        let tap = self.tap.acks(tap);
+        let cx = self.tap_cx(now);
         let Self {
             recovery,
             sources,
             stats,
+            tap: state,
             ..
         } = self;
-        let lost = recovery.on_tx_dropped(tx, |event| {
-            sources.on_packet_event(None, event, LossCause::Dropped, None);
-        });
+        let lost = match tap {
+            None => recovery.on_tx_dropped(tx, |event| {
+                sources.on_packet_event(None, event, LossCause::Dropped, None);
+            }),
+            Some(buf) => {
+                let mut lost = LossSummary::default();
+                for space in Space::ALL {
+                    let mut writer = LossTap::new(state, buf, cx, cause::DROPPED);
+                    lost.merge(recovery.on_tx_dropped_in(space, tx, |event| {
+                        writer.on_event(&event);
+                        sources.on_packet_event(None, event, LossCause::Dropped, None);
+                    }));
+                    writer.finish(space);
+                }
+                lost
+            }
+        };
         stats.tx_dropped_packets += u64::from(lost.lost_packets);
     }
 
@@ -1647,6 +1664,7 @@ impl<P: Prioritizer> Connection<P> {
             dropped.1.wrapping_sub(self.dgram_dropped_seen.1),
         );
         self.dgram_dropped_seen = dropped;
+        add(&mut self.counters.tap_overflows, self.tap.take_overflows());
     }
 
     /// Paces at the congestion controller's rate for the current window and RTT. An unpaced
@@ -2599,8 +2617,9 @@ pub struct ConnCounters {
     pub ack_timestamps_extended: u32,
     /// Those of both draft-02 forms (`ack_receive_timestamps_received_draft`).
     pub ack_timestamps_draft: u32,
-    /// Instrumentation records skipped because their buffer was full. Not counted, as the buffer
-    /// passed to a connection has no cap.
+    /// Instrumentation records skipped because they would have passed the cap of the buffer
+    /// passed to the connection (see [`tap`](crate::tap)): one per skipped write (a start or
+    /// write-start record skipped with its group counts once).
     pub tap_overflows: u32,
     /// RESET_STREAM frames this endpoint chose to send, by code: the application's resets, and
     /// those that answer the peer's STOP_SENDING without waiting for the application

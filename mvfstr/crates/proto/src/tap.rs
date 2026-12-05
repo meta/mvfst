@@ -45,6 +45,14 @@
 //! connection's next group, and a change between two non-zero masks does not set it. The first
 //! group a connection writes with bit 3 set comes after an AppLimited record with its current
 //! reason.
+//!
+//! # Overflow
+//!
+//! A [`TapBuf`] grows by doubling up to its cap. A group that would pass the cap is not written:
+//! it counts once in the writing connection's
+//! [`ConnCounters::tap_overflows`](crate::ConnCounters::tap_overflows), and that connection's next
+//! group that fits carries [`flags::GAP`]; under bit 3, that group is an AppLimited record with the
+//! reason the skipped records reached, as mvfst's tracker moves only on a write.
 
 use std::mem::offset_of;
 use std::mem::size_of;
@@ -56,6 +64,7 @@ use crate::Connection;
 use crate::recovery::Space;
 use crate::recovery::sent::PacketEvent;
 use crate::recovery::sent::SentFlags;
+use crate::recovery::sent::SentPacket;
 
 /// The mask bits of [`Connection::set_tap_mask`].
 pub mod mask {
@@ -666,20 +675,54 @@ pub const LAYOUTS: &[TapLayout] = &[
 
 /// The driver-owned buffer connections write their records into. It starts empty, so a host that
 /// never sets a mask never allocates for it, and keeps its capacity across drains.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TapBuf {
+    /// The area records are written into; its length is the bytes allocated so far.
     bytes: Vec<u8>,
+    /// The end of the bytes written: the last complete group, then the group being written.
+    end: usize,
     /// The end of the last complete group; bytes past it belong to a group being written.
     committed: usize,
+    cap: usize,
     high_water: usize,
     epoch: Option<Instant>,
     slot: u32,
     generation: u32,
+    /// Where the Sent group of the transmit attempt running starts, while it is the last group.
+    sent: Option<usize>,
+    /// Whether the group being written passed the cap.
+    over: bool,
     /// Whether a time of the group being written saturated.
     saturated: bool,
 }
 
+impl Default for TapBuf {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_CAP)
+    }
+}
+
 impl TapBuf {
+    /// The default cap: 1 MiB.
+    pub const DEFAULT_CAP: usize = 1 << 20;
+
+    /// Creates an empty buffer that holds at most `cap` bytes of records.
+    pub fn new(cap: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            end: 0,
+            committed: 0,
+            cap,
+            high_water: 0,
+            epoch: None,
+            slot: 0,
+            generation: 0,
+            sent: None,
+            over: false,
+            saturated: false,
+        }
+    }
+
     /// Tags the groups written from now on with the connection key `slot` and `generation`.
     pub fn set_conn(&mut self, slot: u32, generation: u32) {
         self.slot = slot;
@@ -699,6 +742,11 @@ impl TapBuf {
     /// Returns the bytes of the complete groups.
     pub fn len(&self) -> usize {
         self.committed
+    }
+
+    /// Returns the cap.
+    pub fn cap(&self) -> usize {
+        self.cap
     }
 
     /// Returns the buffer's allocated capacity.
@@ -735,9 +783,10 @@ impl TapBuf {
 
     /// Empties the buffer, keeping its capacity, and resets the epoch.
     pub fn clear(&mut self) {
-        self.bytes.clear();
+        self.end = 0;
         self.committed = 0;
         self.epoch = None;
+        self.sent = None;
     }
 }
 
@@ -835,10 +884,14 @@ pub(crate) struct TapState {
     mask: u16,
     /// [`GAP`], [`START`] and [`WRITE_START`] bits.
     pending: u8,
-    /// The reason of the last AppLimited record written, or [`UNKNOWN`].
+    /// The reason of the last AppLimited record written, or [`UNKNOWN`]. After an overflow, the
+    /// reason the skipped records reached, which the start record then carries.
     last_reason: u8,
     /// [`AckFrame::bytes_acked`] as of the last frame.
     bytes_acked: u64,
+    /// The records skipped since the connection's counters last took them: one per skipped write
+    /// (a start or write-start record skipped with its group counts once).
+    overflows: u32,
     /// The time and first tx_seq of the connection's transmit attempt running, under bit 3. It is
     /// the connection's, not the shared buffer's, so an attempt that a contained panic cut short
     /// leaves nothing that another connection's records read.
@@ -852,6 +905,7 @@ impl Default for TapState {
             pending: 0,
             last_reason: UNKNOWN,
             bytes_acked: 0,
+            overflows: 0,
             attempt: None,
         }
     }
@@ -890,10 +944,24 @@ impl TapState {
         }
     }
 
+    /// Returns the records skipped since the last call, one per skipped write (a start or
+    /// write-start record skipped with its group counts once), and starts counting from zero
+    /// again.
+    pub(crate) fn take_overflows(&mut self) -> u32 {
+        std::mem::take(&mut self.overflows)
+    }
+
     /// Returns what a transmit attempt reads of the mask, once for the attempt: `tap` when the
-    /// mask is not 0, else `None`.
-    pub(crate) fn for_attempt<'a>(&self, tap: Option<&'a mut TapBuf>) -> Option<&'a mut TapBuf> {
-        if self.mask == 0 { None } else { tap }
+    /// mask is not 0, else `None`, and whether the send bit is set.
+    pub(crate) fn for_attempt<'a>(
+        &self,
+        tap: Option<&'a mut TapBuf>,
+    ) -> (Option<&'a mut TapBuf>, bool) {
+        if self.mask == 0 {
+            (None, false)
+        } else {
+            (tap, self.mask & mask::SENT != 0)
+        }
     }
 
     /// Returns `tap` when an ACK bit of the mask is set, else `None`.
@@ -924,10 +992,17 @@ impl TapState {
     }
 
     /// Notes a transmit attempt starting at `now`, whose first datagram would be `tx_seq`, by a
-    /// connection whose reason is `reason`. Under bit 3, if the last reason written has the idle
-    /// bit, the attempt owes a write-start record ahead of its first group, as mvfst's write loop
-    /// clears its tracker at the start of every write.
-    pub(crate) fn attempt_start(&mut self, now: Instant, tx_seq: u64, reason: u8) {
+    /// connection whose reason is `reason`; its Sent records go in a new group. Under bit 3, if
+    /// the last reason written has the idle bit, the attempt owes a write-start record ahead of
+    /// its first group, as mvfst's write loop clears its tracker at the start of every write.
+    pub(crate) fn attempt_start(
+        &mut self,
+        buf: &mut TapBuf,
+        now: Instant,
+        tx_seq: u64,
+        reason: u8,
+    ) {
+        buf.sent = None;
         if self.mask & mask::APP_LIMITED == 0 {
             return;
         }
@@ -937,11 +1012,12 @@ impl TapState {
         }
     }
 
-    /// Ends the transmit attempt. Under bit 3, one that sent a datagram writes the records it
-    /// still owes, then an AppLimited record if its end reason `reason` differs from the last one
-    /// written; one that sent nothing writes neither, as mvfst makes no write when it has nothing
-    /// to send.
+    /// Ends the transmit attempt and its Sent group. Under bit 3, one that sent a datagram writes
+    /// the records it still owes, then an AppLimited record if its end reason `reason` differs
+    /// from the last one written; one that sent nothing writes neither, as mvfst makes no write
+    /// when it has nothing to send.
     pub(crate) fn attempt_end(&mut self, buf: &mut TapBuf, cx: Cx, reason: u8, sent: bool) {
+        buf.sent = None;
         if self.mask & mask::APP_LIMITED == 0 {
             return;
         }
@@ -963,6 +1039,10 @@ impl TapState {
         self.prefix(buf, cx, saved);
         if reason != self.last_reason {
             self.app_record(buf, cx.now, cx.tx_seq, reason, saved);
+        }
+        if buf.over {
+            self.overflow(buf, saved);
+            return;
         }
         buf.commit();
     }
@@ -1014,6 +1094,36 @@ impl TapState {
         self.last_reason = reason;
     }
 
+    /// Appends the Sent record of a packet sent at `time_sent` to the attempt's Sent group,
+    /// starting the group if another group came after it or the attempt has none yet. Each record
+    /// is visible once appended.
+    pub(crate) fn sent(&mut self, buf: &mut TapBuf, cx: Cx, time_sent: Instant, mut record: Sent) {
+        if let Some(start) = buf.sent {
+            buf.start(cx.now);
+            buf.saturated = false;
+            record.time_sent = buf.time(time_sent);
+            buf.push_record(&record);
+            if buf.over {
+                let saved = (self.pending, self.last_reason);
+                self.overflow(buf, saved);
+                return;
+            }
+            let len = u32::try_from(buf.end - start).unwrap_or(u32::MAX);
+            let at = start + offset_of!(GroupHeader, len);
+            buf.bytes[at..at + size_of::<u32>()].copy_from_slice(&len.to_le_bytes());
+            buf.bytes[start + offset_of!(GroupHeader, flags)] |= saturated(buf.saturated);
+            buf.commit();
+            return;
+        }
+        let open = self.begin(buf, cx, kind::SENT, NO_SPACE);
+        record.time_sent = buf.time(time_sent);
+        buf.push_record(&record);
+        let start = open.start;
+        if self.close(buf, open) {
+            buf.sent = Some(start);
+        }
+    }
+
     /// Writes the Dropped group of `space`, whose keys were discarded at `cx.now` with `bytes` of
     /// ack-eliciting packets in flight.
     pub(crate) fn dropped(&mut self, buf: &mut TapBuf, cx: Cx, space: Space, bytes: u64) {
@@ -1037,11 +1147,13 @@ impl TapState {
         self.open(buf, kind, space, saved)
     }
 
-    /// Opens a group of `kind` in `space` at the end of the buffer.
+    /// Opens a group of `kind` in `space` at the end of the buffer, which ends the attempt's
+    /// Sent group.
     fn open(&self, buf: &mut TapBuf, kind: u8, space: u8, saved: (u8, u8)) -> Open {
+        buf.sent = None;
         buf.saturated = false;
         let open = Open {
-            start: buf.bytes.len(),
+            start: buf.end,
             kind,
             space,
             flags: 0,
@@ -1053,10 +1165,13 @@ impl TapState {
 
     /// Writes the header of `open`, which carries the gap flag if the connection owes one.
     fn seal(&mut self, buf: &mut TapBuf, open: &Open) {
+        if buf.over {
+            return;
+        }
         let header = GroupHeader {
             slot: buf.slot,
             generation: buf.generation,
-            len: u32::try_from(buf.bytes.len() - open.start).unwrap_or(u32::MAX),
+            len: u32::try_from(buf.end - open.start).unwrap_or(u32::MAX),
             kind: open.kind,
             flags: open.flags | (self.pending & GAP) | saturated(buf.saturated),
             space: open.space,
@@ -1066,10 +1181,16 @@ impl TapState {
         header.encode(&mut buf.bytes[open.start..]);
     }
 
-    /// Completes `open` and makes it visible, with any start record written ahead of it.
-    pub(crate) fn close(&mut self, buf: &mut TapBuf, open: Open) {
+    /// Completes `open` and makes it visible, with any start record written ahead of it, and
+    /// returns true; if they passed the cap, skips them instead and returns false.
+    pub(crate) fn close(&mut self, buf: &mut TapBuf, open: Open) -> bool {
+        if buf.over {
+            self.overflow(buf, open.saved);
+            return false;
+        }
         self.seal(buf, &open);
         buf.commit();
+        true
     }
 
     /// Drops `open` and any start record written ahead of it, as if neither had begun.
@@ -1077,11 +1198,30 @@ impl TapState {
         self.rollback(buf, open.saved);
     }
 
+    /// Skips the groups that passed the cap: counts them once, and makes the connection's next
+    /// group carry the gap flag and, under bit 3, follow a start record with the reason the
+    /// skipped records reached.
+    fn overflow(&mut self, buf: &mut TapBuf, saved: (u8, u8)) {
+        let reached = self.last_reason;
+        self.rollback(buf, saved);
+        self.overflows = self.overflows.saturating_add(1);
+        self.pending |= GAP;
+        if self.mask & mask::APP_LIMITED != 0 {
+            // Not the connection's own reason: an attempt that sends nothing changes that, but
+            // not mvfst's tracker, which moves only on a write. A write-start record the skipped
+            // records held is in the reason they reached.
+            self.pending = (self.pending & !WRITE_START) | START;
+            self.last_reason = reached;
+        }
+    }
+
     /// Drops the bytes past the last complete group and restores the connection's pending flags
     /// and last reason to `saved`; a buffer left without records has no epoch again.
     fn rollback(&mut self, buf: &mut TapBuf, saved: (u8, u8)) {
         (self.pending, self.last_reason) = saved;
-        buf.bytes.truncate(buf.committed);
+        buf.end = buf.committed;
+        buf.over = false;
+        buf.sent = None;
         if buf.committed == 0 {
             buf.epoch = None;
         }
@@ -1103,28 +1243,80 @@ impl TapBuf {
     /// Starts writing at `now`: drops any bytes past the last complete group, and sets the epoch
     /// if the buffer has none.
     fn start(&mut self, now: Instant) {
-        self.bytes.truncate(self.committed);
+        self.end = self.committed;
+        self.over = false;
         self.epoch.get_or_insert(now);
     }
 
-    /// Appends `bytes` to the group being written.
+    /// Appends `bytes` to the group being written. Bytes that fit the area allocated are written
+    /// at once; the rest grow it, or mark the group over the cap. A group over the cap is dropped
+    /// whole, so what is written after the mark is never seen.
+    #[inline(always)]
     fn push(&mut self, bytes: &[u8]) {
-        self.bytes.extend_from_slice(bytes);
+        let end = self.end + bytes.len();
+        match self.bytes.get_mut(self.end..end) {
+            Some(area) => {
+                area.copy_from_slice(bytes);
+                self.end = end;
+            }
+            None => self.push_grow(bytes),
+        }
+    }
+
+    /// Appends `bytes` past the area allocated, unless that passes the cap, which marks the group
+    /// over it. The area doubles up to the cap.
+    #[cold]
+    #[inline(never)]
+    fn push_grow(&mut self, bytes: &[u8]) {
+        let end = self.end + bytes.len();
+        if self.over || end > self.cap {
+            self.over = true;
+            return;
+        }
+        let want = end.max(2 * self.bytes.len()).min(self.cap);
+        self.bytes.reserve_exact(want - self.bytes.len());
+        self.bytes.resize(want, 0);
+        self.bytes[self.end..end].copy_from_slice(bytes);
+        self.end = end;
+    }
+
+    /// Appends the 8 bytes of a record to the group being written, as [`push`](Self::push) does.
+    #[inline(always)]
+    fn push_word(&mut self, word: [u8; 8]) {
+        let end = self.end + word.len();
+        match self.bytes.get_mut(self.end..end) {
+            Some(area) => {
+                area.copy_from_slice(&word);
+                self.end = end;
+            }
+            None => self.push_word_grow(word),
+        }
+    }
+
+    /// Appends the 8 bytes of a record past the area allocated, as
+    /// [`push_grow`](Self::push_grow) does.
+    #[cold]
+    #[inline(never)]
+    fn push_word_grow(&mut self, word: [u8; 8]) {
+        self.push_grow(&word);
     }
 
     /// Appends `record` to the group being written.
+    #[inline(always)]
     fn push_record<R: TapRecord>(&mut self, record: &R) {
         self.push(&record.to_bytes()[..R::SIZE]);
     }
 
     /// Writes `record` at the start of the open group's payload, over the bytes pushed for it.
     fn put_lead<R: TapRecord>(&mut self, open: &Open, record: &R) {
-        record.encode(&mut self.bytes[open.start + GroupHeader::SIZE..]);
+        if !self.over {
+            record.encode(&mut self.bytes[open.start + GroupHeader::SIZE..]);
+        }
     }
 
     /// Makes every byte written visible.
     fn commit(&mut self) {
-        self.committed = self.bytes.len();
+        self.committed = self.end;
         self.high_water = self.high_water.max(self.committed);
     }
 
@@ -1190,6 +1382,8 @@ pub(crate) struct AckFacts {
 impl<'a> AckTap<'a> {
     /// Starts the AckFrame group of a frame received in `space` with Largest Acknowledged
     /// `largest_pn`.
+    // Out of line: inlined, it costs the receive path of connections without the ACK bits.
+    #[inline(never)]
     pub(crate) fn begin(
         state: &mut TapState,
         buf: &'a mut TapBuf,
@@ -1266,19 +1460,23 @@ impl AckWriter for AckTap<'_> {
         if !packet.flags.contains(SentFlags::ACK_ELICITING) {
             return;
         }
-        if kind == outcome::ACKED {
+        let flags = if kind == outcome::ACKED {
             if self.largest.is_none_or(|(pn, ..)| packet.pn > pn) {
                 self.largest = Some((packet.pn, packet.time_sent(), packet.tx_seq));
             }
             self.bytes += u64::from(packet.size);
-        }
+            // A packet acknowledged while outstanding was never dropped.
+            0
+        } else {
+            outcome_flags(packet)
+        };
         let outcome = Outcome {
             pn_delta: pn_delta(self.largest_pn, packet.pn),
             size: packet.size,
             kind,
-            flags: 0,
+            flags,
         };
-        self.buf.push(&outcome.word());
+        self.buf.push_word(outcome.word());
     }
 }
 
@@ -1324,7 +1522,7 @@ impl<'a> LossTap<'a> {
             pn_delta: pn_delta(*ref_pn, packet.pn),
             size: packet.size,
             kind: outcome::LOST,
-            flags: 0,
+            flags: outcome_flags(packet),
         };
         self.buf.push_record(&outcome);
     }
@@ -1349,6 +1547,11 @@ impl<'a> LossTap<'a> {
 /// Returns [`flags::TIME_SATURATED`] if `saturated`, else 0.
 fn saturated(saturated: bool) -> u8 {
     if saturated { flags::TIME_SATURATED } else { 0 }
+}
+
+/// Returns the flags of `packet`'s Outcome.
+fn outcome_flags(packet: &SentPacket<'_>) -> u8 {
+    if packet.dropped { outcome::DROPPED } else { 0 }
 }
 
 /// Returns `reference` less `pn`, saturating. Packet numbers are below 2^62, so the difference

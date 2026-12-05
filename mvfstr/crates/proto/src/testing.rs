@@ -473,7 +473,22 @@ pub struct Peer {
     pub tap: TapBuf,
     /// The mask each connection the peer starts or accepts from now on gets.
     pub tap_mask: u16,
+    /// What a test reads from the connection after each attempt the pair makes, if anything.
+    pub probe: Option<fn(&Connection) -> u8>,
+    /// Each attempt the pair made under [`probe`](Self::probe), with what the probe read.
+    pub probed: Vec<Probed>,
     rng: TestRng,
+}
+
+/// One attempt a [`Pair`] made, and what its peer's [`probe`](Peer::probe) read after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Probed {
+    /// When.
+    pub now: Instant,
+    /// The datagrams it sent.
+    pub datagrams: u16,
+    /// What the probe read.
+    pub after: u8,
 }
 
 /// A side's [`TlsHost`] and the steps it produced that the pair has not delivered yet.
@@ -521,6 +536,8 @@ impl Peer {
             tls: None,
             tap: TapBuf::default(),
             tap_mask: 0,
+            probe: None,
+            probed: Vec::new(),
             rng: TestRng::new(seed),
         }
     }
@@ -688,6 +705,7 @@ impl Pair {
             peer.events.clear();
             peer.sent.clear();
             peer.outcomes.clear();
+            peer.probed.clear();
             peer.drops.clear();
             peer.recvs.clear();
             if let Some(tls) = &mut peer.tls {
@@ -961,6 +979,13 @@ impl Pair {
                 Some(&mut peer.tap),
             );
             peer.outcomes.push(outcome);
+            if let Some(probe) = peer.probe {
+                peer.probed.push(Probed {
+                    now,
+                    datagrams: outcome.datagrams,
+                    after: probe(conn),
+                });
+            }
             if outcome.stop != Stop::BatchFull {
                 break;
             }

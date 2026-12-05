@@ -82,6 +82,7 @@ use crate::sources::PacketCx;
 use crate::sources::SendCx;
 use crate::sources::SourceId;
 use crate::streams::guard::List;
+use crate::tap::Sent;
 use crate::tap::TapBuf;
 use crate::tap::reason;
 use crate::transmit::admission::Blocked;
@@ -286,10 +287,10 @@ impl<P: Prioritizer> Connection<P> {
             due: false,
             cwnd_blocked: false,
         };
-        let mut tap = self.tap.for_attempt(tap);
-        if tap.is_some() {
+        let (mut tap, sends) = self.tap.for_attempt(tap);
+        if let Some(buf) = tap.as_deref_mut() {
             self.tap
-                .attempt_start(lim.now, self.tx_seq, self.app_limited);
+                .attempt_start(buf, lim.now, self.tx_seq, self.app_limited);
         }
         let mut skipped = SourceSet::default();
         let mut empty = SourceSet::default();
@@ -404,8 +405,16 @@ impl<P: Prioritizer> Connection<P> {
                 now: lim.now,
                 release: run.as_ref().map_or(lim.now, |open| open.release),
             };
-            match self.build::<PACES, Z>(times, start, joins, slot, buf, sealer, tap.as_deref_mut())
-            {
+            match self.build::<PACES, Z>(
+                times,
+                start,
+                joins,
+                slot,
+                buf,
+                sealer,
+                tap.as_deref_mut(),
+                sends,
+            ) {
                 Outcome::Empty => {
                     sink.end_segment(0);
                     skipped.insert(start.source);
@@ -930,7 +939,7 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Builds one datagram into `buf` and commits it once sealed, with `PACES` as in `attempt`,
-    /// writing its records into `tap`.
+    /// writing its records into `tap` and, with `sends`, its Sent records.
     #[expect(
         clippy::too_many_arguments,
         reason = "one call site, all inputs of the datagram"
@@ -944,6 +953,7 @@ impl<P: Prioritizer> Connection<P> {
         buf: &mut [u8],
         sealer: &mut Z,
         tap: Option<&mut TapBuf>,
+        sends: bool,
     ) -> Outcome {
         let room = usize::try_from(self.credit_of(start.path))
             .unwrap_or(usize::MAX)
@@ -1063,12 +1073,15 @@ impl<P: Prioritizer> Connection<P> {
         if pos == 0 {
             return Outcome::Empty;
         }
-        self.commit::<PACES, Z>(times, start.path, slot, buf, &built, pos, sealer, tap)
+        self.commit::<PACES, Z>(
+            times, start.path, slot, buf, &built, pos, sealer, tap, sends,
+        )
     }
 
     /// Seals the datagram's packets, then records them: packet numbers, sent-frame records, the
     /// frames each source no longer has to send, the credit of `path` and the idle timer. Loss
-    /// recovery and congestion control take the packets as sent at their run's release.
+    /// recovery and congestion control take the packets as sent at their run's release. With
+    /// `sends`, each ack-eliciting packet's Sent record goes into `tap`.
     #[expect(
         clippy::too_many_arguments,
         reason = "one call site, all inputs of the datagram"
@@ -1082,7 +1095,8 @@ impl<P: Prioritizer> Connection<P> {
         built: &[Option<Built>; 3],
         len: usize,
         sealer: &mut Z,
-        tap: Option<&mut TapBuf>,
+        mut tap: Option<&mut TapBuf>,
+        sends: bool,
     ) -> Outcome {
         for packet in built.iter().flatten() {
             let keys = match &self.spaces[packet.space.index()].keys {
@@ -1149,6 +1163,21 @@ impl<P: Prioritizer> Connection<P> {
             self.recovery
                 .on_packet_sent(packet.space, packet.pn, times.release, size, flags, tx)
                 .expect("should record the packet number it peeked");
+            if sends
+                && packet.ack_eliciting
+                && let Some(buf) = tap.as_deref_mut()
+            {
+                let record = Sent {
+                    pn: packet.pn,
+                    tx_seq: tx,
+                    time_sent: 0,
+                    size,
+                    space: packet.space.index() as u8,
+                    flags: flags.bits(),
+                };
+                let cx = self.tap_cx(times.now);
+                self.tap.sent(buf, cx, times.release, record);
+            }
             if let Some(bytes_in_flight) = in_flight_before {
                 self.cc.on_sent(&SentEvent {
                     time_sent: times.release,
@@ -1655,6 +1684,7 @@ mod tests {
             &mut buf,
             &mut InlineSealer,
             None,
+            false,
         ) else {
             panic!("the datagram started by {start:?} was not sent");
         };
@@ -2177,6 +2207,7 @@ mod tests {
             &mut buf,
             &mut InlineSealer,
             None,
+            false,
         );
     }
 

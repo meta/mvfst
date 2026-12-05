@@ -22,6 +22,7 @@ use std::rc::Weak;
 use std::sync::Arc;
 use std::task::Waker;
 use std::time::Duration;
+use std::time::Instant;
 
 use mvfstr_io::Backend;
 use mvfstr_io::TxCaps;
@@ -36,6 +37,7 @@ use mvfstr_proto::EndpointPools;
 use mvfstr_proto::NewConnectionGate;
 use mvfstr_proto::ServerConfig;
 use mvfstr_proto::SrcPortBlocklist;
+use mvfstr_proto::TapBuf;
 use mvfstr_proto::TlsHost;
 use roxygen_runtime::panic::discard_panic;
 use roxygen_runtime::worker::CleanupRegistrationError;
@@ -63,6 +65,7 @@ use crate::turn::EndpointStats;
 use crate::turn::Limits;
 use crate::turn::QUIESCE_CLOSE;
 use crate::turn::Server;
+use crate::turn::TapHook;
 #[cfg(test)]
 use crate::turn::TxRecord;
 
@@ -93,6 +96,8 @@ impl<A: QuicApplication, B: Backend> EndpointDriver<A, B> {
             tls_host: None,
             pools: None,
             abort_on_panic: false,
+            tap_cap: TapBuf::DEFAULT_CAP,
+            on_tap: None,
         }
     }
 }
@@ -125,6 +130,8 @@ pub struct EndpointDriverBuilder<A: QuicApplication, B: Backend> {
     tls_host: Option<Box<dyn TlsHost>>,
     pools: Option<EndpointPools>,
     abort_on_panic: bool,
+    tap_cap: usize,
+    on_tap: Option<TapHook>,
 }
 
 impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
@@ -284,6 +291,26 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
         self
     }
 
+    /// Bounds at `bytes` the instrumentation records the driver's connections write between drains
+    /// ([`Connection::set_tap_mask`](mvfstr_proto::Connection::set_tap_mask)). A record group that
+    /// would pass the bound is skipped and counted in its connection's `tap_overflows`. The buffer
+    /// starts empty and grows by doubling, so a driver whose connections keep mask 0 never
+    /// allocates it. Default: 1 MiB.
+    pub fn tap_cap(mut self, bytes: usize) -> Self {
+        self.tap_cap = bytes;
+        self
+    }
+
+    /// Hands the instrumentation records to `hook` at the end of each poll that leaves records in
+    /// the buffer, outside every borrow of the driver, with their epoch: the time the first of
+    /// them was written, which their times count from. The buffer is then emptied, as
+    /// [`EndpointHandle::drain_tap`] empties it. Default: none, so the records wait for
+    /// `drain_tap`.
+    pub fn on_tap(mut self, hook: impl FnMut(&[u8], Instant) + 'static) -> Self {
+        self.on_tap = Some(Box::new(hook));
+        self
+    }
+
     /// Sets the socket settings of every backend the driver opens. Default `B::Options::default()`.
     pub fn backend_options(mut self, options: B::Options) -> Self {
         self.backend_options = options;
@@ -345,11 +372,16 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
             )
             .with_budget(self.budget)
             .with_tls_host(self.tls_host)
-            .with_abort_on_panic(self.abort_on_panic),
+            .with_abort_on_panic(self.abort_on_panic)
+            .with_tap(self.tap_cap, self.on_tap),
         );
         let task = Rc::clone(&core);
         worker
-            .register_scope(poll_fn(move |cx| task.poll(cx)))?
+            .register_scope(poll_fn(move |cx| {
+                let poll = task.poll(cx);
+                task.deliver_tap();
+                poll
+            }))?
             .activate()?
             .detach();
         Ok(EndpointHandle {
@@ -527,6 +559,22 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
             Some(core) => core.take_stats(delta),
             None => self.stats.borrow_mut().take(delta),
         }
+    }
+
+    /// Hands the instrumentation records written since the last drain to `f`, with their epoch: the
+    /// time the first of them was written, which their times count from. Then empties the buffer,
+    /// keeping its capacity, and resets the epoch. `f` is not called when there are no records or
+    /// the driver has ended.
+    pub fn drain_tap(&self, f: impl FnOnce(&[u8], Instant)) {
+        if let Some(core) = self.core.upgrade() {
+            core.drain_tap(f);
+        }
+    }
+
+    /// Returns whether the driver holds instrumentation records that
+    /// [`drain_tap`](Self::drain_tap) would hand over.
+    pub fn tap_pending(&self) -> bool {
+        self.core.upgrade().is_some_and(|core| core.tap_pending())
     }
 
     /// Returns the driver's core while it runs, for tests that reach into its queues.

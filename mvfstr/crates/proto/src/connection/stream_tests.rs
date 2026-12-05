@@ -347,7 +347,8 @@ impl App {
         self.out.insert(id, (data.into(), fin));
     }
 
-    fn poll(&mut self, conn: &mut Connection) {
+    /// Pushes what the allowances take and reads every readable byte.
+    pub(super) fn poll(&mut self, conn: &mut Connection) {
         self.out.retain(|&id, (data, fin)| {
             let Ok(mut stream) = conn.stream(id) else {
                 return false;

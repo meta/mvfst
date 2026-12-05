@@ -56,6 +56,11 @@ impl SentFlags {
     pub const fn union(self, other: SentFlags) -> SentFlags {
         SentFlags(self.0 | other.0)
     }
+
+    /// Returns the flags as bits, as instrumentation records carry them.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
 }
 
 impl BitOr for SentFlags {
@@ -401,6 +406,9 @@ pub struct SentPacket<'a> {
     /// What its send recorded for delivery-rate sampling, for an on-path in-flight packet sent
     /// while the controller takes rate samples.
     pub snapshot: Option<&'a SendSnapshot>,
+    /// Whether the backend reported its datagram dropped: on the `Lost` event of a dropped
+    /// datagram, and on the `AckedAfterLoss` event of such a packet.
+    pub dropped: bool,
     frames: vec_deque::Iter<'a, SentFrame>,
     /// The epoch of the ring that holds it, from which `sent_offset` counts.
     epoch: Instant,
@@ -491,6 +499,21 @@ pub struct SentPackets {
     /// cost.
     #[cfg(test)]
     snapshot_resizes: u64,
+    /// What acknowledgments and loss detection did to the records, for the tap's reconciliation.
+    #[cfg(test)]
+    marked: Marked,
+}
+
+/// What a ring's acknowledgments and loss detection have done to its records since it was
+/// created, discards included.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Marked {
+    /// The bytes of the in-flight packets newly acknowledged: those without an ack-eliciting
+    /// frame, then those with one.
+    pub(crate) acked_bytes: [u64; 2],
+    /// The ack-eliciting packets declared lost by loss detection.
+    pub(crate) lost: u64,
 }
 
 impl SentPackets {
@@ -535,6 +558,8 @@ impl SentPackets {
             snapshot_drains: 0,
             #[cfg(test)]
             snapshot_resizes: 0,
+            #[cfg(test)]
+            marked: Marked::default(),
         }
     }
 
@@ -750,6 +775,13 @@ impl SentPackets {
                     walk.acked_bytes += u64::from(pkt.size);
                 }
                 walk.eliciting_acked |= pkt.flags.contains(SentFlags::ACK_ELICITING);
+                #[cfg(test)]
+                {
+                    if pkt.flags.contains(SentFlags::IN_FLIGHT) {
+                        let eliciting = pkt.flags.contains(SentFlags::ACK_ELICITING);
+                        self.marked.acked_bytes[usize::from(eliciting)] += u64::from(pkt.size);
+                    }
+                }
                 if walk.largest_new.is_none_or(|(l, _)| pkt.pn > l) {
                     walk.largest_new = Some((pkt.pn, pkt.time_sent));
                 }
@@ -762,7 +794,9 @@ impl SentPackets {
                     walk.spurious += 1;
                     self.declared_lost -= 1;
                 }
-                on_event(PacketEvent::AckedAfterLoss(self.view(i)));
+                let mut packet = self.view(i);
+                packet.dropped = pkt.state == PktState::Dropped;
+                on_event(PacketEvent::AckedAfterLoss(packet));
             }
             PktState::Skipped => return Err(AckError::SkippedPacket(pkt.pn)),
             PktState::Acked => {}
@@ -883,7 +917,9 @@ impl SentPackets {
             }
             if pkt.tx_seq < tx.end && pkt.state == PktState::Outstanding {
                 self.mark_lost(i, PktState::Dropped, &mut summary);
-                on_event(PacketEvent::Lost(self.view(i)));
+                let mut packet = self.view(i);
+                packet.dropped = true;
+                on_event(PacketEvent::Lost(packet));
             }
         }
         summary
@@ -895,6 +931,12 @@ impl SentPackets {
         self.pkts[i].state = state;
         self.leave_flight(pkt);
         summary.lost_packets += 1;
+        #[cfg(test)]
+        {
+            if state == PktState::Lost && pkt.flags.contains(SentFlags::ACK_ELICITING) {
+                self.marked.lost += 1;
+            }
+        }
         if pkt.flags.contains(SentFlags::IN_FLIGHT) {
             if state == PktState::Lost {
                 self.declared_lost += 1;
@@ -1015,6 +1057,12 @@ impl SentPackets {
         self.instants.get()
     }
 
+    /// Returns what acknowledgments and loss detection have done to the records.
+    #[cfg(test)]
+    pub(crate) fn marked(&self) -> Marked {
+        self.marked
+    }
+
     /// Returns the capacity of the send snapshot ring, for tests that check snapshots are not kept.
     #[cfg(test)]
     pub(crate) fn snapshot_capacity(&self) -> usize {
@@ -1054,7 +1102,12 @@ impl SentPackets {
     /// Returns the packet `pn`, if it is still tracked.
     pub fn get(&self, pn: u64) -> Option<SentPacket<'_>> {
         let i = self.index(pn)?;
-        (self.pkts[i].state != PktState::Skipped).then(|| self.view(i))
+        let state = self.pkts[i].state;
+        (state != PktState::Skipped).then(|| {
+            let mut packet = self.view(i);
+            packet.dropped = state == PktState::Dropped;
+            packet
+        })
     }
 
     /// Returns the send snapshot of packet `pn`, if the ring tracks it and it has one.
@@ -1084,7 +1137,8 @@ impl SentPackets {
         (i < self.pkts.len()).then_some(i)
     }
 
-    /// Returns the report view of `pkts[i]`.
+    /// Returns the report view of `pkts[i]`, with `dropped` clear: the callers that report a
+    /// dropped packet set it.
     fn view(&self, i: usize) -> SentPacket<'_> {
         let pkt = &self.pkts[i];
         SentPacket {
@@ -1098,6 +1152,7 @@ impl SentPackets {
                 .snapshots
                 .get(pkt.pn.wrapping_sub(self.snapshots_from) as usize)
                 .and_then(Option::as_ref),
+            dropped: false,
             frames: frames_of(
                 &self.pkts,
                 &self.frames,

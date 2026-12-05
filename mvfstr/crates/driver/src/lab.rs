@@ -1297,6 +1297,8 @@ pub(crate) struct Probe {
     pub(crate) closed: Cell<bool>,
     /// Whether the next `poll_session` aborts the connection.
     pub(crate) aborts: Cell<bool>,
+    /// Whether the next `poll_session` panics.
+    pub(crate) panics: Cell<bool>,
 }
 
 impl Probe {
@@ -1334,6 +1336,8 @@ pub(crate) struct Bulk {
     dir: Dir,
     /// Whether it resets each stream it opens at once instead of sending on it.
     resets: bool,
+    /// The instrumentation mask it sets on its connection once connected.
+    tap_mask: u16,
 }
 
 impl Bulk {
@@ -1347,8 +1351,17 @@ impl Bulk {
             sent: HashMap::new(),
             dir: Dir::Uni,
             resets: false,
+            tap_mask: 0,
         };
         (session, probe)
+    }
+
+    /// Sets the instrumentation mask `mask` on its connection once connected.
+    pub(crate) fn tapped(self, mask: u16) -> Self {
+        Self {
+            tap_mask: mask,
+            ..self
+        }
     }
 
     /// Opens bidirectional streams instead.
@@ -1397,6 +1410,9 @@ impl QuicSession for Bulk {
         }
         self.probe.connected.set(true);
         *self.probe.handle.borrow_mut() = Some(conn.handle());
+        if self.tap_mask != 0 {
+            conn.set_tap_mask(self.tap_mask);
+        }
         self.open(conn, self.streams);
     }
 
@@ -1454,6 +1470,9 @@ impl QuicSession for Bulk {
         if self.probe.aborts.take() {
             conn.abort();
             return Poll::Pending;
+        }
+        if self.probe.panics.take() {
+            panic!("a session bug");
         }
         let streams = self.probe.open.take();
         self.open(conn, streams);

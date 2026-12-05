@@ -739,6 +739,7 @@ fn a_stream_counts_the_packets_loss_detection_declared_lost_with_its_bytes() {
             tx,
             reason: DropReason::LocalQueue,
         },
+        None,
     );
     assert_eq!(losses(server), 1, "a dropped datagram does not count");
 }

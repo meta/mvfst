@@ -60,6 +60,7 @@ use crate::flags::Flags;
 use crate::flags::HandshakeKind;
 use crate::flags::HostLoop;
 use crate::flags::Mode;
+use crate::flags::Tap;
 use crate::handshake::HandshakeApp;
 use crate::handshake::HandshakeOutcome;
 use crate::handshake::HandshakeServerTally;
@@ -796,6 +797,7 @@ fn spawn_server<B: Backend>(
     let hold = settings.release_hold;
     let (rx_calls, rx_probe) = (settings.server_rx_calls, settings.rx_probe);
     let forward_group = settings.forward_group;
+    let tap = (settings.tap != Tap::Off).then(|| (settings.counters(), Rc::clone(&driver)));
     let app = ServerApp::new(settings, Rc::clone(&driver));
     // tperf's one worker, the endpoint config's default.
     let mut builder = socket(EndpointDriver::<_, B>::builder(endpoint, app))
@@ -817,6 +819,9 @@ fn spawn_server<B: Backend>(
         let (host, waker) = make().into_parts();
         builder = builder.tls_host(host);
         on_waker = waker;
+    }
+    if let Some((counters, driver)) = tap {
+        builder = builder.on_tap(move |records, _| counters.drain_tap(records, driver.get()));
     }
     let handle = spawn.spawn(builder).map_err(|error| error.to_string())?;
     if let (Some(set), Some(waker)) = (on_waker, handle.tls_waker()) {
@@ -1119,6 +1124,42 @@ mod tests {
         )
         .unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    /// Returns the value of `name` in the server's summary `line`, if the line has it.
+    fn summary_field(line: &str, name: &str) -> Option<u64> {
+        line.split_whitespace()
+            .find_map(|field| field.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+    }
+
+    #[test]
+    fn a_server_with_the_tap_on_drains_records_and_reports_them() {
+        for tap in [Tap::Base, Tap::Send, Tap::Off] {
+            let server = start_server(&Flags {
+                tap,
+                ..loopback(Mode::Server, 0)
+            })
+            .unwrap();
+            client_output(
+                &server,
+                Flags {
+                    duration_secs: 1,
+                    ..loopback(Mode::Client, 0)
+                },
+            );
+            let line = server.summary_line();
+            let field = |name| summary_field(&line, name);
+            if tap == Tap::Off {
+                assert_eq!(field("tap_records"), None, "{line}");
+                continue;
+            }
+            let records = field("tap_records").unwrap_or_else(|| panic!("{tap:?}: {line}"));
+            let bytes = field("tap_bytes").unwrap_or_default();
+            let high_water = field("tap_high_water").unwrap_or_default();
+            assert!(records > 0 && bytes > records, "{tap:?}: {line}");
+            assert!(high_water > 0 && high_water <= bytes, "{tap:?}: {line}");
+            assert_eq!(field("tap_overflows"), Some(0), "{tap:?}: {line}");
+        }
     }
 
     #[test]

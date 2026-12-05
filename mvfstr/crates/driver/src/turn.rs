@@ -16,6 +16,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::cell::OnceCell;
 use std::cell::RefCell;
+use std::cell::RefMut;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -79,6 +80,7 @@ use mvfstr_proto::StatelessReply;
 use mvfstr_proto::Stop;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
+use mvfstr_proto::TapBuf;
 use mvfstr_proto::TlsConnId;
 use mvfstr_proto::TlsHost;
 use mvfstr_proto::TlsPoll;
@@ -406,6 +408,10 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     linked: OnceCell<Linked>,
     /// Whether a panic outside every connection's guard aborts the process; read only after one.
     abort_on_panic: bool,
+    /// The buffer every connection writes its instrumentation records into, under its mask.
+    tap: RefCell<TapBuf>,
+    /// What takes the records at the end of each poll, if anything.
+    on_tap: Cell<Option<TapHook>>,
     /// The phase the next turn starts at: the intake, or the phase after the one a check stopped.
     resume: Cell<Phase>,
     /// Whether a transmit phase has stopped since the last receive phase began.
@@ -586,6 +592,9 @@ struct RxScratch {
 /// A datagram routed to a connection: the connection, the datagram's place in its batch, its
 /// metadata and its bytes.
 type Routed<'a> = (ConnKey, usize, &'a RxMeta, &'a mut [u8]);
+
+/// What takes a driver's instrumentation records and their epoch at the end of each poll.
+pub(crate) type TapHook = Box<dyn FnMut(&[u8], Instant)>;
 
 /// Sorts routed datagrams by connection, each connection's in arrival order. The sort is in
 /// place: a stable sort would allocate scratch for large batches.
@@ -1306,6 +1315,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             tls: None,
             linked: OnceCell::new(),
             abort_on_panic: false,
+            tap: RefCell::new(TapBuf::default()),
+            on_tap: Cell::new(None),
             resume: Cell::new(Phase::Intake),
             rx_owed: Cell::new(false),
             stopped: Cell::new(false),
@@ -1362,6 +1373,63 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     pub(crate) fn with_abort_on_panic(mut self, on: bool) -> Self {
         self.abort_on_panic = on;
         self
+    }
+
+    /// Caps the instrumentation buffer at `cap` bytes and hands its records to `hook`, if any, at
+    /// the end of each poll.
+    pub(crate) fn with_tap(mut self, cap: usize, hook: Option<TapHook>) -> Self {
+        self.tap = RefCell::new(TapBuf::new(cap));
+        self.on_tap = Cell::new(hook);
+        self
+    }
+
+    /// Returns the instrumentation buffer, tagged with `key` for the records written next.
+    fn tap_for(&self, key: ConnKey) -> RefMut<'_, TapBuf> {
+        let mut tap = self.tap.borrow_mut();
+        tap.set_conn(key.index, key.generation);
+        tap
+    }
+
+    /// Returns whether the instrumentation buffer holds records.
+    pub(crate) fn tap_pending(&self) -> bool {
+        !self.tap.borrow().is_empty()
+    }
+
+    /// Hands the instrumentation records and their epoch to `f`, if there are any, then empties
+    /// the buffer, keeping its capacity, and resets the epoch. The buffer is not borrowed while
+    /// `f` runs; records written meanwhile wait for the next drain.
+    pub(crate) fn drain_tap(&self, f: impl FnOnce(&[u8], Instant)) {
+        let mut taken = {
+            let mut tap = self.tap.borrow_mut();
+            if tap.is_empty() {
+                tap.clear();
+                return;
+            }
+            let cap = tap.cap();
+            mem::replace(&mut *tap, TapBuf::new(cap))
+        };
+        taken.drain(f);
+        let mut tap = self.tap.borrow_mut();
+        if tap.is_empty() {
+            *tap = taken;
+        }
+    }
+
+    /// Hands the instrumentation records to the `on_tap` hook, if the driver has one, as
+    /// [`drain_tap`](Self::drain_tap) does. The driver calls it at the end of each poll.
+    pub(crate) fn deliver_tap(&self) {
+        let Some(mut hook) = self.on_tap.take() else {
+            return;
+        };
+        self.drain_tap(&mut hook);
+        self.on_tap.set(Some(hook));
+    }
+
+    /// Returns the instrumentation buffer's capacity and epoch, for tests.
+    #[cfg(test)]
+    pub(crate) fn tap_buffer(&self) -> (usize, Option<Instant>) {
+        let tap = self.tap.borrow();
+        (tap.capacity(), tap.epoch())
     }
 
     /// Returns the waker the TLS host wakes when it completes a step, if the driver has a host.
@@ -2707,7 +2775,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     entry.conn.on_deadline_except_loss(now);
                     self.hold_loss(key, entry);
                 } else {
-                    entry.conn.on_deadline(now, None);
+                    entry.conn.on_deadline(now, Some(&mut self.tap_for(key)));
                     entry.rx_or_timer = true;
                 }
                 self.mark_dirty(key, entry);
@@ -2753,7 +2821,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 served += 1;
                 self.with_entry(key, "deadline", |entry| {
                     entry.loss = LossStep::Free;
-                    entry.conn.on_loss_deadline(now, None);
+                    entry
+                        .conn
+                        .on_loss_deadline(now, Some(&mut self.tap_for(key)));
                     entry.rx_or_timer = true;
                     self.mark_dirty(key, entry);
                     self.queue_app(key, entry);
@@ -3347,6 +3417,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                         key,
                         at,
                         self.limits.max_segments,
+                        &mut self.tap_for(key),
                     ),
                     None => {
                         let Some(server) = &self.server else {
@@ -3359,6 +3430,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                             key,
                             at,
                             self.limits.max_segments,
+                            &mut self.tap_for(key),
                         )
                     }
                 };
@@ -3692,7 +3764,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     entry.attempted_at.is_none_or(|last| last <= now),
                     "a connection's reports came before its last attempt"
                 );
-                entry.conn.on_tx_report(now, report);
+                entry
+                    .conn
+                    .on_tx_report(now, report, Some(&mut self.tap_for(key)));
                 self.mark_dirty(key, entry);
             });
         }
@@ -3779,7 +3853,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 .is_pending();
         self.add_tx_counters(socket.take_counters());
         socket.drain_reports(|_, report| {
-            conn.on_tx_report(now, report);
+            conn.on_tx_report(now, report, Some(&mut self.tap_for(key)));
             dropped |= matches!(report, TxReport::Dropped { .. });
         });
         if dropped || (refused && !entry.tx_blocked) {
@@ -4129,7 +4203,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     fn deliver_one(&self, key: ConnKey, now: Instant, meta: &RxMeta, data: &mut [u8]) {
         self.with_entry(key, "receive", |entry| {
             let datagram = RxDatagram { meta, data };
-            let summary = entry.conn.recv_batch(now, &mut [datagram], None);
+            let summary = entry
+                .conn
+                .recv_batch(now, &mut [datagram], Some(&mut self.tap_for(key)));
             self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
             self.stats.borrow_mut().summary(&summary);
             self.after_receive(key, entry, summary.tls_due);
@@ -4326,7 +4402,10 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     .map(|(_, _, meta, data)| RxDatagram { meta, data }),
             );
             self.with_entry(key, "receive", |entry| {
-                let summary = entry.conn.recv_batch(now, &mut datagrams, None);
+                let summary =
+                    entry
+                        .conn
+                        .recv_batch(now, &mut datagrams, Some(&mut self.tap_for(key)));
                 self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
                 self.stats.borrow_mut().summary(&summary);
                 self.after_receive(key, entry, summary.tls_due);
@@ -4625,7 +4704,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             });
             // The connection counts the bytes of every datagram it takes, dropped ones too.
             let before = conn.recv_bytes();
-            let summary = conn.recv_batch(now, &mut datagrams, None);
+            let summary = conn.recv_batch(now, &mut datagrams, Some(&mut self.tap_for(key)));
             let bytes = conn.recv_bytes() - before;
             tls_due = summary.tls_due;
             self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
@@ -4801,7 +4880,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 // Queued first, so a step that closes the connection leaves the cancel to the TLS
                 // phase's check.
                 self.queue_tls(key, entry);
-                if entry.conn.tls_deliver(now, step, None).is_ok() {
+                if entry
+                    .conn
+                    .tls_deliver(now, step, Some(&mut self.tap_for(key)))
+                    .is_ok()
+                {
                     self.after_tls(key, entry);
                 }
             });
@@ -4841,7 +4924,10 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             let TlsPoll::Ready(step) = self.call_host(tls, |host| host.handle(id, input)) else {
                 break;
             };
-            delivered |= entry.conn.tls_deliver(pass.now, step, None).is_ok();
+            delivered |= entry
+                .conn
+                .tls_deliver(pass.now, step, Some(&mut self.tap_for(key)))
+                .is_ok();
         }
         entry.tls_queued = stopped;
         if delivered {
@@ -5238,13 +5324,14 @@ fn send_stateless<B: Backend>(socket: &mut B, reply: &StatelessReply) -> bool {
     true
 }
 
-/// Makes one transmit attempt of `conn` into `backend`.
+/// Makes one transmit attempt of `conn` into `backend`, writing its records into `tap`.
 fn attempt<B: Backend>(
     conn: &mut Connection,
     backend: &mut B,
     key: ConnKey,
     now: Instant,
     max_segments: u16,
+    tap: &mut TapBuf,
 ) -> TxOutcome {
     let caps = *backend.caps();
     let segments = if caps.max_segments == 1 {
@@ -5260,7 +5347,7 @@ fn attempt<B: Backend>(
         epoch: caps.release.epoch(),
     };
     let mut sink = backend.sink(key);
-    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, None)
+    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, Some(tap))
 }
 
 /// What the transmit phases of a driver did, for tests.

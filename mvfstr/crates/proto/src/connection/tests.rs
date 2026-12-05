@@ -3452,6 +3452,7 @@ fn a_dropped_datagram_is_lost_at_once_and_its_ack_sent_again() {
             },
             reason: DropReason::LocalQueue,
         },
+        None,
     );
     let stats = server.stats();
     assert_eq!(

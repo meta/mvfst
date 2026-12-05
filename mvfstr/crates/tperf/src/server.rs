@@ -46,6 +46,7 @@ use mvfstr_driver::QuicSession;
 use mvfstr_driver::Refusal;
 use mvfstr_driver::RxProbe;
 use mvfstr_driver::SendSink;
+use mvfstr_driver::StatsDelta;
 use mvfstr_io::Backend;
 use mvfstr_proto::Bytes;
 use mvfstr_proto::ConnEvent;
@@ -60,15 +61,24 @@ use mvfstr_proto::TlsConnId;
 use mvfstr_proto::TlsHost;
 #[cfg(test)]
 use mvfstr_proto::TlsPoll;
+use mvfstr_proto::tap;
+use mvfstr_proto::tap::AckFrame;
+use mvfstr_proto::tap::LossEvent;
+use mvfstr_proto::tap::Outcome;
+use mvfstr_proto::tap::Sent;
+use mvfstr_proto::tap::TapGroup;
+use mvfstr_proto::tap::TapRecord;
 use mvfstr_tls::testing::RustlsHost;
 
 use crate::flags::Flags;
+use crate::flags::Tap;
 use crate::handshake;
 use crate::object::HEADER_LEN;
 use crate::object::ObjectHeader;
 use crate::object::ObjectQueue;
 use crate::object::monotonic_ns;
 use crate::report::ServerTally;
+use crate::report::TapTally;
 
 /// The wire order of every stream: one incremental bucket at the default urgency, so streams
 /// share the connection round-robin, as mvfst's default priority does.
@@ -215,6 +225,8 @@ pub(crate) struct Settings {
     /// The payload after each object's header: zeros that every object shares, under
     /// `--object_rate`.
     payload: Bytes,
+    /// The records each connection writes, from `--tap`.
+    pub(crate) tap: Tap,
 }
 
 impl Settings {
@@ -240,7 +252,10 @@ impl Settings {
             forward_group: (flags.forward_group > 0).then_some(flags.forward_group),
             answer: flags.handshakes.is_some(),
             finished,
-            counters: Arc::default(),
+            counters: Arc::new(ServerCounters {
+                tap: (flags.tap != Tap::Off).then(TapCounters::default),
+                ..ServerCounters::default()
+            }),
             object_rate: flags.object_rate,
             object_size: flags.object_size,
             payload: if flags.object_rate > 0 {
@@ -251,6 +266,7 @@ impl Settings {
             } else {
                 Bytes::new()
             },
+            tap: flags.tap,
         }
     }
 
@@ -380,6 +396,9 @@ impl<B: Backend> QuicSession for ServerSession<B> {
         match event {
             ConnEvent::Connected => {
                 self.handle = Some(conn.handle());
+                if self.settings.tap != Tap::Off {
+                    conn.set_tap_mask(self.settings.tap.mask());
+                }
                 if self.settings.answer {
                     return;
                 }
@@ -402,6 +421,10 @@ impl<B: Backend> QuicSession for ServerSession<B> {
                 let endpoint = self.driver.get().map(|driver| driver.stats());
                 if let Some(stats) = &endpoint {
                     self.settings.counters.copy_driver(stats);
+                }
+                if let (Some(tap), Some(driver)) = (&self.settings.counters.tap, self.driver.get())
+                {
+                    tap.take_overflows(driver);
                 }
                 if self.settings.stats {
                     let _ = self.settings.closed.send(Closed {
@@ -478,8 +501,13 @@ impl<B: Backend> QuicSession for ServerSession<B> {
     }
 }
 
+/// The driver drops a session outside every session callback, once it has moved the connection's
+/// last counts into its stats, so the take here collects all of the connection's `tap_overflows`.
 impl<B: Backend> Drop for ServerSession<B> {
     fn drop(&mut self) {
+        if let (Some(tap), Some(driver)) = (&self.settings.counters.tap, self.driver.get()) {
+            tap.take_overflows(driver);
+        }
         if self.settings.answer {
             let _ = self.settings.finished.send(());
         }
@@ -861,6 +889,8 @@ pub(crate) struct ServerCounters {
     /// The driver's counters in the summary's fields of the same names, copied whole on each
     /// accept and close; the server's own fields stay 0 there.
     driver: Mutex<ServerTally>,
+    /// What the null drain took under `--tap`.
+    tap: Option<TapCounters>,
 }
 
 impl ServerCounters {
@@ -901,9 +931,85 @@ impl ServerCounters {
             objects_sent: self.objects_sent.load(Ordering::Relaxed),
             objects_dropped: self.objects_dropped.load(Ordering::Relaxed),
             late_ticks: self.late_ticks.load(Ordering::Relaxed),
+            tap: self.tap.as_ref().map(TapCounters::tally),
             ..*self.driver.lock().unwrap_or_else(PoisonError::into_inner)
         }
     }
+
+    /// Counts the records `driver` hands its `on_tap` hook under `--tap`, and takes its
+    /// `tap_overflows` when a group carries the gap flag.
+    pub(crate) fn drain_tap<A: QuicApplication, B: Backend>(
+        &self,
+        records: &[u8],
+        driver: Option<&EndpointHandle<A, B>>,
+    ) {
+        if let Some(tap) = &self.tap
+            && tap.drained(records)
+            && let Some(driver) = driver
+        {
+            tap.take_overflows(driver);
+        }
+    }
+}
+
+/// What a server's null drain took under `--tap`.
+#[derive(Debug, Default)]
+pub(crate) struct TapCounters {
+    records: AtomicU64,
+    bytes: AtomicU64,
+    high_water: AtomicU64,
+    overflows: AtomicU64,
+}
+
+impl TapCounters {
+    /// Counts the records of one drain, which empties the driver's buffer; returns whether a group
+    /// carries the gap flag, as the first group after an overflow does.
+    pub(crate) fn drained(&self, records: &[u8]) -> bool {
+        let (mut count, mut gap) = (0, false);
+        for group in tap::groups(records) {
+            count += group_records(&group);
+            gap |= group.header.flags & tap::flags::GAP != 0;
+        }
+        let bytes = records.len() as u64;
+        self.records.fetch_add(count as u64, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.high_water.fetch_max(bytes, Ordering::Relaxed);
+        gap
+    }
+
+    /// Adds the `tap_overflows` the driver's connections counted since its stats were last taken,
+    /// and takes them. A connection lent to its session, as one closing is, reports its own at the
+    /// next take.
+    pub(crate) fn take_overflows<A: QuicApplication, B: Backend>(
+        &self,
+        driver: &EndpointHandle<A, B>,
+    ) {
+        let mut delta = StatsDelta::default();
+        driver.take_stats(&mut delta);
+        self.overflows
+            .fetch_add(delta.counters.conn.tap_overflows, Ordering::Relaxed);
+    }
+
+    fn tally(&self) -> TapTally {
+        TapTally {
+            records: self.records.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            high_water: self.high_water.load(Ordering::Relaxed),
+            overflows: self.overflows.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Returns how many records `group` holds: its leading record and the Outcomes after it, or its
+/// Sent records.
+fn group_records(group: &TapGroup<'_>) -> usize {
+    let lead = match group.header.kind {
+        tap::kind::ACK_FRAME => AckFrame::SIZE,
+        tap::kind::LOSS_EVENT => LossEvent::SIZE,
+        tap::kind::SENT => return group.payload.len() / Sent::SIZE,
+        _ => return 1,
+    };
+    1 + group.payload.len().saturating_sub(lead) / Outcome::SIZE
 }
 
 /// How many recent ticks [`Pace`] remembers counting late. A connection that starts a tick more

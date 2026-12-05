@@ -219,6 +219,21 @@ pub(crate) struct ServerTally {
     /// Application visits to a connection that did not hand its session an event or readiness
     /// edge, poll a producer, or run `poll_session` or `on_quiesce`.
     pub(crate) empty_app_visits: u64,
+    /// What the null drain took under `--tap`; `None` without it.
+    pub(crate) tap: Option<TapTally>,
+}
+
+/// What a server's null drain took under `--tap`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TapTally {
+    /// Instrumentation records drained.
+    pub(crate) records: u64,
+    /// Their bytes, group headers included.
+    pub(crate) bytes: u64,
+    /// The most bytes one drain took: the driver buffer's high-water mark.
+    pub(crate) high_water: u64,
+    /// The driver's `tap_overflows`, as of the last take of its stats.
+    pub(crate) overflows: u64,
 }
 
 /// Returns the value at `per_mille` thousandths of `sorted`, by nearest rank: the smallest value
@@ -379,7 +394,8 @@ fn comma_list(counts: &[u64]) -> String {
 }
 
 /// Returns the server's summary line, for a server in `mode` that has done what `tally` counts.
-/// The driver's counters end it in every mode, each histogram as its counts in bucket order.
+/// The driver's counters follow in every mode, each histogram as its counts in bucket order, and
+/// under `--tap` what the null drain took ends it.
 pub(crate) fn server_summary_line(mode: WriteMode, tally: &ServerTally) -> String {
     let mut line = format!(
         "tperf_server_summary stack={STACK} mode={} conns={}",
@@ -422,6 +438,12 @@ pub(crate) fn server_summary_line(mode: WriteMode, tally: &ServerTally) -> Strin
         tally.server_rx_bound_hits,
         tally.empty_app_visits,
     ));
+    if let Some(tap) = tally.tap {
+        line.push_str(&format!(
+            " tap_records={} tap_bytes={} tap_high_water={} tap_overflows={}",
+            tap.records, tap.bytes, tap.high_water, tap.overflows
+        ));
+    }
     line
 }
 
@@ -1556,6 +1578,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             server_rx_probes_empty: 64,
             server_rx_bound_hits: 65,
             empty_app_visits: 66,
+            tap: None,
         };
         // The attempts by lead are those that built nothing, only runs due at once, only runs
         // released later, and both; the histograms list their buckets in order.

@@ -8,6 +8,7 @@
 //! Instrumentation record tests over the pair harness of [`crate::testing`]: the groups a
 //! connection writes into its buffer under its mask, read back with the public reader.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::panic::AssertUnwindSafe;
@@ -26,7 +27,10 @@ use super::Connection;
 use super::client_tests::retry_packet;
 use super::manage_tests::challenge_to;
 use super::manage_tests::stranger;
+use super::stream_tests::App;
 use super::stream_tests::ORDER;
+use super::stream_tests::config;
+use super::stream_tests::pattern;
 use super::tests::Forge;
 use super::tests::client_addr;
 use super::tests::every_other_packet;
@@ -34,6 +38,8 @@ use super::tests::handshake;
 use super::tests::local_close;
 use super::tests::server_addr;
 use super::tests::start;
+use crate::AckPolicy;
+use crate::ConnEvent;
 use crate::Ecn;
 use crate::InlineSealer;
 use crate::RecvSummary;
@@ -54,6 +60,7 @@ use crate::tap::GroupHeader;
 use crate::tap::LossEvent;
 use crate::tap::NO_SPACE;
 use crate::tap::Outcome;
+use crate::tap::Sent;
 use crate::tap::TapBuf;
 use crate::tap::TapRecord;
 use crate::tap::cause;
@@ -64,10 +71,15 @@ use crate::tap::outcome;
 use crate::tap::reason;
 use crate::testing::Loss;
 use crate::testing::Pair;
+use crate::testing::PairConfig;
 use crate::testing::Peer;
+use crate::testing::Probed;
 use crate::testing::SentDatagram;
 use crate::testing::VecSink;
 use crate::testing::fixtures::Setup;
+use crate::transmit::DropReason;
+use crate::transmit::TxReport;
+use crate::transmit::TxSeqRange;
 
 const MS: Duration = Duration::from_millis(1);
 
@@ -973,6 +985,90 @@ fn the_first_group_after_the_mask_turns_on_follows_an_app_limited_record() {
             .collect::<Vec<_>>(),
         [(kind::ACK_FRAME, flags::GAP)]
     );
+
+    // After an overflow, the first group that fits follows an AppLimited record with the reason
+    // the records had reached, idle here, and the gap flag.
+    let mut scene = Scene::new(0);
+    let p = send_packets(&mut scene, 4);
+    scene.pair.server.conn_mut().set_tap_mask(mask::BASE);
+    scene.pair.server.tap = TapBuf::new(128);
+    scene.ack(&[p[0]..=p[0]], 0);
+    assert_eq!(
+        scene.tap().len(),
+        112,
+        "a start record and an AckFrame group"
+    );
+    scene.ack(&[p[1]..=p[1]], 0);
+    assert_eq!(overflows(&mut scene), 1);
+    scene.pair.server.tap.clear();
+    scene.advance(MS);
+    let tx_seq = scene.server().tx_seq;
+    scene.ack(&[p[2]..=p[2]], 0);
+    let all = groups(scene.tap());
+    assert_eq!(
+        all.iter()
+            .map(|g| (g.header.kind, g.header.flags & flags::GAP))
+            .collect::<Vec<_>>(),
+        [(kind::APP_LIMITED, flags::GAP), (kind::ACK_FRAME, 0)]
+    );
+    assert_eq!(
+        app_limited(scene.tap()),
+        [(
+            reason::IDLE,
+            tx_seq,
+            record_time(scene.tap(), scene.pair.now)
+        )]
+    );
+    scene.advance(MS);
+    scene.ack(&[p[3]..=p[3]], 0);
+    assert_eq!(of_kind(scene.tap(), kind::APP_LIMITED).len(), 1);
+}
+
+#[test]
+fn the_start_record_after_an_overflow_carries_the_reason_the_records_reached() {
+    // A write fills the window, so the last reason written is 0. The ACK that frees the window
+    // leaves nothing to send: the attempt it triggers turns the connection's reason idle, but it
+    // sends nothing, so mvfst makes no write and its tracker stays not limited.
+    let mut scene = Scene::new(mask::BASE);
+    scene.advance(MS);
+    let p: Vec<u64> = fill_window(&mut scene).collect();
+    assert!(p.len() >= 4, "{p:?}");
+    scene.advance(MS);
+    scene.ack(&[p[0]..=p[1]], 0);
+    assert!(scene.flush().is_empty());
+    assert_eq!(scene.server().app_limited, reason::IDLE);
+    // The next ACK's group overflows.
+    scene.pair.server.tap = TapBuf::new(16);
+    scene.advance(MS);
+    scene.ack(&[p[2]..=p[2]], 0);
+    assert_eq!(overflows(&mut scene), 1);
+    // The first group after the gap follows a start record with the reason the records reached.
+    scene.pair.server.tap = TapBuf::default();
+    scene.advance(MS);
+    let tx_seq = scene.server().tx_seq;
+    scene.ack(&[p[3]..=p[3]], 0);
+    let all = groups(scene.tap());
+    assert_eq!(
+        all.iter()
+            .map(|g| (g.header.kind, g.header.flags & flags::GAP))
+            .collect::<Vec<_>>(),
+        [(kind::APP_LIMITED, flags::GAP), (kind::ACK_FRAME, 0)]
+    );
+    let now = record_time(scene.tap(), scene.pair.now);
+    assert_eq!(
+        app_limited(scene.tap()),
+        [(0, tx_seq, now)],
+        "not limited, as mvfst's tracker is"
+    );
+    // So the next write is not a write from idle: no write-start record, and an idle record at
+    // its end.
+    scene.advance(MS);
+    scene.send(100);
+    let now = record_time(scene.tap(), scene.pair.now);
+    assert_eq!(
+        app_limited(scene.tap())[1..],
+        [(reason::IDLE, scene.server().tx_seq, now)]
+    );
 }
 
 /// Returns the reason, tx_seq and time of each AppLimited record in `tap`.
@@ -1172,12 +1268,321 @@ fn a_write_from_idle_starts_with_an_app_limited_record_with_the_idle_bit_clear()
     );
 }
 
+/// Returns the Sent records of each Sent group in `tap`.
+fn sent_groups(tap: &TapBuf) -> Vec<Vec<Sent>> {
+    of_kind(tap, kind::SENT)
+        .iter()
+        .map(|group| {
+            assert_eq!(group.header.space, NO_SPACE);
+            decode_all(&group.payload)
+        })
+        .collect()
+}
+
+/// Returns what `conn`'s sent ring holds for the packet a Sent record names, as a Sent record.
+fn sent_pkt(conn: &Connection, tap: &TapBuf, record: &Sent) -> Sent {
+    let space = Space::ALL[usize::from(record.space)];
+    let packet = conn
+        .recovery
+        .space(space)
+        .get(record.pn)
+        .expect("a held packet");
+    Sent {
+        pn: record.pn,
+        tx_seq: packet.tx_seq,
+        time_sent: record_time(tap, packet.time_sent()),
+        size: packet.size,
+        space: record.space,
+        flags: packet.flags.bits(),
+    }
+}
+
+#[test]
+fn sealed_packets_give_sent_records() {
+    // Without the send bit, none.
+    let mut scene = Scene::new(mask::BASE);
+    scene.send(5_000);
+    assert!(of_kind(scene.tap(), kind::SENT).is_empty());
+
+    // With it, one per packet, one group per attempt.
+    let mut scene = Scene::new(mask::SENT);
+    let first = scene.send(5_000);
+    scene.advance(MS);
+    let second = scene.send(100);
+    let sent = sent_groups(scene.tap());
+    assert_eq!(sent.len(), 2, "a group per attempt");
+    for (records, pns) in sent.iter().zip([first, second]) {
+        assert_eq!(
+            records.iter().map(|r| r.pn).collect::<Vec<_>>(),
+            pns.collect::<Vec<_>>()
+        );
+        for record in records {
+            assert_eq!(*record, sent_pkt(scene.server(), scene.tap(), record));
+            assert_eq!(record.space, Space::Data.index() as u8);
+        }
+    }
+
+    // A datagram coalescing Initial and Handshake packets: the server's probe after its first
+    // flight is lost.
+    let (_, mut pair) = start(Setup::default().pair());
+    pair.to_client.set_loss(Loss::Drop((0..8).collect()));
+    let limit = pair.now + Duration::from_secs(5);
+    assert!(pair.run_until(limit, |pair| pair.server.conn.is_some()));
+    pair.server.conn_mut().set_tap_mask(mask::SENT);
+    assert!(pair.run_until(limit, |pair| !pair.server.tap.is_empty()));
+    let records: Vec<Sent> = sent_groups(&pair.server.tap).concat();
+    let tx_seq = records[0].tx_seq;
+    let datagram: Vec<(u64, u8)> = records
+        .iter()
+        .filter(|record| record.tx_seq == tx_seq)
+        .map(|record| (record.tx_seq, record.space))
+        .collect();
+    assert_eq!(
+        datagram,
+        [
+            (tx_seq, Space::Initial.index() as u8),
+            (tx_seq, Space::Handshake.index() as u8)
+        ]
+    );
+    for record in &records {
+        assert_eq!(
+            *record,
+            sent_pkt(pair.server.conn(), &pair.server.tap, record)
+        );
+    }
+}
+
+#[test]
+fn sent_records_survive_a_group_started_mid_attempt() {
+    // The server's last data goes out in an attempt that ends idle.
+    let mut scene = Scene::new(mask::BASE | mask::SENT);
+    let pns = scene.send(3_000);
+    assert_eq!(scene.server().app_limited, reason::IDLE);
+    let all = groups(scene.tap());
+    assert_eq!(
+        all.iter()
+            .map(|group| group.header.kind)
+            .collect::<Vec<_>>(),
+        [
+            kind::APP_LIMITED,
+            kind::APP_LIMITED,
+            kind::SENT,
+            kind::APP_LIMITED
+        ]
+    );
+    let sent = sent_groups(scene.tap());
+    assert_eq!(
+        sent[0].iter().map(|r| r.pn).collect::<Vec<_>>(),
+        pns.collect::<Vec<_>>()
+    );
+
+    // The client's first Handshake packet goes out with 1-RTT data that takes more datagrams, so
+    // the Initial discard comes in the middle of the attempt.
+    let setup = Setup {
+        early_data: true,
+        ..Setup::default()
+    };
+    let config = setup.pair();
+    let (_, mut pair) = handshake(config.clone());
+    pair.run(pair.now + Duration::from_millis(200));
+    let (_, mut pair) = start(config);
+    let client = pair.client.conn_mut();
+    client.set_tap_mask(mask::BASE | mask::SENT);
+    let id = client.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut data = Bytes::from(vec![7; 60_000]);
+    client.stream(id).unwrap().send(&mut data).unwrap();
+    let limit = pair.now + Duration::from_secs(2);
+    assert!(pair.run_until(limit, |pair| {
+        discarded(&pair.client).contains(&Space::Initial)
+    }));
+    let tap = &pair.client.tap;
+    let all = groups(tap);
+    let at = all
+        .iter()
+        .position(|group| {
+            group.header.kind == kind::DROPPED && group.header.space == Space::Initial.index() as u8
+        })
+        .expect("the Initial discard");
+    assert_eq!(
+        (all[at - 1].header.kind, all[at + 1].header.kind),
+        (kind::SENT, kind::SENT),
+        "a Sent group on each side"
+    );
+    let records = |group: &Group| -> Vec<Sent> { decode_all(&group.payload) };
+    let (before, after) = (records(&all[at - 1]), records(&all[at + 1]));
+    let tx_seq = before.last().unwrap().tx_seq;
+    assert!(
+        before.iter().any(|record| (record.tx_seq, record.space)
+            == (tx_seq, Space::Handshake.index() as u8)),
+        "the Handshake packet: {before:?}"
+    );
+    let txs: Vec<u64> = after.iter().map(|record| record.tx_seq).collect();
+    assert_eq!(
+        txs,
+        (tx_seq + 1..tx_seq + 1 + txs.len() as u64).collect::<Vec<_>>()
+    );
+    for record in before.iter().chain(&after) {
+        assert_eq!(*record, sent_pkt(pair.client.conn(), tap, record));
+    }
+}
+
+/// Reports to `conn`'s connection at `now` that its datagrams `tx` did not leave.
+fn drop_datagrams(peer: &mut Peer, now: Instant, tx: std::ops::Range<u64>) {
+    let (conn, tap) = split(peer);
+    let tx = TxSeqRange {
+        start: tx.start,
+        end: tx.end,
+    };
+    let report = TxReport::Dropped {
+        tx,
+        reason: DropReason::LocalQueue,
+    };
+    conn.on_tx_report(now, report, Some(tap));
+}
+
+/// Returns the packet numbers, kinds and flags of `group`'s Outcomes, decoded from their deltas
+/// below its reference packet number `reference`.
+fn decoded_flags(group: &Group, reference: u64) -> Vec<(u64, u8, u8)> {
+    decoded(group, reference)
+        .into_iter()
+        .zip(group.outcomes())
+        .map(|((pn, kind), o)| (pn, kind, o.flags))
+        .collect()
+}
+
+#[test]
+fn a_dropped_datagram_gives_lost_outcomes_with_the_dropped_flag() {
+    let mut scene = Scene::new(mask::BASE);
+    let tx = scene.server().tx_seq;
+    let pns: Vec<u64> = scene.send(3_000).collect();
+    assert!(pns.len() > 1);
+    scene.advance(MS);
+    let now = scene.pair.now;
+    let end = scene.server().tx_seq;
+    drop_datagrams(&mut scene.pair.server, now, tx..end);
+    let losses = of_kind(scene.tap(), kind::LOSS_EVENT);
+    assert_eq!(losses.len(), 1, "{:?}", groups(scene.tap()));
+    let event: LossEvent = losses[0].lead();
+    assert_eq!(
+        (losses[0].header.space, event.time, event.cause),
+        (
+            Space::Data.index() as u8,
+            record_time(scene.tap(), now),
+            cause::DROPPED
+        )
+    );
+    let mut lost: Vec<(u64, u8, u8)> = decoded_flags(&losses[0], event.ref_pn);
+    lost.sort_unstable();
+    let expected: Vec<(u64, u8, u8)> = pns
+        .iter()
+        .map(|&pn| (pn, outcome::LOST, outcome::DROPPED))
+        .collect();
+    assert_eq!(lost, expected);
+    // A later ACK of one of them.
+    scene.advance(MS);
+    scene.ack(&[pns[0]..=pns[0]], 0);
+    let frames = of_kind(scene.tap(), kind::ACK_FRAME);
+    let frame: AckFrame = frames[0].lead();
+    assert_eq!(
+        decoded_flags(&frames[0], frame.largest_pn),
+        [(pns[0], outcome::ACKED_AFTER_LOSS, outcome::DROPPED)]
+    );
+
+    // A drop across spaces: a LossEvent group per space, in the order of the spaces.
+    let (_, mut pair) = start(Setup::default().pair());
+    let limit = pair.now + Duration::from_secs(2);
+    assert!(pair.run_until(limit, |pair| pair.server.conn.is_some()));
+    pair.server.conn_mut().set_tap_mask(mask::BASE);
+    let server = pair.server.conn();
+    let tracked = |space: Space| -> Vec<u64> {
+        let sent = server.recovery.space(space);
+        (0..sent.next_pn())
+            .filter(|&pn| {
+                sent.get(pn)
+                    .is_some_and(|packet| packet.flags.contains(SentFlags::ACK_ELICITING))
+            })
+            .collect()
+    };
+    let expected = [tracked(Space::Initial), tracked(Space::Handshake)];
+    assert!(expected.iter().all(|pns| !pns.is_empty()), "{expected:?}");
+    let end = server.tx_seq;
+    let now = pair.now;
+    drop_datagrams(&mut pair.server, now, 0..end);
+    let losses = of_kind(&pair.server.tap, kind::LOSS_EVENT);
+    assert_eq!(
+        losses
+            .iter()
+            .map(|group| group.header.space)
+            .collect::<Vec<_>>(),
+        [Space::Initial.index() as u8, Space::Handshake.index() as u8]
+    );
+    for (group, pns) in losses.iter().zip(expected) {
+        let event: LossEvent = group.lead();
+        assert_eq!(event.cause, cause::DROPPED);
+        let mut lost = decoded_flags(group, event.ref_pn);
+        lost.sort_unstable();
+        let pns: Vec<(u64, u8, u8)> = pns
+            .iter()
+            .map(|&pn| (pn, outcome::LOST, outcome::DROPPED))
+            .collect();
+        assert_eq!(lost, pns);
+    }
+}
+
 /// Runs `f` on `scene` with `buf` as its server's buffer.
 fn sharing<T>(scene: &mut Scene, buf: &mut TapBuf, f: impl FnOnce(&mut Scene) -> T) -> T {
     std::mem::swap(&mut scene.pair.server.tap, buf);
     let out = f(scene);
     std::mem::swap(&mut scene.pair.server.tap, buf);
     out
+}
+
+/// Returns the overflows the scene's server counted since the last call.
+fn overflows(scene: &mut Scene) -> u32 {
+    scene.pair.server.conn_mut().take_counters().tap_overflows
+}
+
+#[test]
+fn a_group_past_the_cap_is_skipped_and_counted_and_the_next_one_carries_the_gap_flag() {
+    const ACKS: u16 = mask::ACK_FRAME | mask::OUTCOME | mask::LOSS_EVENT;
+    // An AckFrame group of one Outcome is 80 B.
+    let mut shared = TapBuf::new(256);
+    let (mut a, mut b) = (Scene::new(ACKS), Scene::new(ACKS));
+    let p = send_packets(&mut a, 32);
+    let q = send_packets(&mut b, 2);
+    sharing(&mut a, &mut shared, |a| a.ack(&[p[0]..=p[0]], 0));
+    sharing(&mut b, &mut shared, |b| b.ack(&[q[0]..=q[0]], 0));
+    sharing(&mut a, &mut shared, |a| a.ack(&[p[1]..=p[1]], 0));
+    let before = shared.records().to_vec();
+    assert_eq!(before.len(), 240);
+    // The group that does not fit.
+    sharing(&mut a, &mut shared, |a| a.ack(&[p[2]..=p[2]], 0));
+    assert_eq!((overflows(&mut a), overflows(&mut b)), (1, 0));
+    assert_eq!(shared.records(), before, "the group is not visible");
+    // An AckFrame whose Outcomes pass the cap leaves no bytes and counts once.
+    shared.clear();
+    sharing(&mut a, &mut shared, |a| a.ack(&[p[3]..=p[29]], 0));
+    assert_eq!(overflows(&mut a), 1);
+    assert!(shared.is_empty());
+    assert_eq!(shared.epoch(), None);
+    // The next group of the connection that overflowed carries the gap flag, the one after it
+    // does not, and the other connection's has none.
+    sharing(&mut a, &mut shared, |a| a.ack(&[p[30]..=p[30]], 0));
+    sharing(&mut a, &mut shared, |a| a.ack(&[p[31]..=p[31]], 0));
+    sharing(&mut b, &mut shared, |b| b.ack(&[q[1]..=q[1]], 0));
+    let all = groups(&shared);
+    assert_eq!(
+        all.iter()
+            .map(|g| (g.header.kind, g.header.flags & flags::GAP))
+            .collect::<Vec<_>>(),
+        [
+            (kind::ACK_FRAME, flags::GAP),
+            (kind::ACK_FRAME, 0),
+            (kind::ACK_FRAME, 0)
+        ]
+    );
+    assert_eq!(shared.high_water(), 240);
+    assert!(shared.capacity() <= shared.cap());
 }
 
 /// A backend whose first slot request panics, partway through a transmit attempt.
@@ -1268,6 +1673,41 @@ fn mask_0_writes_nothing_and_allocates_nothing() {
     assert_eq!(counters.tap_overflows, 0);
 }
 
+#[test]
+fn untracked_packets_write_nothing_on_the_send_side() {
+    // No Sent record for an ACK-only packet.
+    let Untracked {
+        mut scene,
+        ack_only,
+        data,
+        ..
+    } = untracked_acks(mask::BASE | mask::SENT);
+    let sent: Vec<u64> = sent_groups(scene.tap())
+        .concat()
+        .iter()
+        .map(|r| r.pn)
+        .collect();
+    assert_eq!(
+        sent,
+        data.iter().map(|&(pn, _)| pn).collect::<Vec<_>>(),
+        "not {ack_only:?}"
+    );
+    let plain = untracked_acks(0);
+    assert_eq!(plain.scene.server().stats(), scene.server().stats());
+    assert_eq!(plain.scene.server().cc.cwnd(), scene.server().cc.cwnd());
+
+    // Nor a LossEvent group for one in a dropped datagram.
+    let tx = scene.server().tx_seq;
+    scene.advance(MS);
+    send_ack_only(&mut scene);
+    let count = groups(scene.tap()).len();
+    let now = scene.pair.now;
+    drop_datagrams(&mut scene.pair.server, now, tx..tx + 1);
+    assert_eq!(scene.server().stats().tx_dropped_packets, 1);
+    assert!(of_kind(scene.tap(), kind::LOSS_EVENT).is_empty());
+    assert_eq!(groups(scene.tap()).len(), count);
+}
+
 /// Returns whether `conn` has a padded packet in flight in the Initial space that is not
 #[cfg(feature = "aws-lc-rs")]
 /// ack-eliciting.
@@ -1306,4 +1746,884 @@ fn a_padded_ack_only_initial_adds_nothing_to_its_dropped_record() {
     let dropped = of_kind(tap, kind::DROPPED);
     let record: Dropped = dropped[0].lead();
     assert_eq!(u64::from(record.bytes), bytes);
+}
+
+// The reconciliation suite: scripted scenarios on the pair, both connections writing the base
+// records and the Sent records from their first packet into buffers drained after every step.
+// Each step's groups are checked against the records before them, and the totals the records
+// give against the connection's own.
+
+/// The mask of the suite's connections.
+const SUITE_MASK: u16 = mask::BASE | mask::SENT;
+
+/// Returns the connection's application-limited reason, which the pair reads after each attempt.
+fn limited(conn: &Connection) -> u8 {
+    conn.app_limited
+}
+
+/// Returns the space with index `index`.
+fn space_of(index: u8) -> Space {
+    Space::ALL[usize::from(index)]
+}
+
+/// Returns the record time `micros` of a buffer whose epoch was `epoch` as an instant.
+fn at(epoch: Instant, micros: i32) -> Instant {
+    let offset = Duration::from_micros(u64::from(micros.unsigned_abs()));
+    if micros >= 0 {
+        epoch + offset
+    } else {
+        epoch - offset
+    }
+}
+
+/// What a connection has done, as the suite reads it from the connection: the totals its records
+/// reconcile with.
+#[derive(Clone, Copy, Debug, Default)]
+struct Totals {
+    /// The bytes of the ack-eliciting packets the sent rings marked acknowledged.
+    acked: u64,
+    /// `stats().bytes_acked`, less the in-flight packets without an ack-eliciting frame that the
+    /// rings marked acknowledged.
+    stats_acked: u64,
+    /// The ack-eliciting packets the rings declared lost.
+    lost: u64,
+    /// The spaces' `ack_eliciting_bytes_in_flight`.
+    in_flight: u64,
+    /// Each space's next packet number.
+    next_pn: [u64; 3],
+}
+
+fn totals(conn: &Connection) -> Totals {
+    let rings = Space::ALL.map(|space| conn.recovery.space(space));
+    let marked = rings.map(|ring| ring.marked());
+    let padded: u64 = marked.iter().map(|m| m.acked_bytes[0]).sum();
+    Totals {
+        acked: marked.iter().map(|m| m.acked_bytes[1]).sum(),
+        stats_acked: conn.stats().bytes_acked - padded,
+        lost: marked.iter().map(|m| m.lost).sum(),
+        in_flight: rings
+            .iter()
+            .map(|ring| ring.ack_eliciting_bytes_in_flight())
+            .sum(),
+        next_pn: rings.map(|ring| ring.next_pn()),
+    }
+}
+
+/// mvfst's rule for the application-limited time, over the connection's reason read after each
+/// attempt: not limited from each attempt that sends a datagram, and limited again from then if
+/// it ends idle; an attempt that sends nothing moves neither.
+#[derive(Debug, Default)]
+struct Model {
+    since: Option<Instant>,
+    total: Duration,
+    /// The attempts taken so far.
+    read: usize,
+}
+
+impl Model {
+    fn advance(&mut self, probed: &[Probed]) {
+        for attempt in &probed[self.read..] {
+            if attempt.datagrams == 0 {
+                continue;
+            }
+            if let Some(since) = self.since.take() {
+                self.total += attempt.now - since;
+            }
+            if attempt.after & reason::IDLE != 0 {
+                self.since = Some(attempt.now);
+            }
+        }
+        self.read = probed.len();
+    }
+
+    fn idle_until(&self, t: Instant) -> Duration {
+        self.total + self.since.map_or(Duration::ZERO, |since| t - since)
+    }
+}
+
+/// One ack-eliciting packet as the records tell it.
+#[derive(Clone, Copy, Debug)]
+struct Life {
+    size: u16,
+    tx_seq: u64,
+    /// The kind of its acked or lost Outcome, once one came.
+    terminal: Option<u8>,
+    /// Whether an acked-after-loss Outcome came.
+    late: bool,
+}
+
+/// What one connection's records say, read from each drain of its buffer.
+#[derive(Debug, Default)]
+struct Ledger {
+    /// The packets with a Sent record, by space index and packet number.
+    sent: BTreeMap<(u8, u64), Life>,
+    /// The spaces whose Dropped record came.
+    dropped: [bool; 3],
+    /// The groups read.
+    groups: usize,
+    /// The groups after the first that carried the gap flag.
+    gaps: usize,
+    /// Whether an overflow skipped groups that no group with the gap flag has followed yet.
+    pending_gap: bool,
+    /// What the connection had done before the step of the last gap; zero before any gap.
+    base: Totals,
+    /// The model's application-limited time at the last gap.
+    model_base: Duration,
+    /// The last AckFrame's `bytes_acked`, and whether a gap came after it.
+    bytes_acked: (u64, bool),
+    /// Since the last gap: Sent sizes, less acked and lost Outcomes' sizes and Dropped bytes.
+    in_flight: i128,
+    /// Since the last gap: Lost Outcomes without the dropped flag.
+    lost: u64,
+    /// The largest `oldest_tx_seq` of the frames read.
+    oldest: u64,
+    /// The time and reason of the last AppLimited record.
+    reason: Option<(Instant, u8)>,
+    /// Since the last gap: the time between AppLimited records spent with the idle bit set.
+    idle: Duration,
+    /// The AppLimited records read.
+    app_limited: usize,
+    /// Each AckFrame's space, arrival, newly acknowledged bytes, `newly_acked_tx_seq`, and the
+    /// smallest tx_seq of the packets it newly acknowledged.
+    frames: Vec<(u8, Instant, u64, u64, Option<u64>)>,
+    /// Each Outcome's kind and flags.
+    outcomes: Vec<(u8, u8)>,
+}
+
+impl Ledger {
+    /// Reads the groups `peer`'s connection wrote in the step at `now` and empties its buffer.
+    /// `before` is what the connection had done before the step, and `model` holds the rule's
+    /// time through the step.
+    fn drain(&mut self, peer: &mut Peer, before: &Totals, model: &Model, now: Instant) {
+        let Some(epoch) = peer.tap.epoch() else {
+            return;
+        };
+        let read = groups(&peer.tap);
+        peer.tap.clear();
+        let conn = peer.conn();
+        for group in read {
+            if group.header.flags & flags::GAP != 0 && self.groups > 0 {
+                self.gap(before, model.idle_until(now));
+            }
+            self.groups += 1;
+            let space = group.header.space;
+            match group.header.kind {
+                kind::SENT => {
+                    for record in decode_all::<Sent>(&group.payload) {
+                        self.sent_record(conn, &record);
+                    }
+                }
+                kind::ACK_FRAME => self.ack_frame(&group, epoch),
+                kind::LOSS_EVENT => {
+                    let event: LossEvent = group.lead();
+                    for (pn, o) in outcomes_of(&group, event.ref_pn) {
+                        self.outcome(space, pn, &o);
+                    }
+                }
+                kind::APP_LIMITED => {
+                    let record: AppLimited = group.lead();
+                    self.app_limited(at(epoch, record.time), record.reason);
+                }
+                kind::DROPPED => {
+                    let record: Dropped = group.lead();
+                    let dropped = &mut self.dropped[usize::from(space)];
+                    assert!(!*dropped, "two Dropped records of space {space}");
+                    *dropped = true;
+                    self.in_flight -= i128::from(record.bytes);
+                }
+                other => panic!("a group of kind {other}"),
+            }
+        }
+    }
+
+    /// Restarts the totals at a group with the gap flag: the connection had done `before` and
+    /// the model counted `model_idle` when the groups after it began.
+    fn gap(&mut self, before: &Totals, model_idle: Duration) {
+        assert!(self.pending_gap, "a gap flag without an overflow");
+        self.pending_gap = false;
+        self.gaps += 1;
+        self.base = *before;
+        self.model_base = model_idle;
+        self.bytes_acked.1 = true;
+        self.in_flight = 0;
+        self.lost = 0;
+        self.reason = None;
+        self.idle = Duration::ZERO;
+    }
+
+    fn sent_record(&mut self, conn: &Connection, record: &Sent) {
+        let space = space_of(record.space);
+        assert!(
+            !self.dropped[space.index()],
+            "a Sent record after its space's Dropped: {record:?}"
+        );
+        if let Some((_, bits)) = self.reason {
+            assert_eq!(
+                bits & reason::IDLE,
+                0,
+                "a write from idle without its write-start record: {record:?}"
+            );
+        }
+        match conn.recovery.space(space).get(record.pn) {
+            Some(packet) => {
+                assert!(
+                    packet.flags.contains(SentFlags::ACK_ELICITING),
+                    "a Sent record of an untracked packet: {record:?}"
+                );
+                assert_eq!((packet.size, packet.tx_seq), (record.size, record.tx_seq));
+            }
+            None => assert!(conn.spaces[space.index()].discarded, "{record:?}"),
+        }
+        let life = Life {
+            size: record.size,
+            tx_seq: record.tx_seq,
+            terminal: None,
+            late: false,
+        };
+        assert!(
+            self.sent.insert((record.space, record.pn), life).is_none(),
+            "two Sent records of {record:?}"
+        );
+        self.in_flight += i128::from(record.size);
+    }
+
+    fn ack_frame(&mut self, group: &Group, epoch: Instant) {
+        let frame: AckFrame = group.lead();
+        let space = group.header.space;
+        let outcomes = outcomes_of(group, frame.largest_pn);
+        // Loss detection runs after the frame's acknowledgments.
+        let first_lost = outcomes
+            .iter()
+            .position(|(_, o)| o.kind == outcome::LOST)
+            .unwrap_or(outcomes.len());
+        assert!(
+            outcomes[first_lost..]
+                .iter()
+                .all(|(_, o)| o.kind == outcome::LOST),
+            "an acknowledgment after a loss in one frame: {outcomes:?}"
+        );
+        let mut newly = 0;
+        let mut largest = None;
+        let mut first_tx_seq = None;
+        for (pn, o) in &outcomes {
+            if o.kind == outcome::ACKED {
+                newly += u64::from(o.size);
+                largest = largest.max(Some(*pn));
+                if let Some(life) = self.sent.get(&(space, *pn)) {
+                    first_tx_seq =
+                        Some(first_tx_seq.map_or(life.tx_seq, |t: u64| t.min(life.tx_seq)));
+                }
+            }
+            if o.kind != outcome::LOST
+                && let Some(life) = self.sent.get(&(space, *pn))
+            {
+                assert!(
+                    life.tx_seq >= self.oldest,
+                    "packet {pn} sent at tx_seq {} below an earlier frame's oldest_tx_seq {}",
+                    life.tx_seq,
+                    self.oldest
+                );
+            }
+            self.outcome(space, *pn, o);
+        }
+        let (last, stale) = self.bytes_acked;
+        if !stale {
+            assert_eq!(
+                frame.bytes_acked - last,
+                newly,
+                "a frame's bytes against its Outcomes"
+            );
+        }
+        self.bytes_acked = (frame.bytes_acked, false);
+        let header_flags = group.header.flags;
+        match largest {
+            Some(pn) => {
+                assert_eq!(header_flags & flags::NONE_NEWLY_ACKED, 0);
+                if let Some(life) = self.sent.get(&(space, pn)) {
+                    assert_eq!(frame.newly_acked_tx_seq, life.tx_seq, "packet {pn}");
+                }
+            }
+            None => {
+                assert_ne!(header_flags & flags::NONE_NEWLY_ACKED, 0, "{frame:?}");
+                assert_eq!(frame.newly_acked_tx_seq, 0);
+            }
+        }
+        if largest != Some(frame.largest_pn) {
+            assert_ne!(header_flags & flags::NO_RTT_SAMPLE, 0, "{frame:?}");
+            assert_eq!(frame.rtt_sample_us, 0);
+        }
+        self.oldest = self.oldest.max(frame.oldest_tx_seq);
+        self.frames.push((
+            space,
+            at(epoch, frame.t_recv),
+            newly,
+            frame.newly_acked_tx_seq,
+            first_tx_seq,
+        ));
+    }
+
+    fn outcome(&mut self, space: u8, pn: u64, o: &Outcome) {
+        assert!(
+            !self.dropped[usize::from(space)],
+            "an Outcome after its space's Dropped: {pn} {o:?}"
+        );
+        if o.kind != outcome::ACKED_AFTER_LOSS {
+            self.in_flight -= i128::from(o.size);
+        }
+        if o.kind == outcome::LOST && o.flags & outcome::DROPPED == 0 {
+            self.lost += 1;
+        }
+        self.outcomes.push((o.kind, o.flags));
+        let Some(life) = self.sent.get_mut(&(space, pn)) else {
+            assert!(
+                self.gaps > 0 && pn < self.base.next_pn[usize::from(space)],
+                "an Outcome of a packet without a Sent record: space {space}, {pn} {o:?}"
+            );
+            return;
+        };
+        assert_eq!(life.size, o.size, "packet {pn}");
+        if o.kind == outcome::ACKED_AFTER_LOSS {
+            assert!(
+                !life.late && (life.terminal == Some(outcome::LOST) || self.gaps > 0),
+                "packet {pn} acknowledged after loss as {life:?}"
+            );
+            life.late = true;
+        } else {
+            assert_eq!(
+                life.terminal, None,
+                "a second terminal Outcome of {pn}: {o:?}"
+            );
+            life.terminal = Some(o.kind);
+        }
+    }
+
+    fn app_limited(&mut self, t: Instant, bits: u8) {
+        if let Some((last, last_bits)) = self.reason
+            && last_bits & reason::IDLE != 0
+        {
+            self.idle += t.saturating_duration_since(last);
+        }
+        self.reason = Some((t, bits));
+        self.app_limited += 1;
+    }
+
+    fn idle_until(&self, t: Instant) -> Duration {
+        match self.reason {
+            Some((last, bits)) if bits & reason::IDLE != 0 => {
+                self.idle + t.saturating_duration_since(last)
+            }
+            _ => self.idle,
+        }
+    }
+
+    /// Checks the totals the records give against `conn`'s after the step at `now`, with `model`
+    /// through the step.
+    fn check(&self, conn: &Connection, model: &Model, now: Instant, scenario: &str) {
+        if self.pending_gap {
+            return;
+        }
+        let totals = totals(conn);
+        let (bytes_acked, stale) = self.bytes_acked;
+        if !stale {
+            assert_eq!(bytes_acked, totals.acked, "{scenario}: bytes acknowledged");
+            assert_eq!(
+                bytes_acked, totals.stats_acked,
+                "{scenario}: bytes acknowledged, against the stats"
+            );
+        }
+        assert_eq!(
+            self.base.lost + self.lost,
+            totals.lost,
+            "{scenario}: packets lost"
+        );
+        assert_eq!(
+            i128::from(self.base.in_flight) + self.in_flight,
+            i128::from(totals.in_flight),
+            "{scenario}: bytes in flight"
+        );
+        let ours = self.idle_until(now);
+        let theirs = model.idle_until(now) - self.model_base;
+        // Each record time is whole µs below its instant.
+        let slack = Duration::from_micros(2 * self.app_limited as u64 + 2);
+        assert!(
+            ours.abs_diff(theirs) <= slack,
+            "{scenario}: app-limited time {ours:?} against {theirs:?}"
+        );
+        for space in Space::ALL {
+            if conn.spaces[space.index()].discarded {
+                continue;
+            }
+            for packet in conn.recovery.space(space).outstanding() {
+                match self.sent.get(&(space.index() as u8, packet.pn)) {
+                    Some(life) => assert_eq!(
+                        life.terminal, None,
+                        "{scenario}: an outstanding packet with an Outcome: {space:?} {}",
+                        packet.pn
+                    ),
+                    None => assert!(
+                        self.gaps > 0 && packet.pn < self.base.next_pn[space.index()],
+                        "{scenario}: no Sent record of {space:?} {}",
+                        packet.pn
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// Returns the packet number of each of `group`'s Outcomes, decoded from their deltas below its
+/// reference packet number `reference`, with the Outcome.
+fn outcomes_of(group: &Group, reference: u64) -> Vec<(u64, Outcome)> {
+    group
+        .outcomes()
+        .into_iter()
+        .map(|o| {
+            let pn = i128::from(reference) - i128::from(o.pn_delta);
+            (u64::try_from(pn).unwrap(), o)
+        })
+        .collect()
+}
+
+/// One side of the suite: its records, the rule's time, and what its connection had done after
+/// the last step.
+#[derive(Debug, Default)]
+struct Book {
+    ledger: Ledger,
+    model: Model,
+    before: Totals,
+}
+
+/// A pair whose connections write [`SUITE_MASK`]'s records from their first packet, with an
+/// application on each side, reconciled after every step.
+struct Suite {
+    name: &'static str,
+    pair: Pair,
+    apps: [App; 2],
+    /// The client's, then the server's.
+    books: [Book; 2],
+}
+
+impl Suite {
+    fn new(name: &'static str, config: PairConfig) -> Self {
+        let (_, mut pair) = start(config);
+        for peer in [&mut pair.client, &mut pair.server] {
+            peer.tap_mask = SUITE_MASK;
+            peer.probe = Some(limited);
+        }
+        pair.client.conn_mut().set_tap_mask(SUITE_MASK);
+        Self {
+            name,
+            pair,
+            apps: Default::default(),
+            books: Default::default(),
+        }
+    }
+
+    /// Runs the pair at the current time, reconciling after each step: a step, the applications'
+    /// reads and writes, and a step for what they wrote.
+    fn step(&mut self) {
+        self.pair.step();
+        self.reconcile();
+        let [client, server] = &mut self.apps;
+        if let Some(conn) = self.pair.client.conn.as_mut() {
+            client.poll(conn);
+        }
+        if let Some(conn) = self.pair.server.conn.as_mut() {
+            server.poll(conn);
+        }
+        self.pair.step();
+        self.reconcile();
+    }
+
+    fn reconcile(&mut self) {
+        let now = self.pair.now;
+        let peers = [&mut self.pair.client, &mut self.pair.server];
+        for (peer, book) in peers.into_iter().zip(&mut self.books) {
+            if peer.conn.is_none() {
+                continue;
+            }
+            book.model.advance(&peer.probed);
+            book.ledger.drain(peer, &book.before, &book.model, now);
+            let conn = peer.conn();
+            book.ledger.check(conn, &book.model, now, self.name);
+            book.before = totals(conn);
+        }
+    }
+
+    /// Steps from event to event until `done` holds or `limit` passes; returns whether `done`
+    /// held.
+    fn run_until(&mut self, limit: Instant, mut done: impl FnMut(&Pair) -> bool) -> bool {
+        loop {
+            self.step();
+            if done(&self.pair) {
+                return true;
+            }
+            match self.pair.next_event() {
+                Some(at) if at <= limit => {
+                    assert!(at > self.pair.now, "an event at {at:?} did not move on");
+                    self.pair.now = at;
+                }
+                _ => {
+                    self.pair.now = self.pair.now.max(limit);
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Runs for `by`.
+    fn run(&mut self, by: Duration) {
+        let limit = self.pair.now + by;
+        self.run_until(limit, |_| false);
+    }
+
+    /// Runs until both sides have confirmed the handshake.
+    fn handshake(&mut self) {
+        let limit = self.pair.now + Duration::from_secs(10);
+        assert!(
+            self.run_until(limit, |pair| {
+                pair.client.has_event(&ConnEvent::Confirmed)
+                    && pair.server.has_event(&ConnEvent::Confirmed)
+            }),
+            "{}: no handshake",
+            self.name
+        );
+    }
+
+    /// Has the server's application write `len` bytes on a new unidirectional stream.
+    fn server_writes(&mut self, len: usize) -> StreamId {
+        let id = self
+            .pair
+            .server
+            .conn_mut()
+            .open_stream(Dir::Uni, ORDER)
+            .unwrap();
+        self.apps[1].write(id, pattern(len), true);
+        id
+    }
+
+    /// Has the client's application write `len` bytes on a new unidirectional stream.
+    fn client_writes(&mut self, len: usize) -> StreamId {
+        let id = self
+            .pair
+            .client
+            .conn_mut()
+            .open_stream(Dir::Uni, ORDER)
+            .unwrap();
+        self.apps[0].write(id, pattern(len), true);
+        id
+    }
+
+    /// Runs until the client has read the whole of the server's stream `id`, `len` bytes, and the
+    /// server has no ack-eliciting packet in flight.
+    fn deliver(&mut self, id: StreamId, len: usize) {
+        let limit = self.pair.now + Duration::from_secs(30);
+        let done = |apps: &[App; 2], pair: &Pair| {
+            apps[0].data.get(&id).map_or(0, Vec::len) == len
+                && Space::ALL.into_iter().all(|space| {
+                    pair.server
+                        .conn()
+                        .recovery
+                        .space(space)
+                        .ack_eliciting_in_flight()
+                        == 0
+                })
+        };
+        loop {
+            self.step();
+            if done(&self.apps, &self.pair) {
+                return;
+            }
+            let next = self.pair.next_event().filter(|&at| at <= limit);
+            let next = next.unwrap_or_else(|| {
+                panic!(
+                    "{}: {id} not delivered at {:?}: {} of {len} B read, {:?} {:?}",
+                    self.name,
+                    self.pair.now,
+                    self.apps[0].data.get(&id).map_or(0, Vec::len),
+                    self.pair.server.conn().stats(),
+                    self.pair.server.outcomes.last(),
+                )
+            });
+            assert!(next > self.pair.now, "an event at {next:?} did not move on");
+            self.pair.now = next;
+        }
+    }
+
+    #[cfg(feature = "aws-lc-rs")]
+    fn client(&self) -> &Ledger {
+        &self.books[0].ledger
+    }
+
+    fn server(&self) -> &Ledger {
+        &self.books[1].ledger
+    }
+}
+
+/// Returns whether the attempts in `probed` include one that sent nothing and turned the reason
+/// idle after the last attempt that sent ended with the window full.
+fn turned_idle_without_sending(probed: &[Probed]) -> bool {
+    let mut full = false;
+    for attempt in probed {
+        if attempt.datagrams > 0 {
+            full = attempt.after == 0;
+        } else if full && attempt.after & reason::IDLE != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn the_records_reconcile_through_loss_and_reordering() {
+    let mut config = Setup::default().pair();
+    // Jitter reorders the server's packets, so that the packet threshold declares some lost
+    // before they arrive and are acknowledged, and reorders the client's ACKs.
+    config.to_client.jitter = 15 * MS;
+    config.to_server.jitter = 15 * MS;
+    let mut suite = Suite::new("loss and reorder", config);
+    suite.handshake();
+    let lost = suite.pair.to_client.sent() + 20;
+    suite.pair.to_client.set_loss(Loss::Drop(vec![lost]));
+    let id = suite.server_writes(300_000);
+    suite.deliver(id, 300_000);
+    let outcomes = &suite.server().outcomes;
+    assert!(outcomes.contains(&(outcome::LOST, 0)), "a threshold loss");
+    assert!(
+        outcomes
+            .iter()
+            .any(|&(kind, _)| kind == outcome::ACKED_AFTER_LOSS),
+        "a late ACK of a lost packet"
+    );
+    assert!(suite.pair.to_server.reordered() > 0, "a reordered ACK");
+}
+
+#[test]
+fn the_records_reconcile_through_a_handshake_pto_acknowledged_with_one_rtt_data() {
+    // The server's first flight is lost and the 1-RTT data it sends just after is not; its PTO
+    // sends the flight again, and the client acknowledges the retransmitted Handshake packet and
+    // the earlier 1-RTT packet in one datagram.
+    let config = Setup::default().pair();
+    let (epoch, mut dry) = start(config.clone());
+    assert!(dry.run_until(epoch + Duration::from_secs(1), |pair| {
+        !pair.server.sent.is_empty()
+    }));
+    let flight = dry.server.sent.len();
+    let mut config = config;
+    config.to_client.loss = Loss::Drop((0..flight).collect());
+    let mut suite = Suite::new("handshake PTO", config);
+    let limit = suite.pair.now + Duration::from_secs(1);
+    assert!(suite.run_until(limit, |pair| pair.server.conn.is_some()));
+    suite.server_writes(3_000);
+    suite.step();
+    suite.handshake();
+    suite.run(Duration::from_secs(1));
+    let index = |space: Space| space.index() as u8;
+    let frames = &suite.server().frames;
+    let coalesced = frames.iter().any(|&(space, t, _, retransmission, _)| {
+        space == index(Space::Handshake)
+            && frames.iter().any(|&(other, u, _, _, first)| {
+                other == index(Space::Data) && u == t && first.is_some_and(|tx| tx < retransmission)
+            })
+    });
+    assert!(
+        coalesced,
+        "a datagram whose Handshake ACK acknowledges the PTO retransmission and whose 1-RTT ACK an \
+         earlier packet: {frames:?}"
+    );
+}
+
+#[test]
+fn the_records_reconcile_through_app_limited_transitions() {
+    let mut suite = Suite::new("app-limited transitions", Setup::default().pair());
+    suite.handshake();
+    suite.run(100 * MS);
+    for _ in 0..2 {
+        let id = suite.server_writes(100);
+        suite.deliver(id, 100);
+        suite.run(50 * MS);
+    }
+    // A write whose last datagram fills the window; the ACK that frees it leaves nothing to send.
+    let server = suite.pair.server.conn();
+    let left = server.cc.cwnd() - server.recovery.bytes_in_flight();
+    let len = left as usize - usize::from(server.mtu) / 2;
+    let id = suite.server_writes(len);
+    suite.step();
+    let server = suite.pair.server.conn();
+    let left = server
+        .cc
+        .cwnd()
+        .saturating_sub(server.recovery.bytes_in_flight());
+    assert!(left < u64::from(server.mtu), "{left} B of window left");
+    assert!(!server.sources.streams.has_pull_ready(), "data left behind");
+    suite.deliver(id, len);
+    suite.run(50 * MS);
+    // A bulk write, which ends on congestion.
+    let id = suite.server_writes(200_000);
+    suite.deliver(id, 200_000);
+    suite.run(50 * MS);
+    let id = suite.server_writes(100);
+    suite.deliver(id, 100);
+    suite.run(50 * MS);
+    assert!(
+        turned_idle_without_sending(&suite.pair.server.probed),
+        "an attempt that sent nothing turned the reason idle"
+    );
+}
+
+#[test]
+fn the_records_reconcile_through_ack_only_packets() {
+    let mut config = Setup::default().pair();
+    // The upload arrives a packet at a time, so that the server acknowledges it often.
+    config.to_server.rate = Some(2_000_000);
+    let mut suite = Suite::new("ACK-only packets", config);
+    suite.handshake();
+    // The server acknowledges the client's upload in ACK-only packets, one of them lost; a
+    // server write then has the client acknowledge the rest.
+    let lost = suite.pair.to_client.sent() + 3;
+    suite.pair.to_client.set_loss(Loss::Drop(vec![lost]));
+    suite.client_writes(60_000);
+    suite.run(200 * MS);
+    let id = suite.server_writes(100);
+    suite.deliver(id, 100);
+    suite.run(200 * MS);
+    assert_eq!(suite.pair.to_client.lost(), 1);
+    let tracked: std::collections::BTreeSet<u64> = suite
+        .server()
+        .sent
+        .values()
+        .map(|life| life.tx_seq)
+        .collect();
+    let datagrams = suite.pair.server.sent.len();
+    assert!(
+        datagrams > tracked.len() + 3,
+        "ACK-only datagrams: {datagrams} sent, {} with a Sent record",
+        tracked.len()
+    );
+}
+
+#[cfg(feature = "aws-lc-rs")]
+#[test]
+fn the_records_reconcile_through_a_padded_ack_only_initial() {
+    // A ServerHello that takes two Initial packets, the second lost with the Handshake flight:
+    // the client acknowledges the first in a padded ACK-only Initial packet, which the server
+    // acknowledges.
+    let setup = Setup {
+        pq: true,
+        ..Setup::default()
+    };
+    let mut config = setup.pair();
+    config.to_client.loss = Loss::Drop((1..4).collect());
+    let mut suite = Suite::new("a padded ACK-only Initial acknowledged", config);
+    suite.handshake();
+    suite.run(Duration::from_secs(1));
+    let initial = suite.pair.client.conn().recovery.space(Space::Initial);
+    assert!(
+        initial.marked().acked_bytes[0] > 0,
+        "the padded packet acknowledged"
+    );
+
+    // One still in flight when the client's Initial keys go.
+    let mut config = setup.pair();
+    config.to_client.loss = Loss::Drop((1..20).collect());
+    let mut suite = Suite::new("a padded ACK-only Initial dropped", config);
+    let limit = suite.pair.now + Duration::from_secs(1);
+    assert!(suite.run_until(limit, |pair| padded_initial_in_flight(pair.client.conn())));
+    let now = suite.pair.now;
+    let (client, tap) = split(&mut suite.pair.client);
+    client.discard_space(Space::Initial, now, Some(tap));
+    suite.reconcile();
+    assert!(suite.client().dropped[Space::Initial.index()]);
+}
+
+#[test]
+fn the_records_reconcile_through_an_ack_frame_past_65535_bytes() {
+    let wide = config(|c| c.max_data(1 << 40).max_stream_data_uni(1 << 30));
+    let setup = Setup {
+        client_transport: wide,
+        ..Setup::default()
+    };
+    let mut suite = Suite::new("one frame past 65,535 B", setup.pair());
+    suite.handshake();
+    // The client acknowledges each flight, which arrives at once, in one ACK frame; once the
+    // window is wide, a flight is more than 65,535 B of the stream.
+    let len = 2 << 20;
+    let id = suite.server_writes(len);
+    suite.deliver(id, len);
+    let largest = suite.server().frames.iter().map(|frame| frame.2).max();
+    assert!(largest > Some(65_535), "{largest:?}");
+}
+
+#[test]
+fn the_records_reconcile_after_an_overflow() {
+    let mut suite = Suite::new("overflow", Setup::default().pair());
+    suite.handshake();
+    let len = 100_000;
+    let id = suite.server_writes(len);
+    // The step that sends the first of it writes into a buffer too small for any group.
+    let server = suite.pair.server.conn_mut();
+    suite.apps[1].poll(server);
+    let normal = std::mem::replace(&mut suite.pair.server.tap, TapBuf::new(16));
+    suite.pair.step();
+    let small = std::mem::replace(&mut suite.pair.server.tap, normal);
+    assert!(small.is_empty());
+    assert!(suite.pair.server.conn_mut().take_counters().tap_overflows > 0);
+    suite.books[1].ledger.pending_gap = true;
+    suite.reconcile();
+    suite.deliver(id, len);
+    assert_eq!(suite.server().gaps, 1);
+
+    // A write fills the window, and the ACK that frees it leaves nothing to send, so the attempt
+    // it triggers turns the reason idle without a write. The client acknowledges each packet as
+    // it arrives, one at a time, and the group of the next ACK overflows.
+    let every_packet = AckPolicy {
+        before_init: 1,
+        after_init: 1,
+        rtt_timer: false,
+        ..AckPolicy::default()
+    };
+    let setup = Setup {
+        client_transport: TransportConfig::builder()
+            .ack_policy(every_packet)
+            .build()
+            .unwrap(),
+        ..Setup::default()
+    };
+    let mut config = setup.pair();
+    config.to_client.rate = Some(2_000_000);
+    let mut suite = Suite::new("overflow after an attempt that sent nothing", config);
+    suite.handshake();
+    suite.run(100 * MS);
+    let server = suite.pair.server.conn();
+    let left = server.cc.cwnd() - server.recovery.bytes_in_flight();
+    let len = left as usize - usize::from(server.mtu) / 2;
+    let from = suite.pair.server.probed.len();
+    let id = suite.server_writes(len);
+    let limit = suite.pair.now + Duration::from_secs(1);
+    assert!(
+        suite.run_until(limit, |pair| turned_idle_without_sending(
+            &pair.server.probed[from..]
+        )),
+        "an attempt that sent nothing turned the reason idle"
+    );
+    loop {
+        let next = suite.pair.next_event().expect("an ACK to come");
+        suite.pair.now = next;
+        let normal = std::mem::replace(&mut suite.pair.server.tap, TapBuf::new(16));
+        suite.pair.step();
+        let small = std::mem::replace(&mut suite.pair.server.tap, normal);
+        assert!(small.is_empty());
+        if suite.pair.server.conn_mut().take_counters().tap_overflows > 0 {
+            break;
+        }
+        suite.reconcile();
+    }
+    suite.books[1].ledger.pending_gap = true;
+    suite.reconcile();
+    // The later ACKs and the next write reconcile, the time between them included.
+    suite.deliver(id, len);
+    suite.run(50 * MS);
+    let id = suite.server_writes(100);
+    suite.deliver(id, 100);
+    assert_eq!(suite.server().gaps, 1);
 }
