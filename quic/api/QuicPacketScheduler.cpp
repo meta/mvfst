@@ -1181,12 +1181,14 @@ quic::Expected<void, QuicError> StreamFrameScheduler::writeStreamsHelper(
 
     // Handle datagrams scheduled via PriorityQueue
     if (id.isDatagramFlowID()) {
+      auto flowId = id.asDatagramFlowID();
+      // The head is at its own flow's priority's level.
+      const auto flowPriority =
+          conn_.datagramState.flowManager.getFlowPriority(flowId);
+      MVCHECK(flowPriority, "flowId=" << flowId);
       auto lossResult = lossByLevel && conn_.streamManager->hasLoss()
           ? writeLossThroughLevel(
-                builder,
-                writableStreams,
-                writableStreams.headPriority(),
-                lossWritten)
+                builder, writableStreams, *flowPriority, lossWritten)
           : LossWriteResult::ROOM_LEFT;
       if (!lossResult.has_value()) {
         return quic::make_unexpected(lossResult.error());
@@ -1197,7 +1199,6 @@ quic::Expected<void, QuicError> StreamFrameScheduler::writeStreamsHelper(
         case LossWriteResult::ROOM_LEFT:
           break;
       }
-      auto flowId = id.asDatagramFlowID();
       if (!now) {
         now = conn_.datagramState.flowManager.nowForExpiration();
       }

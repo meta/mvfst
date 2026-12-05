@@ -148,6 +148,20 @@ class DatagramFlowManager {
   }
 
   /**
+   * The flow's priority, which the write queue holds the flow at when
+   * datagrams are scheduled with streams, or nullopt if the flow doesn't
+   * exist.
+   */
+  [[nodiscard]] std::optional<PriorityQueue::Priority> getFlowPriority(
+      uint32_t flowId) const {
+    auto it = writeBuffer_.find(flowId);
+    if (it == writeBuffer_.end()) {
+      return std::nullopt;
+    }
+    return it->second.priority;
+  }
+
+  /**
    * Add a datagram to a flow's write buffer.
    * Does a single map lookup and handles priority setting if provided.
    * Returns the flow's priority (either newly set or existing).

@@ -1795,6 +1795,38 @@ TEST_F(
   EXPECT_EQ(packet.unusedSpace, 0);
 }
 
+// G at urgency 0 says no, then yes; S at urgency 2 is gated, says no, and has
+// 100 lost bytes; a datagram flow is at urgency 3. The datagram is the head
+// when the scheduler reads it, and G's gate says yes on its next question, but
+// the datagram stays at its own urgency: S's lost bytes go before it.
+TEST_F(
+    HTTPPriorityQueueWithBrokerSchedulingTest,
+    DatagramHeadKeepsItsLevelWhenAGateChangesItsAnswer) {
+  auto [conn, broker, ids] = gatedConn(
+      {HTTPPriorityQueue::Priority(0, /*incremental=*/false),
+       HTTPPriorityQueue::Priority(2, /*incremental=*/false)},
+      std::make_shared<FixedGate>(/*yes=*/true));
+  const auto g = ids[0];
+  const auto s = ids[1];
+  sendThenLose(*conn, s, 100);
+  broker->setStreamGate(
+      g, std::make_shared<ScriptedGate>(std::vector<bool>{false, true}));
+  broker->setStreamGate(s, std::make_shared<FixedGate>(/*yes=*/false));
+  queueData(*conn, g, 5000);
+  conn->transportSettings.datagramConfig.enabled = true;
+  conn->transportSettings.datagramConfig.scheduleDatagramsWithStreams = true;
+  conn->datagramState.maxWriteFrameSize = 1200;
+  conn->datagramState.maxWriteBufferSize = 100;
+  queueDatagram(*conn, 100, 200, 3);
+
+  const auto packet = sendPacket(*conn);
+
+  EXPECT_EQ(
+      framesOf(packet),
+      (std::vector<std::tuple<StreamId, uint64_t, uint64_t>>{{s, 0, 100}}));
+  EXPECT_EQ(packet.datagramFrames, 1);
+}
+
 // Brandon's three sequences, one packet per write: G gated and UG ungated at
 // the same urgency, incremental and backlogged. A gated stream whose gate
 // said no at its turn goes first at the start of every later round until it

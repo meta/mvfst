@@ -4140,6 +4140,47 @@ TEST_P(QuicPacketSchedulerTest, DefaultQueueSendsNewDataAfterLoss) {
   EXPECT_EQ(sent, expected);
 }
 
+// Reports a more urgent head priority than its head's, as a queue that
+// decides its head at each read can when its answer changes between reads.
+class MisreportingHeadPriorityQueue : public HTTPPriorityQueue {
+ public:
+  [[nodiscard]] PriorityQueue::Priority headPriority() const override {
+    return HTTPPriorityQueue::Priority(0, /*incremental=*/false);
+  }
+};
+
+// A datagram at the head is at its flow's priority's level, so the lost bytes
+// at that level go first, whatever the queue reports as its head's priority.
+TEST_P(QuicPacketSchedulerTest, DatagramHeadSendsLostBytesAtItsLevelFirst) {
+  LossOrderConn lossConn(
+      std::make_unique<MisreportingHeadPriorityQueue>(),
+      LossWriteOrder::ByLevelBeforeHead);
+  auto& conn = lossConn.conn;
+  conn.transportSettings.datagramConfig.enabled = true;
+  conn.transportSettings.datagramConfig.scheduleDatagramsWithStreams = true;
+  conn.datagramState.maxWriteFrameSize = 1000;
+  conn.datagramState.maxWriteBufferSize = 100;
+  const auto lossy = lossConn.open({2, /*incremental=*/false, /*order=*/1});
+  lossConn.queue(lossy, {.lost = 100});
+  constexpr uint32_t kFlowId = 100;
+  const HTTPPriorityQueue::Priority flowPriority(2, /*incremental=*/false);
+  BufQueue datagram;
+  datagram.append(folly::IOBuf::copyBuffer(std::string(50, 'd')));
+  ASSERT_FALSE(conn.datagramState.flowManager
+                   .addDatagram(std::move(datagram), kFlowId, flowPriority)
+                   .hasError());
+  conn.streamManager->writeQueue().insertOrUpdate(
+      PriorityQueue::Identifier::fromDatagramFlowID(kFlowId), flowPriority);
+  ASSERT_TRUE(conn.streamManager->writeQueue()
+                  .peekNextScheduledID()
+                  .isDatagramFlowID());
+
+  const auto sent = lossConn.sendPacket(kLossOrderRoom);
+
+  EXPECT_EQ(sent, std::vector<SentFrame>{SentFrame(lossy, 0, 100)});
+  EXPECT_EQ(conn.datagramState.flowManager.getDatagramCount(), 0);
+}
+
 // Records which element each consume is for.
 class ConsumeRecordingPriorityQueue : public HTTPPriorityQueue {
  public:
