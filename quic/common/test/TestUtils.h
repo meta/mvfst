@@ -524,6 +524,14 @@ class FakeServerHandshake : public FizzServerHandshake {
           << "Failed to encode active_connection_id_limit";
       transportParams.push_back(std::move(limitResult.value()));
     }
+    if (clientPriorityQueueConfig) {
+      auto configResult = encodeIntegerParameter(
+          TransportParameterId::priority_queue_config,
+          *clientPriorityQueueConfig);
+      CHECK(!configResult.hasError())
+          << "Failed to encode priority_queue_config";
+      transportParams.push_back(std::move(configResult.value()));
+    }
     transportParams.push_back(encodeConnIdParameter(
         TransportParameterId::initial_source_connection_id,
         getTestConnectionId()));
@@ -614,6 +622,8 @@ class FakeServerHandshake : public FizzServerHandshake {
   bool chloSync_{false};
   bool cfinSync_{false};
   uint64_t maxRecvPacketSize{kDefaultMaxUDPPayload};
+  // The client's priority_queue_config transport parameter; none omits it.
+  Optional<uint64_t> clientPriorityQueueConfig;
   bool allowZeroRttKeys_{false};
   std::vector<folly::IPAddress> sourceAddrs_;
   Optional<uint64_t> clientActiveConnectionIdLimit_;

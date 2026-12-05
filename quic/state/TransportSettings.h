@@ -216,6 +216,14 @@ enum class LossWriteOrder : uint8_t {
   ByLevelBeforeHead,
 };
 
+// Bits of the priority_queue_config transport parameter
+// (TransportSettings::priorityQueueConfig on a client).
+//
+// A client that sets this asks the server for HTTPPriorityQueueWithBroker,
+// which the server installs with LossWriteOrder::ByLevelBeforeHead unless it
+// writes one stream frame per packet.
+constexpr uint64_t kPriorityQueueConfigBroker = 1ULL << 0;
+
 // JSON-serialized transport knobs
 struct SerializedKnob {
   uint64_t space;

@@ -15,6 +15,7 @@
 #include <quic/codec/test/Mocks.h>
 #include <quic/common/test/TestUtils.h>
 #include <quic/fizz/server/handshake/FizzServerQuicHandshakeContext.h>
+#include <quic/priority/HTTPPriorityQueueWithBroker.h>
 #include <quic/server/test/Mocks.h>
 #include <quic/state/test/MockQuicStats.h>
 #include <array>
@@ -477,6 +478,131 @@ TEST(ServerStateMachineTest, TestProcessQuicExperimentParamNotSent) {
   auto result = processClientInitialParams(serverConn, clientTransportParams);
   ASSERT_FALSE(result.hasError());
   EXPECT_FALSE(serverConn.peerQuicExperimentId.has_value());
+}
+
+class ServerStateMachinePriorityQueueConfigTest : public Test {
+ protected:
+  // Processes client parameters carrying priority_queue_config = `config`,
+  // or none when `config` is none.
+  void processConfig(Optional<uint64_t> config) {
+    std::vector<TransportParameter> transportParams;
+    if (config) {
+      auto encodeResult = encodeIntegerParameter(
+          TransportParameterId::priority_queue_config, *config);
+      ASSERT_FALSE(encodeResult.hasError());
+      transportParams.push_back(encodeResult.value());
+    }
+    ClientTransportParameters clientTransportParams = {
+        std::move(transportParams)};
+    ASSERT_FALSE(processClientInitialParams(serverConn, clientTransportParams)
+                     .hasError());
+  }
+
+  [[nodiscard]] bool brokerInstalled() const {
+    return dynamic_cast<HTTPPriorityQueueWithBroker*>(
+               &serverConn.streamManager->writeQueue()) != nullptr;
+  }
+
+  QuicServerConnectionState serverConn{
+      FizzServerQuicHandshakeContext::Builder().build()};
+};
+
+TEST_F(ServerStateMachinePriorityQueueConfigTest, BrokerBitInstallsTheBroker) {
+  serverConn.transportSettings.disablePausedPriority = true;
+  processConfig(kPriorityQueueConfigBroker);
+
+  EXPECT_EQ(serverConn.peerPriorityQueueConfig, kPriorityQueueConfigBroker);
+  ASSERT_TRUE(brokerInstalled());
+  EXPECT_EQ(
+      serverConn.transportSettings.lossWriteOrder,
+      LossWriteOrder::ByLevelBeforeHead);
+  // Copied from the settings, as the transport does for its own queue: a
+  // paused priority isn't paused.
+  auto& queue = serverConn.streamManager->writeQueue();
+  queue.insertOrUpdate(
+      PriorityQueue::Identifier::fromStreamID(0),
+      HTTPPriorityQueue::Priority(HTTPPriorityQueue::Priority::PAUSED));
+  EXPECT_FALSE(queue.empty());
+}
+
+TEST_F(ServerStateMachinePriorityQueueConfigTest, AbsentInstallsNothing) {
+  processConfig(std::nullopt);
+  EXPECT_FALSE(serverConn.peerPriorityQueueConfig.has_value());
+  EXPECT_FALSE(brokerInstalled());
+  EXPECT_EQ(
+      serverConn.transportSettings.lossWriteOrder,
+      LossWriteOrder::AtStreamTurn);
+}
+
+TEST_F(ServerStateMachinePriorityQueueConfigTest, ZeroInstallsNothing) {
+  processConfig(0);
+  EXPECT_EQ(serverConn.peerPriorityQueueConfig, uint64_t{0});
+  EXPECT_FALSE(brokerInstalled());
+  EXPECT_EQ(
+      serverConn.transportSettings.lossWriteOrder,
+      LossWriteOrder::AtStreamTurn);
+}
+
+TEST_F(ServerStateMachinePriorityQueueConfigTest, OtherBitsAreIgnored) {
+  processConfig(0b110);
+  EXPECT_EQ(serverConn.peerPriorityQueueConfig, uint64_t{0b110});
+  EXPECT_FALSE(brokerInstalled());
+  EXPECT_EQ(
+      serverConn.transportSettings.lossWriteOrder,
+      LossWriteOrder::AtStreamTurn);
+}
+
+TEST_F(
+    ServerStateMachinePriorityQueueConfigTest,
+    BrokerBitWithOtherBitsInstallsTheBroker) {
+  processConfig(kPriorityQueueConfigBroker | 0b110);
+  EXPECT_TRUE(brokerInstalled());
+}
+
+// With one stream frame per packet the scheduler has no loss pass, which the
+// broker needs.
+TEST_F(
+    ServerStateMachinePriorityQueueConfigTest,
+    StreamFramePerPacketKeepsTheQueue) {
+  serverConn.transportSettings.streamFramePerPacket = true;
+  processConfig(kPriorityQueueConfigBroker);
+
+  EXPECT_EQ(serverConn.peerPriorityQueueConfig, kPriorityQueueConfigBroker);
+  EXPECT_FALSE(brokerInstalled());
+  EXPECT_EQ(
+      serverConn.transportSettings.lossWriteOrder,
+      LossWriteOrder::AtStreamTurn);
+}
+
+// Replacing a non-empty queue would drop its streams' priorities.
+TEST_F(ServerStateMachinePriorityQueueConfigTest, NonEmptyQueueIsKept) {
+  auto& queue = serverConn.streamManager->writeQueue();
+  queue.insertOrUpdate(
+      PriorityQueue::Identifier::fromStreamID(0),
+      HTTPPriorityQueue::Priority(0, /*incremental=*/false));
+  processConfig(kPriorityQueueConfigBroker);
+
+  EXPECT_EQ(&serverConn.streamManager->writeQueue(), &queue);
+  EXPECT_FALSE(brokerInstalled());
+  EXPECT_EQ(
+      serverConn.transportSettings.lossWriteOrder,
+      LossWriteOrder::AtStreamTurn);
+}
+
+// A queue the application installed is its choice.
+TEST_F(ServerStateMachinePriorityQueueConfigTest, ApplicationQueueIsKept) {
+  class ApplicationQueue : public HTTPPriorityQueue {};
+
+  auto installed = std::make_unique<ApplicationQueue>();
+  auto* expected = installed.get();
+  ASSERT_FALSE(serverConn.streamManager->setPriorityQueue(std::move(installed))
+                   .hasError());
+  processConfig(kPriorityQueueConfigBroker);
+
+  EXPECT_EQ(&serverConn.streamManager->writeQueue(), expected);
+  EXPECT_EQ(
+      serverConn.transportSettings.lossWriteOrder,
+      LossWriteOrder::AtStreamTurn);
 }
 
 TEST(ServerStateMachineTest, TestEncodeQuicExperimentParamNonZero) {

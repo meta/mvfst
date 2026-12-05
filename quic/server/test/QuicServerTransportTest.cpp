@@ -2804,6 +2804,65 @@ TEST_F(
       installed->contains(PriorityQueue::Identifier::fromStreamID(streamId)));
 }
 
+// A client that sets the broker bit gets the broker before its 0-RTT stream
+// data is read, so the application's first write lands in it.
+TEST_F(
+    QuicUnencryptedServerTransportTest,
+    RequestedBrokerIsInstalledBeforeZeroRttData) {
+  getFakeHandshakeLayer()->clientPriorityQueueConfig =
+      kPriorityQueueConfigBroker;
+  getFakeHandshakeLayer()->allowZeroRttKeys();
+  recvClientHello();
+  auto* broker = dynamic_cast<HTTPPriorityQueueWithBroker*>(
+      &server->getNonConstConn().streamManager->writeQueue());
+  ASSERT_NE(broker, nullptr);
+  EXPECT_EQ(
+      server->getConn().transportSettings.lossWriteOrder,
+      LossWriteOrder::ByLevelBeforeHead);
+  EXPECT_EQ(server->getConn().streamManager->streamCount(), 0);
+
+  const StreamId streamId = 0;
+  deliverData(
+      packetToBuf(createStreamPacket(
+          *clientConnectionId,
+          *server->getConn().serverConnectionId,
+          clientNextAppDataPacketNum++,
+          streamId,
+          *IOBuf::copyBuffer("request"),
+          0 /* cipherOverhead */,
+          0 /* largestAcked */,
+          std::make_pair(
+              LongHeader::Types::ZeroRtt,
+              server->getConn().supportedVersions[0]),
+          /*eof=*/false)),
+      /*writes=*/false);
+  loopForWrites();
+  ASSERT_EQ(server->getConn().streamManager->streamCount(), 1);
+  ASSERT_FALSE(server
+                   ->writeChain(
+                       streamId,
+                       IOBuf::copyBuffer("response"),
+                       /*eof=*/false)
+                   .hasError());
+
+  EXPECT_EQ(&server->getConn().streamManager->writeQueue(), broker);
+  EXPECT_TRUE(
+      broker->contains(PriorityQueue::Identifier::fromStreamID(streamId)));
+}
+
+TEST_F(QuicUnencryptedServerTransportTest, NoBrokerWithoutTheBrokerBit) {
+  getFakeHandshakeLayer()->allowZeroRttKeys();
+  recvClientHello();
+
+  EXPECT_EQ(
+      dynamic_cast<HTTPPriorityQueueWithBroker*>(
+          &server->getNonConstConn().streamManager->writeQueue()),
+      nullptr);
+  EXPECT_EQ(
+      server->getConn().transportSettings.lossWriteOrder,
+      LossWriteOrder::AtStreamTurn);
+}
+
 TEST_F(QuicUnencryptedServerTransportTest, QLogOriginalDstConnIdAfterRetry) {
   auto qLogger = std::make_shared<FileQLogger>(VantagePoint::Server);
   server->getNonConstConn().qLogger = qLogger;

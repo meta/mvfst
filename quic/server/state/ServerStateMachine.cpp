@@ -19,6 +19,7 @@
 #include <quic/flowcontrol/QuicFlowController.h>
 #include <quic/handshake/TransportParameters.h>
 #include <quic/logging/QLoggerConstants.h>
+#include <quic/priority/HTTPPriorityQueueWithBroker.h>
 #include <quic/state/ConnectionOopsFields.h>
 #include <quic/state/DatagramHandlers.h>
 #include <quic/state/QuicPacingFunctions.h>
@@ -30,12 +31,41 @@
 
 #include <algorithm>
 #include <limits>
+#include <typeinfo>
 
 namespace quic {
 using namespace std::chrono_literals;
 
 namespace {
 constexpr size_t kConnIdEncodingRetryLimit = 32;
+
+// Installs the priority queue the client asked for in priority_queue_config.
+// Replacing the queue would drop the priorities of streams already in it, so
+// it's replaced only while empty, and only when it's the transport's own
+// HTTPPriorityQueue: an application that installed its own queue keeps it.
+// A connection that writes one stream frame per packet keeps its queue too:
+// the scheduler then has no loss pass, so a gated stream would hold back its
+// lost bytes. Unknown bits are ignored.
+void installRequestedPriorityQueue(QuicServerConnectionState& conn) {
+  if (!conn.peerPriorityQueueConfig ||
+      (*conn.peerPriorityQueueConfig & kPriorityQueueConfigBroker) == 0 ||
+      conn.transportSettings.streamFramePerPacket) {
+    return;
+  }
+  auto& streams = *conn.streamManager;
+  const auto& queue = streams.writeQueue();
+  if (!queue.empty() || typeid(queue) != typeid(HTTPPriorityQueue)) {
+    return;
+  }
+  auto broker = std::make_unique<HTTPPriorityQueueWithBroker>();
+  // The transport set this on the queue it built, from the same settings.
+  broker->setDisablePausedPriority(
+      conn.transportSettings.disablePausedPriority);
+  if (streams.setPriorityQueue(std::move(broker)).hasError()) {
+    return;
+  }
+  conn.transportSettings.lossWriteOrder = LossWriteOrder::ByLevelBeforeHead;
+}
 
 bool maybeNATRebinding(
     const quic::SocketAddress& newPeerAddress,
@@ -379,6 +409,13 @@ quic::Expected<void, QuicError> processClientInitialParams(
   }
   auto quicExperiment = quicExperimentResult.value();
 
+  auto priorityQueueConfigResult = getIntegerParameter(
+      TransportParameterId::priority_queue_config, clientParams.parameters);
+  if (priorityQueueConfigResult.hasError()) {
+    return quic::make_unexpected(priorityQueueConfigResult.error());
+  }
+  auto priorityQueueConfig = priorityQueueConfigResult.value();
+
   auto reliableResetResult =
       getReliableStreamResetParameter(clientParams.parameters);
   if (reliableResetResult.hasError()) {
@@ -583,6 +620,11 @@ quic::Expected<void, QuicError> processClientInitialParams(
   if (quicExperiment.has_value()) {
     conn.peerQuicExperimentId = static_cast<uint16_t>(*quicExperiment);
   }
+  conn.peerPriorityQueueConfig = priorityQueueConfig;
+  // These parameters come with the 1-RTT write cipher, in the handshake update
+  // that also installs the 0-RTT read cipher, so this runs before any stream
+  // data is read.
+  installRequestedPriorityQueue(conn);
 
   return {};
 }

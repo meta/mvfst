@@ -30,6 +30,7 @@ mvfst_cpp_library(
         "fbsource//xplat/quic/logging:qlogger_constants",
         "fbsource//xplat/quic/logging:qlogger_macros",
         "fbsource//xplat/quic/logging/oops_logger:oops_logger",
+        "fbsource//xplat/quic/priority:http_priority_queue_with_broker",
         "fbsource//xplat/quic/server/handshake:token_generator",
         "fbsource//xplat/quic/state:connection_oops_fields",
         "fbsource//xplat/quic/state:datagram_handler",

@@ -23,6 +23,7 @@ mvfst_add_library(mvfst_server_state_server
     mvfst_logging_oops_logger
     mvfst_logging_qlogger_constants
     mvfst_logging_qlogger_macros
+    mvfst_priority_http_priority_queue_with_broker
     mvfst_server_handshake_token_generator
     mvfst_state_connection_oops_fields
     mvfst_state_datagram_handler

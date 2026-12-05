@@ -766,6 +766,10 @@ struct QuicConnectionStateBase : public folly::DelayedDestruction {
 
   Optional<uint16_t> peerQuicExperimentId;
 
+  // The peer's priority_queue_config transport parameter: the priority queue
+  // features it asks for (kPriorityQueueConfig* bits).
+  Optional<uint64_t> peerPriorityQueueConfig;
+
   // Negotiated ACK related config. These don't change throughout the connection
   // so cache them once we've receive the relevant transport parameters.
   bool negotiatedAckReceiveTimestampSupport{false};
