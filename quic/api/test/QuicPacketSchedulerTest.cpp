@@ -22,6 +22,7 @@
 #include <quic/priority/HTTPPriorityQueue.h>
 #include <quic/server/state/ServerStateMachine.h>
 #include <quic/state/QuicStreamFunctions.h>
+#include <quic/state/stream/StreamStateFunctions.h>
 #include <quic/state/test/MockQuicStats.h>
 #include <algorithm>
 #include <chrono>
@@ -3647,6 +3648,546 @@ TEST_P(QuicPacketSchedulerTest, WriteLossWithoutFlowControl) {
   EXPECT_TRUE(stream->lossBuffer.empty());
   EXPECT_EQ(1, stream->retransmissionBuffer.size());
   EXPECT_EQ(1000, stream->retransmissionBuffer.at(0).data.chainLength());
+}
+
+// A STREAM frame by stream, offset and length.
+using SentFrame = std::tuple<StreamId, uint64_t, uint64_t>;
+
+// A server connection whose streams are written into packets the way the
+// transport writes them, with each packet recorded as sent.
+class LossOrderConn {
+ public:
+  LossOrderConn(std::unique_ptr<PriorityQueue> queue, LossWriteOrder order)
+      : conn(FizzServerQuicHandshakeContext::Builder().build()) {
+    conn.transportSettings.lossWriteOrder = order;
+    if (queue) {
+      MVCHECK(
+          !conn.streamManager->setPriorityQueue(std::move(queue)).hasError());
+    }
+    MVCHECK(
+        !conn.streamManager->setMaxLocalBidirectionalStreams(1000).hasError());
+    conn.flowControlState.peerAdvertisedMaxOffset = kCredit;
+    conn.flowControlState.peerAdvertisedInitialMaxStreamOffsetBidiRemote =
+        kCredit;
+    initializePathManagerState(conn);
+  }
+
+  StreamId open(const HTTPPriorityQueue::Priority& priority) {
+    auto* stream =
+        MVCHECK_NOTNULL(*conn.streamManager->createNextBidirectionalStream());
+    stream->priority = priority;
+    return stream->id;
+  }
+
+  // What a stream has queued: `lost` bytes sent before any new data and lost,
+  // then `fresh` new bytes.
+  struct Queued {
+    uint64_t lost{0};
+    uint64_t fresh{0};
+  };
+
+  void queue(StreamId id, const Queued& bytes) {
+    auto& stream = *MVCHECK_NOTNULL(conn.streamManager->findStream(id));
+    if (bytes.lost > 0) {
+      lostData_.push_back(
+          folly::IOBuf::copyBuffer(std::string(bytes.lost, 'x')));
+      stream.lossBuffer.emplace_back(
+          ChainedByteRangeHead(lostData_.back()),
+          stream.currentWriteOffset,
+          /*eofIn=*/false);
+      stream.currentWriteOffset += bytes.lost;
+    }
+    if (bytes.fresh > 0) {
+      MVCHECK(!writeDataToQuicStream(
+                   stream, buildRandomInputData(bytes.fresh), /*eof=*/false)
+                   .hasError());
+    }
+    conn.streamManager->updateWritableStreams(stream);
+  }
+
+  // Marks everything the stream has sent and not had acknowledged as lost.
+  void loseSent(StreamId id) {
+    auto& stream = *MVCHECK_NOTNULL(conn.streamManager->findStream(id));
+    for (auto& [offset, buffer] : stream.retransmissionBuffer) {
+      stream.lossBuffer.emplace_back(std::move(buffer));
+    }
+    stream.retransmissionBuffer.clear();
+    std::ranges::sort(stream.lossBuffer, {}, &WriteStreamBuffer::offset);
+    conn.streamManager->updateWritableStreams(stream);
+  }
+
+  std::vector<SentFrame> sendPacket(uint32_t room) {
+    ShortHeader shortHeader(
+        ProtectionType::KeyPhaseZero,
+        getTestConnectionId(),
+        getNextPacketNum(conn, PacketNumberSpace::AppData));
+    RegularQuicPacketBuilder builder(
+        room,
+        std::move(shortHeader),
+        conn.ackStates.appDataAckState.largestAckedByPeer.value_or(0));
+    MVCHECK(!builder.encodePacketHeader().hasError());
+    StreamFrameScheduler scheduler(conn);
+    MVCHECK(!scheduler.writeStreams(builder).hasError());
+    auto packet = std::move(builder).buildPacket().packet;
+    std::vector<SentFrame> sent;
+    for (const auto& frame : packet.frames) {
+      if (const auto* streamFrame = frame.asWriteStreamFrame()) {
+        sent.emplace_back(
+            streamFrame->streamId, streamFrame->offset, streamFrame->len);
+      }
+    }
+    MVCHECK(
+        !updateConnection(
+             conn,
+             *MVCHECK_NOTNULL(conn.pathManager->getPath(conn.currentPathId)),
+             std::nullopt,
+             std::move(packet),
+             Clock::now(),
+             room,
+             0)
+             .hasError());
+    return sent;
+  }
+
+  static constexpr uint64_t kCredit = 10000000;
+  QuicServerConnectionState conn;
+
+ private:
+  // The lost bytes' ranges point into these, so they outlive the packets.
+  std::vector<BufPtr> lostData_;
+};
+
+std::vector<StreamId> streamsOf(const std::vector<SentFrame>& frames) {
+  std::vector<StreamId> ids;
+  ids.reserve(frames.size());
+  for (const auto& frame : frames) {
+    ids.push_back(std::get<0>(frame));
+  }
+  return ids;
+}
+
+constexpr uint32_t kLossOrderRoom = 1200;
+
+// By default a stream's lost bytes wait for its turn, then go out ahead of its
+// new data.
+TEST_P(QuicPacketSchedulerTest, DefaultOrderSendsLostBytesAtTheStreamsTurn) {
+  LossOrderConn lossConn(nullptr, LossWriteOrder::AtStreamTurn);
+  const auto first = lossConn.open({0, /*incremental=*/true});
+  const auto lossy = lossConn.open({0, /*incremental=*/true});
+  lossConn.queue(first, {.fresh = 100});
+  lossConn.queue(lossy, {.lost = 10, .fresh = 100});
+
+  EXPECT_EQ(
+      lossConn.sendPacket(kLossOrderRoom),
+      (std::vector<SentFrame>{
+          SentFrame(first, 0, 100),
+          SentFrame(lossy, 0, 10),
+          SentFrame(lossy, 10, 100)}));
+}
+
+// The loss pass sends a stream's lost bytes, then another stream's fill the
+// packet before the first stream's turn. With no connection credit left, the
+// first stream's new data still goes out once MAX_DATA arrives.
+TEST_P(QuicPacketSchedulerTest, NewDataBehindSentLossWaitsForMaxData) {
+  LossOrderConn lossConn(nullptr, LossWriteOrder::ByLevelBeforeHead);
+  auto& conn = lossConn.conn;
+  const auto head = lossConn.open({0, /*incremental=*/true});
+  const auto lossy = lossConn.open({0, /*incremental=*/true});
+  lossConn.queue(head, {.lost = 10, .fresh = 100});
+  lossConn.queue(lossy, {.lost = 3000});
+  conn.flowControlState.peerAdvertisedMaxOffset =
+      conn.flowControlState.sumCurWriteOffset;
+
+  const auto first = lossConn.sendPacket(kLossOrderRoom);
+  ASSERT_EQ(streamsOf(first), (std::vector<StreamId>{head, lossy}));
+  EXPECT_EQ(first.front(), SentFrame(head, 0, 10));
+
+  handleConnWindowUpdate(
+      conn,
+      MaxDataFrame(conn.flowControlState.sumCurWriteOffset + 1000),
+      /*packetNum=*/0);
+  std::vector<SentFrame> sent;
+  for (int p = 0; p < 4 && conn.streamManager->hasWritable(); ++p) {
+    for (const auto& frame : lossConn.sendPacket(kLossOrderRoom)) {
+      sent.push_back(frame);
+    }
+  }
+  EXPECT_THAT(sent, Contains(SentFrame(head, 10, 100)));
+}
+
+// The direct write path writes one stream's new data without the loss pass,
+// so with ByLevelBeforeHead it waits while any stream has lost bytes. By
+// default the head's own turn would come first anyway.
+TEST_P(QuicPacketSchedulerTest, DirectWriteWaitsForLostBytesByLevel) {
+  for (const auto order :
+       {LossWriteOrder::AtStreamTurn, LossWriteOrder::ByLevelBeforeHead}) {
+    LossOrderConn lossConn(nullptr, order);
+    const auto head = lossConn.open({0, /*incremental=*/false});
+    const auto lossy = lossConn.open({1, /*incremental=*/false});
+    lossConn.queue(head, {.fresh = 3000});
+    StreamFrameScheduler scheduler(lossConn.conn);
+    ASSERT_NE(scheduler.nextStreamWithOnlyNewData(), nullptr);
+
+    lossConn.queue(lossy, {.lost = 10});
+    const auto* direct = scheduler.nextStreamWithOnlyNewData();
+    switch (order) {
+      case LossWriteOrder::AtStreamTurn:
+        ASSERT_NE(direct, nullptr);
+        EXPECT_EQ(direct->id, head);
+        break;
+      case LossWriteOrder::ByLevelBeforeHead:
+        EXPECT_EQ(direct, nullptr);
+        break;
+    }
+  }
+}
+
+// Each of two streams at one level has more than a packet of lost bytes:
+// they take turns, a packet each.
+TEST_P(QuicPacketSchedulerTest, LossyStreamsAtALevelTakeTurns) {
+  LossOrderConn lossConn(nullptr, LossWriteOrder::ByLevelBeforeHead);
+  const auto a = lossConn.open({0, /*incremental=*/true});
+  const auto b = lossConn.open({0, /*incremental=*/true});
+  lossConn.queue(a, {.lost = 3000});
+  lossConn.queue(b, {.lost = 3000});
+
+  std::vector<StreamId> packets;
+  packets.reserve(4);
+  for (int p = 0; p < 4; ++p) {
+    const auto sent = lossConn.sendPacket(kLossOrderRoom);
+    ASSERT_FALSE(sent.empty());
+    const auto stream = std::get<0>(sent.front());
+    EXPECT_EQ(streamsOf(sent), std::vector<StreamId>(sent.size(), stream));
+    packets.push_back(stream);
+  }
+
+  EXPECT_EQ(packets, (std::vector<StreamId>{a, b, a, b}));
+}
+
+// A stream's lost bytes go out ahead of its turn's new data and don't use the
+// turn up: the packets carry the same turns, in the same order, as without
+// the loss.
+TEST_P(QuicPacketSchedulerTest, LostBytesLeaveTheNewDataTurnsAsTheyWere) {
+  const auto turns = [](uint64_t lostBytes) {
+    LossOrderConn lossConn(nullptr, LossWriteOrder::ByLevelBeforeHead);
+    const auto s1 = lossConn.open({0, /*incremental=*/true});
+    const auto s2 = lossConn.open({0, /*incremental=*/true});
+    lossConn.queue(s1, {.lost = lostBytes, .fresh = 100000});
+    lossConn.queue(s2, {.fresh = 100000});
+    std::vector<std::vector<SentFrame>> packets;
+    packets.reserve(3);
+    for (int p = 0; p < 3; ++p) {
+      packets.push_back(lossConn.sendPacket(kLossOrderRoom));
+    }
+    return std::make_tuple(s1, s2, packets);
+  };
+
+  const auto [s1, s2, withLoss] = turns(/*lostBytes=*/10);
+  const auto [ignored1, ignored2, withoutLoss] = turns(/*lostBytes=*/0);
+
+  // The lost bytes, then the turn's new data.
+  ASSERT_EQ(withLoss[0].size(), 2);
+  EXPECT_EQ(withLoss[0][0], SentFrame(s1, 0, 10));
+  EXPECT_EQ(std::get<0>(withLoss[0][1]), s1);
+  EXPECT_EQ(std::get<1>(withLoss[0][1]), 10);
+  EXPECT_EQ(streamsOf(withoutLoss[0]), std::vector<StreamId>{s1});
+  // Stream 2's turn and stream 1's next one come as they would without loss,
+  // stream 1's picking up where its turn's new data ended.
+  EXPECT_EQ(streamsOf(withoutLoss[1]), std::vector<StreamId>{s2});
+  EXPECT_EQ(streamsOf(withoutLoss[2]), std::vector<StreamId>{s1});
+  ASSERT_EQ(streamsOf(withLoss[1]), std::vector<StreamId>{s2});
+  EXPECT_EQ(std::get<1>(withLoss[1][0]), 0);
+  ASSERT_EQ(streamsOf(withLoss[2]), std::vector<StreamId>{s1});
+  EXPECT_EQ(
+      std::get<1>(withLoss[2][0]),
+      std::get<1>(withLoss[0][1]) + std::get<2>(withLoss[0][1]));
+}
+
+// Many streams with a few lost bytes each, more than a packet holds: the next
+// packet starts with those the first left out.
+TEST_P(QuicPacketSchedulerTest, LossyStreamsLeftOutGoFirstNext) {
+  LossOrderConn lossConn(nullptr, LossWriteOrder::ByLevelBeforeHead);
+  std::vector<StreamId> ids;
+  ids.reserve(100);
+  for (int i = 0; i < 100; ++i) {
+    ids.push_back(lossConn.open({0, /*incremental=*/true}));
+    lossConn.queue(ids.back(), {.lost = 10});
+  }
+
+  const auto first = streamsOf(lossConn.sendPacket(kLossOrderRoom));
+  const auto second = streamsOf(lossConn.sendPacket(kLossOrderRoom));
+
+  ASSERT_LT(first.size(), ids.size());
+  EXPECT_EQ(
+      first, std::vector<StreamId>(ids.begin(), ids.begin() + first.size()));
+  EXPECT_EQ(
+      second, std::vector<StreamId>(ids.begin() + first.size(), ids.end()));
+  EXPECT_FALSE(lossConn.conn.streamManager->hasLoss());
+}
+
+// At one level, the stream that lost bytes first sends them first, even
+// ahead of the stream whose turn it is.
+TEST_P(QuicPacketSchedulerTest, EarlierLossGoesFirst) {
+  LossOrderConn lossConn(nullptr, LossWriteOrder::ByLevelBeforeHead);
+  const auto a = lossConn.open({0, /*incremental=*/true});
+  const auto b = lossConn.open({0, /*incremental=*/true});
+  lossConn.queue(a, {.fresh = 100});
+  lossConn.queue(b, {.fresh = 100});
+  lossConn.sendPacket(kLossOrderRoom);
+  lossConn.loseSent(b);
+  lossConn.loseSent(a);
+  lossConn.queue(a, {.fresh = 100});
+
+  const auto sent = lossConn.sendPacket(kLossOrderRoom);
+
+  const std::vector<SentFrame> expected{
+      {b, 0, 100}, {a, 0, 100}, {a, 100, 100}};
+  EXPECT_EQ(sent, expected);
+}
+
+// A stream whose lost bytes all went out, and that then loses more, goes
+// behind the streams that still had lost bytes.
+TEST_P(QuicPacketSchedulerTest, StreamThatLosesAgainGoesToTheBack) {
+  LossOrderConn lossConn(nullptr, LossWriteOrder::ByLevelBeforeHead);
+  const auto a = lossConn.open({0, /*incremental=*/true});
+  const auto b = lossConn.open({0, /*incremental=*/true});
+  lossConn.queue(a, {.lost = 100});
+  lossConn.queue(b, {.lost = 3000});
+  // A's lost bytes and the start of B's.
+  lossConn.sendPacket(kLossOrderRoom);
+  ASSERT_EQ(lossConn.conn.streamManager->lossStreams(), std::list<StreamId>{b});
+
+  lossConn.loseSent(a);
+
+  EXPECT_EQ(
+      lossConn.conn.streamManager->lossStreams(), (std::list<StreamId>{b, a}));
+  const auto sent = streamsOf(lossConn.sendPacket(kLossOrderRoom));
+  ASSERT_FALSE(sent.empty());
+  EXPECT_EQ(sent.front(), b);
+}
+
+// A reliable reset keeps the lost bytes below its reliable size, so the stream
+// stays on the loss list and sends them; a full reset drops its lost bytes and
+// takes it off.
+TEST_P(QuicPacketSchedulerTest, ReliableResetKeepsPrefixLossOnTheList) {
+  LossOrderConn lossConn(nullptr, LossWriteOrder::ByLevelBeforeHead);
+  auto& manager = *lossConn.conn.streamManager;
+  const auto reliable = lossConn.open({0, /*incremental=*/true});
+  const auto full = lossConn.open({0, /*incremental=*/true});
+  lossConn.queue(reliable, {.lost = 100, .fresh = 100});
+  lossConn.queue(full, {.lost = 100});
+
+  ASSERT_FALSE(resetQuicStream(
+                   *manager.findStream(reliable),
+                   GenericApplicationErrorCode::UNKNOWN,
+                   /*reliableSize=*/50)
+                   .hasError());
+  ASSERT_FALSE(
+      resetQuicStream(
+          *manager.findStream(full), GenericApplicationErrorCode::UNKNOWN)
+          .hasError());
+
+  EXPECT_EQ(manager.lossStreams(), std::list<StreamId>{reliable});
+  const std::vector<SentFrame> expected{{reliable, 0, 50}};
+  EXPECT_EQ(lossConn.sendPacket(kLossOrderRoom), expected);
+}
+
+// Counts the compareServiceOrder calls the scheduler makes.
+class ServiceOrderCountingPriorityQueue : public HTTPPriorityQueue {
+ public:
+  explicit ServiceOrderCountingPriorityQueue(size_t& comparisons)
+      : comparisons_(comparisons) {}
+
+  [[nodiscard]] ServiceOrder compareServiceOrder(
+      const PriorityQueue::Priority& p1,
+      const PriorityQueue::Priority& p2) const override {
+    ++comparisons_;
+    return HTTPPriorityQueue::compareServiceOrder(p1, p2);
+  }
+
+ private:
+  size_t& comparisons_;
+};
+
+TEST_P(QuicPacketSchedulerTest, NoLossComparesNoLevels) {
+  size_t comparisons = 0;
+  LossOrderConn lossConn(
+      std::make_unique<ServiceOrderCountingPriorityQueue>(comparisons),
+      LossWriteOrder::ByLevelBeforeHead);
+  for (uint8_t urgency = 0; urgency < 4; ++urgency) {
+    const auto id = lossConn.open({urgency, /*incremental=*/true});
+    lossConn.queue(id, {.fresh = 500});
+  }
+
+  lossConn.sendPacket(kLossOrderRoom);
+  EXPECT_EQ(comparisons, 0);
+
+  const auto lossy = lossConn.open({5, /*incremental=*/true});
+  lossConn.queue(lossy, {.lost = 10});
+  lossConn.sendPacket(kLossOrderRoom);
+  EXPECT_GT(comparisons, 0);
+}
+
+// Lost bytes at a less urgent level wait for it, as without lost bytes.
+TEST_P(QuicPacketSchedulerTest, LossWaitsForItsLevel) {
+  LossOrderConn lossConn(nullptr, LossWriteOrder::ByLevelBeforeHead);
+  const auto urgent = lossConn.open({0, /*incremental=*/false});
+  const auto lossy = lossConn.open({1, /*incremental=*/false});
+  lossConn.queue(urgent, {.fresh = 100000});
+  lossConn.queue(lossy, {.lost = 10});
+
+  const auto sent = streamsOf(lossConn.sendPacket(kLossOrderRoom));
+
+  EXPECT_EQ(sent, std::vector<StreamId>{urgent});
+}
+
+// At a sequential level, a later stream's lost bytes go ahead of the earlier
+// stream's new data.
+TEST_P(QuicPacketSchedulerTest, SequentialLevelSendsLostBytesFirst) {
+  LossOrderConn lossConn(nullptr, LossWriteOrder::ByLevelBeforeHead);
+  const auto first = lossConn.open({1, /*incremental=*/false, /*order=*/0});
+  const auto second = lossConn.open({1, /*incremental=*/false, /*order=*/1});
+  lossConn.queue(first, {.fresh = 100000});
+  lossConn.queue(second, {.lost = 10, .fresh = 100000});
+
+  const auto sent = lossConn.sendPacket(kLossOrderRoom);
+
+  ASSERT_EQ(sent.size(), 2);
+  EXPECT_EQ(sent[0], SentFrame(second, 0, 10));
+  EXPECT_EQ(std::get<0>(sent[1]), first);
+}
+
+// A stream marked a control stream after it was queued stays in the priority
+// queue until its next update. The loss pass skips control streams, so it
+// sends its lost bytes at its own turn, ahead of its new data, in the same
+// packet.
+TEST_P(
+    QuicPacketSchedulerTest,
+    StreamMarkedControlAfterItWasQueuedSendsLostBytesAtItsTurn) {
+  LossOrderConn lossConn(nullptr, LossWriteOrder::ByLevelBeforeHead);
+  const auto marked = lossConn.open({0, /*incremental=*/true});
+  lossConn.queue(marked, {.lost = 10, .fresh = 100});
+  auto& streamManager = *lossConn.conn.streamManager;
+  streamManager.setStreamAsControl(
+      *MVCHECK_NOTNULL(streamManager.findStream(marked)));
+
+  const auto sent = lossConn.sendPacket(kLossOrderRoom);
+
+  EXPECT_EQ(
+      sent,
+      (std::vector<SentFrame>{
+          SentFrame(marked, 0, 10), SentFrame(marked, 10, 100)}));
+}
+
+// Presents the first stream other than `skipped` as its head, as a queue that
+// holds a stream back does, and ends the turn of the one it presents.
+class SkippingPriorityQueue : public HTTPPriorityQueue {
+ public:
+  explicit SkippingPriorityQueue(StreamId skipped) : skipped_(skipped) {}
+
+  [[nodiscard]] Identifier peekNextScheduledID() const override {
+    const auto id =
+        peekFirstMatching([this](Identifier candidate, const auto&) {
+          return candidate != Identifier::fromStreamID(skipped_);
+        });
+    return id ? *id : HTTPPriorityQueue::peekNextScheduledID();
+  }
+
+  using HTTPPriorityQueue::consume;
+
+  void consume(Identifier id, quic::Optional<uint64_t> consumed) override {
+    consumeServed(id, consumed);
+  }
+
+ private:
+  StreamId skipped_;
+};
+
+// A stream the queue holds back at a more urgent level than the head still
+// sends its lost bytes first; its new data stays held back.
+TEST_P(QuicPacketSchedulerTest, HeldBackStreamSendsLostBytesBeforeTheHead) {
+  // The server's first bidirectional stream.
+  LossOrderConn lossConn(
+      std::make_unique<SkippingPriorityQueue>(1),
+      LossWriteOrder::ByLevelBeforeHead);
+  const auto heldBack = lossConn.open({0, /*incremental=*/true});
+  const auto head = lossConn.open({3, /*incremental=*/true});
+  ASSERT_EQ(heldBack, 1);
+  lossConn.queue(heldBack, {.lost = 10, .fresh = 100000});
+  lossConn.queue(head, {.fresh = 100000});
+
+  const auto sent = lossConn.sendPacket(kLossOrderRoom);
+
+  ASSERT_EQ(sent.size(), 2);
+  EXPECT_EQ(sent[0], SentFrame(heldBack, 0, 10));
+  EXPECT_EQ(std::get<0>(sent[1]), head);
+}
+
+TEST_P(QuicPacketSchedulerTest, DefaultQueueSendsNewDataAfterLoss) {
+  LossOrderConn lossConn(nullptr, LossWriteOrder::ByLevelBeforeHead);
+  const auto lossy = lossConn.open({3, /*incremental=*/true});
+  const auto other = lossConn.open({3, /*incremental=*/true});
+  lossConn.queue(lossy, {.fresh = 500});
+  lossConn.sendPacket(kLossOrderRoom);
+  lossConn.loseSent(lossy);
+  lossConn.queue(lossy, {.fresh = 500});
+  lossConn.queue(other, {.fresh = 100});
+
+  const auto sent = lossConn.sendPacket(kLossOrderRoom);
+
+  const std::vector<SentFrame> expected{
+      {lossy, 0, 500}, {lossy, 500, 500}, {other, 0, 100}};
+  EXPECT_EQ(sent, expected);
+}
+
+// Records which element each consume is for.
+class ConsumeRecordingPriorityQueue : public HTTPPriorityQueue {
+ public:
+  using HTTPPriorityQueue::consume;
+
+  void consume(Identifier id, quic::Optional<uint64_t> consumed) override {
+    consumes.emplace_back(id, consumed.value_or(0));
+    HTTPPriorityQueue::consume(id, consumed);
+  }
+
+  std::vector<std::pair<Identifier, uint64_t>> consumes;
+};
+
+TEST_P(QuicPacketSchedulerTest, QueueIsToldWhichStreamWasServed) {
+  QuicServerConnectionState conn(
+      FizzServerQuicHandshakeContext::Builder().build());
+  auto queue = std::make_unique<ConsumeRecordingPriorityQueue>();
+  auto* recording = queue.get();
+  ASSERT_FALSE(
+      conn.streamManager->setPriorityQueue(std::move(queue)).hasError());
+  ASSERT_FALSE(
+      conn.streamManager->setMaxLocalBidirectionalStreams(10).hasError());
+  conn.flowControlState.peerAdvertisedMaxOffset = 100000;
+  conn.flowControlState.peerAdvertisedInitialMaxStreamOffsetBidiRemote = 100000;
+  initializePathManagerState(conn);
+  auto* stream = *conn.streamManager->createNextBidirectionalStream();
+  ASSERT_FALSE(
+      writeDataToQuicStream(*stream, buildRandomInputData(5000), /*eof=*/false)
+          .hasError());
+  ShortHeader shortHeader(
+      ProtectionType::KeyPhaseZero,
+      getTestConnectionId(),
+      getNextPacketNum(conn, PacketNumberSpace::AppData));
+  RegularQuicPacketBuilder builder(
+      static_cast<uint32_t>(conn.udpSendPacketLen),
+      std::move(shortHeader),
+      conn.ackStates.appDataAckState.largestAckedByPeer.value_or(0));
+  ASSERT_FALSE(builder.encodePacketHeader().hasError());
+  const auto room = builder.remainingSpaceInPkt();
+  StreamFrameScheduler scheduler(conn);
+
+  ASSERT_FALSE(scheduler.writeStreams(builder).hasError());
+
+  ASSERT_EQ(recording->consumes.size(), 1);
+  EXPECT_EQ(
+      recording->consumes[0].first,
+      PriorityQueue::Identifier::fromStreamID(stream->id));
+  EXPECT_EQ(recording->consumes[0].second, room);
 }
 
 TEST_P(QuicPacketSchedulerTest, WriteLossWithoutFlowControlSequential) {

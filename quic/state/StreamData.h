@@ -477,8 +477,8 @@ struct QuicStreamState : public QuicStreamLike {
 
   uint64_t streamLossCount{0};
 
-  // Tracks if this stream is currently counted in the connection-level
-  // numStreamsWithLoss counter. Used to avoid double-counting.
+  // Whether this stream is in its stream manager's lossStreams(), so it's
+  // entered and left once each.
   bool inLossSet_{false};
 
   // If true, retransmissions are disabled for this stream (data lost will not

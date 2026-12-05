@@ -206,8 +206,17 @@ class StreamFrameScheduler {
       PacketBuilderInterface& builder,
       QuicStreamState& stream);
 
+  // How writing a stream into a packet ended.
+  enum class StreamWriteResult : uint8_t {
+    PACKET_FULL,
+    NOT_LIMITED,
+    CONN_FC_LIMITED,
+  };
+  // Whether a packet has room left after a pass that writes lost bytes.
+  enum class LossWriteResult : uint8_t { PACKET_FULL, ROOM_LEFT };
+
   /**
-   * Writes a single stream's write buffer or loss buffer.
+   * Writes a single stream: its lost bytes first, then its new data and FIN.
    *
    * @param builder: The packet builder used to construct the packet.
    * @param stream: The state of the QUIC stream being written.
@@ -218,11 +227,65 @@ class StreamFrameScheduler {
    * Return: StreamWriteResult indicating whether the packet is full, connection
    * flow control limited, or not limited by connection flow control.
    */
-  enum class StreamWriteResult { PACKET_FULL, NOT_LIMITED, CONN_FC_LIMITED };
   [[nodiscard]] quic::Expected<StreamWriteResult, QuicError> writeSingleStream(
       PacketBuilderInterface& builder,
       QuicStreamState& stream,
       uint64_t& connWritableBytes);
+
+  /**
+   * Writes a stream's new data and FIN, never its lost bytes.
+   *
+   * It writes as much as stream and connection flow control and the packet
+   * allow. writeSingleStream calls it after the stream's lost bytes; with
+   * LossWriteOrder::ByLevelBeforeHead, the priority queue's loop calls it for
+   * a stream's turn, after writeLossThroughLevel.
+   *
+   * @param builder: The packet builder used to construct the packet.
+   * @param stream: The state of the QUIC stream being written.
+   * @param connWritableBytes: The bytes connection flow control allows. It can
+   *                           be 0 and still write the stream's FIN. Reduced
+   *                           by the new data written.
+   *
+   * Return: StreamWriteResult indicating whether the packet is full, connection
+   * flow control limited, or not limited by connection flow control.
+   */
+  [[nodiscard]] quic::Expected<StreamWriteResult, QuicError>
+  writeStreamNewDataOnly(
+      PacketBuilderInterface& builder,
+      QuicStreamState& stream,
+      uint64_t& connWritableBytes);
+
+  /**
+   * Writes the lost bytes of every queued stream at the head's level or a more
+   * urgent one, before the head's turn.
+   *
+   * A level is a set of priorities that share turns by the queue's
+   * compareServiceOrder; levels go most urgent first, as it orders them.
+   * Within a level, streams go in the stream manager's lossStreams() order,
+   * and each stream that writes moves to its back, so streams with more than a
+   * packet of lost bytes take turns. Control streams are skipped; they write
+   * their lost bytes at their own turn. Returns at once, comparing nothing,
+   * when no stream has lost bytes.
+   *
+   * @param builder: The packet builder used to construct the packet.
+   * @param writableStreams: The priority queue being written from. Only the
+   *                         streams it holds are written, and its
+   *                         compareServiceOrder orders their levels.
+   * @param headPriority: The priority of the head about to take its turn. Its
+   *                      level is the least urgent one written.
+   * @param lossWritten: The streams whose lost bytes are already in this
+   *                     packet, which are skipped. Gains each stream this call
+   *                     writes.
+   *
+   * Return: LossWriteResult indicating whether the packet is full or has room
+   * left for the head's turn.
+   */
+  [[nodiscard]] quic::Expected<LossWriteResult, QuicError>
+  writeLossThroughLevel(
+      PacketBuilderInterface& builder,
+      const PriorityQueue& writableStreams,
+      const PriorityQueue::Priority& headPriority,
+      std::vector<StreamId>& lossWritten);
 
   [[nodiscard]] quic::Expected<StreamId, QuicError> writeStreamsHelper(
       PacketBuilderInterface& builder,

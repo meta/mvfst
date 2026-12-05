@@ -692,7 +692,8 @@ Optional<StreamOnlyPacket> FrameScheduler::writeStreamOnlyPacket(
         canWriteFin);
     if (dataLen) {
       bufAccessor.append(writer.getBytesWritten());
-      writeQueue.consume(frameSpace);
+      writeQueue.consume(
+          PriorityQueue::Identifier::fromStreamID(stream->id), frameSpace);
       return Optional<StreamOnlyPacket>(
           std::in_place,
           std::move(header),
@@ -938,7 +939,6 @@ StreamFrameScheduler::writeSingleStream(
     PacketBuilderInterface& builder,
     QuicStreamState& stream,
     uint64_t& connWritableBytes) {
-  StreamWriteResult result = StreamWriteResult::NOT_LIMITED;
   if (stream.hasLoss()) {
     auto writeResult = writeStreamLossBuffers(builder, stream);
     if (!writeResult.has_value()) {
@@ -948,22 +948,30 @@ StreamFrameScheduler::writeSingleStream(
       return StreamWriteResult::PACKET_FULL;
     }
   }
-  if (stream.hasWritableData(true)) {
-    if (connWritableBytes > 0 || stream.hasWritableData(false)) {
-      auto writeResult = writeStreamFrame(builder, stream, connWritableBytes);
-      if (!writeResult.has_value()) {
-        return quic::make_unexpected(writeResult.error());
-      }
-      if (!writeResult.value()) {
-        return StreamWriteResult::PACKET_FULL;
-      }
-      result = (connWritableBytes == 0) ? StreamWriteResult::CONN_FC_LIMITED
-                                        : StreamWriteResult::NOT_LIMITED;
-    } else {
-      result = StreamWriteResult::CONN_FC_LIMITED;
-    }
+  return writeStreamNewDataOnly(builder, stream, connWritableBytes);
+}
+
+quic::Expected<StreamFrameScheduler::StreamWriteResult, QuicError>
+StreamFrameScheduler::writeStreamNewDataOnly(
+    PacketBuilderInterface& builder,
+    QuicStreamState& stream,
+    uint64_t& connWritableBytes) {
+  if (!stream.hasWritableData(/*connFlowControlOpen=*/true)) {
+    return StreamWriteResult::NOT_LIMITED;
   }
-  return result;
+  if (connWritableBytes == 0 &&
+      !stream.hasWritableData(/*connFlowControlOpen=*/false)) {
+    return StreamWriteResult::CONN_FC_LIMITED;
+  }
+  auto writeResult = writeStreamFrame(builder, stream, connWritableBytes);
+  if (!writeResult.has_value()) {
+    return quic::make_unexpected(writeResult.error());
+  }
+  if (!writeResult.value()) {
+    return StreamWriteResult::PACKET_FULL;
+  }
+  return connWritableBytes == 0 ? StreamWriteResult::CONN_FC_LIMITED
+                                : StreamWriteResult::NOT_LIMITED;
 }
 
 quic::Expected<StreamId, QuicError> StreamFrameScheduler::writeStreamsHelper(
@@ -988,12 +996,18 @@ quic::Expected<StreamId, QuicError> StreamFrameScheduler::writeStreamsHelper(
         "quic_packet_scheduler",
         "invariant_violation: writable control stream missing stream state");
     MVCHECK(stream);
+    MVDCHECK(stream->isControl);
     auto writeResult = writeSingleStream(builder, *stream, connWritableBytes);
     if (!writeResult.has_value()) {
       return quic::make_unexpected(writeResult.error());
     }
-    if (writeResult.value() == StreamWriteResult::PACKET_FULL) {
-      break;
+    switch (writeResult.value()) {
+      case StreamWriteResult::PACKET_FULL:
+        // The next packet starts at this stream.
+        return *writableStreamItr;
+      case StreamWriteResult::NOT_LIMITED:
+      case StreamWriteResult::CONN_FC_LIMITED:
+        break;
     }
     writableStreamItr++;
     if (streamPerPacket) {
@@ -1037,6 +1051,84 @@ writeDatagramFrame(
   return popResult;
 }
 
+quic::Expected<StreamFrameScheduler::LossWriteResult, QuicError>
+StreamFrameScheduler::writeLossThroughLevel(
+    PacketBuilderInterface& builder,
+    const PriorityQueue& writableStreams,
+    const PriorityQueue::Priority& headPriority,
+    std::vector<StreamId>& lossWritten) {
+  auto& streamManager = *conn_.streamManager;
+  const auto& lossStreams = streamManager.lossStreams();
+  if (lossStreams.empty()) {
+    return LossWriteResult::ROOM_LEFT;
+  }
+  using ServiceOrder = PriorityQueue::ServiceOrder;
+  // A stream this pass writes the lost bytes of: queued, not a control
+  // stream, and not written in this packet yet.
+  const auto lossToWrite = [&](StreamId id) -> QuicStreamState* {
+    if (std::ranges::find(lossWritten, id) != lossWritten.end() ||
+        !writableStreams.contains(
+            PriorityQueue::Identifier::fromStreamID(id))) {
+      return nullptr;
+    }
+    auto* stream = streamManager.findStream(id);
+    if (!stream || stream->isControl || !stream->hasLoss()) {
+      return nullptr;
+    }
+    return stream;
+  };
+  const auto atOrAbove = [&](const PriorityQueue::Priority& priority,
+                             const PriorityQueue::Priority& level) {
+    bool result = false;
+    switch (writableStreams.compareServiceOrder(priority, level)) {
+      case ServiceOrder::Before:
+      case ServiceOrder::SharesTurns:
+        result = true;
+        break;
+      case ServiceOrder::After:
+        break;
+    }
+    return result;
+  };
+  while (true) {
+    // The most urgent level, down to the head's, with lost bytes to write.
+    Optional<PriorityQueue::Priority> level;
+    for (const auto id : lossStreams) {
+      const auto* stream = lossToWrite(id);
+      if (stream && atOrAbove(stream->priority, headPriority) &&
+          (!level || !atOrAbove(*level, stream->priority))) {
+        level = stream->priority;
+      }
+    }
+    if (!level) {
+      return LossWriteResult::ROOM_LEFT;
+    }
+    // That level's streams in list order, each moving to the back as it
+    // writes, which takes turns at the level across packets.
+    auto it = lossStreams.begin();
+    for (auto left = lossStreams.size(); left > 0; --left) {
+      const auto id = *it++;
+      auto* stream = lossToWrite(id);
+      if (!stream || !atOrAbove(stream->priority, *level) ||
+          !atOrAbove(*level, stream->priority)) {
+        continue;
+      }
+      auto writeResult = writeStreamLossBuffers(builder, *stream);
+      if (!writeResult.has_value()) {
+        return quic::make_unexpected(writeResult.error());
+      }
+      if (!writeResult.value()) {
+        return LossWriteResult::PACKET_FULL;
+      }
+      lossWritten.push_back(id);
+      streamManager.moveLossStreamToBack(id);
+      if (builder.remainingSpaceInPkt() == 0) {
+        return LossWriteResult::PACKET_FULL;
+      }
+    }
+  }
+}
+
 quic::Expected<void, QuicError> StreamFrameScheduler::writeStreamsHelper(
     PacketBuilderInterface& builder,
     PriorityQueue& writableStreams,
@@ -1051,11 +1143,60 @@ quic::Expected<void, QuicError> StreamFrameScheduler::writeStreamsHelper(
   // Only datagrams need the clock, and only expiring ones at that; resolve it
   // once, on the first one.
   Optional<TimePoint> now;
+  // With ByLevelBeforeHead, every level down to the head's writes its lost
+  // bytes before the head's turn, which then writes new data only. A packet
+  // that holds only one stream, and the default order, leave each stream to
+  // write its lost bytes at its own turn.
+  bool lossByLevel = false;
+  switch (conn_.transportSettings.lossWriteOrder) {
+    case LossWriteOrder::AtStreamTurn:
+      break;
+    case LossWriteOrder::ByLevelBeforeHead:
+      lossByLevel = !streamPerPacket;
+      break;
+  }
+  // The streams whose lost bytes are in this packet. Lost bytes count as
+  // pending until the packet is recorded, so each stream writes them once.
+  std::vector<StreamId> lossWritten;
+  // A stream whose lost bytes the loss pass wrote may have no turn in this
+  // packet. If it's left with new data that only connection credit holds
+  // back, the transport drops it from the queue once the packet is sent, so
+  // it waits for MAX_DATA like a stream whose turn ran out of credit.
+  const auto finish = [&]() -> quic::Expected<void, QuicError> {
+    if (connWritableBytes > 0) {
+      return {};
+    }
+    for (const auto lossId : lossWritten) {
+      const auto* lossStream = conn_.streamManager->findStream(lossId);
+      if (lossStream &&
+          lossStream->hasWritableData(/*connFlowControlOpen=*/true) &&
+          !lossStream->hasWritableData(/*connFlowControlOpen=*/false)) {
+        conn_.streamManager->addConnFCBlockedStream(lossId);
+      }
+    }
+    return {};
+  };
   while (!writableStreams.empty() && builder.remainingSpaceInPkt() > 0) {
     auto id = writableStreams.peekNextScheduledID();
 
     // Handle datagrams scheduled via PriorityQueue
     if (id.isDatagramFlowID()) {
+      auto lossResult = lossByLevel && conn_.streamManager->hasLoss()
+          ? writeLossThroughLevel(
+                builder,
+                writableStreams,
+                writableStreams.headPriority(),
+                lossWritten)
+          : LossWriteResult::ROOM_LEFT;
+      if (!lossResult.has_value()) {
+        return quic::make_unexpected(lossResult.error());
+      }
+      switch (lossResult.value()) {
+        case LossWriteResult::PACKET_FULL:
+          return finish();
+        case LossWriteResult::ROOM_LEFT:
+          break;
+      }
       auto flowId = id.asDatagramFlowID();
       if (!now) {
         now = conn_.datagramState.flowManager.nowForExpiration();
@@ -1074,7 +1215,7 @@ quic::Expected<void, QuicError> StreamFrameScheduler::writeStreamsHelper(
         break;
       } else {
         // Datagram written, consume bytes for fairness
-        writableStreams.consume(result.datagramLen);
+        writableStreams.consume(id, result.datagramLen);
       }
 
       if (result.datagramLen > 0 &&
@@ -1103,14 +1244,31 @@ quic::Expected<void, QuicError> StreamFrameScheduler::writeStreamsHelper(
           "state");
       MVCHECK_NOTNULL(stream);
       MVCHECK(stream, "streamId=" << streamId);
+      // The head is at its own priority's level.
+      auto lossResult = lossByLevel
+          ? writeLossThroughLevel(
+                builder, writableStreams, stream->priority, lossWritten)
+          : LossWriteResult::ROOM_LEFT;
+      if (!lossResult.has_value()) {
+        return quic::make_unexpected(lossResult.error());
+      }
+      switch (lossResult.value()) {
+        case LossWriteResult::PACKET_FULL:
+          // The head's turn waits for the next packet.
+          return finish();
+        case LossWriteResult::ROOM_LEFT:
+          break;
+      }
       // TODO: this is counting STREAM frame overhead against the stream itself
       auto lastWriteBytes = builder.remainingSpaceInPkt();
-      auto writeResult = writeSingleStream(builder, *stream, connWritableBytes);
+      // After the loss pass the turn writes new data only. A stream that became
+      // a control stream after it was queued writes its lost bytes here, since
+      // the loss pass skips control streams.
+      auto writeResult = !lossByLevel || stream->isControl
+          ? writeSingleStream(builder, *stream, connWritableBytes)
+          : writeStreamNewDataOnly(builder, *stream, connWritableBytes);
       if (!writeResult.has_value()) {
         return quic::make_unexpected(writeResult.error());
-      }
-      if (writeResult.value() == StreamWriteResult::PACKET_FULL) {
-        break;
       }
       auto remainingSpaceAfter = builder.remainingSpaceInPkt();
       lastWriteBytes -= remainingSpaceAfter;
@@ -1118,20 +1276,30 @@ quic::Expected<void, QuicError> StreamFrameScheduler::writeStreamsHelper(
       // that implies we ran out of data or flow control on the stream and
       // we should erase the stream from writableStreams, the caller can
       // rollback the transaction if the packet write fails
-      if (remainingSpaceAfter > 0) {
-        if (writeResult.value() == StreamWriteResult::CONN_FC_LIMITED) {
-          conn_.streamManager->addConnFCBlockedStream(streamId);
-        }
+      const bool packetHasRoom = remainingSpaceAfter > 0;
+      switch (writeResult.value()) {
+        case StreamWriteResult::PACKET_FULL:
+          // The stream stays queued for the next packet.
+          return finish();
+        case StreamWriteResult::CONN_FC_LIMITED:
+          if (packetHasRoom) {
+            conn_.streamManager->addConnFCBlockedStream(streamId);
+          }
+          break;
+        case StreamWriteResult::NOT_LIMITED:
+          break;
+      }
+      if (packetHasRoom) {
         writableStreams.erase(id);
       } else { // the loop will break
-        writableStreams.consume(lastWriteBytes);
+        writableStreams.consume(id, lastWriteBytes);
       }
       if (streamPerPacket) {
-        return {};
+        return finish();
       }
     }
   }
-  return {};
+  return finish();
 }
 
 quic::Expected<void, QuicError> StreamFrameScheduler::writeStreams(
@@ -1183,6 +1351,18 @@ QuicStreamState* StreamFrameScheduler::nextStreamWithOnlyNewData() const {
   // writeStreams() starts with the control streams.
   if (!conn_.streamManager->controlWriteQueue().empty()) {
     return nullptr;
+  }
+  // With ByLevelBeforeHead, lost bytes at the head's level or a more urgent
+  // one go before the head's new data, and writeStreams() orders them.
+  switch (conn_.transportSettings.lossWriteOrder) {
+    case LossWriteOrder::AtStreamTurn:
+      break;
+    case LossWriteOrder::ByLevelBeforeHead:
+      if (conn_.streamManager->hasLoss() &&
+          !conn_.transportSettings.streamFramePerPacket) {
+        return nullptr;
+      }
+      break;
   }
   const auto& writeQueue = conn_.streamManager->writeQueue();
   if (writeQueue.empty()) {

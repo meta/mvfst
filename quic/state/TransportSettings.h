@@ -203,6 +203,19 @@ enum class TimestampFramePacketSelection : uint8_t {
   StreamPackets,
 };
 
+// How the stream scheduler orders a stream's lost bytes against other
+// streams' new data in the priority queue.
+enum class LossWriteOrder : uint8_t {
+  // A stream writes its lost bytes, then its new data, at its own turn.
+  AtStreamTurn,
+  // Before each priority-queue head writes, every queued stream at the head's
+  // level or a more urgent one writes its lost bytes, most urgent level first,
+  // and each turn then writes new data only. A queue that can present a
+  // stream other than its own head needs this; otherwise a stream it holds
+  // back holds back its lost bytes too.
+  ByLevelBeforeHead,
+};
+
 // JSON-serialized transport knobs
 struct SerializedKnob {
   uint64_t space;
@@ -359,6 +372,8 @@ struct TransportSettings {
   // Whether or not we should stop writing a packet after writing a single
   // stream frame to it.
   bool streamFramePerPacket{false};
+  // How the stream scheduler orders lost bytes against new data.
+  LossWriteOrder lossWriteOrder{LossWriteOrder::AtStreamTurn};
   // Ensure read callbacks are ordered by Stream ID.
   bool orderedReadCallbacks{false};
   // Quic knobs

@@ -988,6 +988,85 @@ TEST_P(QuicStreamManagerTest, ReadBufferRangeAccountingSurvivesMoveAndClear) {
   EXPECT_EQ(moved.numReadBufferRanges(), 0);
 }
 
+// Records each stream the stream manager says is gone for good.
+class RemovalRecordingQueue : public HTTPPriorityQueue {
+ public:
+  explicit RemovalRecordingQueue(std::vector<StreamId>& removed)
+      : removed_(removed) {}
+
+  void onStreamRemoved(Identifier id) override {
+    removed_.push_back(id.asStreamID());
+  }
+
+ private:
+  std::vector<StreamId>& removed_;
+};
+
+TEST_P(QuicStreamManagerTest, WriteQueueHearsWhenAClosedStreamIsRemoved) {
+  auto& manager = *conn.streamManager;
+  std::vector<StreamId> removed;
+  ASSERT_FALSE(
+      manager.setPriorityQueue(std::make_unique<RemovalRecordingQueue>(removed))
+          .hasError());
+  auto* stream = manager.createNextBidirectionalStream().value();
+  const auto id = stream->id;
+  stream->sendState = StreamSendState::Closed;
+  stream->recvState = StreamRecvState::Closed;
+
+  ASSERT_FALSE(manager.removeClosedStream(id).hasError());
+
+  EXPECT_EQ(removed, std::vector<StreamId>{id});
+}
+
+// Streams with lost bytes keep the order each first had them in, until one
+// is moved to the back; losing more doesn't move a stream, and one leaves
+// when its lost bytes are gone or it's removed.
+TEST_P(QuicStreamManagerTest, LossStreamsKeepTheOrderOfFirstLoss) {
+  auto& manager = *conn.streamManager;
+  std::vector<StreamId> ids;
+  ids.reserve(4);
+  for (int i = 0; i < 4; ++i) {
+    ids.push_back(manager.createNextBidirectionalStream().value()->id);
+  }
+  std::vector<BufPtr> lostData;
+  const auto lose = [&](StreamId id) {
+    auto* stream = manager.findStream(id);
+    lostData.push_back(folly::IOBuf::copyBuffer(std::string(10, 'x')));
+    stream->lossBuffer.emplace_back(
+        ChainedByteRangeHead(lostData.back()),
+        stream->lossBuffer.size() * 10,
+        /*eofIn=*/false);
+    manager.updateWritableStreams(*stream);
+  };
+
+  lose(ids[2]);
+  lose(ids[0]);
+  lose(ids[1]);
+  lose(ids[2]);
+  EXPECT_EQ(
+      manager.lossStreams(), (std::list<StreamId>{ids[2], ids[0], ids[1]}));
+
+  manager.moveLossStreamToBack(ids[2]);
+  manager.moveLossStreamToBack(ids[3]);
+  EXPECT_EQ(
+      manager.lossStreams(), (std::list<StreamId>{ids[0], ids[1], ids[2]}));
+
+  auto* stream = manager.findStream(ids[0]);
+  stream->lossBuffer.clear();
+  manager.updateWritableStreams(*stream);
+  EXPECT_EQ(manager.lossStreams(), (std::list<StreamId>{ids[1], ids[2]}));
+
+  stream = manager.findStream(ids[1]);
+  stream->sendState = StreamSendState::Closed;
+  stream->recvState = StreamRecvState::Closed;
+  ASSERT_FALSE(manager.removeClosedStream(ids[1]).hasError());
+  EXPECT_EQ(manager.lossStreams(), std::list<StreamId>{ids[2]});
+
+  lose(ids[0]);
+  EXPECT_EQ(manager.lossStreams(), (std::list<StreamId>{ids[2], ids[0]}));
+  EXPECT_TRUE(manager.hasLoss());
+}
+
 INSTANTIATE_TEST_SUITE_P(
     QuicStreamManagerTest,
     QuicStreamManagerTest,

@@ -215,8 +215,11 @@ QuicStreamManager::QuicStreamManager(
   windowUpdates_ = std::move(other.windowUpdates_);
   flowControlUpdated_ = std::move(other.flowControlUpdated_);
   removedUnreleasedReadBytes_ = std::move(other.removedUnreleasedReadBytes_);
-  numStreamsWithLoss_ = other.numStreamsWithLoss_;
-  other.numStreamsWithLoss_ = 0;
+  // A moved list keeps its elements, so the positions stay valid.
+  lossStreams_ = std::move(other.lossStreams_);
+  lossStreamPositions_ = std::move(other.lossStreamPositions_);
+  other.lossStreams_.clear();
+  other.lossStreamPositions_.clear();
   numReadBufferRanges_ = other.numReadBufferRanges_;
   other.numReadBufferRanges_ = 0;
   readableStreams_ = std::move(other.readableStreams_);
@@ -367,24 +370,51 @@ void QuicStreamManager::updateReadBufferRanges(size_t before, size_t after) {
 
 void QuicStreamManager::removeLoss(StreamId id) {
   auto* stream = findStream(id);
-  if (stream && stream->inLossSet_) {
-    stream->inLossSet_ = false;
-    PROTO_OOPS_LOG_BUILDER_IF(
-        conn_.nodeType == QuicNodeType::Server && numStreamsWithLoss_ == 0,
-        conn_.oopsLogger,
-        proto_oops::OopsFieldsBuilder().setStreamId(id),
-        "quic_stream_manager",
-        "loss stream count underflow");
-    MVCHECK_GT(numStreamsWithLoss_, 0);
-    numStreamsWithLoss_--;
+  // A reliable reset keeps the lost bytes below its reliable size, and the
+  // stream stays on the list until they go out.
+  if (stream && !stream->hasLoss()) {
+    leaveLossStreams(*stream);
   }
 }
 
 void QuicStreamManager::addLoss(StreamId id) {
   auto* stream = findStream(id);
-  if (stream && !stream->inLossSet_) {
-    stream->inLossSet_ = true;
-    numStreamsWithLoss_++;
+  if (stream) {
+    enterLossStreams(*stream);
+  }
+}
+
+void QuicStreamManager::enterLossStreams(QuicStreamState& stream) {
+  if (stream.inLossSet_) {
+    return;
+  }
+  stream.inLossSet_ = true;
+  lossStreamPositions_.emplace(
+      stream.id, lossStreams_.insert(lossStreams_.end(), stream.id));
+}
+
+void QuicStreamManager::leaveLossStreams(QuicStreamState& stream) {
+  if (!stream.inLossSet_) {
+    return;
+  }
+  stream.inLossSet_ = false;
+  auto it = lossStreamPositions_.find(stream.id);
+  PROTO_OOPS_LOG_BUILDER_IF(
+      conn_.nodeType == QuicNodeType::Server &&
+          it == lossStreamPositions_.end(),
+      conn_.oopsLogger,
+      proto_oops::OopsFieldsBuilder().setStreamId(stream.id),
+      "quic_stream_manager",
+      "loss stream count underflow");
+  MVCHECK(it != lossStreamPositions_.end());
+  lossStreams_.erase(it->second);
+  lossStreamPositions_.erase(it);
+}
+
+void QuicStreamManager::moveLossStreamToBack(StreamId id) {
+  auto it = lossStreamPositions_.find(id);
+  if (it != lossStreamPositions_.end()) {
+    lossStreams_.splice(lossStreams_.end(), lossStreams_, it->second);
   }
 }
 
@@ -395,10 +425,9 @@ void QuicStreamManager::removeWritable(const QuicStreamState& stream) {
     writeQueue().erase(PriorityQueue::Identifier::fromStreamID(stream.id));
     connFlowControlBlocked_.erase(stream.id);
   }
-  // Note: Loss counter is handled separately via removeLoss() when the stream
-  // is actually being cleaned up. We don't update it here because:
-  // 1. The stream is const so we can't update inLossSet_
-  // 2. removeLoss() needs to be called to properly sync the flag and counter
+  // A stream leaves lossStreams() when its lost bytes are gone
+  // (updateWritableStreams or removeLoss) or it's removed (removeClosedStream),
+  // not here: the stream is const, so its inLossSet_ can't change.
 }
 
 void QuicStreamManager::clearWritable() {
@@ -1061,18 +1090,10 @@ quic::Expected<void, QuicError> QuicStreamManager::removeClosedStream(
   readableStreams_.erase(streamId);
   peekableStreams_.erase(streamId);
   removeWritable(it->second);
-  // Handle loss counter - we have mutable access to the stream here
-  if (it->second.inLossSet_) {
-    it->second.inLossSet_ = false;
-    PROTO_OOPS_LOG_BUILDER_IF(
-        conn_.nodeType == QuicNodeType::Server && numStreamsWithLoss_ == 0,
-        conn_.oopsLogger,
-        proto_oops::OopsFieldsBuilder().setStreamId(streamId),
-        "quic_stream_manager",
-        "loss stream count underflow");
-    MVCHECK_GT(numStreamsWithLoss_, 0);
-    numStreamsWithLoss_--;
-  }
+  writeQueue().onStreamRemoved(
+      PriorityQueue::Identifier::fromStreamID(streamId));
+  // Handle loss tracking - we have mutable access to the stream here
+  leaveLossStreams(it->second);
   blockedStreams_.erase(streamId);
   deliverableStreams_.erase(streamId);
   txStreams_.erase(streamId);
@@ -1186,21 +1207,11 @@ void QuicStreamManager::updateWritableStreams(
     return;
   }
 
-  // Update loss counter using state transition logic
-  bool newHasLoss = stream.hasLoss();
-  if (!stream.inLossSet_ && newHasLoss) {
-    stream.inLossSet_ = true;
-    numStreamsWithLoss_++;
-  } else if (stream.inLossSet_ && !newHasLoss) {
-    stream.inLossSet_ = false;
-    PROTO_OOPS_LOG_BUILDER_IF(
-        conn_.nodeType == QuicNodeType::Server && numStreamsWithLoss_ == 0,
-        conn_.oopsLogger,
-        proto_oops::OopsFieldsBuilder().setStreamId(stream.id),
-        "quic_stream_manager",
-        "loss stream count underflow");
-    MVCHECK_GT(numStreamsWithLoss_, 0);
-    numStreamsWithLoss_--;
+  // Update loss tracking using state transition logic
+  if (stream.hasLoss()) {
+    enterLossStreams(stream);
+  } else {
+    leaveLossStreams(stream);
   }
 
   // Update the actual scheduling queues (PriorityQueue or control set)

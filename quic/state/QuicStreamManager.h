@@ -18,6 +18,7 @@
 #include <quic/state/StreamData.h>
 #include <quic/state/TransportSettings.h>
 #include <functional>
+#include <list>
 #include <numeric>
 #include <set>
 #include <vector>
@@ -228,8 +229,22 @@ class QuicStreamManager {
   [[nodiscard]] std::vector<StreamId> openReceiveStreamIds() const;
 
   [[nodiscard]] bool hasLoss() const noexcept {
-    return numStreamsWithLoss_ > 0;
+    return !lossStreams_.empty();
   }
+
+  /*
+   * The streams with lost bytes, each in the order it first had them since
+   * it last had none, unless moved to the back with moveLossStreamToBack.
+   */
+  [[nodiscard]] const std::list<StreamId>& lossStreams() const noexcept {
+    return lossStreams_;
+  }
+
+  /*
+   * Moves a stream with lost bytes to the back of lossStreams(). Does
+   * nothing for a stream without.
+   */
+  void moveLossStreamToBack(StreamId id);
 
   [[nodiscard]] size_t numReadBufferRanges() const noexcept {
     return numReadBufferRanges_;
@@ -535,6 +550,10 @@ class QuicStreamManager {
  private:
   void updateAppIdleState();
 
+  // Keep a stream's inLossSet_ and its place in lossStreams_ together.
+  void enterLossStreams(QuicStreamState& stream);
+  void leaveLossStreams(QuicStreamState& stream);
+
   [[nodiscard]] quic::Expected<QuicStreamState*, QuicError>
   getOrCreateOpenedLocalStream(StreamId streamId);
 
@@ -601,8 +620,10 @@ class QuicStreamManager {
   // on connection flow control.
   UnorderedSet<StreamId> connFlowControlBlocked_;
 
-  // Counter of streams that have bytes in loss buffer
-  size_t numStreamsWithLoss_{0};
+  // The streams with bytes in their loss buffer, in lossStreams() order, and
+  // where each is in it.
+  std::list<StreamId> lossStreams_;
+  UnorderedMap<StreamId, std::list<StreamId>::iterator> lossStreamPositions_;
   size_t numReadBufferRanges_{0};
   UnorderedSet<StreamId> readableStreams_;
   UnorderedSet<StreamId> peekableStreams_;
