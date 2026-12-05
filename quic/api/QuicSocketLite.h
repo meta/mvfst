@@ -8,6 +8,7 @@
 #pragma once
 
 #include <fizz/protocol/CertificateBase.h>
+#include <folly/CppAttributes.h>
 #include <folly/MaybeManagedPtr.h>
 #include <quic/QuicException.h>
 #include <quic/api/QuicCallbacks.h>
@@ -845,6 +846,16 @@ class QuicSocketLite {
    */
   virtual quic::Expected<void, LocalErrorCode> setPriorityQueue(
       std::unique_ptr<PriorityQueue> queue) = 0;
+
+  /**
+   * The connection's priority queue, which the scheduler writes streams from,
+   * so the application can reach settings of the queue type it installed with
+   * setPriorityQueue. The transport queues and dequeues streams; callers
+   * shouldn't. Null without connection state.
+   */
+  [[nodiscard]] virtual PriorityQueue* FOLLY_NULLABLE getPriorityQueue() {
+    return nullptr;
+  }
 
   /**
    * Set stream priority.

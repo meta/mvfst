@@ -174,6 +174,7 @@ mvfst_cpp_library(
         ":quic_callbacks",
         ":transport_helpers",
         ":transport_info",
+        "//xplat/folly:cpp_attributes",
     ],
 )
 

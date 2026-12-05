@@ -1345,6 +1345,13 @@ quic::Expected<void, LocalErrorCode> QuicTransportBaseLite::setPriorityQueue(
   return quic::make_unexpected(LocalErrorCode::INTERNAL_ERROR);
 }
 
+PriorityQueue* FOLLY_NULLABLE QuicTransportBaseLite::getPriorityQueue() {
+  if (conn_ && conn_->streamManager) {
+    return &conn_->streamManager->writeQueue();
+  }
+  return nullptr;
+}
+
 quic::Expected<void, LocalErrorCode> QuicTransportBaseLite::setStreamPriority(
     StreamId id,
     PriorityQueue::Priority priority) {

@@ -1984,6 +1984,12 @@ TYPED_TEST(
   this->destroyTransport();
 }
 
+TYPED_TEST(QuicTypedTransportAfterStartTest, PriorityQueueIsTheWriteQueue) {
+  EXPECT_EQ(
+      this->getTransport()->getPriorityQueue(),
+      &this->getNonConstConn().streamManager->writeQueue());
+}
+
 /**
  * Verify PacketProcessor postwrite methods are invoked on all
  * attached processors.

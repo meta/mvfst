@@ -295,6 +295,8 @@ class QuicTransportBaseLite : virtual public QuicSocketLite,
   quic::Expected<void, LocalErrorCode> setPriorityQueue(
       std::unique_ptr<PriorityQueue> queue) override;
 
+  [[nodiscard]] PriorityQueue* FOLLY_NULLABLE getPriorityQueue() override;
+
   quic::Expected<void, LocalErrorCode> setStreamPriority(
       StreamId id,
       PriorityQueue::Priority priority) override;
