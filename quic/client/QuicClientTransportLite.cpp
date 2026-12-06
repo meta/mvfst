@@ -2242,13 +2242,9 @@ quic::Expected<void, QuicError> QuicClientTransportLite::migrateConnection(
 void QuicClientTransportLite::setTransportStatsCallback(
     std::shared_ptr<QuicTransportStatsCallback> statsCallback) noexcept {
   MVCHECK(conn_);
+  conn_->statsCallback = statsCallback.get();
+  conn_->readCodec->setConnectionStatsCallback(conn_->statsCallback);
   statsCallback_ = std::move(statsCallback);
-  if (statsCallback_) {
-    conn_->statsCallback = statsCallback_.get();
-    conn_->readCodec->setConnectionStatsCallback(statsCallback_.get());
-  } else {
-    conn_->statsCallback = nullptr;
-  }
 }
 
 void QuicClientTransportLite::maybeQlogDatagram(size_t len) {
