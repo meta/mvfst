@@ -165,25 +165,25 @@ fn an_ack_frame_reaches_the_hook_once_with_its_losses_and_a_sample_counting_them
     let (client, server) = (client.conn_mut(), server.conn());
     let id = client.open_stream(Dir::Uni, ORDER).unwrap();
     let first = client.recovery.space(Space::Data).next_pn();
-    send_more(client, id, 4_000, t0);
-    assert_eq!(client.recovery.space(Space::Data).next_pn(), first + 4);
+    send_more(client, id, 5_000, t0);
+    assert_eq!(client.recovery.space(Space::Data).next_pn(), first + 5);
     let sent = recording(client).sent.clone();
     let size = |i: usize| u64::from(sent[i].size);
-    // The ACK of packet 3 declares packet 0 lost.
+    // The ACK of packet 4 declares packet 0 lost.
     let rtt = Duration::from_millis(20);
-    let ack = ack_from(server, first + 3..=first + 3, VarInt::ZERO);
+    let ack = ack_from(server, first + 4..=first + 4, VarInt::ZERO);
     deliver(client, t0 + rtt, server_addr(), ack.clone());
     let events = &recording(client).events;
     assert_eq!(events.len(), 1);
     let event = &events[0];
     assert_eq!(event.now, t0 + rtt);
     let ack_part = event.ack.unwrap();
-    assert_eq!(ack_part.acked_bytes, size(3));
+    assert_eq!(ack_part.acked_bytes, size(4));
     assert_eq!(ack_part.largest_acked_sent, Some(t0));
     assert_eq!(ack_part.rtt_sample, Some(rtt));
-    assert_eq!(event.delivered, size(3));
+    assert_eq!(event.delivered, size(4));
     assert_eq!(event.total_sent, client.recovery.total_sent());
-    assert_eq!(event.bytes_in_flight, size(1) + size(2));
+    assert_eq!(event.bytes_in_flight, size(1) + size(2) + size(3));
     assert_eq!(
         event.lost,
         [LostSample {
@@ -202,14 +202,14 @@ fn an_ack_frame_reaches_the_hook_once_with_its_losses_and_a_sample_counting_them
     );
     // The sample already counts the frame's loss.
     let rate = ack_part.rate.unwrap();
-    assert_eq!(rate.delivered, size(3));
+    assert_eq!(rate.delivered, size(4));
     assert_eq!(rate.lost, size(0));
     // The same frame again does not newly acknowledge any packet or declare one lost.
     deliver(
         client,
         t0 + rtt + Duration::from_millis(1),
         server_addr(),
-        ack_from(server, first + 3..=first + 3, VarInt::ZERO),
+        ack_from(server, first + 4..=first + 4, VarInt::ZERO),
     );
     assert_eq!(recording(client).events.len(), 1);
 }
@@ -222,9 +222,9 @@ fn a_frame_acknowledging_only_a_lost_packet_reaches_the_hook_with_its_counts_and
     let (client, server) = (client.conn_mut(), server.conn());
     let id = client.open_stream(Dir::Uni, ORDER).unwrap();
     let first = client.recovery.space(Space::Data).next_pn();
-    send_more(client, id, 4_000, t0);
+    send_more(client, id, 5_000, t0);
     let ms = Duration::from_millis(1);
-    let ack = ack_from(server, first + 3..=first + 3, VarInt::ZERO);
+    let ack = ack_from(server, first + 4..=first + 4, VarInt::ZERO);
     deliver(client, t0 + 20 * ms, server_addr(), ack);
     let delivered = client.recovery.delivered();
     // Packet 0 arrives after all.
@@ -256,10 +256,10 @@ fn a_loss_timeout_reaches_the_hook_with_its_time_its_losses_and_the_declared_los
     let first = client.recovery.space(Space::Data).next_pn();
     send_more(client, id, 5_000, t0);
     assert_eq!(client.recovery.space(Space::Data).next_pn(), first + 5);
-    // The ACK of packet 4 declares packets 0 and 1 lost; 2 and 3 wait for the loss time.
+    // The ACK of packet 4 declares packet 0 lost; 1, 2 and 3 wait for the loss time.
     let ack = ack_from(server, first + 4..=first + 4, VarInt::ZERO);
     deliver(client, t0 + Duration::from_millis(20), server_addr(), ack);
-    assert_eq!(recording(client).events[0].lost.len(), 2);
+    assert_eq!(recording(client).events[0].lost.len(), 1);
     let at = client.next_deadline().unwrap();
     client.on_deadline(at, None);
     let events = &recording(client).events;
@@ -269,12 +269,12 @@ fn a_loss_timeout_reaches_the_hook_with_its_time_its_losses_and_the_declared_los
     assert_eq!(event.ack, None);
     assert_eq!(
         event.lost.iter().map(|l| l.pn).collect::<Vec<_>>(),
-        [first + 2, first + 3]
+        [first + 1, first + 2, first + 3]
     );
     assert_eq!(event.largest_lost_sent, Some(t0));
     assert_eq!(
         (event.spurious, event.newly_lost, event.declared_lost),
-        (0, 2, 4)
+        (0, 3, 4)
     );
     assert_eq!(event.bytes_in_flight, 0);
 }
@@ -351,11 +351,11 @@ fn the_count_of_streams_with_lost_data_follows_loss_retransmission_acknowledgmen
         let (client, server) = (client.conn_mut(), server.conn());
         let id = client.open_stream(Dir::Uni, ORDER).unwrap();
         let first = client.recovery.space(Space::Data).next_pn();
-        send_more(client, id, 4_000, t0);
+        send_more(client, id, 5_000, t0);
         let lost = |client: &Connection| client.sources.streams.backlog().lost;
         assert!(!lost(client));
         let ms = Duration::from_millis(1);
-        let ack = ack_from(server, first + 3..=first + 3, VarInt::ZERO);
+        let ack = ack_from(server, first + 4..=first + 4, VarInt::ZERO);
         deliver(client, t0 + 20 * ms, server_addr(), ack);
         assert!(lost(client), "{way}");
         match way {
@@ -578,9 +578,9 @@ fn lost_stream_or_crypto_data_waiting_is_not_app_limited() {
     let (client, server) = (client.conn_mut(), server.conn());
     let id = client.open_stream(Dir::Uni, ORDER).unwrap();
     let first = client.recovery.space(Space::Data).next_pn();
-    send_more(client, id, 4_000, t0);
+    send_more(client, id, 5_000, t0);
     assert!(client.limited_by_app());
-    let ack = ack_from(server, first + 3..=first + 3, VarInt::ZERO);
+    let ack = ack_from(server, first + 4..=first + 4, VarInt::ZERO);
     deliver(client, t0 + Duration::from_millis(20), server_addr(), ack);
     // Packet 0's stream bytes wait, while the staged count is 0 and the window has room.
     let backlog = client.sources.streams.backlog();

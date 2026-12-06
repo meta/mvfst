@@ -312,14 +312,15 @@ fn a_loss_past_both_thresholds_counts_under_both() {
     let first = server_ping(&mut pair, now);
     server_ping(&mut pair, now);
     server_ping(&mut pair, now);
+    server_ping(&mut pair, now);
     let later = now + Duration::from_secs(1);
     let last = server_ping(&mut pair, later);
-    assert_eq!(last, first + 3);
+    assert_eq!(last, first + 4);
     pair.server.conn_mut().take_counters();
-    // The three earlier packets are a time threshold old, and only the first is three below the
+    // The four earlier packets are a time threshold old, and only the first is four below the
     // packet acknowledged.
     ack_to_server(&mut pair, later + Duration::from_millis(1), 0, last..=last);
-    assert_eq!(losses(&pair.server.conn_mut().take_counters()), (3, 3, 1));
+    assert_eq!(losses(&pair.server.conn_mut().take_counters()), (4, 4, 1));
 }
 
 /// Returns the lifetime losses by time and by reordering in the stats of the server of `pair`,
@@ -343,19 +344,21 @@ fn losses_count_in_the_stats_by_threshold_over_the_connections_life() {
     ack_to_server(&mut pair, later + ms, 0, acked..=acked);
     assert_eq!(lifetime_losses(&mut pair), (1, 0), "by time");
 
-    // Past the packet threshold alone: three below the newest packet acknowledged, all recent.
+    // Past the packet threshold alone: four below the newest packet acknowledged, all recent.
     let recent = later + 2 * ms;
     let first = server_ping(&mut pair, recent);
+    server_ping(&mut pair, recent);
     server_ping(&mut pair, recent);
     server_ping(&mut pair, recent);
     let last = server_ping(&mut pair, recent);
     ack_to_server(&mut pair, recent + ms, 1, first + 1..=last);
     assert_eq!(lifetime_losses(&mut pair), (1, 1), "by reordering");
 
-    // Past both: three below the newest packet acknowledged, and a second older.
+    // Past both: four below the newest packet acknowledged, and a second older.
     let old = recent + 2 * ms;
     let first = server_ping(&mut pair, old);
     let newer = old + Duration::from_secs(1);
+    server_ping(&mut pair, newer);
     server_ping(&mut pair, newer);
     server_ping(&mut pair, newer);
     let last = server_ping(&mut pair, newer);
@@ -463,6 +466,88 @@ fn the_time_threshold_comes_from_the_transport_config() {
             at,
             sent + rtt * numerator / denominator,
             "{numerator}/{denominator} of {rtt:?}"
+        );
+    }
+}
+
+/// Has the server of `pair` send `count` PINGs at `at`, and returns the number of the first.
+fn server_pings(pair: &mut Pair, at: Instant, count: u64) -> u64 {
+    let first = server_ping(pair, at);
+    for _ in 1..count {
+        server_ping(pair, at);
+    }
+    first
+}
+
+#[test]
+fn a_fresh_connection_declares_reordering_loss_four_packets_below_the_largest_acknowledged() {
+    let mut pair = settled();
+    let ms = Duration::from_millis(1);
+    let now = pair.now;
+    let first = server_pings(&mut pair, now, 4);
+    pair.server.conn_mut().take_counters();
+    // mvfst declares the loss only once the largest acknowledged is more than 3 above it.
+    ack_to_server(&mut pair, now + ms, 0, first + 1..=first + 3);
+    assert_eq!(
+        losses(&pair.server.conn_mut().take_counters()),
+        (0, 0, 0),
+        "3 below"
+    );
+    let fifth = server_ping(&mut pair, now + ms);
+    ack_to_server(&mut pair, now + 2 * ms, 1, fifth..=fifth);
+    assert_eq!(
+        losses(&pair.server.conn_mut().take_counters()),
+        (1, 0, 1),
+        "4 below"
+    );
+}
+
+#[test]
+fn a_late_ack_of_a_reordering_loss_raises_the_connections_packet_threshold() {
+    let ms = Duration::from_millis(1);
+    for adaptive in [true, false] {
+        let setup = Setup {
+            server_transport: TransportConfig::builder()
+                .adaptive_packet_threshold(adaptive)
+                .build()
+                .unwrap(),
+            ..Setup::default()
+        };
+        let mut pair = settled_with(&setup);
+        let now = pair.now;
+        let lost = server_pings(&mut pair, now, 5);
+        pair.server.conn_mut().take_counters();
+        ack_to_server(&mut pair, now + ms, 0, lost + 1..=lost + 4);
+        assert_eq!(
+            losses(&pair.server.conn_mut().take_counters()),
+            (1, 0, 1),
+            "lost 4 below, adaptive {adaptive}"
+        );
+        // 1 ms later, well within mvfst's reap age of the packet.
+        ack_to_server(&mut pair, now + 2 * ms, 1, lost..=lost + 4);
+        let server = pair.server.conn_mut();
+        assert_eq!(server.take_counters().spurious_losses, 1);
+        assert_eq!(
+            server.recovery.packet_threshold(),
+            if adaptive { 5 } else { 4 },
+            "adaptive {adaptive}"
+        );
+
+        let at = now + 3 * ms;
+        let hole = server_pings(&mut pair, at, 5);
+        ack_to_server(&mut pair, at + ms, 2, hole + 1..=hole + 4);
+        let four_below = losses(&pair.server.conn_mut().take_counters());
+        if !adaptive {
+            assert_eq!(four_below, (1, 0, 1), "a hole 4 below, adaptive off");
+            continue;
+        }
+        assert_eq!(four_below, (0, 0, 0), "a hole 4 below survives");
+        let sixth = server_ping(&mut pair, at + ms);
+        ack_to_server(&mut pair, at + 2 * ms, 3, sixth..=sixth);
+        assert_eq!(
+            losses(&pair.server.conn_mut().take_counters()),
+            (1, 0, 1),
+            "a hole 5 below is lost"
         );
     }
 }
@@ -708,8 +793,9 @@ fn stream_bytes_sent_again_after_a_detected_loss_count_as_retransmitted_bytes() 
     let before = server.stats().retransmitted_bytes;
     server_ping(&mut pair, now);
     server_ping(&mut pair, now);
+    server_ping(&mut pair, now);
     let last = server_ping(&mut pair, now);
-    assert_eq!(last, lost + 3);
+    assert_eq!(last, lost + 4);
     let later = now + Duration::from_millis(1);
     // The packet threshold declares the stream's packet lost.
     ack_to_server(&mut pair, later, 0, last..=last);
@@ -769,6 +855,7 @@ fn a_stream_counts_the_packets_loss_detection_declared_lost_with_its_bytes() {
     server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
     server_ping(&mut pair, now);
     server_ping(&mut pair, now);
+    server_ping(&mut pair, now);
     let last = server_ping(&mut pair, now);
     let mut at = now + Duration::from_millis(1);
     // The packet threshold declares the stream's packet lost.
@@ -824,10 +911,11 @@ fn crypto_bytes_sent_again_after_a_loss_count_as_a_retransmission() {
     let first = server_ping(&mut pair, now);
     server_ping(&mut pair, now);
     server_ping(&mut pair, now);
+    server_ping(&mut pair, now);
     let last = server_ping(&mut pair, now);
-    assert_eq!(last, first + 3);
+    assert_eq!(last, first + 4);
     pair.server.conn_mut().take_counters();
-    // The first packet, which carried the CRYPTO bytes, is three below the packet acknowledged.
+    // The first packet, which carried the CRYPTO bytes, is four below the packet acknowledged.
     let later = now + Duration::from_millis(1);
     ack_to_server(&mut pair, later, 0, last..=last);
     let server = pair.server.conn_mut();
@@ -904,8 +992,9 @@ impl TwoStreams {
         first..server.recovery.space(Space::Data).next_pn()
     }
 
-    /// Has the server send three PINGs at `at`; returns the number of the last.
+    /// Has the server send four PINGs at `at`; returns the number of the last.
     fn pings(&mut self, at: Instant) -> u64 {
+        server_ping(&mut self.pair, at);
         server_ping(&mut self.pair, at);
         server_ping(&mut self.pair, at);
         server_ping(&mut self.pair, at)
@@ -1481,7 +1570,8 @@ fn each_form_acknowledges_as_the_plain_ack_with_its_fields() {
     let outcome = |bytes: &dyn Fn(&RangeInclusive<u64>) -> Vec<u8>| {
         let mut server = Server::new(everything());
         let first = *server.sent.start();
-        // The ACK leaves out the first two packets, which reordering declares lost.
+        // The ACK leaves out the first two packets: reordering declares the first lost, and the
+        // second waits for the time threshold.
         assert_eq!(server.receive(&bytes(&(first + 2..=first + 4))), None);
         let stats = server.server().stats();
         let stats = ConnStats {

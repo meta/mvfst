@@ -261,6 +261,10 @@ impl std::error::Error for AckError {}
 /// What one ACK frame newly acknowledged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AckSummary {
+    /// Of the packets counted in `spurious` and sent no earlier than the cutoff given to
+    /// [`SentPackets::on_ack`], the largest distance at which the largest acknowledged stood above
+    /// one declared lost by the packet threshold, when it was declared lost; 0 when none was.
+    pub spurious_reorder: u16,
     /// Packets newly acknowledged, in flight or not.
     pub newly_acked: u32,
     /// Bytes of in-flight packets newly acknowledged that went on the current path: those the
@@ -278,9 +282,23 @@ pub struct AckSummary {
     pub spurious: u32,
 }
 
+/// A packet below the largest acknowledged whose record is not acknowledged.
+#[derive(Clone, Copy, Debug)]
+struct Hole {
+    pn: u64,
+    /// How far the largest acknowledged stood above it when loss detection declared it lost by
+    /// the packet threshold; 0 unless it did. A late acknowledgment reports it, since the largest
+    /// acknowledged has usually grown by then.
+    reorder: u16,
+}
+
 /// The state of one ACK frame's walk over the ring. The counters are those of [`AckSummary`].
 #[derive(Default)]
 struct AckWalk {
+    /// The send time offset before which spurious records do not count toward
+    /// `spurious_reorder`.
+    reorder_from: u64,
+    spurious_reorder: u16,
     newly_acked: u32,
     acked_bytes: u64,
     spurious: u32,
@@ -480,10 +498,10 @@ pub struct SentPackets {
     loss_time: Option<u64>,
     /// In-flight records declared lost by loss detection and still in the ring.
     declared_lost: u32,
-    /// The packet numbers below the largest acknowledged whose records are not acknowledged
+    /// The packets below the largest acknowledged whose records are not acknowledged
     /// (outstanding, lost, dropped or skipped), ascending. ACK processing and loss detection
     /// visit these instead of every record behind a lost packet.
-    holes: VecDeque<u64>,
+    holes: VecDeque<Hole>,
     /// The packet number where loss detection starts; the holes below it are not outstanding.
     loss_scan_from: u64,
     /// The send snapshot, if any, of each packet number from `snapshots_from` through the last
@@ -679,17 +697,23 @@ impl SentPackets {
     /// Processes the ranges of one ACK frame, largest first, in one pass: each newly
     /// acknowledged packet is reported to `on_event` once, with its frames. Above the previous
     /// largest acknowledged every record is visited; at or below it only the holes are, so ACK
-    /// frames repeating old ranges cost little even while a lost packet pins the ring.
+    /// frames repeating old ranges cost little even while a lost packet pins the ring. Packets
+    /// acknowledged after being declared lost that were sent before `reorder_sent_from` do not
+    /// count toward [`AckSummary::spurious_reorder`]; `None` counts them all.
     pub fn on_ack<I>(
         &mut self,
         ranges: I,
         now: Instant,
+        reorder_sent_from: Option<Instant>,
         mut on_event: impl FnMut(PacketEvent<'_>),
     ) -> Result<AckSummary, AckError>
     where
         I: IntoIterator<Item = RangeInclusive<u64>>,
     {
-        let mut walk = AckWalk::default();
+        let mut walk = AckWalk {
+            reorder_from: reorder_sent_from.map_or(0, |t| self.offset(t)),
+            ..AckWalk::default()
+        };
         let mut frame_largest = None;
         let old_largest = self.largest_acked;
         let above_old = old_largest.map_or(0, |l| l + 1);
@@ -706,16 +730,20 @@ impl SentPackets {
             // `front` and the largest acknowledged, so every index is in range.
             for pn in lo.max(above_old).max(front)..=hi {
                 let i = (pn - front) as usize;
-                self.ack_record(i, &mut walk, &mut on_event)?;
+                self.ack_record(i, 0, &mut walk, &mut on_event)?;
             }
             if let Some(old) = old_largest
                 && lo <= old
             {
-                let first = self.holes.partition_point(|&h| h < lo);
-                let end = self.holes.partition_point(|&h| h <= hi.min(old)).max(first);
+                let first = self.holes.partition_point(|h| h.pn < lo);
+                let end = self
+                    .holes
+                    .partition_point(|h| h.pn <= hi.min(old))
+                    .max(first);
                 for k in first..end {
-                    let i = (self.holes[k] - front) as usize;
-                    if let Err(error) = self.ack_record(i, &mut walk, &mut on_event) {
+                    let hole = self.holes[k];
+                    let i = (hole.pn - front) as usize;
+                    if let Err(error) = self.ack_record(i, hole.reorder, &mut walk, &mut on_event) {
                         self.holes.drain(first..k);
                         return Err(error);
                     }
@@ -730,7 +758,7 @@ impl SentPackets {
             // The records this frame left unacknowledged below its largest are new holes.
             for pn in above_old.max(front)..largest {
                 if self.pkts[(pn - front) as usize].state != PktState::Acked {
-                    self.holes.push_back(pn);
+                    self.holes.push_back(Hole { pn, reorder: 0 });
                 }
             }
         }
@@ -742,6 +770,7 @@ impl SentPackets {
             })
             .and_then(|(_, sent)| now.checked_duration_since(sent));
         Ok(AckSummary {
+            spurious_reorder: walk.spurious_reorder,
             newly_acked: walk.newly_acked,
             acked_bytes: walk.acked_bytes,
             largest_newly_acked,
@@ -766,10 +795,11 @@ impl SentPackets {
         pkt.pn >= self.path_from && !pkt.flags.contains(SentFlags::OFF_PATH)
     }
 
-    /// Applies an acknowledgment to `pkts[i]`.
+    /// Applies an acknowledgment to `pkts[i]`, whose hole, if it was one, kept `reorder`.
     fn ack_record(
         &mut self,
         i: usize,
+        reorder: u16,
         walk: &mut AckWalk,
         on_event: &mut impl FnMut(PacketEvent<'_>),
     ) -> Result<(), AckError> {
@@ -803,6 +833,9 @@ impl SentPackets {
                 self.pkts[i].state = PktState::Acked;
                 if pkt.state == PktState::Lost && pkt.flags.contains(SentFlags::IN_FLIGHT) {
                     walk.spurious += 1;
+                    if pkt.time_sent >= walk.reorder_from {
+                        walk.spurious_reorder = walk.spurious_reorder.max(reorder);
+                    }
                     self.declared_lost -= 1;
                 }
                 let mut packet = self.view(i);
@@ -858,11 +891,11 @@ impl SentPackets {
         // Below the largest acknowledged only holes can be outstanding, and only from
         // `loss_scan_from` on. A gap between two holes is an acknowledged packet.
         let front = self.pkts.front().map_or(self.next_pn, |p| p.pn);
-        let first = self.holes.partition_point(|&h| h < self.loss_scan_from);
+        let first = self.holes.partition_point(|h| h.pn < self.loss_scan_from);
         let mut scan_from = largest_acked;
         let mut prev_hole = None;
         for k in first..self.holes.len() {
-            let pn = self.holes[k];
+            let pn = self.holes[k].pn;
             if prev_hole.is_some_and(|prev| pn > prev + 1) {
                 run = None;
             }
@@ -882,6 +915,9 @@ impl SentPackets {
                 pkt.time_sent <= now_offset && largest_acked >= pkt.pn + params.packet_threshold;
             if by_time || by_reorder {
                 self.mark_lost(i, PktState::Lost, &mut summary);
+                if by_reorder {
+                    self.holes[k].reorder = reorder_distance(largest_acked, pn);
+                }
                 if pkt.flags.contains(SentFlags::IN_FLIGHT) {
                     summary.lost_by_time += u32::from(by_time);
                     summary.lost_by_reorder += u32::from(by_reorder);
@@ -1013,7 +1049,7 @@ impl SentPackets {
             self.frames_front = next_frames;
         }
         let front = self.pkts.front().map_or(self.next_pn, |p| p.pn);
-        while self.holes.front().is_some_and(|&pn| pn < front) {
+        while self.holes.front().is_some_and(|h| h.pn < front) {
             self.holes.pop_front();
         }
         self.declared_lost -= forgotten_lost;
@@ -1266,6 +1302,12 @@ fn duration_nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// Returns how far the largest acknowledged packet, `largest`, stands above packet `pn`, at most
+/// `u16::MAX`.
+fn reorder_distance(largest: u64, pn: u64) -> u16 {
+    u16::try_from(largest.saturating_sub(pn)).unwrap_or(u16::MAX)
+}
+
 /// Returns the frame records of `pkts[i]`: from its first record to the next packet's first.
 fn frames_of<'a>(
     pkts: &VecDeque<SentPkt>,
@@ -1419,8 +1461,20 @@ mod tests {
         ranges: &[RangeInclusive<u64>],
         now: Instant,
     ) -> Result<(AckSummary, Vec<Event>), AckError> {
+        ack_from(s, ranges, now, None)
+    }
+
+    /// [`ack`] with `reorder_sent_from` for [`SentPackets::on_ack`].
+    fn ack_from(
+        s: &mut SentPackets,
+        ranges: &[RangeInclusive<u64>],
+        now: Instant,
+        reorder_sent_from: Option<Instant>,
+    ) -> Result<(AckSummary, Vec<Event>), AckError> {
         let mut events = Vec::new();
-        let summary = s.on_ack(ranges.iter().cloned(), now, |e| events.push(event(&e)))?;
+        let summary = s.on_ack(ranges.iter().cloned(), now, reorder_sent_from, |e| {
+            events.push(event(&e))
+        })?;
         events.sort_by_key(|e| e.1);
         Ok((summary, events))
     }
@@ -1540,7 +1594,7 @@ mod tests {
     ) -> (AckSummary, u64) {
         let before = s.instants.get();
         let summary = s
-            .on_ack(ranges.iter().cloned(), now, |e| {
+            .on_ack(ranges.iter().cloned(), now, None, |e| {
                 let (PacketEvent::Acked(p) | PacketEvent::AckedAfterLoss(p) | PacketEvent::Lost(p)) =
                     &e;
                 std::hint::black_box((p.flags, p.frames()));
@@ -1794,6 +1848,102 @@ mod tests {
         // Once released, the packet threshold applies.
         let (_, events) = detect(&mut s, t0 + 110 * MS, &params(Duration::from_secs(1)));
         assert_eq!(events.iter().map(|e| e.1).collect::<Vec<_>>(), vec![0]);
+    }
+
+    /// [`params`] with a packet threshold of 4, mvfst's threshold of 3 under RFC 9002's comparison.
+    fn params_at_4(loss_delay: Duration) -> LossParams {
+        LossParams {
+            packet_threshold: 4,
+            ..params(loss_delay)
+        }
+    }
+
+    /// Returns a ring of packets `0..=9` in which an ACK of 4 declared 0 lost by the packet
+    /// threshold of 4, at a distance of 4, and an ACK of `5..=9` then raised the largest
+    /// acknowledged to 9. Packet 0 was sent at `t0`.
+    fn lost_at_distance_4(t0: Instant) -> SentPackets {
+        let mut s = ring(t0, 10);
+        ack(&mut s, &[4..=4], t0 + 10 * MS).unwrap();
+        let (summary, events) = detect(&mut s, t0 + 10 * MS, &params_at_4(Duration::from_secs(1)));
+        assert_eq!(events.iter().map(|e| e.1).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(splits(&summary), (1, 0, 1), "lost by reordering alone");
+        ack(&mut s, &[5..=9], t0 + 11 * MS).unwrap();
+        s
+    }
+
+    #[test]
+    fn a_hole_lost_by_reordering_keeps_the_distance_it_was_lost_at_and_its_late_ack_reports_it() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = lost_at_distance_4(t0);
+        let (summary, events) = ack(&mut s, &[0..=0], t0 + 12 * MS).unwrap();
+        assert_eq!(events, vec![("acked-after-loss", 0, vec![stream_frame(0)])]);
+        // The largest acknowledged is 9 above 0 by now, but stood 4 above it at the loss.
+        assert_eq!((summary.spurious, summary.spurious_reorder), (1, 4));
+    }
+
+    #[test]
+    fn a_hole_lost_by_both_thresholds_keeps_its_reorder_distance() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = ring(t0, 10);
+        ack(&mut s, &[4..=4], t0 + 10 * MS).unwrap();
+        // 0 is 4 below the largest acknowledged and older than the loss delay; 1 is neither.
+        let (summary, events) = detect(&mut s, t0 + 10 * MS, &params_at_4(MS * 19 / 2));
+        assert_eq!(events.iter().map(|e| e.1).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(splits(&summary), (1, 1, 1), "lost by both thresholds");
+        ack(&mut s, &[5..=9], t0 + 11 * MS).unwrap();
+        let (summary, _) = ack(&mut s, &[0..=0], t0 + 12 * MS).unwrap();
+        assert_eq!((summary.spurious, summary.spurious_reorder), (1, 4));
+    }
+
+    #[test]
+    fn a_late_ack_of_a_packet_lost_by_time_alone_reports_no_reorder_distance() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = ring(t0, 3);
+        ack(&mut s, &[2..=2], t0 + 6 * MS).unwrap();
+        // 0 is 2 below the largest acknowledged, under the packet threshold, and older than the
+        // loss delay; 1 is not.
+        let (summary, events) = detect(&mut s, t0 + 6 * MS, &params_at_4(MS * 11 / 2));
+        assert_eq!(events.iter().map(|e| e.1).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(splits(&summary), (1, 1, 0), "lost by time alone");
+        let (summary, _) = ack(&mut s, &[0..=0], t0 + 7 * MS).unwrap();
+        assert_eq!((summary.spurious, summary.spurious_reorder), (1, 0));
+    }
+
+    #[test]
+    fn a_dropped_packet_acknowledged_late_reports_neither() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = ring(t0, 10);
+        s.on_tx_dropped(TxSeqRange { start: 0, end: 1 }, |_| {});
+        // 0 ends up 9 below the largest acknowledged, but its datagram did not leave, so loss
+        // detection never declares it lost.
+        ack(&mut s, &[1..=9], t0 + 10 * MS).unwrap();
+        let (summary, _) = detect(&mut s, t0 + 10 * MS, &params_at_4(Duration::from_secs(1)));
+        assert_eq!(summary.lost_packets, 0);
+        let (summary, events) = ack(&mut s, &[0..=0], t0 + 11 * MS).unwrap();
+        assert_eq!(events, vec![("acked-after-loss", 0, vec![stream_frame(0)])]);
+        assert_eq!((summary.spurious, summary.spurious_reorder), (0, 0));
+    }
+
+    #[test]
+    fn the_reorder_distance_saturates_at_16_bits() {
+        assert_eq!(reorder_distance(70_000, 0), 65_535);
+        assert_eq!(reorder_distance(9, 4), 5);
+    }
+
+    #[test]
+    fn a_late_ack_of_a_reordering_loss_sent_before_the_cutoff_reports_no_distance() {
+        let t0 = crate::recovery::test_epoch();
+        // Packet 0 was sent at `t0`: a cutoff 1 ns later leaves it out, and one at `t0` keeps it.
+        for (cutoff, distance) in [(t0 + Duration::from_nanos(1), 0), (t0, 4)] {
+            let mut s = lost_at_distance_4(t0);
+            let (summary, _) = ack_from(&mut s, &[0..=0], t0 + 12 * MS, Some(cutoff)).unwrap();
+            assert_eq!(
+                (summary.spurious, summary.spurious_reorder),
+                (1, distance),
+                "cutoff {:?} after the send",
+                cutoff - t0
+            );
+        }
     }
 
     #[test]
@@ -2425,7 +2575,7 @@ mod tests {
             s.push_frame(SentFrame::Ping);
             s.on_sent(pn, at, 1200, ELICITING, pn).unwrap();
             if pn >= 10 {
-                s.on_ack([pn - 10..=pn - 10], at, |_| {}).unwrap();
+                s.on_ack([pn - 10..=pn - 10], at, None, |_| {}).unwrap();
                 s.prune(at);
             }
             if pn == 100 {

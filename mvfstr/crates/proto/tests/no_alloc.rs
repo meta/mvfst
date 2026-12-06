@@ -13,14 +13,15 @@
 //! one side of a connected pair allocates on a steady path after a warm-up: bulk send with ACK
 //! processing, also with BBRv3 and pacing and on 64 incremental streams, bulk receive with consume,
 //! also under one percent loss, DATAGRAM receive, ACKs with receive timestamps, and a loss and
-//! retransmit cycle, plus a forged Initial through route and accept. Stream censuses count what a
-//! receive buffer allocates for in-order read cycles, published at each insert or once per batch,
-//! and for a short request, whose bytes the application either drops or holds, and what a send
-//! buffer allocates for in-order ACKs and for a first push after a reaped stream. Key censuses
-//! count what one level's key set and one key update built from raw traffic secrets allocate. The
-//! census of a path that is already clean asserts 0, the short-request and first-push censuses pin
-//! their count, and the other censuses assert their count as an upper bound. A global allocator
-//! counts every allocation on each test's thread, and the binary holds only these tests.
+//! retransmit cycle with spurious losses, plus a forged Initial through route and accept. Stream
+//! censuses count what a receive buffer allocates for in-order read cycles, published at each
+//! insert or once per batch, and for a short request, whose bytes the application either drops or
+//! holds, and what a send buffer allocates for in-order ACKs and for a first push after a reaped
+//! stream. Key censuses count what one level's key set and one key update built from raw traffic
+//! secrets allocate. The census of a path that is already clean asserts 0, the short-request and
+//! first-push censuses pin their count, and the other censuses assert their count as an upper
+//! bound. A global allocator counts every allocation on each test's thread, and the binary holds
+//! only these tests.
 //!
 //! Bulk send is counted under the version 2 connection ID layout too, where route misses that
 //! drop allocate nothing.
@@ -803,6 +804,19 @@ struct Driver {
     drained: usize,
     /// The records drained from it of runs an ACK frame deferred.
     deferred: usize,
+    /// Which of the server's datagrams arrive late, if any.
+    late: Option<Late>,
+    /// The datagrams the server has sent.
+    server_datagrams: usize,
+}
+
+/// Makes every `every`th datagram the server sends, from its first, take `extra` longer than the
+/// link's delay. The client acknowledges the packets sent after it first, so the server declares
+/// it lost and then sees it acknowledged: a spurious loss.
+#[derive(Clone, Copy)]
+struct Late {
+    every: usize,
+    extra: Duration,
 }
 
 impl Driver {
@@ -820,6 +834,8 @@ impl Driver {
             tap: TapBuf::default(),
             drained: 0,
             deferred: 0,
+            late: None,
+            server_datagrams: 0,
         }
     }
 
@@ -987,7 +1003,18 @@ impl Driver {
                 self.paced += 1;
             }
             for (slot, &len) in sink.slots.iter().zip(&sink.lens) {
-                link.send(now, slot[..usize::from(len)].to_vec());
+                let data = slot[..usize::from(len)].to_vec();
+                match self.late {
+                    Some(late) if side == Side::Server => {
+                        if self.server_datagrams.is_multiple_of(late.every) {
+                            link.send_at(now, now + late.extra, data);
+                        } else {
+                            link.send(now, data);
+                        }
+                        self.server_datagrams += 1;
+                    }
+                    _ => link.send(now, data),
+                }
             }
             sent |= !sink.lens.is_empty();
             sink.lens.clear();
@@ -1005,6 +1032,8 @@ struct Bulk {
     /// The server's last listing of pull-ready streams and their allowances when it polls its
     /// streams' producers, `None` when it pushes to its streams.
     pulled: Option<Vec<(StreamId, usize)>>,
+    /// Which of the server's datagrams arrive late, if any.
+    late: Option<Late>,
 }
 
 /// A stream of a [`Bulk`] transfer.
@@ -1022,7 +1051,14 @@ impl Bulk {
         Self {
             streams: open_bulk_streams(pair, 1, ORDER),
             pulled: None,
+            late: None,
         }
+    }
+
+    /// Makes the server's datagrams arrive late as `late` says.
+    fn with_late(mut self, late: Late) -> Self {
+        self.late = Some(late);
+        self
     }
 
     /// Opens `count` streams on the server, each with `order` and a producer that always has
@@ -1038,6 +1074,7 @@ impl Bulk {
         Self {
             streams,
             pulled: Some(Vec::with_capacity(count)),
+            late: None,
         }
     }
 
@@ -1091,6 +1128,7 @@ impl Bulk {
     /// allocates until the server has sent `counted` more.
     fn census(mut self, mut pair: Pair, side: Side, warm_up: u64, counted: u64) -> Window {
         let mut driver = Driver::new(side);
+        driver.late = self.late;
         let sent = |pair: &Pair| pair.server.conn().stats().sent_packets;
         let start = sent(&pair);
         driver.run_until(&mut pair, &mut |side, conn| self.run(side, conn), |pair| {
@@ -1099,6 +1137,7 @@ impl Bulk {
         driver.census.on = true;
         driver.drained = 0;
         driver.deferred = 0;
+        pair.server.conn_mut().take_counters();
         let (start, consumed, before) = (sent(&pair), self.consumed(), pair.server.conn().stats());
         let begun = pair.now;
         driver.run_until(&mut pair, &mut |side, conn| self.run(side, conn), |pair| {
@@ -1119,6 +1158,7 @@ impl Bulk {
             streams_read,
             acks: after.acks_received - before.acks_received,
             lost: after.lost_packets - before.lost_packets,
+            spurious: pair.server.conn_mut().take_counters().spurious_losses,
             elapsed: pair.now - begun,
             drained: driver.drained,
             deferred: driver.deferred,
@@ -1175,6 +1215,8 @@ struct Window {
     acks: u64,
     /// The packets the server declared lost.
     lost: u64,
+    /// The packets the server declared lost and then saw acknowledged.
+    spurious: u32,
     /// How long the counted window lasted.
     elapsed: Duration,
     /// The instrumentation groups drained while it was on.
@@ -1237,11 +1279,25 @@ fn census_a_loss_and_retransmit_cycle_allocates_nothing() {
         let mut pair = connected(census_config());
         // The losses run through the warm-up and the counted packets.
         lose_one_in_100(&mut pair);
-        let window = bulk_census(pair, Side::Server, 2000, 2000, mask);
+        pair.server.conn_mut().set_tap_mask(mask);
+        // So do late arrivals, whose losses prove spurious: the first raise the packet threshold
+        // in the warm-up, and in the counted packets each late acknowledgment checks it again.
+        let late = Late {
+            every: 100,
+            extra: Duration::from_millis(8),
+        };
+        let window = Bulk::start(&mut pair)
+            .with_late(late)
+            .census(pair, Side::Server, 2000, 2000);
         assert!(
             window.lost >= 10,
             "the server declares packets lost: {}",
             window.lost
+        );
+        assert!(
+            window.spurious >= 10,
+            "the server sees late acknowledgments of lost packets: {}",
+            window.spurious
         );
         assert_eq!(window.drained > 0, mask != 0, "records with mask {mask:#x}");
         assert_eq!(

@@ -3009,7 +3009,7 @@ fn after_the_reset_responses_sent_to_the_old_address_count_neither_in_flight_nor
     deliver(server, now + Duration::from_millis(5), stranger(), ack);
     assert_eq!(server.recovery.rtt().smoothed(), initial_rtt);
 
-    // A second response, never acknowledged, is declared lost once three later packets to the
+    // A second response, never acknowledged, is declared lost once four later packets to the
     // new address are acknowledged, after which both counts of bytes in flight are zero.
     let probe = from_client(
         &pair,
@@ -3024,12 +3024,12 @@ fn after_the_reset_responses_sent_to_the_old_address_count_neither_in_flight_nor
         [PathFrame::Response([10; 8])]
     );
     let first_ping = server.recovery.space(Space::Data).next_pn();
-    for _ in 0..3 {
+    for _ in 0..4 {
         server.ping();
         transmit(server, now);
     }
     let last_ping = server.recovery.space(Space::Data).next_pn() - 1;
-    assert_eq!(last_ping - first_ping, 2, "one packet per ping");
+    assert_eq!(last_ping - first_ping, 3, "one packet per ping");
     let ack = client_packet(&pair, 15, None, Some(first_ping..=last_ping), &[]);
     let server = pair.server.conn_mut();
     deliver(server, now + Duration::from_millis(10), stranger(), ack);

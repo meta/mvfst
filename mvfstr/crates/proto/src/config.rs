@@ -682,6 +682,7 @@ pub struct TransportConfig {
     max_window: u32,
     initial_rtt: Duration,
     time_threshold: (u32, u32),
+    adaptive_packet_threshold: bool,
     active_connection_id_limit: u64,
     key_update: KeyUpdatePolicy,
     datagram_size: DatagramSize,
@@ -743,6 +744,7 @@ impl Default for TransportConfig {
             max_window: 2000,
             initial_rtt: Duration::from_millis(333),
             time_threshold: (5, 4),
+            adaptive_packet_threshold: true,
             active_connection_id_limit: 2,
             key_update: KeyUpdatePolicy::default(),
             datagram_size: DatagramSize::default(),
@@ -902,6 +904,13 @@ impl TransportConfig {
     /// max(smoothed RTT, latest RTT).
     pub fn time_threshold(&self) -> (u32, u32) {
         self.time_threshold
+    }
+
+    /// Returns whether a packet that proves to be lost spuriously after loss detection declared
+    /// it lost by the packet threshold raises the connection's threshold past the distance it was
+    /// lost at, as mvfst does by default.
+    pub fn adaptive_packet_threshold(&self) -> bool {
+        self.adaptive_packet_threshold
     }
 
     /// Returns active_connection_id_limit, how many connection IDs from the peer we are willing
@@ -1161,6 +1170,14 @@ impl TransportConfigBuilder {
     /// old. Both terms non-zero. Default 5/4, as in mvfst; RFC 9002 recommends 9/8.
     pub fn time_threshold(mut self, numerator: u32, denominator: u32) -> Self {
         self.config.time_threshold = (numerator, denominator);
+        self
+    }
+
+    /// Sets whether a packet that proves to be lost spuriously after loss detection declared it
+    /// lost by the packet threshold raises the connection's threshold past the distance it was
+    /// lost at, as mvfst does by default. On by default.
+    pub fn adaptive_packet_threshold(mut self, adaptive: bool) -> Self {
+        self.config.adaptive_packet_threshold = adaptive;
         self
     }
 
@@ -2535,6 +2552,16 @@ mod tests {
                 "{numerator}/{denominator}"
             );
         }
+    }
+
+    #[test]
+    fn the_packet_threshold_adapts_by_default_as_in_mvfst_and_can_be_fixed() {
+        assert!(TransportConfig::default().adaptive_packet_threshold());
+        let config = TransportConfig::builder()
+            .adaptive_packet_threshold(false)
+            .build()
+            .unwrap();
+        assert!(!config.adaptive_packet_threshold());
     }
 
     #[test]

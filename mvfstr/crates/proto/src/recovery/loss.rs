@@ -38,8 +38,13 @@ pub struct RecoveryConfig {
     /// kInitialRtt: the RTT assumed before the first sample (`TransportConfig::initial_rtt`),
     /// nonzero and at most [`RecoveryConfig::MAX_TIMER_SETTING`]. RFC 333 ms; mvfst 50 ms.
     pub initial_rtt: Duration,
-    /// kPacketThreshold, at least 3 (RFC 9002). RFC and mvfst 3.
+    /// kPacketThreshold, at least 3 (RFC 9002): a packet this many numbers below the largest
+    /// acknowledged is lost. RFC 3; mvfst's 3, which the distance must exceed there, is 4 here.
     pub packet_threshold: u32,
+    /// Whether a packet that proves to be lost spuriously after loss detection declared it lost
+    /// by the packet threshold raises the connection's threshold past the distance it was lost
+    /// at, as mvfst does by default. Off by default: the RFC has no such rule.
+    pub adaptive_packet_threshold: bool,
     /// kTimeThreshold as (numerator, denominator). RFC 9/8; mvfst 5/4.
     pub time_threshold: (u32, u32),
     /// kGranularity, the timer granularity, nonzero and at most
@@ -54,6 +59,8 @@ pub struct RecoveryConfig {
     /// them ([`crate::cc::takes_rate_samples`]). Off by default.
     pub rate_samples: bool,
 }
+
+const _: () = assert!(size_of::<RecoveryConfig>() == 56);
 
 impl RecoveryConfig {
     /// The largest initial RTT and granularity accepted: far above any real path, and small
@@ -93,6 +100,7 @@ impl Default for RecoveryConfig {
         Self {
             initial_rtt: Duration::from_millis(333),
             packet_threshold: 3,
+            adaptive_packet_threshold: false,
             time_threshold: (9, 8),
             granularity: Duration::from_millis(1),
             persistent_congestion_threshold: 3,
@@ -501,6 +509,12 @@ impl LossRecovery {
         &self.rtt
     }
 
+    /// Returns the packet threshold loss detection uses now: the configured one, raised by
+    /// spurious reordering losses while [`RecoveryConfig::adaptive_packet_threshold`] is on.
+    pub fn packet_threshold(&self) -> u32 {
+        self.config.packet_threshold
+    }
+
     /// Starts over for a new current path (RFC 9000): the RTT estimator restarts from the initial
     /// RTT, and Application Data packets sent before no longer give samples, leave
     /// [`LossRecovery::bytes_in_flight`] and do not feed the congestion controller acknowledged
@@ -695,7 +709,8 @@ impl LossRecovery {
         self.lost_samples.clear();
         let largest_before = self.spaces[space.index()].largest_acked();
         let mut acked = AckedSnapshots::default();
-        let ack = self.spaces[space.index()].on_ack(ranges, now, |event| {
+        let reorder_sent_from = self.reorder_cutoff(space, now);
+        let ack = self.spaces[space.index()].on_ack(ranges, now, reorder_sent_from, |event| {
             if let PacketEvent::Acked(p) = &event
                 && p.snapshot.is_some()
                 && p.on_path
@@ -704,6 +719,10 @@ impl LossRecovery {
             }
             on_event(event);
         })?;
+        // As in mvfst, the raise applies to this frame's loss detection.
+        if ack.spurious > 0 && self.config.adaptive_packet_threshold {
+            self.raise_packet_threshold(ack.spurious_reorder);
+        }
         let mut outcome = AckOutcome {
             ack,
             ..AckOutcome::default()
@@ -779,6 +798,30 @@ impl LossRecovery {
             outcome.spurious_congestion = self.episode_start;
         }
         Ok(outcome)
+    }
+
+    /// Returns the earliest send time of a packet whose late acknowledgment in `space` at `now` may
+    /// raise the packet threshold, or `None` for no bound. mvfst forgets a packet declared lost once
+    /// an ACK finds it older than smoothed_rtt + 4 * rttvar + max_ack_delay, and lost records live
+    /// longer here, so the raise takes mvfst's bound, with the RTT before this frame's sample.
+    /// There is no bound without adaptation, or with no packet declared lost in the space, since
+    /// then nothing can raise the threshold.
+    #[inline]
+    fn reorder_cutoff(&self, space: Space, now: Instant) -> Option<Instant> {
+        let lost = self.spaces[space.index()].declared_lost();
+        if !self.config.adaptive_packet_threshold || lost == 0 {
+            return None;
+        }
+        now.checked_sub(self.rtt.smoothed() + 4 * self.rtt.var() + self.peer_max_ack_delay)
+    }
+
+    /// Raises the packet threshold past `distance`, the largest distance at which a packet that
+    /// proved to be lost spuriously was declared lost by it, as mvfst does: the threshold never
+    /// falls and has no cap, and a distance of 0, for losses by time alone, never raises it.
+    #[cold]
+    fn raise_packet_threshold(&mut self, distance: u16) {
+        let threshold = &mut self.config.packet_threshold;
+        *threshold = (*threshold).max(u32::from(distance) + 1);
     }
 
     /// Counts the in-flight packets declared lost, in every space, that may still be acknowledged
@@ -1497,6 +1540,208 @@ mod tests {
         let outcome = ack_fed(&mut r, &mut cc, &[0..=8], t0 + 710 * MS);
         assert_eq!(outcome.spurious_congestion, Some(t0 + 700 * MS));
         assert_eq!(cc.cwnd(), 9240);
+    }
+
+    /// Returns a server's recovery with a packet threshold of 4, mvfst's threshold of 3 under RFC
+    /// 9002's comparison, raised on spurious reordering losses when `adaptive`.
+    fn recovery_at_4(adaptive: bool, t0: Instant) -> LossRecovery {
+        let config = RecoveryConfig {
+            packet_threshold: 4,
+            adaptive_packet_threshold: adaptive,
+            ..RecoveryConfig::default()
+        };
+        LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap()
+    }
+
+    /// Processes one ACK frame in `space` at `now` without ACK Delay, and returns its outcome and
+    /// the packets it declared lost.
+    fn ack_lost(
+        r: &mut LossRecovery,
+        space: Space,
+        ranges: &[RangeInclusive<u64>],
+        now: Instant,
+    ) -> (AckOutcome, Vec<u64>) {
+        let mut lost = Vec::new();
+        let outcome = r
+            .on_ack_received(
+                space,
+                ranges.iter().cloned(),
+                Duration::ZERO,
+                now,
+                |event| {
+                    if let PacketEvent::Lost(p) = event {
+                        lost.push(p.pn);
+                    }
+                },
+            )
+            .unwrap();
+        (outcome, lost)
+    }
+
+    /// Sends packets 0-6 in `space` at `t0` and acknowledges 6 at `t0 + 10 ms`, the first RTT
+    /// sample, which declares 0, 1 and 2 lost by the packet threshold of 4, at distances 6, 5 and
+    /// 4, and leaves 3, 4 and 5 waiting for the time threshold at `t0 + 11.25 ms`. Sends `extra`
+    /// more packets at `t0` before the ACK.
+    fn lose_0_1_2(r: &mut LossRecovery, space: Space, extra: u64, t0: Instant) {
+        send(r, space, 7 + extra, t0);
+        let (outcome, lost) = ack_lost(r, space, &[6..=6], t0 + 10 * MS);
+        assert_eq!(lost, [0, 1, 2]);
+        assert_eq!(
+            (outcome.loss.lost_by_reorder, outcome.loss.lost_by_time),
+            (3, 0)
+        );
+    }
+
+    #[test]
+    fn a_spurious_reordering_loss_raises_the_packet_threshold_past_its_distance() {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = recovery_at_4(true, t0);
+        lose_0_1_2(&mut r, Space::Data, 0, t0);
+        // mvfst raises its threshold to the distance, 6; a packet passes mvfstr's at equality.
+        let late = ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0 + 11 * MS);
+        assert_eq!(late.ack.spurious, 1);
+        assert_eq!(r.packet_threshold(), 7, "lost at 6");
+        let late = ack(&mut r, Space::Data, &[1..=1], Duration::ZERO, t0 + 11 * MS);
+        assert_eq!(late.ack.spurious, 1);
+        assert_eq!(r.packet_threshold(), 7, "lost at 5: never lower");
+
+        // 3, 4 and 5 pass the time threshold alone. 3 is acknowledged late in a frame that takes
+        // the largest acknowledged 17 above it.
+        let at = r.space(Space::Data).loss_time().unwrap();
+        let TimeoutOutcome::Lost(Space::Data, loss) = r.on_timeout(at, false, |_| {}) else {
+            panic!("the loss timer should fire");
+        };
+        assert_eq!((loss.lost_by_time, loss.lost_by_reorder), (3, 0));
+        send(&mut r, Space::Data, 14, t0 + 12 * MS);
+        let late = ack(
+            &mut r,
+            Space::Data,
+            &[7..=20, 3..=3],
+            Duration::ZERO,
+            t0 + 13 * MS,
+        );
+        assert_eq!(late.ack.spurious, 1);
+        assert_eq!(r.packet_threshold(), 7, "lost by time alone");
+
+        // No cap at mvfst's maximum of 256, which nothing in mvfst reads.
+        send(&mut r, Space::Data, 301, t0 + 14 * MS);
+        let (_, lost) = ack_lost(&mut r, Space::Data, &[321..=321], t0 + 15 * MS);
+        assert_eq!((lost.first(), lost.len()), (Some(&21), 294));
+        let late = ack(
+            &mut r,
+            Space::Data,
+            &[21..=21],
+            Duration::ZERO,
+            t0 + 16 * MS,
+        );
+        assert_eq!(late.ack.spurious, 1);
+        assert_eq!(r.packet_threshold(), 301, "lost at 300");
+    }
+
+    #[test]
+    fn one_ack_of_several_spurious_losses_raises_the_threshold_past_the_largest_distance() {
+        let t0 = crate::recovery::test_epoch();
+        // mvfst raises once per packet in its ACK walk, so the frame's largest distance wins
+        // wherever the walk meets it: first in `0..=5`, whose 3, 4 and 5 were lost by time
+        // alone, and last in `[2..=5, 0..=0]`, whose ranges are walked largest first.
+        for (ranges, spurious) in [(&[0..=5][..], 6), (&[2..=5, 0..=0][..], 5)] {
+            let mut r = recovery_at_4(true, t0);
+            lose_0_1_2(&mut r, Space::Data, 0, t0);
+            let at = r.space(Space::Data).loss_time().unwrap();
+            let TimeoutOutcome::Lost(Space::Data, loss) = r.on_timeout(at, false, |_| {}) else {
+                panic!("the loss timer should fire");
+            };
+            assert_eq!((loss.lost_by_time, loss.lost_by_reorder), (3, 0));
+            let late = ack(&mut r, Space::Data, ranges, Duration::ZERO, t0 + 12 * MS);
+            assert_eq!(
+                (late.ack.spurious, late.ack.spurious_reorder),
+                (spurious, 6),
+                "{ranges:?}"
+            );
+            assert_eq!(r.packet_threshold(), 7, "{ranges:?}");
+        }
+    }
+
+    #[test]
+    fn the_raise_applies_to_the_loss_detection_of_the_same_ack() {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = recovery_at_4(true, t0);
+        lose_0_1_2(&mut r, Space::Data, 14, t0);
+        // One frame acknowledges 0, lost at 6, and takes the largest acknowledged to 9, which
+        // stands 6, 5 and 4 above 3, 4 and 5. As in mvfst, the raise comes first.
+        let (outcome, lost) = ack_lost(&mut r, Space::Data, &[7..=9, 0..=0], t0 + 11 * MS);
+        assert_eq!(outcome.ack.spurious, 1);
+        assert_eq!(lost, Vec::<u64>::new());
+        assert_eq!(r.packet_threshold(), 7);
+    }
+
+    #[test]
+    fn without_adaptation_the_packet_threshold_stays_where_it_started() {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = recovery_at_4(false, t0);
+        lose_0_1_2(&mut r, Space::Data, 14, t0);
+        let (outcome, lost) = ack_lost(&mut r, Space::Data, &[7..=9, 0..=0], t0 + 11 * MS);
+        // The frame still reports the distance 0 was lost at.
+        assert_eq!((outcome.ack.spurious, outcome.ack.spurious_reorder), (1, 6));
+        assert_eq!(lost, [3, 4, 5]);
+        assert_eq!(r.packet_threshold(), 4);
+    }
+
+    #[test]
+    fn a_spurious_reordering_loss_in_the_handshake_space_raises_the_threshold_of_the_data_space() {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = recovery_at_4(true, t0);
+        lose_0_1_2(&mut r, Space::Handshake, 0, t0);
+        let late = ack(
+            &mut r,
+            Space::Handshake,
+            &[0..=0],
+            Duration::ZERO,
+            t0 + 11 * MS,
+        );
+        assert_eq!(late.ack.spurious, 1);
+        assert_eq!(r.packet_threshold(), 7);
+        // One threshold per connection, as mvfst keeps: a Data packet 6 below the largest
+        // acknowledged is not lost.
+        send(&mut r, Space::Data, 7, t0 + 11 * MS);
+        let (_, lost) = ack_lost(&mut r, Space::Data, &[6..=6], t0 + 12 * MS);
+        assert_eq!(lost, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn a_late_ack_past_mvfsts_reap_age_counts_as_spurious_but_leaves_the_threshold() {
+        let t0 = crate::recovery::test_epoch();
+        let max_ack_delay = 20 * MS;
+        for (past, distance, threshold) in [(Duration::from_nanos(1), 0, 4), (Duration::ZERO, 6, 7)]
+        {
+            let mut r = recovery_at_4(true, t0);
+            r.set_peer_max_ack_delay(max_ack_delay);
+            lose_0_1_2(&mut r, Space::Data, 0, t0);
+            // mvfst forgets a lost packet once it is older than smoothed + 4 * rttvar + max ACK
+            // delay; mvfstr keeps the record a loss delay longer.
+            let rtt = *r.rtt();
+            let reap_age = rtt.smoothed() + 4 * rtt.var() + max_ack_delay;
+            assert!(reap_age + past < r.keep_period());
+            // 0 was sent at `t0`. The frame acknowledges only it, so it gives no RTT sample.
+            let late = ack(
+                &mut r,
+                Space::Data,
+                &[0..=0],
+                Duration::ZERO,
+                t0 + reap_age + past,
+            );
+            assert!(!late.rtt_updated);
+            assert_eq!(
+                (late.ack.spurious, late.ack.spurious_reorder),
+                (1, distance),
+                "{past:?} past the reap age"
+            );
+            assert_eq!(
+                r.packet_threshold(),
+                threshold,
+                "{past:?} past the reap age"
+            );
+        }
     }
 
     #[test]

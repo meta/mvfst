@@ -323,17 +323,17 @@ fn verbose_writes_each_stream_frame_sent_and_each_interval_newly_delivered() {
     assert_eq!(acks[0][0].id, id.into_inner());
 
     // A packet acknowledged after loss: its records carry the flag.
-    let sent: Vec<u64> = (0..4)
+    let sent: Vec<u64> = (0..5)
         .map(|_| {
             scene.advance(MS);
             *scene.send(100).start()
         })
         .collect();
     scene.advance(MS);
-    scene.ack(&[sent[1]..=sent[3]], 0);
+    scene.ack(&[sent[1]..=sent[4]], 0);
     assert_eq!(
         intervals(&records_of::<StreamAck>(scene.tap())[1]),
-        [(3_100, 300, sent[1], 0)]
+        [(3_100, 400, sent[1], 0)]
     );
     scene.advance(MS);
     scene.ack(&[sent[0]..=sent[0]], 0);
@@ -349,14 +349,14 @@ fn verbose_writes_each_stream_frame_sent_and_each_interval_newly_delivered() {
 fn ack_records_carry_only_bytes_not_delivered_before() {
     // Bytes lost and sent again: the late original delivers them, the retransmission none.
     let mut scene = Scene::new(VERBOSE);
-    let sent: Vec<u64> = (0..4)
+    let sent: Vec<u64> = (0..5)
         .map(|_| {
             scene.advance(MS);
             *scene.send(100).start()
         })
         .collect();
     scene.advance(MS);
-    scene.ack(&[sent[1]..=sent[3]], 0);
+    scene.ack(&[sent[1]..=sent[4]], 0);
     let resent = scene.flush();
     assert_eq!(resent.len(), 1, "the lost bytes go again");
     scene.advance(MS);
@@ -369,7 +369,7 @@ fn ack_records_carry_only_bytes_not_delivered_before() {
             .map(|group| intervals(group))
             .collect::<Vec<_>>(),
         [
-            vec![(100, 300, sent[1], 0)],
+            vec![(100, 400, sent[1], 0)],
             vec![(0, 100, sent[0], stream::AFTER_LOSS)],
         ],
         "the retransmission's frame delivers nothing"
@@ -381,7 +381,7 @@ fn ack_records_after_the_mask_turns_on_skip_bytes_acknowledged_before() {
     // The mask turned on after bytes were acknowledged above the in-order end: the late original
     // of 100..400, sent again with 0..100 in one frame.
     let mut scene = Scene::new(PROGRESS);
-    let sent: Vec<u64> = [100, 300, 100, 100, 100]
+    let sent: Vec<u64> = [100, 300, 100, 100, 100, 100]
         .into_iter()
         .map(|len| {
             scene.advance(MS);
@@ -389,7 +389,7 @@ fn ack_records_after_the_mask_turns_on_skip_bytes_acknowledged_before() {
         })
         .collect();
     scene.advance(MS);
-    scene.ack(&[sent[2]..=sent[4]], 0);
+    scene.ack(&[sent[2]..=sent[5]], 0);
     let resent = scene.flush();
     assert_eq!(resent.len(), 1, "the lost bytes go again in one packet");
     scene.advance(MS);
@@ -473,15 +473,15 @@ fn a_retransmission_acknowledged_after_its_loss_counts_as_no_newly_acknowledged_
     let mut scene = Scene::new(PROGRESS);
     let id = scene.stream;
     // Bytes 0..100 are lost, sent again with the bit, and that copy is declared lost too.
-    let sent = sends(&mut scene, &[100, 100, 100, 100]);
+    let sent = sends(&mut scene, &[100, 100, 100, 100, 100]);
     scene.advance(MS);
-    scene.ack(&[sent[1]..=sent[3]], 0);
+    scene.ack(&[sent[1]..=sent[4]], 0);
     let resent = scene.flush();
     assert_eq!(resent.len(), 1);
     assert!(carries_retx(&scene, resent[0]));
-    let more = sends(&mut scene, &[100, 100, 100]);
+    let more = sends(&mut scene, &[100, 100, 100, 100]);
     scene.advance(MS);
-    scene.ack(&[more[0]..=more[2]], 0);
+    scene.ack(&[more[0]..=more[3]], 0);
     assert_eq!(
         scene.server().stream_send_buf(id).unwrap().acked_end(),
         0,
@@ -493,7 +493,7 @@ fn a_retransmission_acknowledged_after_its_loss_counts_as_no_newly_acknowledged_
     let now = scene.pair.now;
     scene.ack(&[resent[0]..=resent[0]], 0);
     let buf = scene.server().stream_send_buf(id).unwrap();
-    assert_eq!((buf.acked_end(), buf.retx_acked()), (700, 0));
+    assert_eq!((buf.acked_end(), buf.retx_acked()), (900, 0));
     let t_recv = record_time(scene.tap(), now);
     let records = progress_groups(scene.tap());
     assert_eq!(
@@ -512,15 +512,15 @@ fn a_retransmission_acknowledged_after_its_loss_counts_as_no_newly_acknowledged_
 
 #[test]
 fn one_ack_frame_acknowledging_an_original_and_its_retransmission_credits_none() {
-    // Bytes 0..100 go in the first packet; an ACK of the next three declares it lost, and they go
-    // again with the bit in the fifth. One frame then acknowledges all five, in one range or in two
-    // with the fifth's first: the walk reaches the fifth before the first either way.
+    // Bytes 0..100 go in the first packet; an ACK of the next four declares it lost, and they go
+    // again with the bit in the sixth. One frame then acknowledges all six, in one range or in two
+    // with the sixth's first: the walk reaches the sixth before the first either way.
     for split_ranges in [false, true] {
         let mut scene = Scene::new(VERBOSE);
         let id = scene.stream;
-        let sent = sends(&mut scene, &[100, 100, 100, 100]);
+        let sent = sends(&mut scene, &[100, 100, 100, 100, 100]);
         scene.advance(MS);
-        scene.ack(&[sent[1]..=sent[3]], 0);
+        scene.ack(&[sent[1]..=sent[4]], 0);
         let resent = scene.flush();
         assert_eq!(resent.len(), 1);
         assert!(carries_retx(&scene, resent[0]));
@@ -535,12 +535,12 @@ fn one_ack_frame_acknowledging_an_original_and_its_retransmission_credits_none()
         let at = format!("split {split_ranges}");
 
         let buf = scene.server().stream_send_buf(id).unwrap();
-        assert_eq!((buf.acked_end(), buf.retx_acked()), (400, 0), "{at}");
+        assert_eq!((buf.acked_end(), buf.retx_acked()), (500, 0), "{at}");
         let progress = progress_groups(scene.tap());
         assert_eq!(
             progress.last().unwrap()[0].flags & progress::NEWLY_ACKED,
             progress::NEWLY_ACKED,
-            "{at}: the fifth packet was newly acknowledged"
+            "{at}: the sixth packet was newly acknowledged"
         );
         assert_eq!(
             intervals(records_of::<StreamAck>(scene.tap()).last().unwrap()),
@@ -1502,16 +1502,16 @@ fn a_lost_outcome_carries_its_reorder_distance_or_its_timeout_dividend() {
         .collect();
     assert_eq!(read, [(outcome::LOST, by_time), (outcome::LOST, by_time)]);
 
-    // Both thresholds: a packet older than the time threshold, and three below the Largest
+    // Both thresholds: a packet older than the time threshold, and four below the Largest
     // Acknowledged of a frame whose RTT sample is short.
     let rtt = scene.server().recovery.rtt();
     let age = 3 * rtt.smoothed().max(rtt.latest());
     let old = *scene.send(100).end();
     scene.advance(age);
-    let r: Vec<u64> = (0..3).flat_map(|_| scene.send(100)).collect();
-    assert_eq!(r, [old + 1, old + 2, old + 3]);
+    let r: Vec<u64> = (0..4).flat_map(|_| scene.send(100)).collect();
+    assert_eq!(r, [old + 1, old + 2, old + 3, old + 4]);
     scene.advance(MS);
-    scene.ack(&[r[0]..=r[2]], 0);
+    scene.ack(&[r[0]..=r[3]], 0);
     let group = of_kind(scene.tap(), kind::ACK_FRAME).pop().unwrap();
     let lost: Vec<OutcomeDetail> = outcome_details(&group)
         .iter()
@@ -1519,7 +1519,7 @@ fn a_lost_outcome_carries_its_reorder_distance_or_its_timeout_dividend() {
         .map(|(_, d)| *d)
         .collect();
     let both = OutcomeDetail {
-        reorder_distance: 3,
+        reorder_distance: 4,
         ..by_time
     };
     assert_eq!(lost, [both]);

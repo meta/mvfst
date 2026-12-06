@@ -1049,11 +1049,12 @@ fn client_ping(pair: &mut Pair, now: Instant) -> u64 {
     pn
 }
 
-/// Hands the client of `pair` at `now` a packet the server could send, acknowledging `acked`.
-fn ack_to_client(pair: &mut Pair, now: Instant, acked: RangeInclusive<u64>) {
+/// Hands the client of `pair` at `now` a packet the server could send `ahead` packet numbers past
+/// its next one, acknowledging `acked`.
+fn ack_to_client(pair: &mut Pair, now: Instant, ahead: u64, acked: RangeInclusive<u64>) {
     let Pair { client, server, .. } = pair;
     let server = server.conn();
-    let pn = server.recovery.space(Space::Data).next_pn();
+    let pn = server.recovery.space(Space::Data).next_pn() + ahead;
     let mut forge = Forge::of(server, Space::Data, pn, &[]);
     forge.ack = Some(acked);
     let packet = forge.seal(server);
@@ -1067,7 +1068,9 @@ fn ack_to_client(pair: &mut Pair, now: Instant, acked: RangeInclusive<u64>) {
 fn a_client_that_follows_a_retry_keeps_its_configured_time_threshold() {
     const SECRET: [u8; 32] = [0x42; 32];
     let setup = Setup {
-        client_transport: transport(|builder| builder.time_threshold(3, 2)),
+        client_transport: transport(|builder| {
+            builder.time_threshold(3, 2).adaptive_packet_threshold(true)
+        }),
         ..Setup::default()
     };
     let mut config = setup.pair();
@@ -1107,7 +1110,12 @@ fn a_client_that_follows_a_retry_keeps_its_configured_time_threshold() {
     let sent = pair.now;
     client_ping(&mut pair, sent);
     let second = client_ping(&mut pair, sent);
-    ack_to_client(&mut pair, sent + Duration::from_millis(1), second..=second);
+    ack_to_client(
+        &mut pair,
+        sent + Duration::from_millis(1),
+        0,
+        second..=second,
+    );
     let client = pair.client.conn();
     let rtt = client.recovery.rtt();
     let rtt = rtt.smoothed().max(rtt.latest());
@@ -1116,6 +1124,22 @@ fn a_client_that_follows_a_retry_keeps_its_configured_time_threshold() {
         Some(sent + rtt * 3 / 2),
         "the first PING waits 3/2 of {rtt:?}"
     );
+
+    // The rebuilt recovery starts at mvfst's packet threshold and adapts as configured: a PING
+    // lost 4 below the largest acknowledged and acknowledged late raises the threshold to 5.
+    assert_eq!(client.recovery.packet_threshold(), 4);
+    let ms = Duration::from_millis(1);
+    let at = sent + 2 * ms;
+    let lost = client_ping(&mut pair, at);
+    for _ in 0..4 {
+        client_ping(&mut pair, at);
+    }
+    ack_to_client(&mut pair, at + ms, 1, lost + 1..=lost + 4);
+    pair.client.conn_mut().take_counters();
+    ack_to_client(&mut pair, at + 2 * ms, 2, lost..=lost + 4);
+    let client = pair.client.conn_mut();
+    assert_eq!(client.take_counters().spurious_losses, 1);
+    assert_eq!(client.recovery.packet_threshold(), 5);
 }
 
 /// Returns a pair after the handshake and a quiet half second.
