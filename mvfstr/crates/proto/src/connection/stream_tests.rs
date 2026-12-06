@@ -577,9 +577,23 @@ fn a_sender_held_to_the_stream_window_resumes_as_the_reader_consumes() {
     assert_eq!(server.edges_of(a).last(), Some(&StreamReady::Finished));
 }
 
-#[test]
-fn a_sender_at_the_stream_limit_says_so_and_the_receiver_answers_with_credit() {
+/// The STREAM_DATA_BLOCKED frames of `sent`, in order.
+fn stream_data_blocked(sent: &[Sent]) -> Vec<Sent> {
+    sent.iter()
+        .filter(|f| matches!(f, Sent::StreamDataBlocked(..)))
+        .copied()
+        .collect()
+}
+
+/// Opens a client stream whose window at the server is 8,000 bytes, offers it `offered` bytes
+/// and runs the pair for three round trips. The server does not read, so only a blocked frame
+/// makes it send MAX_STREAM_DATA. Returns the stream, the client's frames and the server's.
+fn at_the_stream_window(
+    client: Arc<TransportConfig>,
+    offered: usize,
+) -> (StreamId, Vec<Sent>, Vec<Sent>) {
     let setup = Setup {
+        client_transport: client,
         server_transport: config(|c| c.max_stream_data_bidi_remote(8_000)),
         ..Setup::default()
     };
@@ -587,22 +601,119 @@ fn a_sender_at_the_stream_limit_says_so_and_the_receiver_answers_with_credit() {
     let (client_from, server_from) = (pair.client.sent.len(), pair.server.sent.len());
     let a = pair.client.conn_mut().open_stream(Dir::Bi, ORDER).unwrap();
     let mut stream = pair.client.conn_mut().stream(a).unwrap();
-    assert_eq!(stream.send(&mut Bytes::from(pattern(8_000))), Ok(8_000));
-    // The server does not read, so only the blocked frame makes it send MAX_STREAM_DATA.
+    assert_eq!(
+        stream.send(&mut Bytes::from(pattern(offered))),
+        Ok(offered.min(8_000))
+    );
     pair.run(pair.now + 3 * RTT);
     let client_sent = sent_frames(&pair.client, client_from);
+    let new_bytes: usize = client_sent
+        .iter()
+        .map(|f| match f {
+            Sent::Stream { id, len, .. } if *id == a => *len,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(new_bytes, 8_000, "the client spends the stream window");
+    (a, client_sent, sent_frames(&pair.server, server_from))
+}
+
+#[test]
+fn a_preemptive_sender_at_the_stream_limit_says_so_and_the_receiver_answers_with_credit() {
+    let (a, client_sent, server_sent) =
+        at_the_stream_window(config(|c| c.preemptive_stream_data_blocked(true)), 8_000);
     assert_eq!(
-        client_sent
-            .iter()
-            .filter(|f| matches!(f, Sent::StreamDataBlocked(..)))
-            .collect::<Vec<_>>(),
-        [&Sent::StreamDataBlocked(a, 8_000)],
+        stream_data_blocked(&client_sent),
+        [Sent::StreamDataBlocked(a, 8_000)],
         "once, at the limit"
     );
     assert!(
-        sent_frames(&pair.server, server_from).contains(&Sent::MaxStreamData(a, 8_000)),
+        server_sent.contains(&Sent::MaxStreamData(a, 8_000)),
         "the server repeats its limit when told the client is blocked"
     );
+}
+
+#[test]
+fn a_sender_that_fills_the_stream_window_exactly_stays_quiet() {
+    let (a, client_sent, server_sent) = at_the_stream_window(config(|c| c), 8_000);
+    assert_eq!(
+        stream_data_blocked(&client_sent),
+        [],
+        "the client was refused nothing"
+    );
+    assert!(
+        !server_sent.contains(&Sent::MaxStreamData(a, 8_000)),
+        "nothing asks the server to repeat its limit"
+    );
+}
+
+#[test]
+fn a_sender_refused_past_the_stream_window_says_so_once_and_the_receiver_answers() {
+    let (a, client_sent, server_sent) = at_the_stream_window(config(|c| c), 9_000);
+    assert_eq!(
+        stream_data_blocked(&client_sent),
+        [Sent::StreamDataBlocked(a, 8_000)],
+        "once, at the limit"
+    );
+    assert!(
+        server_sent.contains(&Sent::MaxStreamData(a, 8_000)),
+        "the server repeats its limit when told the client is blocked"
+    );
+}
+
+#[test]
+fn a_pull_producer_with_more_than_its_allowance_owes_no_blocked_frame() {
+    // A producer that always has data stages exactly its allowance at each poll and is never
+    // parked, as the proxygen session does with the bytes its socket queued: it holds more than
+    // the stream credit, but the stream never refuses it.
+    for preemptive in [false, true] {
+        let setup = Setup {
+            client_transport: if preemptive {
+                config(|c| c.preemptive_stream_data_blocked(true))
+            } else {
+                config(|c| c)
+            },
+            server_transport: config(|c| c.max_stream_data_bidi_remote(8_000)),
+            ..Setup::default()
+        };
+        let (_, mut pair) = handshake(setup.pair());
+        let from = pair.client.sent.len();
+        let conn = pair.client.conn_mut();
+        conn.take_counters();
+        let a = conn.open_stream(Dir::Bi, ORDER).unwrap();
+        conn.stream(a).unwrap().wake_producer();
+        let until = pair.now + 3 * RTT;
+        loop {
+            pull_phase(pair.client.conn_mut());
+            pair.step();
+            match pair.next_event() {
+                Some(at) if at <= until => pair.now = pair.now.max(at),
+                _ => break,
+            }
+        }
+        let sent = sent_frames(&pair.client, from);
+        let new_bytes: usize = sent
+            .iter()
+            .map(|f| match f {
+                Sent::Stream { id, len, .. } if *id == a => *len,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(
+            new_bytes, 8_000,
+            "preemptive {preemptive}: the producer reaches the stream credit"
+        );
+        let conn = pair.client.conn_mut();
+        assert_eq!(conn.stream(a).unwrap().send_capacity(), 0);
+        assert_eq!(
+            (
+                stream_data_blocked(&sent).len(),
+                conn.take_counters().stream_flow_blocked
+            ),
+            (usize::from(preemptive), u32::from(preemptive)),
+            "preemptive {preemptive}"
+        );
+    }
 }
 
 #[test]
@@ -4181,9 +4292,11 @@ fn a_lost_credit_update_that_is_still_current_goes_again() {
 #[test]
 fn a_lost_blocked_frame_whose_limit_has_since_risen_does_not_go_again() {
     // The client fills an 8,000-byte stream window, with its datagrams `dropped` lost, while
-    // the server reads everything at once.
+    // the server reads everything at once. The preemptive rule makes the blocked frame due
+    // without a refusal.
     let round = |dropped: Vec<usize>| {
         let mut config = Setup {
+            client_transport: config(|c| c.preemptive_stream_data_blocked(true)),
             server_transport: config(|c| c.max_stream_data_bidi_remote(8_000)),
             ..Setup::default()
         }

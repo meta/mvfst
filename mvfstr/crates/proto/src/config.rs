@@ -667,6 +667,7 @@ pub struct TransportConfig {
     max_stream_data_bidi_remote: u64,
     max_stream_data_uni: u64,
     max_stream_data_autotune: Option<u64>,
+    preemptive_stream_data_blocked: bool,
     max_streams_bidi: u64,
     max_streams_uni: u64,
     idle_timeout: Option<Duration>,
@@ -729,6 +730,7 @@ impl Default for TransportConfig {
             max_stream_data_bidi_remote: DEFAULT_STREAM_WINDOW,
             max_stream_data_uni: DEFAULT_STREAM_WINDOW,
             max_stream_data_autotune: None,
+            preemptive_stream_data_blocked: false,
             max_streams_bidi: 100,
             max_streams_uni: 100,
             idle_timeout: Some(Duration::from_secs(30)),
@@ -826,6 +828,12 @@ impl TransportConfig {
     /// windows.
     pub fn max_stream_data_autotune(&self) -> Option<u64> {
         self.max_stream_data_autotune
+    }
+
+    /// Returns whether a STREAM frame that spends a stream's last credit before its FIN makes
+    /// STREAM_DATA_BLOCKED due even when the sender was not refused bytes at that limit.
+    pub fn preemptive_stream_data_blocked(&self) -> bool {
+        self.preemptive_stream_data_blocked
     }
 
     /// Returns initial_max_streams_bidi, how many bidirectional streams the peer may have open.
@@ -1065,6 +1073,14 @@ impl TransportConfigBuilder {
     /// window, below 2^62). Default `None`: fixed.
     pub fn max_stream_data_autotune(mut self, ceiling: Option<u64>) -> Self {
         self.config.max_stream_data_autotune = ceiling;
+        self
+    }
+
+    /// Sets whether a STREAM frame that spends a stream's last credit before its FIN makes
+    /// STREAM_DATA_BLOCKED due even when the sender was not refused bytes at that limit. Off by
+    /// default, as in mvfst, where the frame is due only for bytes the stream could not take.
+    pub fn preemptive_stream_data_blocked(mut self, preemptive: bool) -> Self {
+        self.config.preemptive_stream_data_blocked = preemptive;
         self
     }
 
@@ -2562,6 +2578,16 @@ mod tests {
             .build()
             .unwrap();
         assert!(!config.adaptive_packet_threshold());
+    }
+
+    #[test]
+    fn the_stream_blocked_rule_is_mvfsts_default_and_the_preemptive_rule_can_be_set() {
+        assert!(!TransportConfig::default().preemptive_stream_data_blocked());
+        let config = TransportConfig::builder()
+            .preemptive_stream_data_blocked(true)
+            .build()
+            .unwrap();
+        assert!(config.preemptive_stream_data_blocked());
     }
 
     #[test]

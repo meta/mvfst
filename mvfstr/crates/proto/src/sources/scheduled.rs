@@ -234,6 +234,7 @@ impl<P: Prioritizer> FrameSource for ScheduledSource<'_, P> {
             // A DATAGRAM frame is not retransmitted, so it leaves no sent-frame record.
             return state.datagrams.write_head(w, cx.now);
         }
+        let preemptive = state.preemptive_blocked;
         let Some(mut stream) = state.streams.by_slot(cand) else {
             return Err(Full);
         };
@@ -256,9 +257,15 @@ impl<P: Prioritizer> FrameSource for ScheduledSource<'_, P> {
         send.credit.consume(new);
         state.conn_send.consume(new);
         state.staged -= new;
-        // The stream credit is spent while the stream may still take bytes, so STREAM_DATA_BLOCKED
-        // is due, as RFC 9000 advises.
-        let blocked = send.buf.final_size().is_none() && send.credit.note_blocked().is_some();
+        // RFC 9000 says a sender should send STREAM_DATA_BLOCKED when it has data to write but is
+        // blocked by flow control. By default that is a sender refused bytes at this limit, as
+        // mvfst does; the preemptive setting also sends it when the frame spends the last credit
+        // before the FIN. The refusal is tested before `note_blocked`, which records the limit:
+        // recorded here without a refusal, it would keep a later refusal at this limit from
+        // making the frame due.
+        let blocked = send.buf.final_size().is_none()
+            && (preemptive || send.push_blocked)
+            && send.credit.note_blocked().is_some();
         // Checked after the last use of `send`, so that its result is not held across the calls
         // below.
         if send.buf.take_sent() {
@@ -480,15 +487,21 @@ mod tests {
         assert_eq!(s.streams.counters.conn_flow_blocked, 1);
     }
 
-    #[test]
-    fn a_sender_blocked_twice_at_one_stream_limit_counts_once() {
-        let config = TransportConfig::builder()
-            .build()
-            .expect("a valid transport config");
+    /// Returns a server's streams with one unidirectional stream open, whose stream credit is
+    /// `window` bytes, under the preemptive STREAM_DATA_BLOCKED rule if `preemptive` and the
+    /// default settings otherwise.
+    fn one_stream(window: u32, preemptive: bool) -> (StreamState, StreamId) {
+        let builder = TransportConfig::builder();
+        let builder = if preemptive {
+            builder.preemptive_stream_data_blocked(true)
+        } else {
+            builder
+        };
+        let config = builder.build().expect("a valid transport config");
         let mut s = StreamState::new(Side::Server, &config, PagePool::new());
         s.on_peer_params(&TransportParameters {
             initial_max_data: VarInt::from_u32(1 << 20),
-            initial_max_stream_data_uni: VarInt::from_u32(50),
+            initial_max_stream_data_uni: VarInt::from_u32(window),
             initial_max_streams_uni: VarInt::from_u32(1),
             ..TransportParameters::default()
         })
@@ -500,51 +513,118 @@ mod tests {
             order: 0,
         };
         let id = s.open(Dir::Uni, order).unwrap();
-        assert_eq!(
-            s.send(id, &mut Bytes::from_static(&[7; 50]), u64::MAX),
-            Ok(50)
-        );
+        (s, id)
+    }
+
+    /// Offers `len` bytes to stream `id` and returns how many it took.
+    fn offer(s: &mut StreamState, id: StreamId, len: usize) -> usize {
+        s.send(id, &mut Bytes::from(vec![7; len]), u64::MAX)
+            .expect("an open send half")
+    }
+
+    /// Returns the stream credit stream `id` has left.
+    fn credit_left(s: &StreamState, id: StreamId) -> u64 {
+        let stream = s.streams.get(id).unwrap();
+        stream.data().send.as_ref().unwrap().credit.available()
+    }
+
+    /// Returns whether stream `id` owes STREAM_DATA_BLOCKED, and the blocks the streams counted.
+    fn blocked(s: &StreamState, id: StreamId) -> (bool, u32) {
+        let owed = s.streams.get(id).unwrap().owed();
+        (
+            owed.contains(Owed::STREAM_DATA_BLOCKED),
+            s.streams.counters.stream_flow_blocked,
+        )
+    }
+
+    #[test]
+    fn a_frame_that_spends_the_last_credit_with_nothing_refused_owes_no_blocked_frame() {
+        let (mut s, id) = one_stream(50, false);
+        assert_eq!(offer(&mut s, id, 50), 50);
         write(&mut s, id);
+        assert_eq!(credit_left(&s, id), 0, "the frame spends the credit");
         assert_eq!(
-            s.streams.counters.stream_flow_blocked, 1,
-            "the credit is spent"
-        );
-        assert_eq!(
-            s.send(id, &mut Bytes::from_static(&[7; 50]), u64::MAX),
-            Ok(0)
-        );
-        assert_eq!(
-            s.streams.counters.stream_flow_blocked, 1,
-            "refused at the same limit"
+            blocked(&s, id),
+            (false, 0),
+            "the sender holds no bytes past the credit"
         );
     }
 
     #[test]
-    fn a_sender_refused_at_a_zero_stream_limit_counts_a_block_once() {
-        let config = TransportConfig::builder()
-            .build()
-            .expect("a valid transport config");
-        let mut s: StreamState = StreamState::new(Side::Server, &config, PagePool::new());
-        s.on_peer_params(&TransportParameters {
-            initial_max_data: VarInt::from_u32(1 << 20),
-            initial_max_stream_data_uni: VarInt::from_u32(0),
-            initial_max_streams_uni: VarInt::from_u32(1),
-            ..TransportParameters::default()
-        })
-        .expect("valid parameters");
-        let order = SendOrder {
-            class: 1,
-            urgency: 3,
-            incremental: false,
-            order: 0,
-        };
-        let id = s.open(Dir::Uni, order).unwrap();
-        for attempt in ["the first refusal", "refused at the same limit"] {
+    fn a_sender_blocked_twice_at_one_stream_limit_counts_once() {
+        // By default the frame that spends the credit owes nothing, and the refusal after it makes
+        // the frame due, as for an application write at zero credit. The preemptive rule makes it
+        // due at the frame.
+        for (preemptive, at_frame) in [(false, (false, 0)), (true, (true, 1))] {
+            let (mut s, id) = one_stream(50, preemptive);
+            assert_eq!(offer(&mut s, id, 50), 50);
+            write(&mut s, id);
             assert_eq!(
-                s.send(id, &mut Bytes::from_static(&[7; 50]), u64::MAX),
-                Ok(0)
+                blocked(&s, id),
+                at_frame,
+                "preemptive {preemptive}: the credit is spent"
             );
-            assert_eq!(s.streams.counters.stream_flow_blocked, 1, "{attempt}");
+            assert_eq!(offer(&mut s, id, 50), 0);
+            assert_eq!(
+                blocked(&s, id),
+                (true, 1),
+                "preemptive {preemptive}: refused at the same limit"
+            );
+        }
+    }
+
+    #[test]
+    fn a_frame_that_spends_the_last_credit_of_a_refused_sender_owes_one_blocked_frame() {
+        let (mut s, id) = one_stream(50, false);
+        assert_eq!(offer(&mut s, id, 80), 50, "30 bytes are refused");
+        assert_eq!(
+            blocked(&s, id),
+            (false, 0),
+            "credit is left until the frame"
+        );
+        write(&mut s, id);
+        assert_eq!(credit_left(&s, id), 0, "the frame spends the credit");
+        assert_eq!(
+            blocked(&s, id),
+            (true, 1),
+            "the sender holds bytes past the credit"
+        );
+        assert_eq!(offer(&mut s, id, 30), 0);
+        assert_eq!(
+            blocked(&s, id),
+            (true, 1),
+            "refused again at the same limit"
+        );
+    }
+
+    #[test]
+    fn a_frame_that_ends_with_the_fin_at_the_last_credit_owes_no_blocked_frame() {
+        for preemptive in [false, true] {
+            let (mut s, id) = one_stream(50, preemptive);
+            assert_eq!(offer(&mut s, id, 50), 50);
+            s.finish(id).unwrap();
+            write(&mut s, id);
+            assert_eq!(credit_left(&s, id), 0, "the frame spends the credit");
+            assert_eq!(
+                blocked(&s, id),
+                (false, 0),
+                "preemptive {preemptive}: the stream takes no more bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sender_refused_at_a_zero_stream_limit_counts_a_block_once() {
+        for preemptive in [false, true] {
+            let (mut s, id) = one_stream(0, preemptive);
+            for attempt in ["the first refusal", "refused at the same limit"] {
+                assert_eq!(offer(&mut s, id, 50), 0);
+                assert_eq!(
+                    blocked(&s, id),
+                    (true, 1),
+                    "preemptive {preemptive}: {attempt}"
+                );
+            }
         }
     }
 

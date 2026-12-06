@@ -1100,11 +1100,12 @@ fn two_streams_count_each_new_frame_loss_retransmission_and_block_once() {
     let mut s = TwoStreams::new(pair);
     let (a, b) = (s.a, s.b);
 
-    // New bytes on both streams, interleaved, until `a` spends its stream credit.
+    // New bytes on both streams, interleaved, until `a` spends its stream credit with a byte
+    // more to send.
     assert_eq!(s.send(a, 2_500), 2_500);
     assert_eq!(s.send(b, 400), 400);
     let first = s.transmit(now);
-    assert_eq!(s.send(a, 1_500), 1_500);
+    assert_eq!(s.send(a, 1_501), 1_500, "a's stream limit refuses a byte");
     s.transmit(now);
     let (tail, _) = s.frames_of(first.end - 1, a);
     let (head, _) = s.frames_of(first.end - 1, b);
@@ -1171,7 +1172,7 @@ fn two_streams_count_each_new_frame_loss_retransmission_and_block_once() {
             max: VarInt::from_u32(5_000),
         },
     );
-    assert_eq!(s.send(a, 1_000), 1_000);
+    assert_eq!(s.send(a, 1_001), 1_000, "the raised limit refuses a byte");
     let raised = s.transmit(at);
     let expected = SendCountsRead {
         a: sent(6, 2),

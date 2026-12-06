@@ -455,6 +455,10 @@ pub(crate) struct StreamState<P: Prioritizer = MvfstOrder> {
     /// Whether every rise of the peer's stream limit makes `StreamsAvailable` due
     /// ([`TransportConfig::streams_available_on_every_rise`]).
     every_rise: bool,
+    /// Whether a STREAM frame that spends a stream's last credit before its FIN makes
+    /// STREAM_DATA_BLOCKED due without a refusal
+    /// ([`TransportConfig::preemptive_stream_data_blocked`]).
+    pub(crate) preemptive_blocked: bool,
     /// Bytes staged on every stream and not yet sent.
     pub(crate) staged: u64,
     /// STREAM bytes written again outside probe packets, as
@@ -572,6 +576,7 @@ impl<P: Prioritizer> StreamState<P> {
             streams_blocked: [IncrementalValue::idle(); 2],
             open_refused: [false; 2],
             every_rise: config.streams_available_on_every_rise(),
+            preemptive_blocked: config.preemptive_stream_data_blocked(),
             staged: 0,
             retransmitted_bytes: 0,
             push_blocked: 0,
