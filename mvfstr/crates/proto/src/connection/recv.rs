@@ -58,6 +58,7 @@ use super::level_space;
 use super::on_ack_or_loss;
 use super::on_losses;
 use super::params;
+use super::recovery_config;
 use crate::AlpnPolicy;
 use crate::CloseReason;
 use crate::ConnEvent;
@@ -74,7 +75,6 @@ use crate::cc::AckEvent;
 use crate::cc::AckPart;
 use crate::endpoint::MIN_RESET;
 use crate::recovery::LossRecovery;
-use crate::recovery::RecoveryConfig;
 use crate::recovery::Space;
 use crate::recovery::sent::PacketEvent;
 use crate::recovery::sent::SentFlags;
@@ -370,13 +370,9 @@ impl<P: Prioritizer> Connection<P> {
             }
         }
         let next_pn = Space::ALL.map(|space| self.recovery.space(space).next_pn());
-        let config = RecoveryConfig {
-            initial_rtt: self.config.initial_rtt(),
-            rate_samples: crate::cc::takes_rate_samples(self.config.congestion_control()),
-            ..RecoveryConfig::default()
-        };
-        self.recovery = LossRecovery::new(config, Side::Client, now, next_pn)
-            .expect("should accept the RTT a validated transport config holds");
+        self.recovery =
+            LossRecovery::new(recovery_config(&self.config), Side::Client, now, next_pn)
+                .expect("should accept the loss settings of a validated transport config");
         (self.cc, self.pacer) = congestion_state(
             &self.config,
             self.mtu,

@@ -661,13 +661,8 @@ impl<P: Prioritizer> Connection<P> {
         let initial = mvfstr_crypto::initial_keys(version, &setup.original_dcid, side)
             .map_err(|_| TlsError::UnsupportedVersion(version))?;
         let config = setup.transport;
-        let recovery_config = RecoveryConfig {
-            initial_rtt: config.initial_rtt(),
-            rate_samples: crate::cc::takes_rate_samples(config.congestion_control()),
-            ..RecoveryConfig::default()
-        };
-        let recovery = LossRecovery::new(recovery_config, side, setup.now, [0; 3])
-            .expect("should accept the RTT a validated transport config holds");
+        let recovery = LossRecovery::new(recovery_config(&config), side, setup.now, [0; 3])
+            .expect("should accept the loss settings of a validated transport config");
         let mut rng = ConnRng::new(setup.rng_seed);
         let mtu = config.datagram_size().initial();
         let (cc, pacer) = congestion_state(&config, mtu, setup.horizon, &recovery, &mut rng);
@@ -2231,6 +2226,16 @@ impl<P: Prioritizer> Connection<P> {
         self.sources.discard(space, MAX_ACK_RANGES);
         self.recovery.discard_space(space, now);
         self.buffered.discard(space);
+    }
+}
+
+/// Returns the loss detection settings of a connection with `config`.
+pub(crate) fn recovery_config(config: &TransportConfig) -> RecoveryConfig {
+    RecoveryConfig {
+        initial_rtt: config.initial_rtt(),
+        rate_samples: crate::cc::takes_rate_samples(config.congestion_control()),
+        time_threshold: config.time_threshold(),
+        ..RecoveryConfig::default()
     }
 }
 

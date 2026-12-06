@@ -681,6 +681,7 @@ pub struct TransportConfig {
     min_window: u32,
     max_window: u32,
     initial_rtt: Duration,
+    time_threshold: (u32, u32),
     active_connection_id_limit: u64,
     key_update: KeyUpdatePolicy,
     datagram_size: DatagramSize,
@@ -741,6 +742,7 @@ impl Default for TransportConfig {
             min_window: 2,
             max_window: 2000,
             initial_rtt: Duration::from_millis(333),
+            time_threshold: (5, 4),
             active_connection_id_limit: 2,
             key_update: KeyUpdatePolicy::default(),
             datagram_size: DatagramSize::default(),
@@ -894,6 +896,12 @@ impl TransportConfig {
     /// Returns the RTT assumed before the first sample (RFC 9002).
     pub fn initial_rtt(&self) -> Duration {
         self.initial_rtt
+    }
+
+    /// Returns the time threshold of loss detection as (numerator, denominator), a fraction of
+    /// max(smoothed RTT, latest RTT).
+    pub fn time_threshold(&self) -> (u32, u32) {
+        self.time_threshold
     }
 
     /// Returns active_connection_id_limit, how many connection IDs from the peer we are willing
@@ -1148,6 +1156,14 @@ impl TransportConfigBuilder {
         self
     }
 
+    /// Sets the time threshold of loss detection: a packet sent before a later one that was
+    /// acknowledged is lost once it is `numerator / denominator` of max(smoothed RTT, latest RTT)
+    /// old. Both terms non-zero. Default 5/4, as in mvfst; RFC 9002 recommends 9/8.
+    pub fn time_threshold(mut self, numerator: u32, denominator: u32) -> Self {
+        self.config.time_threshold = (numerator, denominator);
+        self
+    }
+
     /// Sets active_connection_id_limit (RFC 9000), from 2 to
     /// [`TransportConfig::MAX_ACTIVE_CONNECTION_ID_LIMIT`]. Default 2.
     pub fn active_connection_id_limit(mut self, limit: u64) -> Self {
@@ -1381,6 +1397,10 @@ impl TransportConfigBuilder {
         check(
             !c.initial_rtt.is_zero() && c.initial_rtt <= RecoveryConfig::MAX_TIMER_SETTING,
             "initial_rtt",
+        )?;
+        check(
+            c.time_threshold.0 > 0 && c.time_threshold.1 > 0,
+            "time_threshold",
         )?;
         check(
             (2..=TransportConfig::MAX_ACTIVE_CONNECTION_ID_LIMIT)
@@ -2496,6 +2516,25 @@ mod tests {
                 .build(),
             Err(out_of_range("initial_rtt"))
         );
+    }
+
+    #[test]
+    fn the_time_threshold_defaults_to_mvfsts_five_quarters_and_refuses_a_zero_term() {
+        assert_eq!(TransportConfig::default().time_threshold(), (5, 4));
+        let config = TransportConfig::builder()
+            .time_threshold(3, 2)
+            .build()
+            .unwrap();
+        assert_eq!(config.time_threshold(), (3, 2));
+        for (numerator, denominator) in [(0, 4), (5, 0)] {
+            assert_eq!(
+                TransportConfig::builder()
+                    .time_threshold(numerator, denominator)
+                    .build(),
+                Err(out_of_range("time_threshold")),
+                "{numerator}/{denominator}"
+            );
+        }
     }
 
     #[test]

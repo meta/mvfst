@@ -51,6 +51,7 @@ use crate::PacketDrop;
 use crate::ReceiveTimestamps;
 use crate::RecvSummary;
 use crate::StreamSendCounts;
+use crate::TransportConfig;
 use crate::TxReport;
 use crate::TxSeqRange;
 use crate::recovery::Space;
@@ -239,7 +240,12 @@ fn a_connection_has_counts_from_its_first_count_until_they_are_taken() {
 
 /// Returns a pair past the handshake, run until every packet in flight is acknowledged.
 pub(super) fn settled() -> Pair {
-    let (_, mut pair) = handshake(Setup::default().pair());
+    settled_with(&Setup::default())
+}
+
+/// [`settled`] for a pair of `setup`.
+fn settled_with(setup: &Setup) -> Pair {
+    let (_, mut pair) = handshake(setup.pair());
     let quiet = pair.now + Duration::from_millis(500);
     pair.run(quiet);
     pair
@@ -396,6 +402,69 @@ fn a_loss_the_timer_finds_counts_by_time_and_its_late_ack_as_spurious() {
     assert_eq!(losses(&server.take_counters()), (1, 1, 0));
     ack_to_server(&mut pair, at, 1, first..=second);
     assert_eq!(pair.server.conn_mut().take_counters().spurious_losses, 1);
+}
+
+/// Has the server of `pair` send two PINGs at the pair's time, and the client acknowledge only the
+/// second 1 ms later, which leaves the first waiting for the time threshold. Returns when the PINGs
+/// went, the larger of the server's smoothed and latest RTT after that ACK, and the server's loss
+/// time for the first PING.
+fn a_hole_waiting_for_the_time_threshold(pair: &mut Pair) -> (Instant, Duration, Instant) {
+    let sent = pair.now;
+    server_ping(pair, sent);
+    let second = server_ping(pair, sent);
+    pair.server.conn_mut().take_counters();
+    ack_to_server(pair, sent + Duration::from_millis(1), 0, second..=second);
+    let server = pair.server.conn_mut();
+    assert_eq!(
+        losses(&server.take_counters()),
+        (0, 0, 0),
+        "nothing lost yet"
+    );
+    let rtt = server.recovery.rtt();
+    let rtt = rtt.smoothed().max(rtt.latest());
+    let at = server
+        .recovery
+        .space(Space::Data)
+        .loss_time()
+        .expect("should wait for the time threshold");
+    (sent, rtt, at)
+}
+
+#[test]
+fn a_hole_waits_five_quarters_of_the_rtt_before_it_is_lost_by_time() {
+    let mut pair = settled();
+    let (sent, rtt, at) = a_hole_waiting_for_the_time_threshold(&mut pair);
+    // As mvfst waits, and longer than RFC 9002's 9/8.
+    assert_eq!(at, sent + rtt * 5 / 4);
+    let server = pair.server.conn_mut();
+    server.on_deadline(at - Duration::from_nanos(1), None);
+    assert_eq!(losses(&server.take_counters()), (0, 0, 0), "1 ns early");
+    server.on_deadline(at, None);
+    assert_eq!(
+        losses(&server.take_counters()),
+        (1, 1, 0),
+        "at the loss time"
+    );
+}
+
+#[test]
+fn the_time_threshold_comes_from_the_transport_config() {
+    for (numerator, denominator) in [(9, 8), (3, 2)] {
+        let setup = Setup {
+            server_transport: TransportConfig::builder()
+                .time_threshold(numerator, denominator)
+                .build()
+                .unwrap(),
+            ..Setup::default()
+        };
+        let mut pair = settled_with(&setup);
+        let (sent, rtt, at) = a_hole_waiting_for_the_time_threshold(&mut pair);
+        assert_eq!(
+            at,
+            sent + rtt * numerator / denominator,
+            "{numerator}/{denominator} of {rtt:?}"
+        );
+    }
 }
 
 #[test]

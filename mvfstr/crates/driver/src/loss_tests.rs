@@ -470,7 +470,7 @@ fn a_loss_time_due_as_a_turn_starts_waits_for_the_acknowledgment_already_queued(
     scene.lab.advance(DELAY);
     scene.deliver_to_server(first);
     let stats = scene.server_stats();
-    let loss_at = sent + (stats.smoothed_rtt.max(stats.latest_rtt) * 9 / 8).max(GRANULARITY);
+    let loss_at = sent + (stats.smoothed_rtt.max(stats.latest_rtt) * 5 / 4).max(GRANULARITY);
     assert_eq!(
         scene.server_deadline(),
         Some(loss_at),

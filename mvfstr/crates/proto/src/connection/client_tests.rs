@@ -8,6 +8,7 @@
 //! Tests of a client connection's per-stream ack progress, RTT values, TLS failure detail and
 //! negotiated parameters, stream limits, keepalive, PTO limit, Retry and 0-RTT.
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -62,6 +63,7 @@ use crate::ClientTls;
 use crate::CloseReason;
 use crate::ConnEvent;
 use crate::DatagramSize;
+use crate::EndpointConfig;
 use crate::Initiator;
 use crate::InlineSealer;
 use crate::KeepAlive;
@@ -71,6 +73,7 @@ use crate::PathId;
 use crate::ServerConfig;
 use crate::ServerTls;
 use crate::StreamReady;
+use crate::TokenCipher;
 use crate::TransportConfig;
 use crate::config::TransportConfigBuilder;
 use crate::recovery::Space;
@@ -1030,6 +1033,89 @@ fn a_client_follows_only_the_first_retry_and_none_after_a_server_packet() {
     assert_eq!(deliver(client, pair.now, server_addr(), late).dropped(), 1);
     assert!(client.retry.is_none());
     assert_eq!(client.remote_cid(), peer);
+}
+
+/// Has the client of `pair` send one ack-eliciting packet at `now`, and returns its number.
+fn client_ping(pair: &mut Pair, now: Instant) -> u64 {
+    let client = pair.client.conn_mut();
+    let pn = client.recovery.space(Space::Data).next_pn();
+    client.sources.ping.queue();
+    transmit(client, now);
+    assert_eq!(
+        client.recovery.space(Space::Data).next_pn(),
+        pn + 1,
+        "one packet"
+    );
+    pn
+}
+
+/// Hands the client of `pair` at `now` a packet the server could send, acknowledging `acked`.
+fn ack_to_client(pair: &mut Pair, now: Instant, acked: RangeInclusive<u64>) {
+    let Pair { client, server, .. } = pair;
+    let server = server.conn();
+    let pn = server.recovery.space(Space::Data).next_pn();
+    let mut forge = Forge::of(server, Space::Data, pn, &[]);
+    forge.ack = Some(acked);
+    let packet = forge.seal(server);
+    assert_eq!(
+        deliver(client.conn_mut(), now, server_addr(), packet).packets,
+        1
+    );
+}
+
+#[test]
+fn a_client_that_follows_a_retry_keeps_its_configured_time_threshold() {
+    const SECRET: [u8; 32] = [0x42; 32];
+    let setup = Setup {
+        client_transport: transport(|builder| builder.time_threshold(3, 2)),
+        ..Setup::default()
+    };
+    let mut config = setup.pair();
+    // The server takes the retry token below, and names both IDs in its transport parameters.
+    config.endpoint = EndpointConfig::builder([7; 32])
+        .retry_token_secret(SECRET)
+        .build()
+        .unwrap();
+    let (epoch, mut pair) = start(config);
+    // The client's first Initial never reaches the server; a Retry answers it.
+    assert_eq!(transmit(pair.client.conn_mut(), epoch).len(), 1);
+    let client = pair.client.conn_mut();
+    let odcid = client.original_dcid;
+    let retry_scid = cid(0xab);
+    let mut token = Vec::new();
+    TokenCipher::new(&SECRET).seal_retry_token(
+        &[2; 32],
+        &odcid,
+        &retry_scid,
+        client_addr().ip(),
+        Duration::from_secs(unix_now().as_secs()),
+        &mut token,
+    );
+    let retry = retry_packet(client, retry_scid, &token, odcid);
+    assert_eq!(deliver(client, epoch, server_addr(), retry).dropped(), 0);
+    assert!(client.retry.is_some(), "the client follows the Retry");
+    assert!(
+        pair.handshake(epoch + LIMIT),
+        "no handshake after the Retry: client {:?}, server {:?}",
+        pair.client.events,
+        pair.server.events
+    );
+    let quiet = pair.now + Duration::from_millis(500);
+    pair.run(quiet);
+
+    // Two PINGs, of which the server acknowledges only the second 1 ms later.
+    let sent = pair.now;
+    client_ping(&mut pair, sent);
+    let second = client_ping(&mut pair, sent);
+    ack_to_client(&mut pair, sent + Duration::from_millis(1), second..=second);
+    let client = pair.client.conn();
+    let rtt = client.recovery.rtt();
+    let rtt = rtt.smoothed().max(rtt.latest());
+    assert_eq!(
+        client.recovery.space(Space::Data).loss_time(),
+        Some(sent + rtt * 3 / 2),
+        "the first PING waits 3/2 of {rtt:?}"
+    );
 }
 
 /// Returns a pair after the handshake and a quiet half second.

@@ -41,7 +41,6 @@ use crate::CongestionControl;
 use crate::InlineSealer;
 use crate::TransportConfig;
 use crate::TxOutcome;
-use crate::recovery::RecoveryConfig;
 use crate::recovery::Space;
 use crate::recovery::sent::SentFlags;
 use crate::recovery::sent::SentFrame;
@@ -1493,7 +1492,7 @@ fn a_lost_outcome_carries_its_reorder_distance_or_its_timeout_dividend() {
     scene.pair.now = scene.server().loss_deadline().unwrap() + 20 * MS;
     scene.fire_loss();
     let by_time = OutcomeDetail {
-        timeout_dividend: RecoveryConfig::default().time_threshold.0,
+        timeout_dividend: TransportConfig::default().time_threshold().0,
         reorder_distance: 0,
     };
     let group = of_kind(scene.tap(), kind::LOSS_EVENT).pop().unwrap();
