@@ -1016,8 +1016,10 @@ uint16_t QuicTransportBaseLite::getDatagramSizeLimit() const {
   MVCHECK(conn_);
   auto maxDatagramPacketSize = std::min<decltype(conn_->udpSendPacketLen)>(
       conn_->datagramState.maxWriteFrameSize, conn_->udpSendPacketLen);
-  return std::max<decltype(maxDatagramPacketSize)>(
-      0, maxDatagramPacketSize - kMaxDatagramPacketOverhead);
+  if (maxDatagramPacketSize <= kMaxDatagramPacketOverhead) {
+    return 0;
+  }
+  return maxDatagramPacketSize - kMaxDatagramPacketOverhead;
 }
 
 quic::Expected<void, LocalErrorCode> QuicTransportBaseLite::writeDatagram(
