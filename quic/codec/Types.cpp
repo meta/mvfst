@@ -67,6 +67,9 @@ PacketHeader::PacketHeader(PacketHeader&& other) noexcept
 }
 
 PacketHeader& PacketHeader::operator=(PacketHeader&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
   destroyHeader();
   switch (other.headerForm_) {
     case HeaderForm::Long:
@@ -81,6 +84,9 @@ PacketHeader& PacketHeader::operator=(PacketHeader&& other) noexcept {
 }
 
 PacketHeader& PacketHeader::operator=(const PacketHeader& other) {
+  if (this == &other) {
+    return *this;
+  }
   destroyHeader();
   switch (other.headerForm_) {
     case HeaderForm::Long:

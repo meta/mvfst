@@ -301,6 +301,28 @@ TEST_F(PacketHeaderTest, ShortHeader) {
   EXPECT_EQ(readHeader.asShort()->getConnectionId(), connid);
 }
 
+TEST_F(PacketHeaderTest, LongHeaderSelfAssignment) {
+  const auto destinationConnId = getTestConnectionId(5);
+  PacketHeader header(LongHeader(
+      LongHeader::Types::Initial,
+      getTestConnectionId(4),
+      destinationConnId,
+      202,
+      QuicVersion::MVFST,
+      "token"));
+  auto& alias = header;
+
+  header = alias;
+  ASSERT_NE(header.asLong(), nullptr);
+  ASSERT_EQ(header.asLong()->getToken(), "token");
+  EXPECT_EQ(header.asLong()->getDestinationConnId(), destinationConnId);
+
+  header = std::move(alias);
+  ASSERT_NE(header.asLong(), nullptr);
+  ASSERT_EQ(header.asLong()->getToken(), "token");
+  EXPECT_EQ(header.asLong()->getDestinationConnId(), destinationConnId);
+}
+
 TEST_F(TypesTest, PacketNumberSpaceToStringRejectsUnknown) {
   EXPECT_EQ(toString(PacketNumberSpace::Initial), "InitialSpace");
   EXPECT_EQ(toString(PacketNumberSpace::Handshake), "HandshakeSpace");
