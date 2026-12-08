@@ -225,7 +225,7 @@ quic::Expected<void, QuicError> appendDataToReadBufferCommon(
     uint32_t coalescingSize,
     size_t maxReadBufferRanges,
     const QuicErrorCode& readBufferLimitErrorCode,
-    FunctionRef<quic::Expected<void, QuicError>(uint64_t, uint64_t)>
+    const FunctionRef<quic::Expected<void, QuicError>(uint64_t, uint64_t)>&
         connFlowControlVisitor) {
   auto& readBuffer = stream.readBuffer;
   auto it = readBuffer.begin();
