@@ -560,6 +560,10 @@ pub enum LossRecoveryRules {
     /// The parity rules. Each rule below differs from RFC 9002:
     /// - the peer's ACK Delay is not clamped to its max_ack_delay once the handshake is confirmed.
     /// - min_rtt is kept when persistent congestion is declared.
+    /// - the PTO adds the largest ACK Delay seen, up to the peer's max_ack_delay, in every space,
+    ///   with no floor, starts at two initial RTTs, and sets the persistent congestion duration,
+    ///   the closing and draining periods and the key timers.
+    /// - the idle timeout has no floor of three PTOs.
     Mvfst,
 }
 

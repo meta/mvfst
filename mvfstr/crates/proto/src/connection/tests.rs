@@ -71,6 +71,7 @@ use crate::EndpointEvent;
 use crate::Initiator;
 use crate::InlineSealer;
 use crate::Inputs;
+use crate::LossRecoveryRules;
 use crate::PacketDrop;
 use crate::PathEvent;
 use crate::Prioritizer;
@@ -1158,6 +1159,36 @@ fn the_smaller_idle_timeout_of_the_two_sides_applies() {
         pair.client.has_event(&ConnEvent::Drained) && pair.server.has_event(&ConnEvent::Drained)
     }));
     assert!(pair.now >= confirmed + Duration::from_secs(4));
+}
+
+#[test]
+fn the_idle_timeout_has_a_floor_of_three_ptos_only_under_rfc_9002_rules() {
+    // Below three PTOs of either rules at the harness's 20 ms RTT: RFC 9002's PTO adds the
+    // peer's 25 ms max_ack_delay, so three exceed 75 ms, and mvfst's is at least the smoothed RTT,
+    // so three are at least about 60 ms.
+    let timeout = Duration::from_millis(50);
+    for rules in [LossRecoveryRules::Rfc9002, LossRecoveryRules::Mvfst] {
+        let transport = TransportConfig::builder()
+            .idle_timeout(Some(timeout))
+            .loss_recovery_rules(rules)
+            .build()
+            .unwrap();
+        let (_, pair) = handshake(Setup::default().transport(transport).pair());
+        for conn in [pair.client.conn(), pair.server.conn()] {
+            let floor = 3 * conn.pto_interval();
+            assert!(floor > timeout, "{rules:?}, {:?}: {floor:?}", conn.side);
+            let expected = match rules {
+                LossRecoveryRules::Rfc9002 => floor,
+                LossRecoveryRules::Mvfst => timeout,
+            };
+            assert_eq!(
+                conn.idle_timeout(),
+                Some(expected),
+                "{rules:?}, {:?}",
+                conn.side
+            );
+        }
+    }
 }
 
 #[test]
@@ -3338,6 +3369,51 @@ fn a_draining_or_drained_connection_drops_packets_as_closed_on_its_side() {
         assert_eq!(draining.state, State::Drained);
         let summary = deliver(draining, now, from, packet);
         assert_eq!(summary.dropped_for(reason), 1, "drained: {reason:?}");
+    }
+}
+
+#[test]
+fn the_draining_period_is_three_ptos_of_the_rules_in_force() {
+    // Both sides acknowledge every ack-eliciting packet as it arrives, so no ACK carries a delay.
+    let at_once = AckPolicy {
+        before_init: 1,
+        after_init: 1,
+        ..AckPolicy::default()
+    };
+    for rules in [LossRecoveryRules::Rfc9002, LossRecoveryRules::Mvfst] {
+        let transport = TransportConfig::builder()
+            .ack_policy(at_once)
+            .loss_recovery_rules(rules)
+            .build()
+            .unwrap();
+        let mut pair = settled(Setup::default().transport(transport).pair());
+        let now = pair.now;
+        let client = pair.client.conn_mut();
+        client.close(now, AppCode(VarInt::from_u32(7)), Bytes::new());
+        let mut sink = VecSink::new(1500);
+        client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
+        let server = pair.server.conn_mut();
+        for sent in sink.take() {
+            deliver(server, now, client_addr(), sent.data);
+        }
+        let rtt = *server.recovery.rtt();
+        let pto = match rules {
+            // RFC 9002's, with the client's max_ack_delay of 25 ms.
+            LossRecoveryRules::Rfc9002 => {
+                rtt.smoothed()
+                    + (4 * rtt.var()).max(Duration::from_millis(1))
+                    + Duration::from_millis(25)
+            }
+            // mvfst's, with no floor and no ACK delay seen.
+            LossRecoveryRules::Mvfst => rtt.smoothed() + 4 * rtt.var(),
+        };
+        assert_eq!(
+            server.state,
+            State::Draining {
+                deadline: now + 3 * pto
+            },
+            "{rules:?}"
+        );
     }
 }
 

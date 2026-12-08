@@ -129,6 +129,7 @@ use crate::EndpointEvent;
 use crate::Initiator;
 use crate::KeepAlive;
 use crate::KeyUpdatePolicy;
+use crate::LossRecoveryRules;
 use crate::MvfstOrder;
 use crate::OpenError;
 use crate::PacketDrop;
@@ -1816,9 +1817,10 @@ impl<P: Prioritizer> Connection<P> {
         self.path.credit() < probe as u64
     }
 
-    /// Returns the PTO without backoff, the base of the closing, draining and idle periods.
+    /// Returns the PTO without backoff, the base of the closing, draining and idle periods:
+    /// RFC 9002's for the Application Data space, or mvfst's under its rules.
     fn pto_interval(&self) -> Duration {
-        self.recovery.rtt().pto_base(GRANULARITY) + self.peer_max_ack_delay()
+        self.recovery.unbacked_pto_period(Space::Data)
     }
 
     /// Returns the peer's max_ack_delay, 25 ms until its transport parameters arrive (RFC 9000).
@@ -1831,8 +1833,8 @@ impl<P: Prioritizer> Connection<P> {
             })
     }
 
-    /// Returns the effective idle timeout: the smaller of both endpoints' non-zero values, and at
-    /// least three PTOs (RFC 9000).
+    /// Returns the effective idle timeout: the smaller of both endpoints' non-zero values, and,
+    /// under RFC 9002's rules, at least three PTOs (RFC 9000).
     fn idle_timeout(&self) -> Option<Duration> {
         let peer = self
             .peer_params_in_force()
@@ -1843,7 +1845,10 @@ impl<P: Prioritizer> Connection<P> {
             (Some(local), Some(peer)) => local.min(peer),
             (local, peer) => local.or(peer)?,
         };
-        Some(timeout.max(3 * self.pto_interval()))
+        match self.config.loss_recovery_rules() {
+            LossRecoveryRules::Rfc9002 => Some(timeout.max(3 * self.pto_interval())),
+            LossRecoveryRules::Mvfst => Some(timeout),
+        }
     }
 
     fn idle_deadline(&self) -> Option<Instant> {
@@ -2506,8 +2511,8 @@ pub struct ConnStats {
     /// Ack-eliciting packets sent while their space had probes due, mvfst's
     /// `timeoutBasedRtxCount`, which counts each probe packet written.
     pub pto_probe_packets: u64,
-    /// The probe timeout period of the application data space without the backoff, as mvfst's
-    /// `calculatePTO`.
+    /// The PTO without backoff: RFC 9002's for the Application Data space, or mvfst's under its
+    /// rules, the value mvfst reports.
     pub pto_period: Duration,
     /// In-flight packets loss detection declared lost past the time threshold, over the
     /// connection's life, mvfst's `totalPacketsMarkedLostByTimeout`.

@@ -51,8 +51,9 @@ pub struct RecoveryConfig {
     pub rules: LossRecoveryRules,
     /// kTimeThreshold as (numerator, denominator). RFC 9/8; mvfst 5/4.
     pub time_threshold: (u32, u32),
-    /// kGranularity, the timer granularity, nonzero and at most
-    /// [`RecoveryConfig::MAX_TIMER_SETTING`]. RFC 1 ms; mvfst 10 ms.
+    /// kGranularity: the floor of the loss delay, of how long records are kept and, under RFC
+    /// 9002's rules, of the PTO's variation term; nonzero and at most
+    /// [`RecoveryConfig::MAX_TIMER_SETTING`]. RFC 1 ms.
     pub granularity: Duration,
     /// kPersistentCongestionThreshold, in PTO periods. RFC 3.
     pub persistent_congestion_threshold: u32,
@@ -225,17 +226,29 @@ pub enum TimeoutOutcome {
     Probe(Space),
 }
 
+/// A decoded ACK Delay longer than this counts as 0, as mvfst decodes it.
+const LONGEST_ACK_DELAY: Duration = Duration::from_secs(1000);
+
 /// Returns an ACK frame's adjusted ACK time for rate samples: its receive time `now` less its
 /// decoded ACK Delay, in every space and without clamping to max_ack_delay. As in mvfst, a delay
 /// above 1,000 s counts as 0. mvfst rejects a field whose scaled value overflows with
 /// FRAME_ENCODING_ERROR, where mvfstr's ACK decoding gives `u64::MAX` µs, so such a delay counts
 /// as 0 too, as does one that would reach back before the clock's origin.
 fn adjusted_ack_time(now: Instant, ack_delay: Duration) -> Instant {
-    const LONGEST: Duration = Duration::from_secs(1000);
-    if ack_delay > LONGEST {
+    if ack_delay > LONGEST_ACK_DELAY {
         return now;
     }
     now.checked_sub(ack_delay).unwrap_or(now)
+}
+
+/// Returns a decoded ACK Delay in whole microseconds, or 0 when it is longer than
+/// [`LONGEST_ACK_DELAY`].
+fn plausible_ack_delay_us(ack_delay: Duration) -> u32 {
+    if ack_delay > LONGEST_ACK_DELAY {
+        return 0;
+    }
+    // At most 10^9, which fits.
+    ack_delay.as_micros() as u32
 }
 
 /// Loss detection state for one connection and its current path (RFC 9002).
@@ -250,6 +263,9 @@ pub struct LossRecovery {
     handshake_acked: bool,
     handshake_keys: bool,
     peer_max_ack_delay: Duration,
+    /// The largest ACK Delay, in whole microseconds, of an ACK frame that gave an RTT sample, in
+    /// any space and on any path, with a delay longer than [`LONGEST_ACK_DELAY`] counting as 0.
+    largest_ack_delay_us: u32,
     pto_count: u32,
     probes_due: [u8; 3],
     /// The last event that restarts the PTO timer; a client's anti-deadlock PTO runs from it.
@@ -436,6 +452,7 @@ impl LossRecovery {
             handshake_keys: false,
             // RFC 9000's default when the transport parameter is absent.
             peer_max_ack_delay: Duration::from_millis(25),
+            largest_ack_delay_us: 0,
             pto_count: 0,
             probes_due: [0; 3],
             timer_base: epoch,
@@ -748,6 +765,9 @@ impl LossRecovery {
                 && self.config.rules == LossRecoveryRules::Rfc9002)
                 .then_some(self.peer_max_ack_delay);
             self.rtt.update(now, latest, ack_delay, max_ack_delay);
+            self.largest_ack_delay_us = self
+                .largest_ack_delay_us
+                .max(plausible_ack_delay_us(ack_delay));
             outcome.rtt_updated = true;
         }
         // Without a new acknowledgment the RTT and the outstanding packets did not change, so the
@@ -810,17 +830,17 @@ impl LossRecovery {
 
     /// Returns the earliest send time of a packet whose late acknowledgment in `space` at `now` may
     /// raise the packet threshold, or `None` for no bound. mvfst forgets a packet declared lost once
-    /// an ACK finds it older than smoothed_rtt + 4 * rttvar + max_ack_delay, and lost records live
-    /// longer here, so the raise takes mvfst's bound, with the RTT before this frame's sample.
-    /// There is no bound without adaptation, or with no packet declared lost in the space, since
-    /// then nothing can raise the threshold.
+    /// an ACK finds it older than its PTO, and lost records live longer here, so under both rules
+    /// the raise takes mvfst's PTO as its bound, with the RTT and the largest ACK Delay seen before
+    /// this frame's sample. There is no bound without adaptation, or with no packet declared lost
+    /// in the space, since then nothing can raise the threshold.
     #[inline]
     fn reorder_cutoff(&self, space: Space, now: Instant) -> Option<Instant> {
         let lost = self.spaces[space.index()].declared_lost();
         if !self.config.adaptive_packet_threshold || lost == 0 {
             return None;
         }
-        now.checked_sub(self.rtt.smoothed() + 4 * self.rtt.var() + self.peer_max_ack_delay)
+        now.checked_sub(self.mvfst_pto())
     }
 
     /// Raises the packet threshold past `distance`, the largest distance at which a packet that
@@ -890,20 +910,36 @@ impl LossRecovery {
         earliest
     }
 
-    /// Returns the probe timeout period of `space` (RFC 9002).
+    /// Returns the probe timeout period of `space` with the backoff (RFC 9002): the period without
+    /// it, doubled for each PTO expiration since the last reset.
     pub fn pto_period(&self, space: Space) -> Duration {
         self.unbacked_pto_period(space)
             .saturating_mul(1 << self.pto_count.min(Self::MAX_BACKOFF_SHIFT))
     }
 
-    /// Returns the probe timeout period of `space` without the backoff of the PTO expirations
-    /// since the last reset, the period mvfst reports from `calculatePTO`.
+    /// Returns the PTO without backoff: RFC 9002's for `space`, or under mvfst's rules the value
+    /// mvfst computes, the same in every space.
     pub fn unbacked_pto_period(&self, space: Space) -> Duration {
+        if self.config.rules == LossRecoveryRules::Mvfst {
+            return self.mvfst_pto();
+        }
         let mut period = self.rtt.pto_base(self.config.granularity);
         if space == Space::Data {
             period += self.peer_max_ack_delay;
         }
         period
+    }
+
+    /// Returns the PTO without backoff as mvfst computes it, the same in every space: two initial
+    /// RTTs before the first RTT sample or while the smoothed RTT is zero, then smoothed_rtt + 4 *
+    /// rttvar + the largest ACK Delay seen, up to the peer's max_ack_delay, without a granularity
+    /// floor. The period is never zero, so backoff can grow it.
+    fn mvfst_pto(&self) -> Duration {
+        if self.rtt.first_sample_time().is_none() || self.rtt.smoothed().is_zero() {
+            return 2 * self.config.initial_rtt;
+        }
+        let seen = Duration::from_micros(u64::from(self.largest_ack_delay_us));
+        self.rtt.smoothed() + 4 * self.rtt.var() + seen.min(self.peer_max_ack_delay)
     }
 
     /// Handles the loss detection timer at `now` (RFC 9002); a call before the timer expires
@@ -984,8 +1020,8 @@ impl LossRecovery {
         }
     }
 
-    /// Returns how long a record is kept after its packet was sent: a loss delay and the Data
-    /// space's PTO period without backoff.
+    /// Returns how long a record is kept after its packet was sent: a loss delay and RFC 9002's PTO
+    /// period of the Data space without backoff, under both rules.
     fn keep_period(&self) -> Duration {
         self.loss_delay() + self.rtt.pto_base(self.config.granularity) + self.peer_max_ack_delay
     }
@@ -1107,8 +1143,10 @@ impl LossRecovery {
     }
 
     fn loss_params(&self) -> LossParams {
-        // The persistent congestion duration includes max_ack_delay whatever the space (RFC 9002).
-        let pto = self.rtt.pto_base(self.config.granularity) + self.peer_max_ack_delay;
+        // The persistent congestion duration counts PTOs with max_ack_delay whatever the space
+        // (RFC 9002), as the Application Data period does; under mvfst's rules every space has
+        // mvfst's period.
+        let pto = self.unbacked_pto_period(Space::Data);
         let (time_dividend, _) = self.config.time_threshold;
         LossParams {
             loss_delay: self.loss_delay(),
@@ -1795,10 +1833,11 @@ mod tests {
             let mut r = recovery_at_4(true, t0);
             r.set_peer_max_ack_delay(max_ack_delay);
             lose_0_1_2(&mut r, Space::Data, 0, t0);
-            // mvfst forgets a lost packet once it is older than smoothed + 4 * rttvar + max ACK
-            // delay; mvfstr keeps the record a loss delay longer.
+            // mvfst forgets a lost packet once it is older than its PTO, smoothed + 4 * rttvar +
+            // the largest ACK delay seen up to max_ack_delay, which is 0 here, so max_ack_delay
+            // does not count; mvfstr keeps the record a loss delay longer.
             let rtt = *r.rtt();
-            let reap_age = rtt.smoothed() + 4 * rtt.var() + max_ack_delay;
+            let reap_age = rtt.smoothed() + 4 * rtt.var();
             assert!(reap_age + past < r.keep_period());
             // 0 was sent at `t0`. The frame acknowledges only it, so it gives no RTT sample.
             let late = ack(
@@ -1819,6 +1858,39 @@ mod tests {
                 threshold,
                 "{past:?} past the reap age"
             );
+        }
+    }
+
+    #[test]
+    fn the_reorder_cutoff_adds_the_largest_ack_delay_seen_not_max_ack_delay() {
+        let t0 = crate::recovery::test_epoch();
+        for (past, distance, threshold) in [(Duration::from_nanos(1), 0, 3), (Duration::ZERO, 4, 5)]
+        {
+            let config = RecoveryConfig {
+                adaptive_packet_threshold: true,
+                ..RecoveryConfig::default()
+            };
+            let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+            send(&mut r, Space::Data, 5, t0);
+            // The ACK of 1-4 at 10 ms, without ACK delay, is the first sample, smoothed 10 ms and
+            // rttvar 5 ms, and declares 0 lost 4 below the largest acknowledged.
+            let (_, lost) = ack_lost(&mut r, Space::Data, &[1..=4], t0 + 10 * MS);
+            assert_eq!(lost, [0]);
+            // mvfst reaps 0 once it is older than its PTO: 10 + 4 * 5 + the largest ACK delay
+            // seen, 0, so 30 ms. The peer's max_ack_delay, 25 ms, does not count.
+            let late = ack(
+                &mut r,
+                Space::Data,
+                &[0..=0],
+                Duration::ZERO,
+                t0 + 30 * MS + past,
+            );
+            assert_eq!(
+                (late.ack.spurious, late.ack.spurious_reorder),
+                (1, distance),
+                "{past:?} past mvfst's PTO"
+            );
+            assert_eq!(r.packet_threshold(), threshold, "{past:?} past mvfst's PTO");
         }
     }
 
@@ -1892,9 +1964,9 @@ mod tests {
     #[test]
     fn under_mvfst_rules_persistent_congestion_keeps_min_rtt() {
         let t0 = crate::recovery::test_epoch();
-        // The 200 ms sample makes smoothed 112.5 ms and rttvar 62.5 ms, so the persistent
-        // congestion duration is (112.5 + 250 + 25) * 3 = 1162.5 ms; packets 1 and 2 are lost by
-        // time (225 ms) and span 1300 ms.
+        // The 200 ms sample makes smoothed 112.5 ms and rttvar 62.5 ms, and no ACK carries a delay,
+        // so the persistent congestion duration is (112.5 + 250 + 0) * 3 = 1087.5 ms; packets 1
+        // and 2 are lost by time (225 ms) and span 1300 ms.
         let (r, outcome) = persistent_congestion_under(LossRecoveryRules::Mvfst, t0);
         assert_eq!(outcome.loss.lost_packets, 2);
         assert!(outcome.loss.persistent_congestion);
@@ -1945,6 +2017,36 @@ mod tests {
     }
 
     #[test]
+    fn persistent_congestion_lasts_three_ptos_of_the_rules_in_force() {
+        let t0 = crate::recovery::test_epoch();
+        // As in `persistent_congestion_resets_min_rtt`, with packet 1 sent at 400 ms: the 200 ms
+        // sample makes smoothed 112.5 ms and rttvar 62.5 ms, no ACK carries a delay, and packets 1
+        // and 2 are lost by time (225 ms) and span 1500 - 400 = 1100 ms.
+        for (rules, persistent) in [
+            // (112.5 + 250 + 25) * 3 = 1162.5 ms: max_ack_delay counts whatever the space.
+            (LossRecoveryRules::Rfc9002, false),
+            // (112.5 + 250 + 0) * 3 = 1087.5 ms: mvfst's PTO adds the largest ACK delay seen.
+            (LossRecoveryRules::Mvfst, true),
+        ] {
+            let mut r = recovery_under(rules, Side::Server, t0);
+            send_one(&mut r, Space::Data, t0);
+            ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0 + 100 * MS);
+            send_one(&mut r, Space::Data, t0 + 400 * MS);
+            send_one(&mut r, Space::Data, t0 + 1500 * MS);
+            send_one(&mut r, Space::Data, t0 + 1600 * MS);
+            let outcome = ack(
+                &mut r,
+                Space::Data,
+                &[3..=3],
+                Duration::ZERO,
+                t0 + 1800 * MS,
+            );
+            assert_eq!(outcome.loss.lost_packets, 2, "{rules:?}");
+            assert_eq!(outcome.loss.persistent_congestion, persistent, "{rules:?}");
+        }
+    }
+
+    #[test]
     fn resetting_the_rtt_forgets_every_sample() {
         let t0 = crate::recovery::test_epoch();
         let mut r = recovery(Side::Server, t0);
@@ -1988,6 +2090,246 @@ mod tests {
             r.loss_detection_timer(false),
             Some((t0 + 435 * MS, LossTimer::Pto(Space::Data)))
         );
+    }
+
+    #[test]
+    fn under_mvfst_rules_the_pto_is_the_same_in_every_space_and_application_data_waits_for_confirmation()
+     {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = recovery_under(LossRecoveryRules::Mvfst, Side::Server, t0);
+        send_one(&mut r, Space::Initial, t0);
+        ack(
+            &mut r,
+            Space::Initial,
+            &[0..=0],
+            Duration::ZERO,
+            t0 + 100 * MS,
+        );
+        // smoothed 100 ms, rttvar 50 ms and no ACK delay seen: the period is 300 ms in every space.
+        assert_eq!(r.loss_detection_timer(false), None);
+        send_one(&mut r, Space::Data, t0 + 110 * MS);
+        // Application Data is not armed before the handshake is confirmed.
+        assert_eq!(r.loss_detection_timer(false), None);
+        send_one(&mut r, Space::Handshake, t0 + 150 * MS);
+        assert_eq!(
+            r.loss_detection_timer(false),
+            Some((t0 + 450 * MS, LossTimer::Pto(Space::Handshake)))
+        );
+        r.set_handshake_confirmed();
+        // 110 + 300, with no max_ack_delay, is earlier than 450.
+        assert_eq!(
+            r.loss_detection_timer(false),
+            Some((t0 + 410 * MS, LossTimer::Pto(Space::Data)))
+        );
+    }
+
+    /// Returns the PTO periods without backoff of the Initial, Handshake and Application Data
+    /// spaces.
+    fn unbacked_ptos(r: &LossRecovery) -> [Duration; 3] {
+        Space::ALL.map(|space| r.unbacked_pto_period(space))
+    }
+
+    /// Returns a client's loss recovery under `rules` with an initial RTT of 20 ms.
+    fn initial_rtt_of_20_ms(rules: LossRecoveryRules, t0: Instant) -> LossRecovery {
+        let config = RecoveryConfig {
+            initial_rtt: 20 * MS,
+            rules,
+            ..RecoveryConfig::default()
+        };
+        LossRecovery::new(config, Side::Client, t0, [0, 0, 0]).unwrap()
+    }
+
+    #[test]
+    fn before_the_first_rtt_sample_the_pto_is_two_initial_rtts_under_mvfst_rules() {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = initial_rtt_of_20_ms(LossRecoveryRules::Mvfst, t0);
+        // 2 * 20 ms, the same in every space.
+        assert_eq!(unbacked_ptos(&r), [40 * MS; 3]);
+        send_one(&mut r, Space::Initial, t0);
+        assert_eq!(
+            r.loss_detection_timer(false),
+            Some((t0 + 40 * MS, LossTimer::Pto(Space::Initial)))
+        );
+    }
+
+    #[test]
+    fn before_the_first_rtt_sample_the_pto_is_three_initial_rtts_under_rfc_9002_rules() {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = initial_rtt_of_20_ms(LossRecoveryRules::Rfc9002, t0);
+        // smoothed 20 ms + 4 * rttvar 10 ms = 60 ms; Application Data adds the 25 ms
+        // max_ack_delay.
+        assert_eq!(unbacked_ptos(&r), [60 * MS, 60 * MS, 85 * MS]);
+        send_one(&mut r, Space::Initial, t0);
+        assert_eq!(
+            r.loss_detection_timer(false),
+            Some((t0 + 60 * MS, LossTimer::Pto(Space::Initial)))
+        );
+    }
+
+    /// Returns a server's loss recovery under `rules`, the peer's max_ack_delay at 20 ms, after a
+    /// first RTT sample of 1 ms from a Handshake ACK whose ACK Delay is `ack_delay`: smoothed
+    /// 1 ms and rttvar 0.5 ms, since the first sample ignores the delay.
+    fn first_handshake_sample_of_1_ms(
+        rules: LossRecoveryRules,
+        ack_delay: Duration,
+        t0: Instant,
+    ) -> LossRecovery {
+        let mut r = recovery_under(rules, Side::Server, t0);
+        r.set_peer_max_ack_delay(20 * MS);
+        send_one(&mut r, Space::Handshake, t0);
+        assert!(ack(&mut r, Space::Handshake, &[0..=0], ack_delay, t0 + MS).rtt_updated);
+        r
+    }
+
+    #[test]
+    fn under_mvfst_rules_the_pto_adds_the_largest_ack_delay_seen_below_max_ack_delay() {
+        let t0 = crate::recovery::test_epoch();
+        // The first sample's ACK carries a 5 ms delay. A Handshake packet sent at 2 ms then has
+        // its PTO one Handshake period later.
+        for (rules, ptos, fires) in [
+            // 1 + max(4 * 0.5, 1) = 3 ms; Application Data adds max_ack_delay, 23 ms.
+            (
+                LossRecoveryRules::Rfc9002,
+                [3 * MS, 3 * MS, 23 * MS],
+                t0 + 5 * MS,
+            ),
+            // 1 + 4 * 0.5 + min(5, 20) = 8 ms in every space.
+            (LossRecoveryRules::Mvfst, [8 * MS; 3], t0 + 10 * MS),
+        ] {
+            let mut r = first_handshake_sample_of_1_ms(rules, 5 * MS, t0);
+            assert_eq!(unbacked_ptos(&r), ptos, "{rules:?}");
+            send_one(&mut r, Space::Handshake, t0 + 2 * MS);
+            assert_eq!(
+                r.loss_detection_timer(false),
+                Some((fires, LossTimer::Pto(Space::Handshake))),
+                "{rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn under_mvfst_rules_the_pto_bounds_the_largest_ack_delay_seen_by_max_ack_delay() {
+        let t0 = crate::recovery::test_epoch();
+        // The first sample's ACK carries a 20 s delay: 1 + 4 * 0.5 + min(20 s, 20 ms) = 23 ms in
+        // every space.
+        let mut r = first_handshake_sample_of_1_ms(LossRecoveryRules::Mvfst, 20_000 * MS, t0);
+        assert_eq!(unbacked_ptos(&r), [23 * MS; 3]);
+        send_one(&mut r, Space::Handshake, t0 + 2 * MS);
+        assert_eq!(
+            r.loss_detection_timer(false),
+            Some((t0 + 25 * MS, LossTimer::Pto(Space::Handshake)))
+        );
+    }
+
+    #[test]
+    fn under_mvfst_rules_the_largest_ack_delay_seen_never_decreases_and_survives_a_path_change() {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = recovery_under(LossRecoveryRules::Mvfst, Side::Server, t0);
+        send_one(&mut r, Space::Data, t0);
+        assert!(ack(&mut r, Space::Data, &[0..=0], 5 * MS, t0 + 100 * MS).rtt_updated);
+        // The first sample, smoothed 100 ms and rttvar 50 ms, with a 5 ms delay: 100 + 200 +
+        // min(5, 25) = 305 ms.
+        assert_eq!(unbacked_ptos(&r), [305 * MS; 3]);
+        send_one(&mut r, Space::Data, t0 + 100 * MS);
+        assert!(ack(&mut r, Space::Data, &[1..=1], 3 * MS, t0 + 200 * MS).rtt_updated);
+        // 100 is not above min_rtt 100 + 3, so the delay is not subtracted: smoothed 100 ms,
+        // rttvar (3 * 50 + 0) / 4 = 37.5 ms. The 3 ms delay leaves the largest seen at 5 ms:
+        // 100 + 150 + 5 = 255 ms.
+        assert_eq!(unbacked_ptos(&r), [255 * MS; 3]);
+        r.reset_for_new_path();
+        // Two initial RTTs of 333 ms until the new path's first sample.
+        assert_eq!(unbacked_ptos(&r), [666 * MS; 3]);
+        send_one(&mut r, Space::Data, t0 + 300 * MS);
+        assert!(ack(&mut r, Space::Data, &[2..=2], Duration::ZERO, t0 + 400 * MS).rtt_updated);
+        // The new path's first sample, smoothed 100 ms and rttvar 50 ms, without delay; the 5 ms
+        // seen on the old path still counts: 100 + 200 + 5 = 305 ms.
+        assert_eq!(unbacked_ptos(&r), [305 * MS; 3]);
+    }
+
+    #[test]
+    fn an_ack_delay_beyond_a_thousand_seconds_counts_as_zero_for_the_largest_seen() {
+        let t0 = crate::recovery::test_epoch();
+        // The first sample is smoothed 100 ms and rttvar 50 ms, and its ACK's delay is seen as mvfst
+        // decodes it.
+        for (ack_delay, ptos) in [
+            // Above 1,000 s, the delay counts as 0: 100 + 200 = 300 ms.
+            (Duration::from_secs(1001), [300 * MS; 3]),
+            // 1,000 s itself counts, bounded by max_ack_delay: 100 + 200 + 25 = 325 ms.
+            (Duration::from_secs(1000), [325 * MS; 3]),
+        ] {
+            let mut r = recovery_under(LossRecoveryRules::Mvfst, Side::Server, t0);
+            send_one(&mut r, Space::Data, t0);
+            assert!(ack(&mut r, Space::Data, &[0..=0], ack_delay, t0 + 100 * MS).rtt_updated);
+            assert_eq!(unbacked_ptos(&r), ptos, "{ack_delay:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_rtt_sample_raises_the_largest_ack_delay_seen() {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = recovery_under(LossRecoveryRules::Mvfst, Side::Server, t0);
+        send_one(&mut r, Space::Data, t0);
+        ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0 + 100 * MS);
+        // smoothed 100 ms, rttvar 50 ms and no delay seen: 300 ms.
+        assert_eq!(unbacked_ptos(&r), [300 * MS; 3]);
+        // A repeated ACK newly acknowledges nothing, so it gives no sample, and its 30 ms delay
+        // is not seen.
+        assert!(!ack(&mut r, Space::Data, &[0..=0], 30 * MS, t0 + 150 * MS).rtt_updated);
+        assert_eq!(unbacked_ptos(&r), [300 * MS; 3]);
+    }
+
+    #[test]
+    fn under_mvfst_rules_the_pto_has_no_granularity_floor() {
+        let t0 = crate::recovery::test_epoch();
+        for rules in [LossRecoveryRules::Rfc9002, LossRecoveryRules::Mvfst] {
+            let mut r = recovery_under(rules, Side::Server, t0);
+            // Twenty 50 ms samples without ACK delay: the first makes rttvar 25 ms and each later
+            // one multiplies it by 3/4, so 4 * rttvar is 4 * 25 * 0.75^19 ms, about 0.42 ms.
+            for i in 0..20_u32 {
+                let sent = t0 + i * 100 * MS;
+                send_one(&mut r, Space::Handshake, sent);
+                let pn = u64::from(i);
+                assert!(
+                    ack(
+                        &mut r,
+                        Space::Handshake,
+                        &[pn..=pn],
+                        Duration::ZERO,
+                        sent + 50 * MS
+                    )
+                    .rtt_updated
+                );
+            }
+            let rtt = *r.rtt();
+            assert_eq!(rtt.smoothed(), 50 * MS, "{rules:?}");
+            assert!(4 * rtt.var() < MS, "{rules:?}: {:?}", rtt.var());
+            let pto = match rules {
+                // The 1 ms granularity floors the variation term.
+                LossRecoveryRules::Rfc9002 => rtt.smoothed() + MS,
+                // No floor, and no delay seen.
+                LossRecoveryRules::Mvfst => rtt.smoothed() + 4 * rtt.var(),
+            };
+            assert_eq!(r.unbacked_pto_period(Space::Handshake), pto, "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn under_mvfst_rules_a_zero_smoothed_rtt_gives_the_pto_of_two_initial_rtts() {
+        let t0 = crate::recovery::test_epoch();
+        // A packet acknowledged at the instant it was sent, as on a stopped clock, gives a zero
+        // sample: smoothed 0 and rttvar 0.
+        for (rules, ptos) in [
+            // max(4 * 0, 1) = 1 ms; Application Data adds the 25 ms max_ack_delay.
+            (LossRecoveryRules::Rfc9002, [MS, MS, 26 * MS]),
+            // A zero smoothed RTT counts as no sample: 2 * 333 ms, never a zero period.
+            (LossRecoveryRules::Mvfst, [666 * MS; 3]),
+        ] {
+            let mut r = recovery_under(rules, Side::Server, t0);
+            send_one(&mut r, Space::Data, t0);
+            assert!(ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0).rtt_updated);
+            assert_eq!(r.rtt().smoothed(), Duration::ZERO, "{rules:?}");
+            assert_eq!(unbacked_ptos(&r), ptos, "{rules:?}");
+        }
     }
 
     #[test]
@@ -2070,6 +2412,45 @@ mod tests {
         );
         // max_ack_delay backs off too.
         assert_eq!(r.pto_period(Space::Data), 1300 * MS);
+    }
+
+    #[test]
+    fn under_mvfst_rules_pto_expiry_doubles_the_period_without_max_ack_delay() {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = recovery_under(LossRecoveryRules::Mvfst, Side::Server, t0);
+        send_one(&mut r, Space::Initial, t0);
+        ack(
+            &mut r,
+            Space::Initial,
+            &[0..=0],
+            Duration::ZERO,
+            t0 + 100 * MS,
+        );
+        send_one(&mut r, Space::Handshake, t0 + 100 * MS);
+        send_one(&mut r, Space::Initial, t0 + 150 * MS);
+        // smoothed 100 ms, rttvar 50 ms and no ACK delay seen: the period is 300 ms in every
+        // space. Handshake at 400, Initial at 450.
+        assert_eq!(timeout(&mut r, t0 + 399 * MS), TimeoutOutcome::None);
+        assert_eq!(
+            timeout(&mut r, t0 + 400 * MS),
+            TimeoutOutcome::Probe(Space::Handshake)
+        );
+        assert_eq!(r.probes_due(Space::Handshake), 2);
+        assert_eq!(r.probes_due(Space::Initial), 1);
+        assert_eq!(
+            r.loss_detection_timer(false),
+            Some((t0 + 700 * MS, LossTimer::Pto(Space::Handshake)))
+        );
+        assert_eq!(
+            timeout(&mut r, t0 + 700 * MS),
+            TimeoutOutcome::Probe(Space::Handshake)
+        );
+        assert_eq!(
+            r.loss_detection_timer(false),
+            Some((t0 + 1300 * MS, LossTimer::Pto(Space::Handshake)))
+        );
+        // 300 * 4, with no max_ack_delay in Application Data either.
+        assert_eq!(r.pto_period(Space::Data), 1200 * MS);
     }
 
     #[test]
