@@ -14,6 +14,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 
 #include <folly/io/async/AsyncUDPSocket.h>
 #include <quic/api/QuicBatchWriterFactory.h>
@@ -611,20 +612,20 @@ class TPerfObserver : public quic::LegacyObserver {
  */
 class TPerfAcceptObserver : public quic::AcceptObserver {
  public:
-  TPerfAcceptObserver(bool logAppRateLimited, bool logLoss, bool logRttSample) {
+  TPerfAcceptObserver(bool logAppRateLimited, bool logLoss, bool logRttSample)
+      : logAppRateLimited_(logAppRateLimited),
+        logLoss_(logLoss),
+        logRttSample_(logRttSample) {
     // Create an observer config, only enabling events we are interested in
     // receiving.
-    quic::LegacyObserver::EventSet eventSet;
-    eventSet.enable(
+    eventSet_.enable(
         quic::SocketObserverInterface::Events::appRateLimitedEvents,
         quic::SocketObserverInterface::Events::rttSamples,
         quic::SocketObserverInterface::Events::lossEvents);
-    tperfObserver_ = std::make_unique<TPerfObserver>(
-        eventSet, logAppRateLimited, logLoss, logRttSample);
   }
 
   void accept(quic::QuicTransportBase* transport) noexcept override {
-    transport->addObserver(tperfObserver_.get());
+    transport->addObserver(observerForCurrentThread());
   }
 
   void acceptorDestroy(quic::QuicServerWorker* /* worker */) noexcept override {
@@ -640,7 +641,27 @@ class TPerfAcceptObserver : public quic::AcceptObserver {
   }
 
  private:
-  std::unique_ptr<TPerfObserver> tperfObserver_;
+  // Every server worker accepts and destroys its transports on its own
+  // thread, and attaching an observer to a transport or destroying the
+  // transport updates the observer's DestructorCheck guard list without
+  // synchronization. So an observer is never shared across threads: each
+  // accepting thread gets its own, used for all the transports it accepts.
+  TPerfObserver* observerForCurrentThread() {
+    std::scoped_lock lock(observersMutex_);
+    auto& observer = observers_[std::this_thread::get_id()];
+    if (!observer) {
+      observer = std::make_unique<TPerfObserver>(
+          eventSet_, logAppRateLimited_, logLoss_, logRttSample_);
+    }
+    return observer.get();
+  }
+
+  quic::LegacyObserver::EventSet eventSet_;
+  bool logAppRateLimited_;
+  bool logLoss_;
+  bool logRttSample_;
+  std::mutex observersMutex_;
+  std::map<std::thread::id, std::unique_ptr<TPerfObserver>> observers_;
 };
 } // namespace
 

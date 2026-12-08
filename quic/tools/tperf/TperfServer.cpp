@@ -26,6 +26,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -1042,7 +1043,10 @@ class TPerfServerTransportFactory : public quic::QuicServerTransportFactory {
     transport->setOopsLogger(oopsLogger_.get());
 
     serverHandler->setQuicSocket(transport);
-    handlers_.push_back(std::move(serverHandler));
+    {
+      std::scoped_lock lock(handlersMutex_);
+      handlers_.push_back(std::move(serverHandler));
+    }
     return transport;
   }
 
@@ -1066,6 +1070,9 @@ class TPerfServerTransportFactory : public quic::QuicServerTransportFactory {
 
   std::unique_ptr<proto_oops::GlogOopsLogger> oopsLogger_{
       std::make_unique<proto_oops::GlogOopsLogger>()};
+  // Every server worker creates its transports through this one factory, on
+  // its own thread.
+  std::mutex handlersMutex_;
   std::vector<std::unique_ptr<ServerStreamHandler>> handlers_;
   uint64_t blockSize_;
   uint32_t numStreams_;
