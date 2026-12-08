@@ -429,6 +429,38 @@ TEST_F(ServerHandshakeTest, TestHandshakeSuccess) {
   EXPECT_TRUE(handshakeSuccess);
 }
 
+TEST_F(ServerHandshakeTest, TestWaitingForClientHello) {
+  // Nothing of the ClientHello has arrived yet.
+  EXPECT_TRUE(handshake->isWaitingForClientHello());
+
+  evb.loop();
+  ASSERT_EQ(clientWrites.size(), 1);
+  ASSERT_EQ(clientWrites[0].contents.size(), 1);
+  auto& content = clientWrites[0].contents[0];
+  ASSERT_EQ(
+      getEncryptionLevelFromFizz(content.encryptionLevel),
+      EncryptionLevel::Initial);
+  auto chlo = std::move(content.data);
+  chlo->coalesce();
+  auto chloLen = chlo->length();
+  ASSERT_GT(chloLen, 1);
+
+  // The first part of a ClientHello that spans two datagrams.
+  auto firstPart = folly::IOBuf::copyBuffer(chlo->data(), chloLen / 2);
+  auto secondPart = folly::IOBuf::copyBuffer(
+      chlo->data() + chloLen / 2, chloLen - chloLen / 2);
+  ASSERT_FALSE(
+      handshake->doHandshake(std::move(firstPart), EncryptionLevel::Initial)
+          .hasError());
+  EXPECT_TRUE(handshake->isWaitingForClientHello());
+
+  // The rest of it.
+  ASSERT_FALSE(
+      handshake->doHandshake(std::move(secondPart), EncryptionLevel::Initial)
+          .hasError());
+  EXPECT_FALSE(handshake->isWaitingForClientHello());
+}
+
 TEST_F(ServerHandshakeTest, TestRejectInitialDataAfterClientHello) {
   clientServerRound();
   ASSERT_FALSE(ex.hasError());

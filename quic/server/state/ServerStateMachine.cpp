@@ -2002,13 +2002,22 @@ quic::Expected<void, QuicError> onServerReadDataFromOpen(
         return quic::make_unexpected(handshakeStateResult.error());
       }
     }
+    // The server does not send ACK-only Initial packets: its ServerHello
+    // carries the ACK of the client's Initial packets. While the ClientHello is
+    // incomplete there is no ServerHello to carry it, for example when the
+    // ClientHello spans two datagrams and one of them is lost. Without an ACK
+    // the client has no RTT sample and waits for its PTO, so acknowledge the
+    // client's Initial crypto data immediately in that case.
+    const bool skipInitialCryptoAck =
+        packetNumberSpace == PacketNumberSpace::Initial &&
+        !conn.serverHandshakeLayer->isWaitingForClientHello();
     updateAckSendStateOnRecvPacket(
         conn,
         ackState,
         distanceFromExpectedPacketNum,
         pktHasRetransmittableData,
         pktHasCryptoData,
-        packetNumberSpace == PacketNumberSpace::Initial);
+        skipInitialCryptoAck);
     if (encryptionLevel == EncryptionLevel::Handshake &&
         conn.initialWriteCipher) {
       conn.initialWriteCipher.reset();
