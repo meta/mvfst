@@ -104,7 +104,7 @@ class TPerfWriteStats {
   // same AsyncUDPSocket instance. Last-writer-wins across workers when
   // --num_server_worker > 1.
   void recordListenerZeroCopySnapshot(const ListenerKernelSnapshot& snap) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::scoped_lock lock(mutex_);
     listenerKernelCompletionsZc_ = snap.completionsZc;
     listenerKernelCompletionsCopied_ = snap.completionsCopied;
     listenerKernelSendsAckedZc_ = snap.sendsAckedZc;
@@ -178,7 +178,7 @@ class TPerfWriteStats {
         udpZerocopyHugepageHeapFallbacks_.load(std::memory_order_relaxed);
     {
       // Mutex only for grouped-update fields + errno maps.
-      std::lock_guard<std::mutex> lock(mutex_);
+      std::scoped_lock lock(mutex_);
       writeErrnosSnap = writeErrnos_;
       hugepageArenaValidSnap = hugepageArenaValid_;
       hugepageArenaSnap = hugepageArena_;
@@ -372,13 +372,13 @@ class TPerfWriteStats {
   }
 
   uint64_t getWriteErrnoCountForTest(int err) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::scoped_lock lock(mutex_);
     auto it = writeErrnos_.find(err);
     return it == writeErrnos_.end() ? 0 : it->second;
   }
 
   uint64_t getLastLoggedWriteCallsForTest() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return lastLoggedWriteCalls_;
   }
 
@@ -395,7 +395,7 @@ class TPerfWriteStats {
   }
 
   ListenerKernelSnapshot getListenerKernelSnapshotForTest() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return ListenerKernelSnapshot{
         .completionsZc = listenerKernelCompletionsZc_,
         .completionsCopied = listenerKernelCompletionsCopied_,
@@ -405,7 +405,7 @@ class TPerfWriteStats {
   }
 
   bool getListenerKernelSnapshotValidForTest() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return listenerKernelSnapshotValid_;
   }
 
