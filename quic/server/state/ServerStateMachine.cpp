@@ -984,9 +984,8 @@ quic::Expected<void, QuicError> onConnectionMigration(
   }
 
   // Try to make room for more migrations if needed.
-  bool allCidsInUse = !std::any_of(
-      conn.peerConnectionIds.begin(),
-      conn.peerConnectionIds.end(),
+  bool allCidsInUse = !std::ranges::any_of(
+      conn.peerConnectionIds,
       [](const auto& cidData) { return !cidData.inUse; });
   if (allCidsInUse) {
     conn.pathManager->maybeReapUnusedPaths(/*force=*/true);
