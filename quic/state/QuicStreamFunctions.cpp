@@ -295,6 +295,15 @@ quic::Expected<void, QuicError> appendDataToReadBufferCommon(
     return {};
   }
 
+  // In-order data extends the last range, which is what the overlap search
+  // below would find.
+  auto& lastRange = readBuffer.back();
+  if (buffer.offset == lastRange.offset + lastRange.data.chainLength()) {
+    pushToTail(lastRange.data, std::move(buffer.data), coalescingSize);
+    lastRange.eof = lastRange.eof || buffer.eof;
+    return {};
+  }
+
   // Start overlap will point to the first buffer that overlaps with the
   // current buffer and End overlap will point to the last buffer that overlaps.
   // They must always be set together.
