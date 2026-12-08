@@ -6,4 +6,4 @@ gh_facebookincubator_fizz = git
 
 [external_cell_gh_facebookincubator_fizz]
 git_origin = https://github.com/facebookincubator/fizz.git
-commit_hash = 547612813e8ab19c82c0c0c38ba36151af86d428
+commit_hash = aa8816e32852614c5946ec391addae663ef89c5e
