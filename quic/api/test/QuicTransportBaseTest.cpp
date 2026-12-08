@@ -139,7 +139,7 @@ std::pair<StreamId, StreamBuffer> decodeStreamBuffer(
 
 StreamBuffer decodeCryptoBuffer(ContiguousReadCursor& cursor) {
   auto dataBuffer = decodeDataBuffer(cursor);
-  return StreamBuffer(std::move(dataBuffer.first), dataBuffer.second, false);
+  return {std::move(dataBuffer.first), dataBuffer.second, false};
 }
 
 MaxStreamsFrame decodeMaxStreamsFrame(ContiguousReadCursor& cursor) {
