@@ -1133,11 +1133,12 @@ void updateRttForLargestAckedPacket(
       SOCKET_OBSERVER_IF(
           socketObserverContainer,
           SocketObserverInterface::Events::rttSamples) {
+        // Observers run synchronously, so the event can stay on the stack.
+        const SocketObserverInterface::PacketRTT event(
+            ackReceiveTimeOrNow, rttSample, frame.ackDelay, packet);
         socketObserverContainer->invokeInterfaceMethod<
             SocketObserverInterface::Events::rttSamples>(
-            [event = SocketObserverInterface::PacketRTT(
-                 ackReceiveTimeOrNow, rttSample, frame.ackDelay, packet)](
-                auto observer, auto observed) {
+            [&event](auto observer, auto observed) {
               observer->rttSampleGenerated(observed, event);
             });
       }

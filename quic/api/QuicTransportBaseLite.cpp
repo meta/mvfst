@@ -3411,26 +3411,28 @@ void QuicTransportBaseLite::notifyStartWritingFromAppRateLimited() {
   SOCKET_OBSERVER_IF(
       getSocketObserverContainer(),
       SocketObserverInterface::Events::appRateLimitedEvents) {
+    const auto event =
+        SocketObserverInterface::AppLimitedEvent::Builder()
+            .setOutstandingPackets(conn_->outstandings.packets)
+            .setWriteCount(conn_->writeCount)
+            .setLastPacketSentTime(conn_->lossState.maybeLastPacketSentTime)
+            .setCwndInBytes(
+                conn_->congestionController
+                    ? Optional<uint64_t>(
+                          conn_->congestionController->getCongestionWindow())
+                    : std::nullopt)
+            .setWritableBytes(
+                conn_->congestionController
+                    ? Optional<uint64_t>(
+                          conn_->congestionController->getWritableBytes())
+                    : std::nullopt)
+            .build();
+    // The observers run before this returns. Capturing the event by reference
+    // keeps the callback in folly::Function's inline storage.
     getSocketObserverContainer()
         ->invokeInterfaceMethod<
             SocketObserverInterface::Events::appRateLimitedEvents>(
-            [event =
-                 SocketObserverInterface::AppLimitedEvent::Builder()
-                     .setOutstandingPackets(conn_->outstandings.packets)
-                     .setWriteCount(conn_->writeCount)
-                     .setLastPacketSentTime(
-                         conn_->lossState.maybeLastPacketSentTime)
-                     .setCwndInBytes(
-                         conn_->congestionController
-                             ? Optional<uint64_t>(conn_->congestionController
-                                                      ->getCongestionWindow())
-                             : std::nullopt)
-                     .setWritableBytes(
-                         conn_->congestionController
-                             ? Optional<uint64_t>(conn_->congestionController
-                                                      ->getWritableBytes())
-                             : std::nullopt)
-                     .build()](auto observer, auto observed) {
+            [&event](auto observer, auto observed) {
               observer->startWritingFromAppLimited(observed, event);
             });
   }
@@ -3443,30 +3445,29 @@ void QuicTransportBaseLite::notifyPacketsWritten(
   SOCKET_OBSERVER_IF(
       getSocketObserverContainer(),
       SocketObserverInterface::Events::packetsWrittenEvents) {
+    const auto event =
+        SocketObserverInterface::PacketsWrittenEvent::Builder()
+            .setOutstandingPackets(conn_->outstandings.packets)
+            .setWriteCount(conn_->writeCount)
+            .setLastPacketSentTime(conn_->lossState.maybeLastPacketSentTime)
+            .setCwndInBytes(
+                conn_->congestionController
+                    ? Optional<uint64_t>(
+                          conn_->congestionController->getCongestionWindow())
+                    : std::nullopt)
+            .setWritableBytes(
+                conn_->congestionController
+                    ? Optional<uint64_t>(
+                          conn_->congestionController->getWritableBytes())
+                    : std::nullopt)
+            .setNumPacketsWritten(numPacketsWritten)
+            .setNumAckElicitingPacketsWritten(numAckElicitingPacketsWritten)
+            .setNumBytesWritten(numBytesWritten)
+            .build();
     getSocketObserverContainer()
         ->invokeInterfaceMethod<
             SocketObserverInterface::Events::packetsWrittenEvents>(
-            [event =
-                 SocketObserverInterface::PacketsWrittenEvent::Builder()
-                     .setOutstandingPackets(conn_->outstandings.packets)
-                     .setWriteCount(conn_->writeCount)
-                     .setLastPacketSentTime(
-                         conn_->lossState.maybeLastPacketSentTime)
-                     .setCwndInBytes(
-                         conn_->congestionController
-                             ? Optional<uint64_t>(conn_->congestionController
-                                                      ->getCongestionWindow())
-                             : std::nullopt)
-                     .setWritableBytes(
-                         conn_->congestionController
-                             ? Optional<uint64_t>(conn_->congestionController
-                                                      ->getWritableBytes())
-                             : std::nullopt)
-                     .setNumPacketsWritten(numPacketsWritten)
-                     .setNumAckElicitingPacketsWritten(
-                         numAckElicitingPacketsWritten)
-                     .setNumBytesWritten(numBytesWritten)
-                     .build()](auto observer, auto observed) {
+            [&event](auto observer, auto observed) {
               observer->packetsWritten(observed, event);
             });
   }
@@ -3476,26 +3477,26 @@ void QuicTransportBaseLite::notifyAppRateLimited() {
   SOCKET_OBSERVER_IF(
       getSocketObserverContainer(),
       SocketObserverInterface::Events::appRateLimitedEvents) {
+    const auto event =
+        SocketObserverInterface::AppLimitedEvent::Builder()
+            .setOutstandingPackets(conn_->outstandings.packets)
+            .setWriteCount(conn_->writeCount)
+            .setLastPacketSentTime(conn_->lossState.maybeLastPacketSentTime)
+            .setCwndInBytes(
+                conn_->congestionController
+                    ? Optional<uint64_t>(
+                          conn_->congestionController->getCongestionWindow())
+                    : std::nullopt)
+            .setWritableBytes(
+                conn_->congestionController
+                    ? Optional<uint64_t>(
+                          conn_->congestionController->getWritableBytes())
+                    : std::nullopt)
+            .build();
     getSocketObserverContainer()
         ->invokeInterfaceMethod<
             SocketObserverInterface::Events::appRateLimitedEvents>(
-            [event =
-                 SocketObserverInterface::AppLimitedEvent::Builder()
-                     .setOutstandingPackets(conn_->outstandings.packets)
-                     .setWriteCount(conn_->writeCount)
-                     .setLastPacketSentTime(
-                         conn_->lossState.maybeLastPacketSentTime)
-                     .setCwndInBytes(
-                         conn_->congestionController
-                             ? Optional<uint64_t>(conn_->congestionController
-                                                      ->getCongestionWindow())
-                             : std::nullopt)
-                     .setWritableBytes(
-                         conn_->congestionController
-                             ? Optional<uint64_t>(conn_->congestionController
-                                                      ->getWritableBytes())
-                             : std::nullopt)
-                     .build()](auto observer, auto observed) {
+            [&event](auto observer, auto observed) {
               observer->appRateLimited(observed, event);
             });
   }
