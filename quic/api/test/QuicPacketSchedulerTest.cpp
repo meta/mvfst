@@ -450,6 +450,21 @@ TEST_F(QuicPacketSchedulerTest, CryptoPaddingInitialPacket) {
   auto packetLength = result.value().packet->header.computeChainDataLength() +
       result.value().packet->body.computeChainDataLength();
   EXPECT_EQ(conn.udpSendPacketLen, packetLength);
+
+  // The packet records one PADDING frame per zero byte after the CRYPTO frame.
+  const auto& frames = result.value().packet->packet.frames;
+  ASSERT_EQ(frames.size(), 2);
+  const auto* padding = frames.back().asPaddingFrame();
+  ASSERT_NE(padding, nullptr);
+  auto body = result.value().packet->body.clone();
+  body->coalesce();
+  ASSERT_LT(padding->numFrames, body->length());
+  const auto paddingStart = body->length() - padding->numFrames;
+  EXPECT_NE(body->data()[paddingStart - 1], 0);
+  EXPECT_TRUE(
+      std::all_of(body->data() + paddingStart, body->tail(), [](uint8_t b) {
+        return b == 0;
+      }));
 }
 
 TEST_P(QuicPacketSchedulerTest, PaddingInitialPureAcks) {
@@ -4753,6 +4768,13 @@ TEST_P(QuicPacketSchedulerTest, ShortHeaderPaddingWithSpaceForPadding) {
   EXPECT_EQ(packetLength2, headerLength2 + inputDataLength2 + expectedPadding2);
   // ensure two similar size input data get padded up to same length
   EXPECT_EQ(packetLength1, packetLength2);
+  // The packet records one PADDING frame per padding byte.
+  const auto& frames1 = result1.value().packet->packet.frames;
+  ASSERT_FALSE(frames1.empty());
+  ASSERT_NE(frames1.back().asPaddingFrame(), nullptr);
+  EXPECT_EQ(
+      size_t(frames1.back().asPaddingFrame()->numFrames),
+      result1.value().shortHeaderPadding);
 }
 
 TEST_P(QuicPacketSchedulerTest, ShortHeaderFixedPaddingAtStart) {

@@ -23,6 +23,20 @@
 namespace {
 using namespace quic;
 
+// Writes numFrames PADDING frames, which are single zero bytes. The packet
+// must have room for them.
+void writePaddingFrames(PacketBuilderInterface& builder, size_t numFrames) {
+  static constexpr std::array<uint8_t, 128> kZeros{};
+  for (size_t left = numFrames; left > 0;) {
+    const size_t len = std::min(left, kZeros.size());
+    builder.push(kZeros.data(), len);
+    left -= len;
+  }
+  for (size_t i = 0; i < numFrames; ++i) {
+    builder.appendPaddingFrame();
+  }
+}
+
 // Writes numBytes PADDING frames straight into the writer.
 void writePaddingBytes(BufWriter& writer, size_t numBytes) {
   static constexpr std::array<uint8_t, 128> kZeros{};
@@ -581,23 +595,13 @@ FrameScheduler::scheduleFramesForPacket(
     if (initialPacket || hasPathProbingFrame) {
       // This is the initial packet or a it has a path probing frame, we need to
       // fill er up.
-      while (packetBuilder.remainingSpaceInPkt() > 0) {
-        auto writeRes = writeFrame(PaddingFrame(), packetBuilder);
-        if (!writeRes.has_value()) {
-          return quic::make_unexpected(writeRes.error());
-        }
-      }
+      writePaddingFrames(packetBuilder, packetBuilder.remainingSpaceInPkt());
     }
     if (shortHeader) {
       size_t paddingModulo = conn_.transportSettings.paddingModulo;
       if (paddingModulo > 0) {
         size_t paddingIncrement = wrapper.remainingSpaceInPkt() % paddingModulo;
-        for (size_t i = 0; i < paddingIncrement; i++) {
-          auto writeRes = writeFrame(PaddingFrame(), packetBuilder);
-          if (!writeRes.has_value()) {
-            return quic::make_unexpected(writeRes.error());
-          }
-        }
+        writePaddingFrames(packetBuilder, paddingIncrement);
         shortHeaderPadding += paddingIncrement;
       }
     }
