@@ -12,6 +12,7 @@
 #include <quic/common/events/test/QuicEventBaseMock.h>
 #include <quic/common/test/TestUtils.h>
 #include <quic/common/udpsocket/test/QuicAsyncUDPSocketMock.h>
+#include <array>
 
 using namespace ::testing;
 
@@ -56,6 +57,13 @@ class QuicClientTransportMock : public QuicClientTransport {
     return QuicClientTransport::readWithRecvmsgSinglePacketLoop(
         sock, readBufferSize);
   }
+
+  void setNumGROBuffers(uint32_t numGROBuffers) {
+    numGROBuffers_ = numGROBuffers;
+  }
+
+  static constexpr size_t kSegmentBufferPeriodReads =
+      RecvmmsgStorage::kPeriodReads;
 
   quic::Expected<void, QuicError> recvMmsgForTest(
       QuicAsyncUDPSocket& sock,
@@ -197,6 +205,542 @@ TEST_F(QuicClientTransportTest, RecvMmsgGetsLocalAddressFamilyOnce) {
   EXPECT_TRUE(networkData.getPackets().empty());
   EXPECT_EQ(totalData, 0);
 }
+
+#ifdef FOLLY_HAVE_MSG_ERRQUEUE
+namespace {
+constexpr uint32_t kNumGROBuffers = 4;
+constexpr uint16_t kSegmentBufferSize = 1500;
+
+std::string makeDatagram(size_t size, size_t shift = 0) {
+  std::string datagram(size, '\0');
+  for (size_t i = 0; i < size; ++i) {
+    datagram[i] = static_cast<char>('a' + (i + shift) % 26);
+  }
+  return datagram;
+}
+
+// Scatters a datagram over the iovecs of msg the way the kernel does: the
+// bytes that do not fit are dropped, msg_len keeps the full length as with
+// MSG_TRUNC, and a nonzero gro adds the GRO segment size.
+int fillGroDatagram(
+    struct mmsghdr& mmsg,
+    const std::string& datagram,
+    uint16_t gro) {
+  auto& msg = mmsg.msg_hdr;
+  size_t copied = 0;
+  for (size_t k = 0; k < msg.msg_iovlen && copied < datagram.size(); ++k) {
+    const auto len = std::min(msg.msg_iov[k].iov_len, datagram.size() - copied);
+    memcpy(msg.msg_iov[k].iov_base, datagram.data() + copied, len);
+    copied += len;
+  }
+  if (gro > 0) {
+    auto* cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_UDP;
+    cmsg->cmsg_type = UDP_GRO;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(gro));
+    memcpy(CMSG_DATA(cmsg), &gro, sizeof(gro));
+    msg.msg_controllen = CMSG_SPACE(sizeof(gro));
+  } else {
+    msg.msg_controllen = 0;
+  }
+  sockaddr_in6 peer{};
+  peer.sin6_family = AF_INET6;
+  peer.sin6_port = htons(4433);
+  peer.sin6_addr = in6addr_loopback;
+  memcpy(msg.msg_name, &peer, sizeof(peer));
+  msg.msg_namelen = sizeof(peer);
+  mmsg.msg_len = datagram.size();
+  return 1;
+}
+
+std::vector<std::string> packetContents(const NetworkData& networkData) {
+  std::vector<std::string> contents;
+  for (const auto& packet : networkData.getPackets()) {
+    contents.push_back(packet.buf.front()->toString());
+  }
+  return contents;
+}
+
+std::vector<size_t> iovLengths(const struct mmsghdr& mmsg) {
+  std::vector<size_t> lengths;
+  for (size_t k = 0; k < mmsg.msg_hdr.msg_iovlen; ++k) {
+    lengths.push_back(mmsg.msg_hdr.msg_iov[k].iov_len);
+  }
+  return lengths;
+}
+
+bool packetsOwnTheirBuffers(const NetworkData& networkData) {
+  return std::all_of(
+      networkData.getPackets().begin(),
+      networkData.getPackets().end(),
+      [](const auto& packet) {
+        return !packet.buf.front()->isChained() &&
+            !packet.buf.front()->isSharedOne();
+      });
+}
+} // namespace
+
+TEST_F(QuicClientTransportTest, RecvMmsgGroSegmentsUseSeparateBuffers) {
+  quicClient_->setNumGROBuffers(kNumGROBuffers);
+  EXPECT_CALL(*sockPtr_, getGRO()).WillRepeatedly(Return(1));
+  const auto datagram = makeDatagram(2 * kSegmentBufferSize + 700);
+  EXPECT_CALL(*sockPtr_, recvmmsg(_, 1, _, nullptr))
+      .WillOnce(Invoke(
+          [&](struct mmsghdr* msgs, unsigned int, unsigned int, timespec*) {
+            return fillGroDatagram(msgs[0], datagram, kSegmentBufferSize);
+          }));
+
+  NetworkData networkData;
+  size_t totalData = 0;
+  ASSERT_FALSE(quicClient_
+                   ->recvMmsgForTest(
+                       *sockPtr_,
+                       kSegmentBufferSize * kNumGROBuffers,
+                       1 /* numPackets */,
+                       networkData,
+                       totalData)
+                   .hasError());
+
+  const std::vector<std::string> expected = {
+      datagram.substr(0, kSegmentBufferSize),
+      datagram.substr(kSegmentBufferSize, kSegmentBufferSize),
+      datagram.substr(2 * kSegmentBufferSize)};
+  EXPECT_EQ(packetContents(networkData), expected);
+  EXPECT_TRUE(packetsOwnTheirBuffers(networkData));
+  EXPECT_EQ(totalData, datagram.size());
+}
+
+TEST_F(QuicClientTransportTest, RecvMmsgNonGroDatagramsWithGroEnabled) {
+  quicClient_->setNumGROBuffers(kNumGROBuffers);
+  EXPECT_CALL(*sockPtr_, getGRO()).WillRepeatedly(Return(1));
+  const auto small = makeDatagram(1200);
+  const auto large = makeDatagram(kSegmentBufferSize + 100);
+  EXPECT_CALL(*sockPtr_, recvmmsg(_, 2, _, nullptr))
+      .WillOnce(Invoke(
+          [&](struct mmsghdr* msgs, unsigned int, unsigned int, timespec*) {
+            fillGroDatagram(msgs[0], small, 0 /* gro */);
+            fillGroDatagram(msgs[1], large, 0 /* gro */);
+            return 2;
+          }));
+
+  NetworkData networkData;
+  size_t totalData = 0;
+  ASSERT_FALSE(quicClient_
+                   ->recvMmsgForTest(
+                       *sockPtr_,
+                       kSegmentBufferSize * kNumGROBuffers,
+                       2 /* numPackets */,
+                       networkData,
+                       totalData)
+                   .hasError());
+
+  // The large datagram is longer than a segment buffer and is gathered.
+  const std::vector<std::string> expected = {small, large};
+  EXPECT_EQ(packetContents(networkData), expected);
+  EXPECT_TRUE(packetsOwnTheirBuffers(networkData));
+}
+
+TEST_F(QuicClientTransportTest, RecvMmsgGroDatagramLargerThanIovecs) {
+  quicClient_->setNumGROBuffers(kNumGROBuffers);
+  EXPECT_CALL(*sockPtr_, getGRO()).WillRepeatedly(Return(1));
+  const auto datagram = makeDatagram((kNumGROBuffers + 1) * kSegmentBufferSize);
+  EXPECT_CALL(*sockPtr_, recvmmsg(_, 1, _, nullptr))
+      .WillOnce(Invoke(
+          [&](struct mmsghdr* msgs, unsigned int, unsigned int, timespec*) {
+            return fillGroDatagram(msgs[0], datagram, kSegmentBufferSize);
+          }));
+
+  NetworkData networkData;
+  size_t totalData = 0;
+  ASSERT_FALSE(quicClient_
+                   ->recvMmsgForTest(
+                       *sockPtr_,
+                       kSegmentBufferSize * kNumGROBuffers,
+                       1 /* numPackets */,
+                       networkData,
+                       totalData)
+                   .hasError());
+
+  // The segment that did not fit in the iovecs is dropped.
+  std::vector<std::string> expected;
+  for (size_t k = 0; k < kNumGROBuffers; ++k) {
+    expected.push_back(
+        datagram.substr(k * kSegmentBufferSize, kSegmentBufferSize));
+  }
+  EXPECT_EQ(packetContents(networkData), expected);
+  EXPECT_TRUE(packetsOwnTheirBuffers(networkData));
+  EXPECT_EQ(totalData, kNumGROBuffers * kSegmentBufferSize);
+}
+
+TEST_F(QuicClientTransportTest, RecvMmsgReplacesOnlyConsumedSegmentBuffers) {
+  quicClient_->setNumGROBuffers(kNumGROBuffers);
+  EXPECT_CALL(*sockPtr_, getGRO()).WillRepeatedly(Return(1));
+  // The first datagram gives the slot three buffers. The second fills two of
+  // them, and the third read replaces only those two.
+  const std::array<std::string, 3> datagrams = {
+      makeDatagram(3 * kSegmentBufferSize),
+      makeDatagram(2 * kSegmentBufferSize, 7 /* shift */),
+      makeDatagram(3 * kSegmentBufferSize, 13 /* shift */)};
+  std::vector<std::vector<void*>> iovBases;
+  EXPECT_CALL(*sockPtr_, recvmmsg(_, 1, _, nullptr))
+      .Times(3)
+      .WillRepeatedly(Invoke(
+          [&](struct mmsghdr* msgs, unsigned int, unsigned int, timespec*) {
+            auto& bases = iovBases.emplace_back();
+            for (size_t k = 0; k < msgs[0].msg_hdr.msg_iovlen; ++k) {
+              bases.push_back(msgs[0].msg_hdr.msg_iov[k].iov_base);
+            }
+            return fillGroDatagram(
+                msgs[0], datagrams[iovBases.size() - 1], kSegmentBufferSize);
+          }));
+
+  // Each read's packets stay alive across the later reads, like packets that
+  // the stream read buffer retains.
+  std::array<NetworkData, 3> reads;
+  for (auto& networkData : reads) {
+    size_t totalData = 0;
+    ASSERT_FALSE(quicClient_
+                     ->recvMmsgForTest(
+                         *sockPtr_,
+                         kSegmentBufferSize * kNumGROBuffers,
+                         1 /* numPackets */,
+                         networkData,
+                         totalData)
+                     .hasError());
+  }
+
+  for (size_t read = 0; read < reads.size(); ++read) {
+    SCOPED_TRACE(read);
+    std::vector<std::string> expected;
+    for (size_t offset = 0; offset < datagrams[read].size();
+         offset += kSegmentBufferSize) {
+      expected.push_back(datagrams[read].substr(offset, kSegmentBufferSize));
+    }
+    EXPECT_EQ(packetContents(reads[read]), expected);
+    EXPECT_TRUE(packetsOwnTheirBuffers(reads[read]));
+  }
+  ASSERT_EQ(iovBases.size(), 3);
+  // Three segment buffers and the overflow area.
+  ASSERT_EQ(iovBases[1].size(), 4);
+  ASSERT_EQ(iovBases[2].size(), 4);
+  EXPECT_NE(iovBases[2][0], iovBases[1][0]);
+  EXPECT_NE(iovBases[2][1], iovBases[1][1]);
+  EXPECT_EQ(iovBases[2][2], iovBases[1][2]);
+  EXPECT_EQ(iovBases[2][3], iovBases[1][3]);
+}
+
+TEST_F(QuicClientTransportTest, RecvMmsgGroAdoptsPeerSegmentSize) {
+  constexpr uint16_t kPeerSegmentSize = 1000;
+  quicClient_->setNumGROBuffers(kNumGROBuffers);
+  EXPECT_CALL(*sockPtr_, getGRO()).WillRepeatedly(Return(1));
+  const auto datagram = makeDatagram(2 * kPeerSegmentSize + 500);
+  const std::vector<std::string> expected = {
+      datagram.substr(0, kPeerSegmentSize),
+      datagram.substr(kPeerSegmentSize, kPeerSegmentSize),
+      datagram.substr(2 * kPeerSegmentSize)};
+  std::vector<std::vector<size_t>> readIovLengths;
+  EXPECT_CALL(*sockPtr_, recvmmsg(_, 1, _, nullptr))
+      .Times(2)
+      .WillRepeatedly(Invoke(
+          [&](struct mmsghdr* msgs, unsigned int, unsigned int, timespec*) {
+            readIovLengths.push_back(iovLengths(msgs[0]));
+            return fillGroDatagram(msgs[0], datagram, kPeerSegmentSize);
+          }));
+
+  // The first datagram straddles the overflow area, which is laid out for our
+  // own packets. The next read has a buffer per peer segment.
+  for (int read = 0; read < 2; ++read) {
+    SCOPED_TRACE(read);
+    NetworkData networkData;
+    size_t totalData = 0;
+    ASSERT_FALSE(quicClient_
+                     ->recvMmsgForTest(
+                         *sockPtr_,
+                         kSegmentBufferSize * kNumGROBuffers,
+                         1 /* numPackets */,
+                         networkData,
+                         totalData)
+                     .hasError());
+    EXPECT_EQ(packetContents(networkData), expected);
+    if (read == 1) {
+      EXPECT_TRUE(packetsOwnTheirBuffers(networkData));
+    }
+  }
+  const std::vector<std::vector<size_t>> expectedIovLengths = {
+      {kNumGROBuffers * kSegmentBufferSize},
+      {kPeerSegmentSize,
+       kPeerSegmentSize,
+       kPeerSegmentSize,
+       kNumGROBuffers * kSegmentBufferSize - 3 * kPeerSegmentSize}};
+  EXPECT_EQ(readIovLengths, expectedIovLengths);
+}
+
+TEST_F(QuicClientTransportTest, RecvMmsgGroKeepsCapacityAfterSmallSegments) {
+  constexpr uint16_t kSmallSegment = 100;
+  constexpr uint16_t kLargeSegment = 1252;
+  quicClient_->setNumGROBuffers(kNumGROBuffers);
+  EXPECT_CALL(*sockPtr_, getGRO()).WillRepeatedly(Return(1));
+  const auto small = makeDatagram(2 * kSmallSegment);
+  const auto large = makeDatagram(kNumGROBuffers * kLargeSegment, 1);
+  const std::string* next = &small;
+  uint16_t nextGro = kSmallSegment;
+  EXPECT_CALL(*sockPtr_, recvmmsg(_, 1, _, nullptr))
+      .WillRepeatedly(Invoke(
+          [&](struct mmsghdr* msgs, unsigned int, unsigned int, timespec*) {
+            return fillGroDatagram(msgs[0], *next, nextGro);
+          }));
+  auto read = [&]() {
+    NetworkData networkData;
+    size_t totalData = 0;
+    EXPECT_FALSE(quicClient_
+                     ->recvMmsgForTest(
+                         *sockPtr_,
+                         kSegmentBufferSize * kNumGROBuffers,
+                         1 /* numPackets */,
+                         networkData,
+                         totalData)
+                     .hasError());
+    return networkData;
+  };
+
+  // The small datagram makes the client expect 100 byte segments, and a full
+  // train of large packets still fits afterwards.
+  read();
+  next = &large;
+  nextGro = kLargeSegment;
+  std::vector<std::string> expected;
+  for (size_t k = 0; k < kNumGROBuffers; ++k) {
+    expected.push_back(large.substr(k * kLargeSegment, kLargeSegment));
+  }
+  EXPECT_EQ(packetContents(read()), expected);
+}
+
+TEST_F(QuicClientTransportTest, RecvMmsgNonGroDatagramRestoresSegmentSize) {
+  constexpr uint16_t kSmallSegment = 100;
+  constexpr uint16_t kFullSize = 1252;
+  quicClient_->setNumGROBuffers(kNumGROBuffers);
+  EXPECT_CALL(*sockPtr_, getGRO()).WillRepeatedly(Return(1));
+  const auto small = makeDatagram(2 * kSmallSegment);
+  const auto full = makeDatagram(kFullSize, 1);
+  const std::string* next = &small;
+  uint16_t nextGro = kSmallSegment;
+  std::vector<size_t> firstIovLengths;
+  EXPECT_CALL(*sockPtr_, recvmmsg(_, 1, _, nullptr))
+      .WillRepeatedly(Invoke(
+          [&](struct mmsghdr* msgs, unsigned int, unsigned int, timespec*) {
+            firstIovLengths.push_back(msgs[0].msg_hdr.msg_iov[0].iov_len);
+            return fillGroDatagram(msgs[0], *next, nextGro);
+          }));
+  auto read = [&]() {
+    NetworkData networkData;
+    size_t totalData = 0;
+    EXPECT_FALSE(quicClient_
+                     ->recvMmsgForTest(
+                         *sockPtr_,
+                         kSegmentBufferSize * kNumGROBuffers,
+                         1 /* numPackets */,
+                         networkData,
+                         totalData)
+                     .hasError());
+    return networkData;
+  };
+
+  // Small GRO segments shrink the segment buffers. The first full-size
+  // datagram without GRO does not fit and is gathered, and the next one gets a
+  // buffer of its size.
+  read();
+  next = &full;
+  nextGro = 0;
+  const std::vector<std::string> expected = {full};
+  EXPECT_EQ(packetContents(read()), expected);
+  EXPECT_EQ(packetContents(read()), expected);
+  ASSERT_EQ(firstIovLengths.size(), 3);
+  EXPECT_EQ(firstIovLengths[1], kSmallSegment);
+  EXPECT_EQ(firstIovLengths[2], kFullSize);
+}
+
+TEST_F(QuicClientTransportTest, RecvMmsgGroGathersFromBufferAndOverflow) {
+  constexpr uint16_t kPeerSegmentSize = 1000;
+  quicClient_->setNumGROBuffers(kNumGROBuffers);
+  EXPECT_CALL(*sockPtr_, getGRO()).WillRepeatedly(Return(1));
+  const auto small = makeDatagram(700);
+  const auto peer = makeDatagram(2 * kPeerSegmentSize + 500);
+  const std::string* next = &small;
+  uint16_t gro = kSegmentBufferSize;
+  EXPECT_CALL(*sockPtr_, recvmmsg(_, 1, _, nullptr))
+      .Times(2)
+      .WillRepeatedly(Invoke(
+          [&](struct mmsghdr* msgs, unsigned int, unsigned int, timespec*) {
+            return fillGroDatagram(msgs[0], *next, gro);
+          }));
+  NetworkData networkData;
+  size_t totalData = 0;
+  ASSERT_FALSE(quicClient_
+                   ->recvMmsgForTest(
+                       *sockPtr_,
+                       kSegmentBufferSize * kNumGROBuffers,
+                       1 /* numPackets */,
+                       networkData,
+                       totalData)
+                   .hasError());
+
+  // The slot now has one buffer. The peer's datagram fills it and continues
+  // in the overflow area, and its segments straddle both.
+  next = &peer;
+  gro = kPeerSegmentSize;
+  NetworkData peerData;
+  ASSERT_FALSE(quicClient_
+                   ->recvMmsgForTest(
+                       *sockPtr_,
+                       kSegmentBufferSize * kNumGROBuffers,
+                       1 /* numPackets */,
+                       peerData,
+                       totalData)
+                   .hasError());
+  const std::vector<std::string> expected = {
+      peer.substr(0, kPeerSegmentSize),
+      peer.substr(kPeerSegmentSize, kPeerSegmentSize),
+      peer.substr(2 * kPeerSegmentSize)};
+  EXPECT_EQ(packetContents(peerData), expected);
+}
+
+TEST_F(QuicClientTransportTest, RecvMmsgGroKeepsTheSegmentBuffersItNeeds) {
+  quicClient_->setNumGROBuffers(kNumGROBuffers);
+  EXPECT_CALL(*sockPtr_, getGRO()).WillRepeatedly(Return(1));
+  const auto small = makeDatagram(700);
+  const auto large = makeDatagram(2 * kSegmentBufferSize + 700);
+  const std::string* next = &small;
+  std::vector<size_t> lastIovLengths;
+  EXPECT_CALL(*sockPtr_, recvmmsg(_, 1, _, nullptr))
+      .WillRepeatedly(Invoke(
+          [&](struct mmsghdr* msgs, unsigned int, unsigned int, timespec*) {
+            lastIovLengths = iovLengths(msgs[0]);
+            return fillGroDatagram(msgs[0], *next, kSegmentBufferSize);
+          }));
+  auto read = [&](const std::string& datagram) {
+    next = &datagram;
+    NetworkData networkData;
+    size_t totalData = 0;
+    EXPECT_FALSE(quicClient_
+                     ->recvMmsgForTest(
+                         *sockPtr_,
+                         kSegmentBufferSize * kNumGROBuffers,
+                         1 /* numPackets */,
+                         networkData,
+                         totalData)
+                     .hasError());
+    return networkData;
+  };
+
+  read(small);
+  EXPECT_EQ(
+      lastIovLengths,
+      std::vector<size_t>({kNumGROBuffers * kSegmentBufferSize}));
+
+  // One segment lands in the slot's buffer and the rest in the overflow area.
+  auto networkData = read(large);
+  EXPECT_EQ(
+      lastIovLengths,
+      std::vector<size_t>(
+          {kSegmentBufferSize, (kNumGROBuffers - 1) * kSegmentBufferSize}));
+  const std::vector<std::string> expected = {
+      large.substr(0, kSegmentBufferSize),
+      large.substr(kSegmentBufferSize, kSegmentBufferSize),
+      large.substr(2 * kSegmentBufferSize)};
+  EXPECT_EQ(packetContents(networkData), expected);
+  EXPECT_TRUE(packetsOwnTheirBuffers(networkData));
+
+  read(small);
+  EXPECT_EQ(
+      lastIovLengths,
+      std::vector<size_t>(
+          {kSegmentBufferSize,
+           kSegmentBufferSize,
+           kSegmentBufferSize,
+           kSegmentBufferSize}));
+
+  // Two periods of small datagrams after the large one leave the slot with
+  // one buffer.
+  for (size_t i = 0; i < 2 * QuicClientTransportMock::kSegmentBufferPeriodReads;
+       ++i) {
+    read(small);
+  }
+  EXPECT_EQ(
+      lastIovLengths,
+      std::vector<size_t>(
+          {kSegmentBufferSize, (kNumGROBuffers - 1) * kSegmentBufferSize}));
+}
+
+TEST_F(QuicClientTransportTest, RecvMmsgPreparesOnlyTheSlotsTheLastReadFilled) {
+  constexpr uint16_t kNumPackets = 3;
+  // Stands in for state that only preparing the slot again overwrites.
+  constexpr socklen_t kUntouchedNameLen = 1;
+  quicClient_->setNumGROBuffers(kNumGROBuffers);
+  EXPECT_CALL(*sockPtr_, getGRO()).WillRepeatedly(Return(1));
+  const std::array<std::string, 3> datagrams = {
+      makeDatagram(700),
+      makeDatagram(800, 7 /* shift */),
+      makeDatagram(2 * kSegmentBufferSize + 100, 13 /* shift */)};
+  std::vector<socklen_t> nameLens;
+  auto fill = [&](struct mmsghdr* msgs, size_t count) {
+    nameLens.clear();
+    for (uint16_t i = 0; i < kNumPackets; ++i) {
+      nameLens.push_back(msgs[i].msg_hdr.msg_namelen);
+    }
+    for (size_t i = 0; i < count; ++i) {
+      fillGroDatagram(msgs[i], datagrams[i], kSegmentBufferSize);
+    }
+    return static_cast<int>(count);
+  };
+  EXPECT_CALL(*sockPtr_, recvmmsg(_, kNumPackets, _, nullptr))
+      .WillOnce(Invoke(
+          [&](struct mmsghdr* msgs, unsigned int, unsigned int, timespec*) {
+            const auto filled = fill(msgs, 1);
+            msgs[2].msg_hdr.msg_namelen = kUntouchedNameLen;
+            return filled;
+          }))
+      .WillOnce(Invoke(
+          [&](struct mmsghdr* msgs, unsigned int, unsigned int, timespec*) {
+            return fill(msgs, 2);
+          }))
+      .WillOnce(Invoke(
+          [&](struct mmsghdr* msgs, unsigned int, unsigned int, timespec*) {
+            return fill(msgs, 3);
+          }));
+  auto read = [&] {
+    NetworkData networkData;
+    size_t totalData = 0;
+    EXPECT_FALSE(quicClient_
+                     ->recvMmsgForTest(
+                         *sockPtr_,
+                         kSegmentBufferSize * kNumGROBuffers,
+                         kNumPackets,
+                         networkData,
+                         totalData)
+                     .hasError());
+    return packetContents(networkData);
+  };
+  constexpr socklen_t kPrepared = sizeof(struct sockaddr_storage);
+
+  EXPECT_EQ(read(), std::vector<std::string>({datagrams[0]}));
+  EXPECT_EQ(nameLens, std::vector<socklen_t>(kNumPackets, kPrepared));
+
+  // Only the slot the first read filled is prepared again.
+  EXPECT_EQ(read(), std::vector<std::string>({datagrams[0], datagrams[1]}));
+  EXPECT_EQ(
+      nameLens,
+      std::vector<socklen_t>({kPrepared, kPrepared, kUntouchedNameLen}));
+
+  // The last slot still holds the buffers of the first read's preparation.
+  const std::vector<std::string> expected = {
+      datagrams[0],
+      datagrams[1],
+      datagrams[2].substr(0, kSegmentBufferSize),
+      datagrams[2].substr(kSegmentBufferSize, kSegmentBufferSize),
+      datagrams[2].substr(2 * kSegmentBufferSize)};
+  EXPECT_EQ(read(), expected);
+}
+#endif
 
 TEST_F(QuicClientTransportTest, TestReadWithRecvmsgSinglePacketLoop) {
   int numRecvmsgCalls = 0;

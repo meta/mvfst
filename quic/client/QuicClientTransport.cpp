@@ -14,6 +14,35 @@
 
 namespace {
 constexpr socklen_t kAddrLen = sizeof(sockaddr_storage);
+
+// Adds one packet per GRO segment of a datagram held in a single buffer.
+void addGroPackets(
+    quic::BufPtr buffer,
+    size_t gro,
+    const quic::ReceivedUdpPacket::Timings& timings,
+    uint8_t tos,
+    const quic::SocketAddress& peerAddress,
+    quic::NetworkData& networkData) {
+  const size_t len = buffer->length();
+  size_t remaining = len;
+  size_t offset = 0;
+  networkData.reserve(networkData.getPackets().size() + (len + gro - 1) / gro);
+  while (remaining > gro) {
+    auto tmp = buffer->cloneOne();
+    tmp->trimStart(offset);
+    tmp->trimEnd(len - offset - gro);
+    DCHECK_EQ(tmp->length(), gro);
+    offset += gro;
+    remaining -= gro;
+    auto& packet = networkData.emplacePacket(std::move(tmp), timings, tos);
+    packet.peerAddress = peerAddress;
+  }
+  // The last packet keeps the original buffer instead of a clone.
+  buffer->trimStart(offset);
+  DCHECK_EQ(buffer->length(), remaining);
+  auto& packet = networkData.emplacePacket(std::move(buffer), timings, tos);
+  packet.peerAddress = peerAddress;
+}
 } // namespace
 
 namespace quic {
@@ -209,16 +238,29 @@ quic::Expected<void, QuicError> QuicClientTransport::recvMmsg(
   bool recvTos = tosResult.value();
 
   bool checkCmsgs = useGRO || useTs || recvTos;
-  std::vector<std::array<
-      char,
-      QuicAsyncUDPSocket::ReadCallback::OnDataAvailableParams::kCmsgSpace>>
-      controlVec(checkCmsgs ? numPackets : 0);
+  auto& controls = recvmmsgStorage_.controls;
+  if (checkCmsgs && controls.size() != numPackets) {
+    controls.assign(numPackets, {});
+    recvmmsgStorage_.numFilled = 0;
+    recvmmsgStorage_.slotsPrepared = false;
+  }
 
   // we need to consider MSG_TRUNC too
   if (useGRO) {
     flags |= MSG_TRUNC;
   }
+  const bool scatterSegments = useGRO && numGROBuffers_ > 1;
+#else
+  const bool checkCmsgs = false;
+  const bool scatterSegments = false;
 #endif
+  const size_t segmentBufferSize =
+      scatterSegments ? readBufferSize / numGROBuffers_ : 0;
+  if (scatterSegments &&
+      (recvmmsgStorage_.segmentSize == 0 ||
+       recvmmsgStorage_.segmentSize > segmentBufferSize)) {
+    recvmmsgStorage_.segmentSize = segmentBufferSize;
+  }
   auto localAddressFamilyResult = sock.getLocalAddressFamily();
   if (!localAddressFamilyResult.has_value()) {
     return quic::make_unexpected(QuicError(
@@ -228,21 +270,57 @@ quic::Expected<void, QuicError> QuicClientTransport::recvMmsg(
             localAddressFamilyResult.error().message)));
   }
   const auto localAddressFamily = localAddressFamilyResult.value();
+  uint8_t* overflow = nullptr;
+  const size_t slotOverflowSize = numGROBuffers_ * segmentBufferSize;
+  if (scatterSegments) {
+    auto& area = recvmmsgStorage_.segmentOverflow;
+    if (!area || area->capacity() < slotOverflowSize * numPackets) {
+      area = BufHelpers::create(slotOverflowSize * numPackets);
+    }
+    overflow = area->writableData();
+  }
 
-  for (uint16_t i = 0; i < numPackets; ++i) {
-    auto& addr = recvmmsgStorage_.impl_[i].addr;
-    auto& readBuffer = recvmmsgStorage_.impl_[i].readBuffer;
-    auto& iovec = recvmmsgStorage_.impl_[i].iovec;
+  const RecvmmsgStorage::Preparation preparation{
+      .overflow = overflow,
+      .readBufferSize = readBufferSize,
+      .segmentSize = recvmmsgStorage_.segmentSize,
+      .numSegments = numGROBuffers_,
+      .family = localAddressFamily,
+      .scatter = scatterSegments,
+      .checkCmsgs = checkCmsgs};
+  const uint16_t numToPrepare =
+      recvmmsgStorage_.slotsPrepared && recvmmsgStorage_.prepared == preparation
+      ? static_cast<uint16_t>(
+            std::min<size_t>(recvmmsgStorage_.numFilled, numPackets))
+      : numPackets;
+  recvmmsgStorage_.prepared = preparation;
+  recvmmsgStorage_.slotsPrepared = true;
+
+  for (uint16_t i = 0; i < numToPrepare; ++i) {
+    auto& slot = recvmmsgStorage_.impl_[i];
+    auto& addr = slot.addr;
+    auto& readBuffer = slot.readBuffer;
+    auto& iovec = slot.iovec;
     struct msghdr* msg = &msgs[i].msg_hdr;
 
-    if (!readBuffer) {
-      readBuffer = BufHelpers::createCombined(readBufferSize);
-      iovec.iov_base = readBuffer->writableData();
-      iovec.iov_len = readBufferSize;
+    if (scatterSegments) {
+      prepareSegmentBuffers(
+          slot,
+          overflow + i * slotOverflowSize,
+          numGROBuffers_,
+          segmentBufferSize);
+      msg->msg_iov = slot.segmentIovecs.data();
+      msg->msg_iovlen =
+          static_cast<decltype(msg->msg_iovlen)>(slot.segmentIovecs.size());
+    } else {
+      if (!readBuffer) {
+        readBuffer = BufHelpers::createCombined(readBufferSize);
+        iovec.iov_base = readBuffer->writableData();
+        iovec.iov_len = readBufferSize;
+      }
       msg->msg_iov = &iovec;
       msg->msg_iovlen = 1;
     }
-    MVCHECK(readBuffer != nullptr);
 
     auto* rawAddr = reinterpret_cast<sockaddr*>(&addr);
     rawAddr->sa_family = localAddressFamily;
@@ -250,14 +328,18 @@ quic::Expected<void, QuicError> QuicClientTransport::recvMmsg(
     msg->msg_namelen = kAddrLen;
 #ifdef FOLLY_HAVE_MSG_ERRQUEUE
     if (checkCmsgs) {
-      ::memset(controlVec[i].data(), 0, controlVec[i].size());
-      msg->msg_control = controlVec[i].data();
-      msg->msg_controllen = controlVec[i].size();
+      // The kernel only writes control data for the messages it fills.
+      if (i < recvmmsgStorage_.numFilled) {
+        ::memset(controls[i].data(), 0, controls[i].size());
+      }
+      msg->msg_control = controls[i].data();
+      msg->msg_controllen = controls[i].size();
     }
 #endif
   }
 
   int numMsgsRecvd = sock.recvmmsg(msgs.data(), numPackets, flags, nullptr);
+  recvmmsgStorage_.numFilled = numMsgsRecvd > 0 ? numMsgsRecvd : 0;
   if (numMsgsRecvd < 0) {
     if (errno == EAGAIN || errno == EWOULDBLOCK) {
       // Exit, socket will notify us again when socket is readable.
@@ -279,9 +361,14 @@ quic::Expected<void, QuicError> QuicClientTransport::recvMmsg(
   }
 
   MVCHECK_LE(numMsgsRecvd, numPackets);
+#ifdef FOLLY_HAVE_MSG_ERRQUEUE
+  const size_t recvCapacity =
+      scatterSegments ? segmentBufferSize * numGROBuffers_ : readBufferSize;
+#endif
   for (uint16_t i = 0; i < static_cast<uint16_t>(numMsgsRecvd); ++i) {
-    auto& addr = recvmmsgStorage_.impl_[i].addr;
-    auto& readBuffer = recvmmsgStorage_.impl_[i].readBuffer;
+    auto& slot = recvmmsgStorage_.impl_[i];
+    auto& addr = slot.addr;
+    auto& readBuffer = slot.readBuffer;
     auto& msg = msgs[i];
 
     size_t bytesRead = msg.msg_len;
@@ -296,8 +383,8 @@ quic::Expected<void, QuicError> QuicClientTransport::recvMmsg(
       QuicAsyncUDPSocket::fromMsg(params, msg.msg_hdr);
 
       // truncated
-      if (bytesRead > readBufferSize) {
-        bytesRead = readBufferSize;
+      if (bytesRead > recvCapacity) {
+        bytesRead = recvCapacity;
         if (params.gro > 0) {
           bytesRead = bytesRead - bytesRead % params.gro;
         }
@@ -314,51 +401,45 @@ quic::Expected<void, QuicError> QuicClientTransport::recvMmsg(
     }
 
     MVVLOG(10) << "Got data from socket len=" << bytesRead;
-    readBuffer->append(bytesRead);
-    if (params.gro > 0) {
-      size_t len = bytesRead;
-      size_t remaining = len;
-      size_t offset = 0;
-      size_t totalNumPackets = networkData.getPackets().size() +
-          ((len + params.gro - 1) / params.gro);
-      networkData.reserve(totalNumPackets);
+    if (scatterSegments) {
       quic::SocketAddress packetPeerAddress;
       packetPeerAddress.setFromSockaddr(rawAddr, kAddrLen);
-      while (remaining) {
-        if (static_cast<int>(remaining) > params.gro) {
-          auto tmp = readBuffer->cloneOne();
-          // start at offset
-          tmp->trimStart(offset);
-          // the actual len is len - offset now
-          // leave gro bytes
-          tmp->trimEnd(len - offset - params.gro);
-          DCHECK_EQ(tmp->length(), params.gro);
-
-          offset += params.gro;
-          remaining -= params.gro;
-          auto& packet =
-              networkData.emplacePacket(std::move(tmp), timings, params.tos);
-          packet.peerAddress = packetPeerAddress;
-        } else {
-          // do not clone the last packet
-          // start at offset, use all the remaining data
-          readBuffer->trimStart(offset);
-          DCHECK_EQ(readBuffer->length(), remaining);
-          remaining = 0;
-          auto& packet = networkData.emplacePacket(
-              std::move(readBuffer), timings, params.tos);
-          packet.peerAddress = packetPeerAddress;
-          // This is the last packet. Break here to silence the linter's warning
-          // about a use-after-move in the next iteration of the loop
-          break;
-        }
-      }
+      addSegmentPackets(
+          slot,
+          segmentBufferSize,
+          bytesRead,
+          params.gro > 0 ? params.gro : 0,
+          timings,
+          params.tos,
+          packetPeerAddress,
+          networkData);
+    } else if (params.gro > 0) {
+      readBuffer->append(bytesRead);
+      quic::SocketAddress packetPeerAddress;
+      packetPeerAddress.setFromSockaddr(rawAddr, kAddrLen);
+      addGroPackets(
+          std::move(readBuffer),
+          params.gro,
+          timings,
+          params.tos,
+          packetPeerAddress,
+          networkData);
     } else {
+      readBuffer->append(bytesRead);
       networkData.emplacePacket(
           std::move(readBuffer), timings, params.tos, rawAddr, kAddrLen);
     }
 
     maybeQlogDatagram(bytesRead);
+  }
+  if (scatterSegments && numMsgsRecvd > 0 &&
+      ++recvmmsgStorage_.periodReads == RecvmmsgStorage::kPeriodReads) {
+    recvmmsgStorage_.periodReads = 0;
+    for (auto& slot : recvmmsgStorage_.impl_) {
+      slot.wantedSegments = slot.periodSegments;
+      slot.periodSegments = 0;
+    }
+    recvmmsgStorage_.slotsPrepared = false;
   }
   trackDatagramsReceived(
       networkData.getPackets().size(), networkData.getTotalData());
@@ -366,10 +447,124 @@ quic::Expected<void, QuicError> QuicClientTransport::recvMmsg(
   return {};
 }
 
+void QuicClientTransport::prepareSegmentBuffers(
+    struct RecvmmsgStorage::impl_& slot,
+    uint8_t* overflow,
+    size_t numSegments,
+    size_t bufferSize) {
+  auto& buffers = slot.segmentBuffers;
+  auto& iovecs = slot.segmentIovecs;
+  const auto segmentSize = recvmmsgStorage_.segmentSize;
+  const size_t owned = std::min(slot.wantedSegments, numSegments);
+  // The slot holds numSegments * bufferSize bytes whatever the segment size, so
+  // a datagram of larger segments after small ones is not truncated.
+  const size_t overflowLen = numSegments * bufferSize - owned * segmentSize;
+  const size_t numIovecs = overflowLen > 0 ? owned + 1 : owned;
+  const size_t consumed = slot.consumedSegments;
+  slot.consumedSegments = 0;
+  if (buffers.size() == owned && slot.iovLen == segmentSize &&
+      slot.overflow == overflow && iovecs.size() == numIovecs &&
+      (overflowLen == 0 || iovecs[owned].iov_len == overflowLen)) {
+    // The transport takes segment buffers from the front, so only those need
+    // replacing.
+    for (size_t k = 0; k < consumed; ++k) {
+      buffers[k] = BufHelpers::createCombined(bufferSize);
+      iovecs[k].iov_base = buffers[k]->writableData();
+    }
+    return;
+  }
+  const size_t kept = std::min(buffers.size(), owned);
+  buffers.resize(owned);
+  iovecs.resize(numIovecs);
+  for (size_t k = 0; k < owned; ++k) {
+    // A kept buffer must hold a whole segment of the current size.
+    if (k < consumed || k >= kept || buffers[k]->tailroom() < segmentSize) {
+      buffers[k] = BufHelpers::createCombined(bufferSize);
+    }
+    iovecs[k].iov_base = buffers[k]->writableData();
+    iovecs[k].iov_len = segmentSize;
+  }
+  if (overflowLen > 0) {
+    iovecs[owned].iov_base = overflow;
+    iovecs[owned].iov_len = overflowLen;
+  }
+  slot.iovLen = segmentSize;
+  slot.overflow = overflow;
+}
+
+void QuicClientTransport::addSegmentPackets(
+    struct RecvmmsgStorage::impl_& slot,
+    size_t bufferSize,
+    size_t bytesRead,
+    size_t gro,
+    const ReceivedUdpPacket::Timings& timings,
+    uint8_t tos,
+    const quic::SocketAddress& peerAddress,
+    NetworkData& networkData) {
+  const size_t iovLen = slot.iovLen;
+  const size_t owned = slot.segmentBuffers.size();
+  const size_t segmentLen = gro > 0 ? gro : bytesRead;
+  const size_t numSegments = (bytesRead + segmentLen - 1) / segmentLen;
+  slot.wantedSegments = std::max(slot.wantedSegments, numSegments);
+  slot.periodSegments = std::max(slot.periodSegments, numSegments);
+  const bool aligned =
+      numSegments == 1 ? bytesRead <= iovLen : segmentLen == iovLen;
+  if (aligned) {
+    networkData.reserve(networkData.getPackets().size() + numSegments);
+    size_t remaining = bytesRead;
+    for (size_t k = 0; k < numSegments; ++k) {
+      const auto len = std::min(remaining, iovLen);
+      remaining -= len;
+      BufPtr buffer;
+      if (k < owned) {
+        buffer = std::move(slot.segmentBuffers[k]);
+      } else {
+        buffer = BufHelpers::createCombined(len);
+        memcpy(
+            buffer->writableData(), slot.overflow + (k - owned) * iovLen, len);
+      }
+      buffer->append(len);
+      auto& packet = networkData.emplacePacket(std::move(buffer), timings, tos);
+      packet.peerAddress = peerAddress;
+    }
+    slot.consumedSegments = std::min(numSegments, owned);
+    return;
+  }
+  // The segments straddle the iovecs. Gather the datagram into one buffer,
+  // and expect this segment size from now on.
+  auto gathered = BufHelpers::createCombined(bytesRead);
+  const size_t ownedBytes = std::min(bytesRead, owned * iovLen);
+  for (size_t k = 0; gathered->length() < ownedBytes; ++k) {
+    const auto len = std::min(ownedBytes - gathered->length(), iovLen);
+    memcpy(gathered->writableTail(), slot.segmentBuffers[k]->data(), len);
+    gathered->append(len);
+  }
+  if (bytesRead > ownedBytes) {
+    memcpy(gathered->writableTail(), slot.overflow, bytesRead - ownedBytes);
+    gathered->append(bytesRead - ownedBytes);
+  }
+  if (gro > 0 && gro <= bufferSize) {
+    recvmmsgStorage_.segmentSize = gro;
+  } else if (gro == 0) {
+    // A datagram without GRO is one segment. Growing to it lets the next
+    // full-size datagram land in place after small GRO segments.
+    recvmmsgStorage_.segmentSize =
+        std::max(recvmmsgStorage_.segmentSize, std::min(bytesRead, bufferSize));
+  }
+  if (gro > 0) {
+    addGroPackets(
+        std::move(gathered), gro, timings, tos, peerAddress, networkData);
+  } else {
+    auto& packet = networkData.emplacePacket(std::move(gathered), timings, tos);
+    packet.peerAddress = peerAddress;
+  }
+}
+
 void QuicClientTransport::RecvmmsgStorage::resize(size_t numPackets) {
   if (msgs.size() != numPackets) {
     msgs.resize(numPackets);
     impl_.resize(numPackets);
+    slotsPrepared = false;
   }
 }
 
