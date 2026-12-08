@@ -2237,6 +2237,7 @@ pub(crate) fn recovery_config(config: &TransportConfig) -> RecoveryConfig {
         time_threshold: config.time_threshold(),
         packet_threshold: config.packet_threshold(),
         adaptive_packet_threshold: config.adaptive_packet_threshold(),
+        rules: config.loss_recovery_rules(),
         ..RecoveryConfig::default()
     }
 }

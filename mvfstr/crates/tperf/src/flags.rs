@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use mvfstr_driver::RxProbe;
 use mvfstr_proto::CongestionControl;
+use mvfstr_proto::LossRecoveryRules;
 use mvfstr_proto::recovery::RecoveryConfig;
 use mvfstr_proto::tap;
 
@@ -164,6 +165,9 @@ pub struct Flags {
     /// This side's initial RTT in milliseconds, from 1 to an hour: the RTT assumed before the first
     /// sample. Without it the transport's default applies.
     pub(crate) initial_rtt_ms: Option<u32>,
+    /// `--loss_recovery`: `mvfst` runs mvfst's loss recovery: its rules, its time threshold of 5/4
+    /// and its packet threshold, 4 here. Default `rfc9002`.
+    pub(crate) loss_recovery: LossRecoveryRules,
     /// With `--txtime` and a build horizon, how long the server socket may hold a run that is due
     /// at once, so that one flush hands the kernel the runs of many connections; `Duration::MAX`
     /// sets no bound. `None` turns the hold off.
@@ -237,6 +241,7 @@ impl Default for Flags {
             object_rate: 0,
             object_size: OBJECT_SIZE,
             initial_rtt_ms: None,
+            loss_recovery: LossRecoveryRules::Rfc9002,
             release_hold: None,
             server_rx_calls: 32,
             rx_probe_datagrams: 2_048,
@@ -470,6 +475,13 @@ impl Flags {
                         .ok_or_else(bad)?,
                 )
             }
+            "loss_recovery" => {
+                self.loss_recovery = match value {
+                    "rfc9002" => LossRecoveryRules::Rfc9002,
+                    "mvfst" => LossRecoveryRules::Mvfst,
+                    _ => return Err(bad()),
+                }
+            }
             // 0 turns the hold off, as `--work_budget_us=0` does, and `max` sets no bound.
             "release_hold_us" => {
                 self.release_hold = if value == "max" {
@@ -527,7 +539,7 @@ const BOOL_FLAGS: [&str; 11] = [
 ];
 
 /// The flags that take a value, which gflags also takes from the next argument.
-const VALUE_FLAGS: [&str; 34] = [
+const VALUE_FLAGS: [&str; 35] = [
     "mode",
     "host",
     "port",
@@ -553,6 +565,7 @@ const VALUE_FLAGS: [&str; 34] = [
     "object_rate",
     "object_size",
     "initial_rtt_ms",
+    "loss_recovery",
     "release_hold_us",
     "server_rx_calls",
     "rx_probe_datagrams",
@@ -744,6 +757,7 @@ mod tests {
             object_rate: 0,
             object_size: 1200,
             initial_rtt_ms: None,
+            loss_recovery: LossRecoveryRules::Rfc9002,
             release_hold: None,
             server_rx_calls: 32,
             rx_probe_datagrams: 2_048,
@@ -786,6 +800,33 @@ mod tests {
         assert_eq!(
             [Tap::Off, Tap::Base, Tap::Send].map(Tap::mask),
             [0, 0x000f, 0x001f]
+        );
+    }
+
+    #[test]
+    fn the_loss_recovery_flag_takes_rfc9002_or_mvfst_on_either_side() {
+        assert_eq!(
+            parse(&[]).map(|flags| flags.loss_recovery),
+            Ok(LossRecoveryRules::Rfc9002)
+        );
+        assert_eq!(
+            parse(&["--loss_recovery=mvfst"]).map(|flags| flags.loss_recovery),
+            Ok(LossRecoveryRules::Mvfst)
+        );
+        assert_eq!(
+            parse(&["--loss_recovery", "rfc9002"]).map(|flags| flags.loss_recovery),
+            Ok(LossRecoveryRules::Rfc9002)
+        );
+        assert_eq!(
+            parse(&["--mode=client", "--loss_recovery", "mvfst"]).map(|flags| flags.loss_recovery),
+            Ok(LossRecoveryRules::Mvfst)
+        );
+        assert_eq!(
+            parse(&["--loss_recovery=x"]),
+            Err(FlagError::BadValue {
+                flag: "loss_recovery".to_owned(),
+                value: "x".to_owned(),
+            })
         );
     }
 
@@ -850,6 +891,7 @@ mod tests {
                 object_rate: 0,
                 object_size: 1200,
                 initial_rtt_ms: Some(100),
+                loss_recovery: LossRecoveryRules::Rfc9002,
                 release_hold: None,
                 server_rx_calls: 32,
                 rx_probe_datagrams: 2_048,

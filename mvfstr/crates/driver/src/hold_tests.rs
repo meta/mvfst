@@ -693,9 +693,14 @@ fn with_a_trained_flush_cost_a_held_run_due_at_once_reaches_the_kernel_within_th
 }
 
 /// Returns a scene with thirteen connections that build up to 2 ms ahead under a hold of `hold`.
-/// The first paces, at an initial window of 30 packets, and sends 30,000 bytes a stream: at the
-/// lab's 1 ms round trip its pacer releases them as two runs at once and one run 1,066 µs later.
-/// The others do not pace and send one datagram a stream.
+/// The first paces, at an initial window of 30 packets, and sends 30,000 bytes a stream: its
+/// pacer releases them as two runs at once and one run 1,100 µs later. The others do not pace and
+/// send one datagram a stream.
+///
+/// The lab's round trip is 4 ms, and after the handshake the client delays one ACK by its 1 ms
+/// timer. That 5 ms sample is not above min_rtt plus the delay, so the delay is kept and the
+/// smoothed RTT is (7 * 4 + 5) / 8 = 4.125 ms. Runs of ten 1,200-byte datagrams at 5/4 of
+/// 36,000 bytes per 4.125 ms then leave every 1,100 µs.
 fn leading(hold: Duration) -> Scene {
     leading_with(Some(hold), Duration::from_millis(2))
 }
@@ -757,14 +762,15 @@ fn a_held_run_released_after_its_reading_reaches_the_kernel_by_half_its_lead_and
         panic!("not one run was built ahead: {runs:?}");
     };
     let reading = round.attempts[0].at;
-    assert_eq!(lead, 1_066_000, "{runs:?}");
+    assert_eq!(lead, 1_100_000, "{runs:?}");
     assert!(
         sent <= reading + Duration::from_nanos(lead / 2) + us(100) + us(1),
         "the run {lead} ns ahead of its reading reached the kernel at {} µs: {:?}",
         round.since(sent),
         round.flushes
     );
-    assert_eq!(round.hold_times()[0], Some(533), "{:?}", round.holds);
+    // Half the lead.
+    assert_eq!(round.hold_times()[0], Some(550), "{:?}", round.holds);
     assert_eq!(round.hold_flushes(), [6], "{:?}", round.marks);
     assert_eq!(
         round.counts,
@@ -779,10 +785,10 @@ fn a_held_run_released_after_its_reading_reaches_the_kernel_by_half_its_lead_and
 
 #[test]
 fn a_bound_that_both_terms_set_at_once_counts_as_the_stamps() {
-    // Half the paced connection's lead is exactly the hold.
-    let scene = leading(us(533));
+    // Half the paced connection's 1,100 µs lead is exactly the hold.
+    let scene = leading(us(550));
     let round = scene.round(&slots(9), fan_out_costs_of(us(100)));
-    assert_eq!(round.hold_times()[0], Some(533), "{:?}", round.holds);
+    assert_eq!(round.hold_times()[0], Some(550), "{:?}", round.holds);
     assert_eq!(round.hold_flushes(), [6], "{:?}", round.marks);
     assert_eq!(
         (round.counts.age, round.counts.stamp),
@@ -1231,8 +1237,8 @@ fn a_bound_that_passes_after_the_last_check_while_eagain_stops_the_flushes_is_co
 
 /// Returns a scene of four connections that build up to 2 ms ahead, on a socket with kernel
 /// release if `release`, under `hold`. The first paces, at an initial window of 30 packets, and
-/// sends 30,000 bytes a stream: its pacer releases them as two runs at once and one 1,066 µs
-/// later. The second does not pace and sends one datagram a stream, and the third sends nothing.
+/// sends 30,000 bytes a stream: its pacer releases them as two runs at once and one 1,100 µs
+/// later, as in [`leading`]. The second does not pace and sends one datagram a stream, and the third sends nothing.
 /// The fourth paces at a window of 150 packets and sends 60,000 bytes a stream: 44 datagrams at
 /// once fill its first attempt, and its pacer releases the rest later.
 fn mixed(release: bool, hold: Option<Duration>) -> Scene {
@@ -1302,10 +1308,10 @@ fn attempts_on_a_release_socket_are_counted_by_the_runs_they_built_with_or_witho
 #[test]
 fn pacing_wakes_taken_in_a_transmit_phase_are_counted_by_how_late_the_check_took_them() {
     // Within a 1 ms horizon the paced connection's first attempt builds its two runs due at
-    // once, and its wake for the run 1,066 µs later comes due 66 µs into the phase, during the
-    // attempt; the check before the next pop takes it 34 µs late.
+    // once, and its wake for the run 1,100 µs later comes due 100 µs into the phase, during the
+    // 134 µs attempt; the check before the next pop takes it 34 µs late.
     let scene = leading_within(HORIZON);
-    let round = scene.round(&slots(4), fan_out_costs_of(us(100)));
+    let round = scene.round(&slots(4), fan_out_costs_of(us(134)));
     assert_eq!(round.slots(), [0, 0, 1, 2, 3], "{:?}", round.events);
     assert_eq!(round.phase_pacing_wakes, 1, "{:?}", round.marks);
     assert_eq!(

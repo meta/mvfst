@@ -30,6 +30,7 @@ use super::sent::SentFrame;
 use super::sent::SentPacket;
 use super::sent::SentPackets;
 use crate::config::ConfigError;
+use crate::config::LossRecoveryRules;
 use crate::transmit::TxSeqRange;
 
 /// Loss detection constants (RFC 9002). The defaults are the RFC's; mvfst's differ where noted.
@@ -45,6 +46,9 @@ pub struct RecoveryConfig {
     /// by the packet threshold raises the connection's threshold past the distance it was lost
     /// at, as mvfst does by default. Off by default: the RFC has no such rule.
     pub adaptive_packet_threshold: bool,
+    /// Which rules apply where mvfst's differ from RFC 9002. Default
+    /// [`LossRecoveryRules::Rfc9002`].
+    pub rules: LossRecoveryRules,
     /// kTimeThreshold as (numerator, denominator). RFC 9/8; mvfst 5/4.
     pub time_threshold: (u32, u32),
     /// kGranularity, the timer granularity, nonzero and at most
@@ -101,6 +105,7 @@ impl Default for RecoveryConfig {
             initial_rtt: Duration::from_millis(333),
             packet_threshold: 3,
             adaptive_packet_threshold: false,
+            rules: LossRecoveryRules::Rfc9002,
             time_threshold: (9, 8),
             granularity: Duration::from_millis(1),
             persistent_congestion_threshold: 3,
@@ -509,6 +514,12 @@ impl LossRecovery {
         &self.rtt
     }
 
+    /// Returns the settings loss recovery runs with.
+    #[cfg(test)]
+    pub(crate) fn config(&self) -> &RecoveryConfig {
+        &self.config
+    }
+
     /// Returns the packet threshold loss detection uses now: the configured one, raised by
     /// spurious reordering losses while [`RecoveryConfig::adaptive_packet_threshold`] is on.
     pub fn packet_threshold(&self) -> u32 {
@@ -540,8 +551,8 @@ impl LossRecovery {
         &self.spaces[space.index()]
     }
 
-    /// Notes that the handshake is confirmed (RFC 9001): ACK delays are clamped to the
-    /// peer's max_ack_delay from now on and the Application Data PTO may be armed.
+    /// Notes that the handshake is confirmed (RFC 9001): under RFC 9002's rules, ACK delays are
+    /// clamped to the peer's max_ack_delay from now on, and the Application Data PTO may be armed.
     pub fn set_handshake_confirmed(&mut self) {
         self.handshake_confirmed = true;
     }
@@ -731,14 +742,11 @@ impl LossRecovery {
             self.delivery.delivered += ack.acked_bytes;
         }
         if let Some(latest) = ack.rtt_sample {
-            // Initial acknowledgments are not delayed, so their ACK Delay is ignored, as RFC 9002
-            // allows; the peer's max_ack_delay applies only once the handshake is confirmed.
-            let ack_delay = if space == Space::Initial {
-                Duration::ZERO
-            } else {
-                ack_delay
-            };
-            let max_ack_delay = self.handshake_confirmed.then_some(self.peer_max_ack_delay);
+            // The reported delay is used in every space; RFC 9002's rules clamp it to the peer's
+            // max_ack_delay once the handshake is confirmed.
+            let max_ack_delay = (self.handshake_confirmed
+                && self.config.rules == LossRecoveryRules::Rfc9002)
+                .then_some(self.peer_max_ack_delay);
             self.rtt.update(now, latest, ack_delay, max_ack_delay);
             outcome.rtt_updated = true;
         }
@@ -1287,31 +1295,101 @@ mod tests {
         );
     }
 
+    /// Returns the loss recovery of `side` under `rules`, with RFC 9002's other defaults.
+    fn recovery_under(rules: LossRecoveryRules, side: Side, t0: Instant) -> LossRecovery {
+        let config = RecoveryConfig {
+            rules,
+            ..RecoveryConfig::default()
+        };
+        LossRecovery::new(config, side, t0, [0, 0, 0]).unwrap()
+    }
+
     #[test]
-    fn acks_update_the_rtt_with_ack_delay_except_in_the_initial_space() {
+    fn acks_subtract_the_ack_delay_in_every_space() {
         let t0 = crate::recovery::test_epoch();
-        let mut r = recovery(Side::Client, t0);
-        send(&mut r, Space::Initial, 1, t0);
-        // Initial: the 10 ms ACK delay is ignored, but this is the first sample anyway.
-        assert!(ack(&mut r, Space::Initial, &[0..=0], 10 * MS, t0 + 100 * MS).rtt_updated);
-        assert_eq!(r.rtt().smoothed(), 100 * MS);
-        send(&mut r, Space::Initial, 1, t0 + 100 * MS);
-        ack(&mut r, Space::Initial, &[1..=1], 20 * MS, t0 + 220 * MS);
-        // adjusted = 120 (delay ignored): smoothed = 87.5 + 15.
-        assert_eq!(r.rtt().smoothed(), Duration::from_micros(102_500));
-        // Handshake: the delay is used unclamped before confirmation; adjusted = 150 - 40,
-        // smoothed = (7 * 102.5 + 110) / 8.
-        send(&mut r, Space::Handshake, 1, t0 + 300 * MS);
-        ack(&mut r, Space::Handshake, &[0..=0], 40 * MS, t0 + 450 * MS);
-        assert_eq!(r.rtt().smoothed(), Duration::from_nanos(103_437_500));
-        // Application Data after confirmation: clamped to max_ack_delay 25 ms; adjusted = 125,
-        // smoothed = (7 * 103.4375 + 125) / 8, truncated to whole nanoseconds.
+        // The smoothed RTT after the Application Data sample under each rules.
+        for (rules, data_smoothed) in [
+            // The 40 ms delay is clamped to max_ack_delay 25 ms; 150 > 100 + 25, so adjusted =
+            // 125: smoothed = (7 * 102_343_750 + 125_000_000) / 8 = 105_175_781.25, truncated to
+            // whole nanoseconds.
+            (
+                LossRecoveryRules::Rfc9002,
+                Duration::from_nanos(105_175_781),
+            ),
+            // The whole 40 ms is subtracted; 150 > 100 + 40, so adjusted = 110: smoothed =
+            // (716_406_250 + 110_000_000) / 8 = 103_300_781.25, truncated.
+            (LossRecoveryRules::Mvfst, Duration::from_nanos(103_300_781)),
+        ] {
+            let mut r = recovery_under(rules, Side::Client, t0);
+            send(&mut r, Space::Initial, 1, t0);
+            // The first sample ignores the 10 ms ACK delay whatever the space.
+            assert!(ack(&mut r, Space::Initial, &[0..=0], 10 * MS, t0 + 100 * MS).rtt_updated);
+            assert_eq!(r.rtt().smoothed(), 100 * MS, "{rules:?}");
+            // Initial: the delay is used; 120 > 100 + 10, so adjusted = 110: rttvar = (3 * 50 +
+            // 10) / 4 = 40, smoothed = 87.5 + 13.75 = 101.25.
+            send(&mut r, Space::Initial, 1, t0 + 100 * MS);
+            ack(&mut r, Space::Initial, &[1..=1], 10 * MS, t0 + 220 * MS);
+            assert_eq!(r.rtt().var(), 40 * MS, "{rules:?}");
+            assert_eq!(
+                r.rtt().smoothed(),
+                Duration::from_micros(101_250),
+                "{rules:?}"
+            );
+            // Handshake: the delay is used unclamped before confirmation; 150 > 100 + 40, so
+            // adjusted = 110: smoothed = (7 * 101.25 + 110) / 8 = 102.34375.
+            send(&mut r, Space::Handshake, 1, t0 + 300 * MS);
+            ack(&mut r, Space::Handshake, &[0..=0], 40 * MS, t0 + 450 * MS);
+            assert_eq!(
+                r.rtt().smoothed(),
+                Duration::from_nanos(102_343_750),
+                "{rules:?}"
+            );
+            // Application Data after confirmation, a 150 ms sample with a 40 ms delay.
+            r.set_handshake_confirmed();
+            send(&mut r, Space::Data, 1, t0 + 500 * MS);
+            ack(&mut r, Space::Data, &[0..=0], 40 * MS, t0 + 650 * MS);
+            assert_eq!(r.rtt().smoothed(), data_smoothed, "{rules:?}");
+            // An ACK of the same range does not newly acknowledge a packet, so the RTT is not
+            // updated.
+            assert!(
+                !ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0 + 700 * MS).rtt_updated,
+                "{rules:?}"
+            );
+        }
+    }
+
+    /// Returns a server's loss recovery under `rules` after handshake confirmation, the peer's
+    /// max_ack_delay at RFC 9000's default of 25 ms, and a first Application Data sample of
+    /// 100 ms; then takes a 150 ms sample with a 40 ms ACK delay.
+    fn confirmed_sample_with_a_40_ms_delay(rules: LossRecoveryRules) -> LossRecovery {
+        let t0 = crate::recovery::test_epoch();
+        let mut r = recovery_under(rules, Side::Server, t0);
         r.set_handshake_confirmed();
-        send(&mut r, Space::Data, 1, t0 + 500 * MS);
-        ack(&mut r, Space::Data, &[0..=0], 40 * MS, t0 + 650 * MS);
-        assert_eq!(r.rtt().smoothed(), Duration::from_nanos(106_132_812));
-        // An ACK of the same range does not newly acknowledge a packet, so the RTT is not updated.
-        assert!(!ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0 + 700 * MS).rtt_updated);
+        send(&mut r, Space::Data, 1, t0);
+        ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0 + 100 * MS);
+        send(&mut r, Space::Data, 1, t0 + 100 * MS);
+        assert!(ack(&mut r, Space::Data, &[1..=1], 40 * MS, t0 + 250 * MS).rtt_updated);
+        r
+    }
+
+    #[test]
+    fn after_confirmation_rfc_9002_rules_clamp_the_ack_delay_to_max_ack_delay() {
+        let r = confirmed_sample_with_a_40_ms_delay(LossRecoveryRules::Rfc9002);
+        // The 40 ms delay counts as 25 ms; 150 > 100 + 25, so adjusted = 125: rttvar = (3 * 50 +
+        // 25) / 4 = 43.75, smoothed = (700 + 125) / 8 = 103.125.
+        assert_eq!(r.rtt().latest(), 150 * MS);
+        assert_eq!(r.rtt().var(), Duration::from_micros(43_750));
+        assert_eq!(r.rtt().smoothed(), Duration::from_micros(103_125));
+    }
+
+    #[test]
+    fn after_confirmation_mvfst_rules_subtract_the_whole_ack_delay() {
+        let r = confirmed_sample_with_a_40_ms_delay(LossRecoveryRules::Mvfst);
+        // The whole 40 ms is subtracted; 150 > 100 + 40, so adjusted = 110: rttvar = (3 * 50 +
+        // 10) / 4 = 40, smoothed = (700 + 110) / 8 = 101.25.
+        assert_eq!(r.rtt().latest(), 150 * MS);
+        assert_eq!(r.rtt().var(), 40 * MS);
+        assert_eq!(r.rtt().smoothed(), Duration::from_micros(101_250));
     }
 
     fn send_one(r: &mut LossRecovery, space: Space, at: Instant) -> u64 {

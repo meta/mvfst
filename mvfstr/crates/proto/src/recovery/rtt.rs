@@ -58,8 +58,10 @@ impl RttEstimator {
     }
 
     /// Takes the RTT sample `latest` with the peer's reported `ack_delay` (RFC 9002).
-    /// `max_ack_delay` is the peer's limit once the handshake is confirmed, and `None` before,
-    /// when reported delays are used unclamped.
+    /// `max_ack_delay` clamps the delay when given (the peer's limit once the handshake is
+    /// confirmed, under RFC 9002's rules), and `None` leaves it unclamped. The delay is
+    /// subtracted only when the sample exceeds min_rtt by more than the delay, as mvfst does.
+    /// RFC 9002 forbids a result below min_rtt, and a result equal to it is left unadjusted too.
     pub fn update(
         &mut self,
         now: Instant,
@@ -77,11 +79,18 @@ impl RttEstimator {
         }
         self.min = self.min.min(latest);
         let ack_delay = max_ack_delay.map_or(ack_delay, |max| ack_delay.min(max));
-        // Peer input: a delay too large to subtract is implausible and ignored, never a panic.
-        let adjusted = latest
-            .checked_sub(ack_delay)
-            .filter(|adjusted| *adjusted >= self.min)
-            .unwrap_or(latest);
+        // Peer input: a delay too large to add to min_rtt is implausible and ignored, never a
+        // panic.
+        let adjusted = if latest > ack_delay
+            && self
+                .min
+                .checked_add(ack_delay)
+                .is_some_and(|floor| latest > floor)
+        {
+            latest - ack_delay
+        } else {
+            latest
+        };
         // rttvar uses the smoothed RTT before this sample, as RFC 9002 and RFC 6298 do.
         self.var = (3 * self.var + self.smoothed.abs_diff(adjusted)) / 4;
         self.smoothed = (7 * self.smoothed + adjusted) / 8;
@@ -105,6 +114,7 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+    const US: Duration = Duration::from_micros(1);
 
     #[test]
     fn a_new_estimator_starts_from_the_initial_rtt() {
@@ -158,6 +168,59 @@ mod tests {
         rtt.update(t0 + MS, 105 * MS, 10 * MS, None);
         assert_eq!(rtt.var(), Duration::from_micros(38_750));
         assert_eq!(rtt.smoothed(), Duration::from_micros(100_625));
+    }
+
+    #[test]
+    fn an_ack_delay_that_leaves_exactly_min_rtt_is_not_subtracted() {
+        let t0 = crate::recovery::test_epoch();
+        let mut rtt = after_first_sample(t0);
+        // 110 is not above min 100 + delay 10, so adjusted = 110; rttvar = (3 * 50 + 10) / 4 =
+        // 40; smoothed = (7 * 100 + 110) / 8 = 101.25.
+        rtt.update(t0 + MS, 110 * MS, 10 * MS, None);
+        assert_eq!(rtt.var(), 40 * MS);
+        assert_eq!(rtt.smoothed(), Duration::from_micros(101_250));
+    }
+
+    #[test]
+    fn a_sample_above_min_rtt_plus_the_delay_has_the_delay_subtracted() {
+        let t0 = crate::recovery::test_epoch();
+        let mut rtt = RttEstimator::new(333 * MS);
+        rtt.update(t0, 100 * US, Duration::ZERO, None);
+        // 1000 is above min 100 + delay 300, so adjusted = 700; smoothed = (7 * 100 + 700) / 8 =
+        // 175; rttvar = (3 * 50 + |100 - 700|) / 4 = 187.5. latest and min ignore the delay.
+        rtt.update(t0 + MS, 1000 * US, 300 * US, None);
+        assert_eq!(rtt.smoothed(), 175 * US);
+        assert_eq!(rtt.var(), Duration::from_nanos(187_500));
+        assert_eq!(rtt.latest(), 1000 * US);
+        assert_eq!(rtt.min(), 100 * US);
+    }
+
+    #[test]
+    fn a_sample_within_min_rtt_plus_the_delay_keeps_the_delay() {
+        let t0 = crate::recovery::test_epoch();
+        let mut rtt = RttEstimator::new(333 * MS);
+        rtt.update(t0, 700 * US, Duration::ZERO, None);
+        // 900 is not above min 700 + delay 300, so adjusted = 900; smoothed = (7 * 700 + 900) / 8
+        // = 725; rttvar = (3 * 350 + |700 - 900|) / 4 = 312.5.
+        rtt.update(t0 + MS, 900 * US, 300 * US, None);
+        assert_eq!(rtt.smoothed(), 725 * US);
+        assert_eq!(rtt.var(), Duration::from_nanos(312_500));
+        assert_eq!(rtt.latest(), 900 * US);
+        assert_eq!(rtt.min(), 700 * US);
+    }
+
+    #[test]
+    fn an_ack_delay_larger_than_the_sample_is_not_subtracted() {
+        let t0 = crate::recovery::test_epoch();
+        let mut rtt = RttEstimator::new(333 * MS);
+        rtt.update(t0, 10 * US, Duration::ZERO, None);
+        // The 300 µs delay exceeds the 10 µs sample, so adjusted = 10: smoothed stays 10 and
+        // rttvar = (3 * 5 + 0) / 4 = 3.75.
+        rtt.update(t0 + MS, 10 * US, 300 * US, None);
+        assert_eq!(rtt.smoothed(), 10 * US);
+        assert_eq!(rtt.var(), Duration::from_nanos(3_750));
+        assert_eq!(rtt.latest(), 10 * US);
+        assert_eq!(rtt.min(), 10 * US);
     }
 
     #[test]

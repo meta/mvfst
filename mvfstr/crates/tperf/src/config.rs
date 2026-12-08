@@ -18,6 +18,7 @@ use mvfstr_proto::ClientConfig;
 use mvfstr_proto::ConfigError;
 use mvfstr_proto::DatagramSize;
 use mvfstr_proto::EndpointConfig;
+use mvfstr_proto::LossRecoveryRules;
 use mvfstr_proto::ServerConfig;
 use mvfstr_proto::ServerTls;
 use mvfstr_proto::TransportConfig;
@@ -68,7 +69,8 @@ const MAX_TRUSTED_DATAGRAM: u16 = 1452;
 /// unidirectional stream window, and `--max_receive_packet_size` as max_udp_payload_size.
 /// Datagrams are 1,252 bytes to an IPv4 server at `peer` and 1,232 bytes to an IPv6 one, whatever
 /// the server advertises, as that client does not take `--override_packet_size`.
-/// `--initial_rtt_ms` sets the initial RTT, as on the server.
+/// `--initial_rtt_ms` sets the initial RTT and `--loss_recovery` the loss recovery, as on the
+/// server.
 pub(crate) fn client_transport(
     flags: &Flags,
     peer: IpAddr,
@@ -77,7 +79,7 @@ pub(crate) fn client_transport(
         IpAddr::V4(_) => V4_DATAGRAM,
         IpAddr::V6(_) => V6_DATAGRAM,
     };
-    initial_rtt(TransportConfig::builder(), flags)
+    loss_recovery(initial_rtt(TransportConfig::builder(), flags), flags)
         .max_data(flags.window)
         .max_data_autotune(
             flags
@@ -100,10 +102,10 @@ pub(crate) fn client_transport(
 /// `--max_receive_packet_size` advertises. A `--max_receive_packet_size` above 1,452 bytes, which
 /// mvfst does not send, is the cap instead. `--pacing` also sets mvfst tperf's 200 µs tick and
 /// minimum burst of 5, or the pacing flags' values, and `--writes_per_loop` as the maximum burst.
-/// `--initial_rtt_ms` sets the initial RTT, as on the client. Flow-control windows are mvfst's
-/// defaults.
+/// `--initial_rtt_ms` sets the initial RTT and `--loss_recovery` the loss recovery, as on the
+/// client. Flow-control windows are mvfst's defaults.
 pub(crate) fn server_transport(flags: &Flags) -> Result<Arc<TransportConfig>, ConfigError> {
-    let mut builder = initial_rtt(TransportConfig::builder(), flags);
+    let mut builder = loss_recovery(initial_rtt(TransportConfig::builder(), flags), flags);
     if flags.pacing {
         let tick = flags.pacing_granularity_us.unwrap_or(PACING_TICK_US);
         builder = builder
@@ -149,6 +151,18 @@ fn initial_rtt(builder: TransportConfigBuilder, flags: &Flags) -> TransportConfi
     match flags.initial_rtt_ms {
         Some(ms) => builder.initial_rtt(Duration::from_millis(u64::from(ms))),
         None => builder,
+    }
+}
+
+/// Sets `--loss_recovery=mvfst`'s loss recovery: mvfst's rules, its time threshold of 5/4 and its
+/// packet threshold of 3, which the distance must exceed there, so 4 under RFC 9002's comparison.
+fn loss_recovery(builder: TransportConfigBuilder, flags: &Flags) -> TransportConfigBuilder {
+    match flags.loss_recovery {
+        LossRecoveryRules::Mvfst => builder
+            .loss_recovery_rules(LossRecoveryRules::Mvfst)
+            .time_threshold(5, 4)
+            .packet_threshold(4),
+        LossRecoveryRules::Rfc9002 => builder,
     }
 }
 
@@ -617,6 +631,52 @@ mod tests {
             config.transport().initial_rtt(),
             Duration::from_millis(100),
             "with handshakes on an external TLS host too"
+        );
+    }
+
+    /// Returns `transport`'s loss recovery rules, time threshold and packet threshold.
+    fn recovery_settings(transport: &TransportConfig) -> (LossRecoveryRules, (u32, u32), u32) {
+        (
+            transport.loss_recovery_rules(),
+            transport.time_threshold(),
+            transport.packet_threshold(),
+        )
+    }
+
+    #[test]
+    fn loss_recovery_mvfst_gives_both_sides_mvfsts_rules_and_thresholds_and_without_it_rfc_9002s() {
+        // mvfst's rules, its time threshold of 5/4, and its packet threshold of 3, which the
+        // distance must exceed there, so 4 under RFC 9002's comparison.
+        let mvfst = (LossRecoveryRules::Mvfst, (5, 4), 4);
+        // RFC 9002's rules and recommended thresholds, the transport's defaults.
+        let rfc = (LossRecoveryRules::Rfc9002, (9, 8), 3);
+        let server = Flags {
+            loss_recovery: LossRecoveryRules::Mvfst,
+            ..Flags::default()
+        };
+        assert_eq!(
+            recovery_settings(&server_transport(&server).unwrap()),
+            mvfst
+        );
+        assert_eq!(
+            recovery_settings(&server_transport(&Flags::default()).unwrap()),
+            rfc
+        );
+        let client = Flags {
+            mode: Mode::Client,
+            ..Flags::default()
+        };
+        let mvfst_client = Flags {
+            loss_recovery: LossRecoveryRules::Mvfst,
+            ..client.clone()
+        };
+        assert_eq!(
+            recovery_settings(&client_transport(&mvfst_client, V6).unwrap()),
+            mvfst
+        );
+        assert_eq!(
+            recovery_settings(&client_transport(&client, V6).unwrap()),
+            rfc
         );
     }
 

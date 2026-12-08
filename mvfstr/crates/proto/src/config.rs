@@ -551,6 +551,17 @@ pub enum AmplificationCredit {
     },
 }
 
+/// The RFC 9002 rules loss recovery follows, or for parity the rules of mvfst's servers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LossRecoveryRules {
+    /// RFC 9002's.
+    #[default]
+    Rfc9002,
+    /// The parity rules. Each rule below differs from RFC 9002:
+    /// - the peer's ACK Delay is not clamped to its max_ack_delay once the handshake is confirmed.
+    Mvfst,
+}
+
 impl DatagramSize {
     /// Returns the size of the datagrams sent before the peer's transport parameters are
     /// processed.
@@ -682,6 +693,7 @@ pub struct TransportConfig {
     min_window: u32,
     max_window: u32,
     initial_rtt: Duration,
+    loss_recovery_rules: LossRecoveryRules,
     time_threshold: (u32, u32),
     packet_threshold: u32,
     adaptive_packet_threshold: bool,
@@ -746,6 +758,7 @@ impl Default for TransportConfig {
             min_window: 2,
             max_window: 2000,
             initial_rtt: Duration::from_millis(333),
+            loss_recovery_rules: LossRecoveryRules::Rfc9002,
             time_threshold: (9, 8),
             packet_threshold: 3,
             adaptive_packet_threshold: true,
@@ -908,6 +921,11 @@ impl TransportConfig {
     /// Returns the RTT assumed before the first sample (RFC 9002).
     pub fn initial_rtt(&self) -> Duration {
         self.initial_rtt
+    }
+
+    /// Returns the RFC 9002 rules loss recovery follows, or mvfst's.
+    pub fn loss_recovery_rules(&self) -> LossRecoveryRules {
+        self.loss_recovery_rules
     }
 
     /// Returns the time threshold of loss detection as (numerator, denominator), a fraction of
@@ -1188,6 +1206,13 @@ impl TransportConfigBuilder {
     /// ([`RecoveryConfig::MAX_TIMER_SETTING`]). Default 333 ms, as RFC 9002 recommends.
     pub fn initial_rtt(mut self, rtt: Duration) -> Self {
         self.config.initial_rtt = rtt;
+        self
+    }
+
+    /// Sets the RFC 9002 rules loss recovery follows, or mvfst's. Default
+    /// [`LossRecoveryRules::Rfc9002`].
+    pub fn loss_recovery_rules(mut self, rules: LossRecoveryRules) -> Self {
+        self.config.loss_recovery_rules = rules;
         self
     }
 
@@ -2569,6 +2594,27 @@ mod tests {
                 .build(),
             Err(out_of_range("initial_rtt"))
         );
+    }
+
+    #[test]
+    fn the_loss_recovery_rules_default_to_rfc_9002s() {
+        assert_eq!(
+            TransportConfig::default().loss_recovery_rules(),
+            LossRecoveryRules::Rfc9002
+        );
+        assert_eq!(
+            TransportConfig::builder()
+                .build()
+                .unwrap()
+                .loss_recovery_rules(),
+            LossRecoveryRules::Rfc9002
+        );
+        // mvfst's rules go through the setting.
+        let config = TransportConfig::builder()
+            .loss_recovery_rules(LossRecoveryRules::Mvfst)
+            .build()
+            .unwrap();
+        assert_eq!(config.loss_recovery_rules(), LossRecoveryRules::Mvfst);
     }
 
     #[test]

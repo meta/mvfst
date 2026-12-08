@@ -83,6 +83,7 @@ pub use config::DatagramSize;
 pub use config::EndpointConfig;
 pub use config::KeepAlive;
 pub use config::KeyUpdatePolicy;
+pub use config::LossRecoveryRules;
 pub use config::ParamsLayout;
 pub use config::ReceiveTimestamps;
 pub use config::ResetContext;
