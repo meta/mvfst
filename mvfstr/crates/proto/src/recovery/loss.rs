@@ -282,6 +282,9 @@ pub struct LossRecovery {
     delivery: Delivery,
     /// The per-packet losses of the last ACK frame or loss timeout, reused.
     lost_samples: Vec<LostSample>,
+    /// Under mvfst's rules, the send time intervals of the packets the last ACK frame newly
+    /// acknowledged ([`SentPackets::on_ack`]), reused; reserved only under those rules.
+    acked_intervals: Vec<(u64, u64)>,
     /// The low 32 bits of the Data space's next packet number at the last grown drain
     /// ([`LossRecovery::give_back`]), or at its start before one.
     drain_pn: u32,
@@ -461,6 +464,10 @@ impl LossRecovery {
             loss_confirmed: false,
             delivery: Delivery::new(epoch),
             lost_samples: Vec::new(),
+            acked_intervals: match config.rules {
+                LossRecoveryRules::Rfc9002 => Vec::new(),
+                LossRecoveryRules::Mvfst => Vec::with_capacity(SentPackets::ACKED_SPANS),
+            },
             drain_pn: first_pn[Space::Data.index()] as u32,
             busy_drain_ms: None,
             #[cfg(test)]
@@ -485,6 +492,13 @@ impl LossRecovery {
     #[cfg(test)]
     pub(crate) fn enable_rate_samples(&mut self) {
         self.config.rate_samples = true;
+    }
+
+    /// Returns the capacity of the buffer that records what an ACK frame newly acknowledges, for
+    /// tests of when it is reserved.
+    #[cfg(test)]
+    pub(crate) fn acked_intervals_capacity(&self) -> usize {
+        self.acked_intervals.capacity()
     }
 
     /// Returns C.delivered: bytes of on-path in-flight packets acknowledged before being declared
@@ -736,11 +750,16 @@ impl LossRecovery {
         I: IntoIterator<Item = RangeInclusive<u64>>,
     {
         self.lost_samples.clear();
+        self.acked_intervals.clear();
         let largest_before = self.spaces[space.index()].largest_acked();
         let mut acked = AckedSnapshots::default();
         let reorder_sent_from = self.reorder_cutoff(space, now);
+        // Persistent congestion depends on what the frame newly acknowledged only under mvfst's
+        // rules.
+        let spans =
+            (self.config.rules == LossRecoveryRules::Mvfst).then_some(&mut self.acked_intervals);
         let mut ack =
-            self.spaces[space.index()].on_ack(ranges, now, reorder_sent_from, |event| {
+            self.spaces[space.index()].on_ack(ranges, now, reorder_sent_from, spans, |event| {
                 if let PacketEvent::Acked(p) = &event
                     && p.snapshot.is_some()
                     && p.on_path
@@ -783,7 +802,7 @@ impl LossRecovery {
         // loss time still holds, unless an acknowledgment of a dropped packet raised the largest
         // acknowledged.
         if ack.newly_acked > 0 || self.spaces[space.index()].largest_acked() != largest_before {
-            outcome.loss = self.detect_lost(space, now, on_event);
+            outcome.loss = self.detect_lost(space, now, true, on_event);
         }
         if self.config.rate_samples {
             let adjusted = adjusted_ack_time(now, ack_delay);
@@ -976,7 +995,7 @@ impl LossRecovery {
         self.timer_base = now;
         match timer {
             LossTimer::LossTime(space) => {
-                TimeoutOutcome::Lost(space, self.detect_lost(space, now, on_event))
+                TimeoutOutcome::Lost(space, self.detect_lost(space, now, false, on_event))
             }
             LossTimer::Pto(space) => {
                 // Probe the expired space and, as RFC 9002 recommends, the other spaces with data
@@ -1103,22 +1122,26 @@ impl LossRecovery {
         self.side == Side::Server || self.handshake_acked || self.handshake_confirmed
     }
 
-    /// Runs loss detection in `space`; under RFC 9002's rules, persistent congestion also resets
-    /// min_rtt. Each loss with a send snapshot adds a [`LostSample`] and grows C.lost.
+    /// Runs loss detection in `space`, for an acknowledgment if `on_ack`, else for the loss timer.
+    /// Persistent congestion is judged on acknowledgments only, and under RFC 9002's rules also
+    /// resets min_rtt. Each loss with a send snapshot adds a [`LostSample`] and grows C.lost.
     fn detect_lost(
         &mut self,
         space: Space,
         now: Instant,
+        on_ack: bool,
         mut on_event: impl FnMut(PacketEvent<'_>),
     ) -> LossSummary {
-        let params = self.loss_params();
+        let params = self.loss_params(on_ack);
         let Self {
             spaces,
             delivery,
             lost_samples,
+            acked_intervals,
             ..
         } = self;
-        let loss = spaces[space.index()].detect_lost(now, &params, |event| {
+        let acked: &[(u64, u64)] = if on_ack { acked_intervals } else { &[] };
+        let loss = spaces[space.index()].detect_lost(now, &params, acked, |event| {
             if let PacketEvent::Lost(p) = &event
                 && let Some(snapshot) = p.snapshot
                 && p.on_path
@@ -1157,19 +1180,25 @@ impl LossRecovery {
         (rtt * num / den).max(self.config.granularity)
     }
 
-    fn loss_params(&self) -> LossParams {
+    /// Returns the thresholds of a loss detection pass, for an acknowledgment if `on_ack`. Only
+    /// such a pass after the first RTT sample has a persistent congestion duration, as mvfst has
+    /// one only on an acknowledgment with an RTT estimate.
+    fn loss_params(&self, on_ack: bool) -> LossParams {
+        let first_rtt_sample = self.rtt.first_sample_time();
         // The persistent congestion duration counts PTOs with max_ack_delay whatever the space
         // (RFC 9002), as the Application Data period does; under mvfst's rules every space has
         // mvfst's period.
-        let pto = self.unbacked_pto_period(Space::Data);
+        let persistent_congestion = (on_ack && first_rtt_sample.is_some()).then(|| {
+            self.unbacked_pto_period(Space::Data) * self.config.persistent_congestion_threshold
+        });
         let (time_dividend, _) = self.config.time_threshold;
         LossParams {
             rules: self.config.rules,
             loss_delay: self.loss_delay(),
             time_dividend,
             packet_threshold: u64::from(self.config.packet_threshold),
-            first_rtt_sample: self.rtt.first_sample_time(),
-            persistent_congestion: pto * self.config.persistent_congestion_threshold,
+            first_rtt_sample,
+            persistent_congestion,
         }
     }
 }
@@ -2156,6 +2185,211 @@ mod tests {
             );
             assert_eq!(outcome.loss.lost_packets, 2, "{rules:?}");
             assert_eq!(outcome.loss.persistent_congestion, persistent, "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn under_mvfst_rules_packets_sent_before_the_first_rtt_sample_count_toward_persistent_congestion()
+     {
+        let t0 = crate::recovery::test_epoch();
+        // A server with no RTT sample sends Data packet 0 at `t0`, 1 at 1000 ms, and 2, 3 and 4 at
+        // 1005, 1008 and 1010 ms. The ACK of 4 at 1060 ms with no ACK Delay gives the first sample,
+        // 50 ms. The loss delay is 9/8 * 50 = 56.25 ms, so 2 and 3 are not lost by time, and 0 and
+        // 1 are lost by the packet threshold (4 >= 1 + 3), a span of 1000 ms.
+        for (rules, pto, persistent) in [
+            // The PTO is 50 + 4 * 25 + 25 = 175 ms, so the duration is 525 ms, but both packets
+            // were sent before the first sample.
+            (LossRecoveryRules::Rfc9002, 175 * MS, false),
+            // The PTO is 50 + 4 * 25 + min(0, 25) = 150 ms, so the duration is 450 ms, and mvfst
+            // counts packets sent before the first sample.
+            (LossRecoveryRules::Mvfst, 150 * MS, true),
+        ] {
+            let mut r = recovery_under(rules, Side::Server, t0);
+            send_one(&mut r, Space::Data, t0);
+            for at in [1000, 1005, 1008, 1010] {
+                send_one(&mut r, Space::Data, t0 + at * MS);
+            }
+            let outcome = ack(
+                &mut r,
+                Space::Data,
+                &[4..=4],
+                Duration::ZERO,
+                t0 + 1060 * MS,
+            );
+            assert_eq!(
+                r.rtt().first_sample_time(),
+                Some(t0 + 1060 * MS),
+                "{rules:?}"
+            );
+            assert_eq!(r.unbacked_pto_period(Space::Data), pto, "{rules:?}");
+            assert_eq!(outcome.loss.lost_packets, 2, "{rules:?}");
+            assert_eq!(outcome.loss.lost_by_reorder, 2, "{rules:?}");
+            assert_eq!(outcome.loss.persistent_congestion, persistent, "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn persistent_congestion_needs_an_rtt_sample_and_an_acknowledgment() {
+        let t0 = crate::recovery::test_epoch();
+        for (rules, duration) in [
+            // After a 100 ms sample: 3 * (100 + 4 * 50 + 25) ms.
+            (LossRecoveryRules::Rfc9002, 975 * MS),
+            // 3 * (100 + 4 * 50 + 0) ms: no ACK carried a delay.
+            (LossRecoveryRules::Mvfst, 900 * MS),
+        ] {
+            let mut r = recovery_under(rules, Side::Server, t0);
+            // Without an RTT sample there is no duration, as mvfst has no PTO for it then.
+            for on_ack in [true, false] {
+                assert_eq!(
+                    r.loss_params(on_ack).persistent_congestion,
+                    None,
+                    "{rules:?}, on_ack {on_ack}"
+                );
+            }
+            send_one(&mut r, Space::Data, t0);
+            ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0 + 100 * MS);
+            // After one, an acknowledgment's loss detection has three PTOs, and a loss timer pass
+            // has none.
+            assert_eq!(
+                r.loss_params(true).persistent_congestion,
+                Some(duration),
+                "{rules:?}"
+            );
+            assert_eq!(
+                duration,
+                3 * r.unbacked_pto_period(Space::Data),
+                "{rules:?}"
+            );
+            assert_eq!(
+                r.loss_params(false).persistent_congestion,
+                None,
+                "{rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_losses_of_a_loss_timer_pass_never_establish_persistent_congestion() {
+        let t0 = crate::recovery::test_epoch();
+        let at = |ms: u32| t0 + ms * MS;
+        // A time threshold of 16 makes the loss delay 1600 ms, longer than three PTOs, so the
+        // losses of one pass can span the duration. A server takes a 100 ms sample, then sends Data
+        // packets 1 at 1000 ms, 2 at 2000 ms and 3 at 2010 ms. The ACK frame of 3 at 2110 ms
+        // declares nothing: 1 is two numbers below it and 1110 ms old. 1 and 2 are then declared
+        // lost by time, a span of 1000 ms with no packet acknowledged between them, either by the
+        // loss timer read at 3700 ms or by the ACK frame at 3700 ms of 4, sent at 3600 ms.
+        for rules in [LossRecoveryRules::Rfc9002, LossRecoveryRules::Mvfst] {
+            for by_timer in [false, true] {
+                let config = RecoveryConfig {
+                    rules,
+                    time_threshold: (16, 1),
+                    ..RecoveryConfig::default()
+                };
+                let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+                send_one(&mut r, Space::Data, t0);
+                ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, at(100));
+                for sent in [1000, 2000, 2010] {
+                    send_one(&mut r, Space::Data, at(sent));
+                }
+                let outcome = ack(&mut r, Space::Data, &[3..=3], Duration::ZERO, at(2110));
+                assert_eq!(outcome.loss.lost_packets, 0, "{rules:?}");
+                let duration = r.loss_params(true).persistent_congestion;
+                assert!(
+                    duration.is_some_and(|d| d < 1000 * MS),
+                    "{rules:?}: {duration:?}"
+                );
+                let loss = if by_timer {
+                    let outcome = timeout(&mut r, at(3700));
+                    let TimeoutOutcome::Lost(Space::Data, loss) = outcome else {
+                        panic!("{rules:?}: {outcome:?}");
+                    };
+                    loss
+                } else {
+                    send_one(&mut r, Space::Data, at(3600));
+                    ack(&mut r, Space::Data, &[4..=4], Duration::ZERO, at(3700)).loss
+                };
+                assert_eq!(loss.lost_packets, 2, "{rules:?}, by timer {by_timer}");
+                // Only the acknowledgment establishes persistent congestion: mvfst's timer path
+                // never judges it, and RFC 9002's text judges it on an acknowledgment.
+                assert_eq!(
+                    loss.persistent_congestion, !by_timer,
+                    "{rules:?}, by timer {by_timer}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_mvfst_rules_reserve_the_buffer_of_acknowledged_intervals_and_only_at_construction() {
+        let t0 = crate::recovery::test_epoch();
+        for rules in [LossRecoveryRules::Rfc9002, LossRecoveryRules::Mvfst] {
+            let mut r = recovery_under(rules, Side::Server, t0);
+            // Under RFC 9002's rules nothing is recorded, so nothing is reserved. Under mvfst's the
+            // buffer is reserved for eight intervals when the connection is created.
+            let reserved = r.acked_intervals_capacity();
+            match rules {
+                LossRecoveryRules::Rfc9002 => assert_eq!(reserved, 0, "{rules:?}"),
+                LossRecoveryRules::Mvfst => assert!(reserved >= 8, "{rules:?}: {reserved}"),
+            }
+            // An ACK frame of nine ranges, each newly acknowledging an ack-eliciting packet, holds
+            // more intervals than the buffer, which does not grow.
+            send(&mut r, Space::Data, 20, t0);
+            let ranges = [19, 17, 15, 13, 11, 9, 7, 5, 1].map(|pn| pn..=pn);
+            ack(&mut r, Space::Data, &ranges, Duration::ZERO, t0 + 100 * MS);
+            assert_eq!(r.acked_intervals_capacity(), reserved, "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn under_mvfst_rules_only_a_packet_the_same_ack_acknowledges_inside_the_span_prevents_persistent_congestion()
+     {
+        let t0 = crate::recovery::test_epoch();
+        // A server takes a 100 ms sample at 100 ms, then sends Data packets 1 at 1000 ms, 2 at
+        // 1010 ms, 3 at 2000 ms, and 4, 5 and 6 at 2040, 2045 and 2050 ms. The last ACK frame, at
+        // 2150 ms, acknowledges 6. Every sample is 100 ms, so the loss delay is 9/8 * 100 =
+        // 112.5 ms: that frame declares 1 and 3 lost, and not 4, sent 110 ms before it. Their span,
+        // from 1000 to 2000 ms, is longer than three PTOs under either rules, which is at most
+        // 3 * (100 + 4 * 50 + 25) = 975 ms.
+        for (rules, earlier, same) in [
+            // 2, acknowledged by either frame, lies between 1 and 3.
+            (LossRecoveryRules::Rfc9002, false, false),
+            // Only the frame that declares the losses breaks their span, when it acknowledges 2.
+            (LossRecoveryRules::Mvfst, true, false),
+        ] {
+            for (early_ack, persistent) in [(true, earlier), (false, same)] {
+                let mut r = recovery_under(rules, Side::Server, t0);
+                send_one(&mut r, Space::Data, t0);
+                ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0 + 100 * MS);
+                for at in [1000, 1010] {
+                    send_one(&mut r, Space::Data, t0 + at * MS);
+                }
+                if early_ack {
+                    // An ACK frame of 2 at 1110 ms: 1 is one number below it and 110 ms old, so
+                    // it is not lost.
+                    let outcome = ack(
+                        &mut r,
+                        Space::Data,
+                        &[2..=2],
+                        Duration::ZERO,
+                        t0 + 1110 * MS,
+                    );
+                    assert_eq!(outcome.loss.lost_packets, 0, "{rules:?}");
+                }
+                for at in [2000, 2040, 2045, 2050] {
+                    send_one(&mut r, Space::Data, t0 + at * MS);
+                }
+                let ranges: &[RangeInclusive<u64>] =
+                    if early_ack { &[6..=6] } else { &[6..=6, 2..=2] };
+                let outcome = ack(&mut r, Space::Data, ranges, Duration::ZERO, t0 + 2150 * MS);
+                assert_eq!(
+                    outcome.loss.lost_packets, 2,
+                    "{rules:?}, early ACK {early_ack}"
+                );
+                assert_eq!(
+                    outcome.loss.persistent_congestion, persistent,
+                    "{rules:?}, early ACK {early_ack}"
+                );
+            }
         }
     }
 

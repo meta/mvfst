@@ -55,6 +55,7 @@ use mvfstr_proto::Endpoint;
 use mvfstr_proto::EndpointConfig;
 use mvfstr_proto::InlineSealer;
 use mvfstr_proto::Inputs;
+use mvfstr_proto::LossRecoveryRules;
 use mvfstr_proto::PacketDrop;
 use mvfstr_proto::Random;
 use mvfstr_proto::ReceiveTimestamps;
@@ -1275,8 +1276,22 @@ fn census_bulk_receive_with_consume_in_batches_of_64() {
 
 #[test]
 fn census_a_loss_and_retransmit_cycle_allocates_nothing() {
+    loss_and_retransmit_census(TransportConfig::builder);
+}
+
+#[test]
+fn census_a_loss_and_retransmit_cycle_under_mvfst_rules_allocates_nothing() {
+    // Under these rules each ACK frame also records what it newly acknowledges, in a buffer the
+    // connection reserves once.
+    loss_and_retransmit_census(|| {
+        TransportConfig::builder().loss_recovery_rules(LossRecoveryRules::Mvfst)
+    });
+}
+
+/// Runs the census of a loss and retransmit cycle on a connection built from `transport()`.
+fn loss_and_retransmit_census(transport: impl Fn() -> TransportConfigBuilder) {
     for mask in CENSUS_MASKS {
-        let mut pair = connected(census_config());
+        let mut pair = connected(census_config_with(transport()));
         // The losses run through the warm-up and the counted packets.
         lose_one_in_100(&mut pair);
         pair.server.conn_mut().set_tap_mask(mask);

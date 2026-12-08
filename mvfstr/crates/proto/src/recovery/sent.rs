@@ -311,13 +311,19 @@ struct AckWalk {
     /// `Instant` is built once, when the walk ends.
     largest_new: Option<(u64, u64)>,
     largest_new_eliciting: Option<u64>,
+    /// Whether the walk records the send time hull of each range.
+    records_hulls: bool,
+    /// The earliest and latest send time offsets of the ack-eliciting packets sent on the current
+    /// path that the current range newly acknowledged, if it acknowledged any.
+    range_hull: Option<(u64, u64)>,
 }
 
 /// The thresholds of one loss detection pass (RFC 9002).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LossParams {
     /// Which packet losses are measured from (the loss reference): the largest acknowledged, or
-    /// under mvfst's rules the largest acknowledged ack-eliciting packet.
+    /// under mvfst's rules the largest acknowledged ack-eliciting packet. Also how persistent
+    /// congestion is judged ([`SentPackets::detect_lost`]).
     pub rules: LossRecoveryRules,
     /// `max(kTimeThreshold * max(smoothed_rtt, latest_rtt), kGranularity)`: packets sent this
     /// long before `now` are lost once a later packet is acknowledged.
@@ -326,11 +332,12 @@ pub struct LossParams {
     pub time_dividend: u32,
     /// kPacketThreshold: packets this many numbers below the loss reference are lost.
     pub packet_threshold: u64,
-    /// When the first RTT sample was taken. Only packets sent after it count toward persistent
-    /// congestion, as RFC 9002 recommends.
+    /// When the first RTT sample was taken. Under RFC 9002's rules, only packets sent after it
+    /// count toward persistent congestion, as RFC 9002 recommends.
     pub first_rtt_sample: Option<Instant>,
-    /// The persistent congestion duration (RFC 9002).
-    pub persistent_congestion: Duration,
+    /// The persistent congestion duration (RFC 9002): three PTOs on an acknowledgment after the
+    /// first RTT sample, `None` otherwise.
+    pub persistent_congestion: Option<Duration>,
 }
 
 /// What one loss detection pass declared lost.
@@ -357,7 +364,8 @@ pub struct LossSummary {
     /// which starts a congestion event (RFC 9002); losses on another path do not.
     pub largest_lost_sent: Option<Instant>,
     /// Whether the lost packets that went on the current path establish persistent congestion
-    /// (RFC 9002).
+    /// (RFC 9002); never for a pass without a duration ([`LossParams::persistent_congestion`]),
+    /// such as a loss timer pass.
     pub persistent_congestion: bool,
 }
 
@@ -565,6 +573,8 @@ impl SentPackets {
     pub(crate) const SHRINK_ABOVE: usize = 512;
     /// The capacity, in entries, that the rings of an emptied space shrink to.
     pub(crate) const SHRINK_TO: usize = 256;
+    /// The most send time intervals [`SentPackets::on_ack`] records for one ACK frame.
+    pub(crate) const ACKED_SPANS: usize = 8;
 
     /// Creates an empty ring whose first packet will be `first_pn`. Times are kept as offsets
     /// from `epoch`, which should be no later than the first packet is sent.
@@ -712,12 +722,17 @@ impl SentPackets {
     /// largest acknowledged every record is visited; at or below it only the holes are, so ACK
     /// frames repeating old ranges cost little even while a lost packet pins the ring. Packets
     /// acknowledged after being declared lost that were sent before `reorder_sent_from` do not
-    /// count toward [`AckSummary::spurious_reorder`]; `None` counts them all.
+    /// count toward [`AckSummary::spurious_reorder`]; `None` counts them all. When `acked` is
+    /// given, each range that newly acknowledges an ack-eliciting packet sent on the current path
+    /// appends the earliest and latest send times of those packets, as nanoseconds from the
+    /// ring's epoch, in range order. Past eight intervals a range widens the last one to cover
+    /// both. With `None` the walk does not record them.
     pub fn on_ack<I>(
         &mut self,
         ranges: I,
         now: Instant,
         reorder_sent_from: Option<Instant>,
+        mut acked: Option<&mut Vec<(u64, u64)>>,
         mut on_event: impl FnMut(PacketEvent<'_>),
     ) -> Result<AckSummary, AckError>
     where
@@ -725,6 +740,7 @@ impl SentPackets {
     {
         let mut walk = AckWalk {
             reorder_from: reorder_sent_from.map_or(0, |t| self.offset(t)),
+            records_hulls: acked.is_some(),
             ..AckWalk::default()
         };
         let mut frame_largest = None;
@@ -762,6 +778,27 @@ impl SentPackets {
                     }
                 }
                 self.holes.drain(first..end);
+            }
+            // Every packet inside the range is acknowledged, so while send times follow packet
+            // numbers the range's hull overlaps a span of lost packets exactly when a packet that
+            // the range newly acknowledged was sent inside it. A connection's do: it records each
+            // packet at its run's release, and its pacer never releases a run before the previous
+            // one. Where a caller's send times do not follow packet numbers, the hull can only
+            // overlap more, which may withhold persistent congestion but never declares it.
+            if let Some((start, end)) = walk.range_hull.take()
+                && let Some(acked) = acked.as_deref_mut()
+            {
+                if acked.len() < Self::ACKED_SPANS {
+                    acked.push((start, end));
+                } else if let Some(last) = acked.last_mut() {
+                    // Past the cap a range joins the last interval as the hull of both. Ranges
+                    // come largest first, so its times are lower and the start must move too. A
+                    // wider interval can only overlap more spans of lost packets, so it may
+                    // withhold persistent congestion but never declares it where one interval per
+                    // range would not.
+                    last.0 = last.0.min(start);
+                    last.1 = last.1.max(end);
+                }
             }
         }
         if let Some(largest) = frame_largest
@@ -835,6 +872,13 @@ impl SentPackets {
                 walk.eliciting_acked |= pkt.flags.contains(SentFlags::ACK_ELICITING);
                 if pkt.flags.contains(SentFlags::ACK_ELICITING) {
                     walk.largest_new_eliciting = walk.largest_new_eliciting.max(Some(pkt.pn));
+                    if walk.records_hulls && self.on_path(&pkt) {
+                        let (start, end) = walk
+                            .range_hull
+                            .get_or_insert((pkt.time_sent, pkt.time_sent));
+                        *start = (*start).min(pkt.time_sent);
+                        *end = (*end).max(pkt.time_sent);
+                    }
                 }
                 #[cfg(test)]
                 {
@@ -884,11 +928,14 @@ impl SentPackets {
 
     /// Declares lost every outstanding packet below the loss reference ([`LossParams::rules`])
     /// that passed the packet or time threshold (RFC 9002), reporting each to `on_event`, and sets
-    /// [`SentPackets::loss_time`] for the earliest one that has not yet.
+    /// [`SentPackets::loss_time`] for the earliest one that has not yet. Under mvfst's rules,
+    /// `acked` holds the intervals that [`SentPackets::on_ack`] recorded for the ACK frame the
+    /// pass follows, and an interval that overlaps the span of the lost packets breaks it.
     pub fn detect_lost(
         &mut self,
         now: Instant,
         params: &LossParams,
+        acked: &[(u64, u64)],
         mut on_event: impl FnMut(PacketEvent<'_>),
     ) -> LossSummary {
         let mut summary = LossSummary::default();
@@ -908,13 +955,19 @@ impl SentPackets {
         // Packets sent at or before this are lost by time; `None` while `now` is too close to
         // the epoch for any to be.
         let lost_send_time = now_offset.checked_sub(loss_delay);
-        // Persistent congestion: a run of lost ack-eliciting packets, sent on the current path
-        // after the first RTT sample, where the peer did not acknowledge any packet between its
-        // ends. Only this space is considered, as RFC 9002 allows. A lost packet sent on another
-        // path does not join a run, and does not break one either.
+        // Persistent congestion is judged only by a pass with a duration, which loss recovery gives
+        // a pass on an acknowledgment and never a loss timer pass. Under RFC 9002's rules it needs
+        // a run of lost ack-eliciting packets sent after the first RTT sample, where the peer did
+        // not acknowledge any packet between its ends, longer than the duration. Under mvfst's
+        // rules the span runs from the earliest to the latest send time of every ack-eliciting
+        // packet that this pass declares lost, needs at least the duration, and breaks only at a
+        // packet that the same ACK newly acknowledged inside it (`acked`). Under both, a lost
+        // packet sent on another path neither joins nor breaks a span, and only this space is
+        // considered, as RFC 9002 allows.
         let pc_after = params.first_rtt_sample.map(|t| self.offset(t));
-        let pc_duration = duration_nanos(params.persistent_congestion);
+        let pc_duration = params.persistent_congestion.map(duration_nanos);
         let mut run: Option<(u64, u64)> = None;
+        let mut lost_span: Option<(u64, u64)> = None;
         // Below the largest acknowledged only holes can be outstanding, and only from
         // `loss_scan_from` on. A gap between two holes is an acknowledged packet.
         let front = self.pkts.front().map_or(self.next_pn, |p| p.pn);
@@ -955,13 +1008,26 @@ impl SentPackets {
                     summary.lost_by_time += u32::from(by_time);
                     summary.lost_by_reorder += u32::from(by_reorder);
                 }
-                if pkt.flags.contains(SentFlags::ACK_ELICITING)
+                if let Some(pc_duration) = pc_duration
+                    && pkt.flags.contains(SentFlags::ACK_ELICITING)
                     && self.on_path(&pkt)
-                    && pc_after.is_some_and(|after| pkt.time_sent > after)
                 {
-                    let (start, _) = *run.get_or_insert((pkt.time_sent, pkt.time_sent));
-                    run = Some((start, pkt.time_sent));
-                    summary.persistent_congestion |= pkt.time_sent - start > pc_duration;
+                    match params.rules {
+                        LossRecoveryRules::Rfc9002 => {
+                            if pc_after.is_some_and(|after| pkt.time_sent > after) {
+                                let (start, _) = *run.get_or_insert((pkt.time_sent, pkt.time_sent));
+                                run = Some((start, pkt.time_sent));
+                                summary.persistent_congestion |=
+                                    pkt.time_sent - start > pc_duration;
+                            }
+                        }
+                        LossRecoveryRules::Mvfst => {
+                            let (start, end) =
+                                lost_span.get_or_insert((pkt.time_sent, pkt.time_sent));
+                            *start = (*start).min(pkt.time_sent);
+                            *end = (*end).max(pkt.time_sent);
+                        }
+                    }
                 }
                 let mut view = self.view(i);
                 if by_time {
@@ -978,6 +1044,10 @@ impl SentPackets {
             }
         }
         self.loss_scan_from = scan_from;
+        if let (Some(pc_duration), Some((start, end))) = (pc_duration, lost_span) {
+            summary.persistent_congestion = end - start >= pc_duration
+                && !acked.iter().any(|&(lo, hi)| lo <= end && hi >= start);
+        }
         summary
     }
 
@@ -1508,7 +1578,7 @@ mod tests {
         reorder_sent_from: Option<Instant>,
     ) -> Result<(AckSummary, Vec<Event>), AckError> {
         let mut events = Vec::new();
-        let summary = s.on_ack(ranges.iter().cloned(), now, reorder_sent_from, |e| {
+        let summary = s.on_ack(ranges.iter().cloned(), now, reorder_sent_from, None, |e| {
             events.push(event(&e))
         })?;
         events.sort_by_key(|e| e.1);
@@ -1635,7 +1705,7 @@ mod tests {
     ) -> (AckSummary, u64) {
         let before = s.instants.get();
         let summary = s
-            .on_ack(ranges.iter().cloned(), now, None, |e| {
+            .on_ack(ranges.iter().cloned(), now, None, None, |e| {
                 let (PacketEvent::Acked(p) | PacketEvent::AckedAfterLoss(p) | PacketEvent::Lost(p)) =
                     &e;
                 std::hint::black_box((p.flags, p.frames()));
@@ -1753,13 +1823,13 @@ mod tests {
             time_dividend: 9,
             packet_threshold: 3,
             first_rtt_sample: None,
-            persistent_congestion: Duration::from_secs(3600),
+            persistent_congestion: Some(Duration::from_secs(3600)),
         }
     }
 
     fn detect(s: &mut SentPackets, now: Instant, params: &LossParams) -> (LossSummary, Vec<Event>) {
         let mut events = Vec::new();
-        let summary = s.detect_lost(now, params, |e| events.push(event(&e)));
+        let summary = s.detect_lost(now, params, &[], |e| events.push(event(&e)));
         (summary, events)
     }
 
@@ -1821,7 +1891,7 @@ mod tests {
         };
         let mut lost = Vec::new();
         let mut pass = |s: &mut SentPackets, now| {
-            s.detect_lost(now, &params, |e| {
+            s.detect_lost(now, &params, &[], |e| {
                 if let PacketEvent::Lost(p) = e {
                     lost.push((p.pn, p.timeout_dividend, p.reorder_distance));
                 }
@@ -2212,7 +2282,7 @@ mod tests {
             time_dividend: 9,
             packet_threshold: 3,
             first_rtt_sample: Some(t0 + unit * first_sample / 10),
-            persistent_congestion: 6 * unit,
+            persistent_congestion: Some(6 * unit),
         };
         let (summary, _) = detect(&mut s, t0 + unit * 122 / 10, &params);
         summary
@@ -2231,6 +2301,246 @@ mod tests {
         let summary = rfc_9002_example(9, &[5..=5]);
         assert_eq!(summary.lost_packets, 6);
         assert!(!summary.persistent_congestion);
+    }
+
+    const SEC: Duration = Duration::from_secs(1);
+
+    /// Builds a ring holding ack-eliciting 1,200-byte packets `0..`, packet `pn` sent `sent[pn]`
+    /// after `t0`.
+    fn ring_sent_at(t0: Instant, sent: &[Duration]) -> SentPackets {
+        let mut s = SentPackets::new(t0, 0);
+        for (pn, &at) in (0..).zip(sent) {
+            s.push_frame(stream_frame(1000 * pn));
+            s.on_sent(pn, t0 + at, 1200, ELICITING, pn).unwrap();
+        }
+        s
+    }
+
+    /// Loss detection under `rules` with a persistent congestion duration of 3 s and the first RTT
+    /// sample 500 ms after `t0`. The loss delay of an hour leaves losses to the packet threshold of
+    /// 3.
+    fn pc_params(rules: LossRecoveryRules, t0: Instant) -> LossParams {
+        LossParams {
+            rules,
+            first_rtt_sample: Some(t0 + 500 * MS),
+            persistent_congestion: Some(3 * SEC),
+            ..params(Duration::from_secs(3600))
+        }
+    }
+
+    /// Applies one ACK frame to `s` as a connection under `params.rules` does, then runs loss
+    /// detection at the same instant: under mvfst's rules the ACK records what it newly
+    /// acknowledges into `acked`, cleared first, and loss detection reads it. Returns what loss
+    /// detection declared and the packets it declared lost.
+    fn ack_and_detect(
+        s: &mut SentPackets,
+        ranges: &[RangeInclusive<u64>],
+        now: Instant,
+        params: &LossParams,
+        acked: &mut Vec<(u64, u64)>,
+    ) -> (LossSummary, Vec<u64>) {
+        acked.clear();
+        let recording = (params.rules == LossRecoveryRules::Mvfst).then_some(&mut *acked);
+        s.on_ack(ranges.iter().cloned(), now, None, recording, |_| {})
+            .unwrap();
+        let mut lost = Vec::new();
+        let summary = s.detect_lost(now, params, acked.as_slice(), |e| {
+            if let PacketEvent::Lost(p) = e {
+                lost.push(p.pn);
+            }
+        });
+        (summary, lost)
+    }
+
+    #[test]
+    fn a_lost_span_of_exactly_the_duration_is_persistent_congestion_only_under_mvfst_rules() {
+        let t0 = crate::recovery::test_epoch();
+        // Packet 0 is sent at 1 s and packet 1 `span` later; 2, 3 and 4 follow at 4.1, 4.2 and
+        // 4.3 s. The ACK of 4 at 4.4 s declares 0 and 1 lost by the packet threshold (4 >= 1 + 3,
+        // and 4 < 2 + 3), both sent after the first RTT sample at 0.5 s. The duration is 3 s.
+        let just = Duration::from_micros(1);
+        for (rules, span, persistent) in [
+            // RFC 9002 requires the span to exceed the duration.
+            (LossRecoveryRules::Rfc9002, 3 * SEC, false),
+            (LossRecoveryRules::Rfc9002, 3 * SEC + just, true),
+            // mvfst accepts a span equal to it. 4, newly acknowledged, was sent after the span.
+            (LossRecoveryRules::Mvfst, 3 * SEC, true),
+            (LossRecoveryRules::Mvfst, 3 * SEC - just, false),
+        ] {
+            let mut s = ring_sent_at(t0, &[SEC, SEC + span, 4100 * MS, 4200 * MS, 4300 * MS]);
+            let params = pc_params(rules, t0);
+            let mut acked = Vec::new();
+            let (summary, lost) =
+                ack_and_detect(&mut s, &[4..=4], t0 + 4400 * MS, &params, &mut acked);
+            assert_eq!(lost, [0, 1], "{rules:?}, {span:?}");
+            assert_eq!(
+                summary.persistent_congestion, persistent,
+                "{rules:?}, {span:?}"
+            );
+        }
+    }
+
+    /// The packets of the span tests: 0 at 1 s, 1 at 4 s, 2 at 8 s, and 3, 4 and 5 at 9, 9.5 and
+    /// 10 s.
+    fn span_ring(t0: Instant) -> SentPackets {
+        ring_sent_at(t0, &[SEC, 4 * SEC, 8 * SEC, 9 * SEC, 9500 * MS, 10 * SEC])
+    }
+
+    #[test]
+    fn a_packet_acknowledged_earlier_inside_the_span_breaks_persistent_congestion_only_under_rfc_9002_rules()
+     {
+        let t0 = crate::recovery::test_epoch();
+        // The ACK of 1 at 4.1 s declares nothing (1 < 0 + 3). The ACK of 5 at 10.1 s declares 0 and
+        // 2 lost (5 >= 2 + 3, and 5 < 3 + 3), a span from 1 to 8 s, 7 s, against a duration of 3 s.
+        for (rules, persistent) in [
+            // The acknowledged 1 lies between them, so they are not one run.
+            (LossRecoveryRules::Rfc9002, false),
+            // Only a packet the same ACK newly acknowledges breaks the span, and 5 was sent after
+            // it.
+            (LossRecoveryRules::Mvfst, true),
+        ] {
+            let mut s = span_ring(t0);
+            let params = pc_params(rules, t0);
+            let mut acked = Vec::new();
+            let (_, lost) = ack_and_detect(&mut s, &[1..=1], t0 + 4100 * MS, &params, &mut acked);
+            assert!(lost.is_empty(), "{rules:?}: {lost:?}");
+            let (summary, lost) =
+                ack_and_detect(&mut s, &[5..=5], t0 + 10_100 * MS, &params, &mut acked);
+            assert_eq!(lost, [0, 2], "{rules:?}");
+            assert_eq!(summary.persistent_congestion, persistent, "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn under_mvfst_rules_a_packet_this_ack_acknowledges_inside_the_span_prevents_persistent_congestion()
+     {
+        let t0 = crate::recovery::test_epoch();
+        let ns = duration_nanos;
+        let params = pc_params(LossRecoveryRules::Mvfst, t0);
+        // One ACK at 10.1 s acknowledges 5 and 1. It declares 0 and 2 lost, a span from 1 to 8 s,
+        // and 1 was sent inside it, at 4 s.
+        let mut s = span_ring(t0);
+        let mut acked = Vec::new();
+        let (summary, lost) = ack_and_detect(
+            &mut s,
+            &[5..=5, 1..=1],
+            t0 + 10_100 * MS,
+            &params,
+            &mut acked,
+        );
+        assert_eq!(lost, [0, 2]);
+        assert_eq!(
+            acked,
+            [(ns(10 * SEC), ns(10 * SEC)), (ns(4 * SEC), ns(4 * SEC))]
+        );
+        assert!(!summary.persistent_congestion, "1 was sent inside the span");
+        // One ACK at 10.1 s acknowledges 5 and 3. It declares 0, 1 and 2 lost (5 >= 2 + 3), the
+        // same span, and 3 was sent after it, at 9 s.
+        let mut s = span_ring(t0);
+        let (summary, lost) = ack_and_detect(
+            &mut s,
+            &[5..=5, 3..=3],
+            t0 + 10_100 * MS,
+            &params,
+            &mut acked,
+        );
+        assert_eq!(lost, [0, 1, 2]);
+        assert_eq!(
+            acked,
+            [(ns(10 * SEC), ns(10 * SEC)), (ns(9 * SEC), ns(9 * SEC))]
+        );
+        assert!(summary.persistent_congestion, "3 was sent after the span");
+    }
+
+    #[test]
+    fn under_mvfst_rules_newly_acknowledged_packets_beyond_the_interval_capacity_still_prevent_persistent_congestion()
+     {
+        let t0 = crate::recovery::test_epoch();
+        let ns = duration_nanos;
+        // Only the time threshold declares losses here: a loss delay of 1 s, and a packet threshold
+        // of 100.
+        let params = LossParams {
+            loss_delay: SEC,
+            packet_threshold: 100,
+            ..pc_params(LossRecoveryRules::Mvfst, t0)
+        };
+        // 0 at 0 s, 1 at 1 s, 2 at 4 s, then 3-19 from 10 s, 1 ms apart.
+        let sent_at = |pn: u64| match pn {
+            0 => Duration::ZERO,
+            1 => SEC,
+            2 => 4 * SEC,
+            _ => 10 * SEC + (pn - 3) as u32 * MS,
+        };
+        let sent: Vec<_> = (0..20).map(sent_at).collect();
+        let mut s = ring_sent_at(t0, &sent);
+        // At 10.1 s, an ACK of nine ranges, largest first. 0 and 2, sent at or before 9.1 s, are
+        // lost by time, a span of 4 s; the holes from 3 to 18 were sent less than 1 s ago.
+        let ranges = [19, 17, 15, 13, 11, 9, 7, 5, 1].map(|pn| pn..=pn);
+        // The buffer may have more room than the eight intervals it holds.
+        let mut acked = Vec::with_capacity(16);
+        let (summary, lost) =
+            ack_and_detect(&mut s, &ranges, t0 + 10_100 * MS, &params, &mut acked);
+        assert_eq!(lost, [0, 2]);
+        // The eight high ranges fill the buffer. The ninth, 1 at 1 s, joins the last interval, 5's,
+        // as the hull of both, which reaches down into the span.
+        let at = |pn| ns(sent_at(pn));
+        let mut expected: Vec<_> = [19, 17, 15, 13, 11, 9, 7].map(|pn| (at(pn), at(pn))).into();
+        expected.push((at(1), at(5)));
+        assert_eq!(acked, expected);
+        // So there is no persistent congestion, as on mvfst, where 1 is among the packets the ACK
+        // acknowledged.
+        assert!(!summary.persistent_congestion);
+    }
+
+    #[test]
+    fn under_mvfst_rules_an_ack_records_the_send_time_hull_of_each_range_it_newly_acknowledges() {
+        let t0 = crate::recovery::test_epoch();
+        let ns = |pn: u64| duration_nanos(pn as u32 * MS);
+        // Ack-eliciting 0-7, then ACK-only 8 and 9, each sent `pn` ms after `t0`.
+        let mut s = ring(t0, 8);
+        for pn in 8..10 {
+            s.push_frame(SentFrame::Ack { largest: pn });
+            s.on_sent(pn, t0 + pn as u32 * MS, 40, SentFlags::empty(), pn)
+                .unwrap();
+        }
+        let mut acked = Vec::new();
+        s.on_ack([5..=5, 2..=2], t0 + 20 * MS, None, Some(&mut acked), |_| {})
+            .unwrap();
+        assert_eq!(acked, [(ns(5), ns(5)), (ns(2), ns(2))]);
+        // The range of 9 newly acknowledges only an ACK-only packet: no interval. The walk of the
+        // range from 2 to 8 visits 6, 7 and the ACK-only 8 above the previous largest
+        // acknowledged, then the holes 3 and 4 below it; 2 and 5 were acknowledged before. Its
+        // interval spans the ack-eliciting packets it newly acknowledges, from 3 to 7, in whatever
+        // order the walk met them.
+        acked.clear();
+        s.on_ack([9..=9, 2..=8], t0 + 21 * MS, None, Some(&mut acked), |_| {})
+            .unwrap();
+        assert_eq!(acked, [(ns(3), ns(7))]);
+    }
+
+    #[test]
+    fn a_pass_without_a_persistent_congestion_duration_declares_none() {
+        let t0 = crate::recovery::test_epoch();
+        // The ACK of 4 at 5.4 s declares 0 and 1 lost, sent at 1 and 5 s after the first RTT
+        // sample: with the duration of 3 s that is persistent congestion under both rules, and
+        // without a duration it is not.
+        for rules in [LossRecoveryRules::Rfc9002, LossRecoveryRules::Mvfst] {
+            for (duration, persistent) in [(Some(3 * SEC), true), (None, false)] {
+                let mut s = ring_sent_at(t0, &[SEC, 5 * SEC, 5100 * MS, 5200 * MS, 5300 * MS]);
+                let params = LossParams {
+                    persistent_congestion: duration,
+                    ..pc_params(rules, t0)
+                };
+                let mut acked = Vec::new();
+                let (summary, lost) =
+                    ack_and_detect(&mut s, &[4..=4], t0 + 5400 * MS, &params, &mut acked);
+                assert_eq!(lost, [0, 1], "{rules:?}, {duration:?}");
+                assert_eq!(
+                    summary.persistent_congestion, persistent,
+                    "{rules:?}, {duration:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2714,7 +3024,7 @@ mod tests {
         // event or establish persistent congestion, even in a run long enough to.
         let params = LossParams {
             first_rtt_sample: Some(t0),
-            persistent_congestion: Duration::from_micros(500),
+            persistent_congestion: Some(Duration::from_micros(500)),
             ..params(Duration::from_secs(1))
         };
         ack(&mut s, &[8..=8], t0 + 60 * MS).unwrap();
@@ -2801,7 +3111,8 @@ mod tests {
             s.push_frame(SentFrame::Ping);
             s.on_sent(pn, at, 1200, ELICITING, pn).unwrap();
             if pn >= 10 {
-                s.on_ack([pn - 10..=pn - 10], at, None, |_| {}).unwrap();
+                s.on_ack([pn - 10..=pn - 10], at, None, None, |_| {})
+                    .unwrap();
                 s.prune(at);
             }
             if pn == 100 {

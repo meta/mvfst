@@ -42,6 +42,7 @@ use crate::CreditDue;
 use crate::DatagramSize;
 use crate::DropReason;
 use crate::InlineSealer;
+use crate::LossRecoveryRules;
 use crate::Release;
 use crate::SendOrder;
 use crate::Stop;
@@ -249,8 +250,15 @@ const BLACKOUT: Loss = Loss::Seeded {
 
 #[test]
 fn persistent_congestion_collapses_the_window_to_the_minimum() {
-    for cc in CONTROLLERS {
-        let client = config(|c| c.congestion_control(cc).min_window(4));
+    for (rules, cc) in [LossRecoveryRules::Rfc9002, LossRecoveryRules::Mvfst]
+        .into_iter()
+        .flat_map(|rules| CONTROLLERS.map(|cc| (rules, cc)))
+    {
+        let client = config(|c| {
+            c.congestion_control(cc)
+                .min_window(4)
+                .loss_recovery_rules(rules)
+        });
         let (_, mut pair) = handshake(setup(client).pair());
         let mut bulk = Bulk::start(&mut pair, 8 << 20);
         let until = pair.now + RTT;
@@ -272,11 +280,18 @@ fn persistent_congestion_collapses_the_window_to_the_minimum() {
         // grows in slow start by the two PTO probes the ACK acknowledges.
         assert!(
             (4 * 1200..=6 * 1200).contains(&smallest),
-            "{cc:?}: smallest window {smallest}"
+            "{rules:?}, {cc:?}: smallest window {smallest}"
         );
+        // Under both rules persistent congestion is judged only on an acknowledgment. The server
+        // receives nothing in the blackout, so no ACK raises the largest acknowledged above the
+        // packets sent before it, and the client's loss timer has nothing to declare. The first ACK
+        // after it acknowledges the probes that got through and declares lost every earlier
+        // packet: those sent in the blackout, a span far longer than three PTOs, with no packet
+        // acknowledged between them. Under mvfst's rules no packet that ACK acknowledges was sent
+        // inside that span either. So that one ACK establishes persistent congestion under both.
         let counters = pair.client.conn_mut().take_counters();
-        assert_eq!(counters.persistent_congestion, 1, "{cc:?}");
-        assert!(counters.ptos > 0, "{cc:?}");
+        assert_eq!(counters.persistent_congestion, 1, "{rules:?}, {cc:?}");
+        assert!(counters.ptos > 0, "{rules:?}, {cc:?}");
     }
 }
 
