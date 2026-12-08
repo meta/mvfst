@@ -683,6 +683,7 @@ pub struct TransportConfig {
     max_window: u32,
     initial_rtt: Duration,
     time_threshold: (u32, u32),
+    packet_threshold: u32,
     adaptive_packet_threshold: bool,
     active_connection_id_limit: u64,
     key_update: KeyUpdatePolicy,
@@ -745,7 +746,8 @@ impl Default for TransportConfig {
             min_window: 2,
             max_window: 2000,
             initial_rtt: Duration::from_millis(333),
-            time_threshold: (5, 4),
+            time_threshold: (9, 8),
+            packet_threshold: 3,
             adaptive_packet_threshold: true,
             active_connection_id_limit: 2,
             key_update: KeyUpdatePolicy::default(),
@@ -912,6 +914,14 @@ impl TransportConfig {
     /// max(smoothed RTT, latest RTT).
     pub fn time_threshold(&self) -> (u32, u32) {
         self.time_threshold
+    }
+
+    /// Returns kPacketThreshold: a packet this many numbers below the largest acknowledged is lost
+    /// (RFC 9002). At least 3; default 3, as RFC 9002 recommends. mvfst's threshold of 3, which the
+    /// distance must exceed there, is 4 here. With `adaptive_packet_threshold`, a connection raises
+    /// it past the distance of each spurious reordering loss.
+    pub fn packet_threshold(&self) -> u32 {
+        self.packet_threshold
     }
 
     /// Returns whether a packet that proves to be lost spuriously after loss detection declared
@@ -1183,9 +1193,18 @@ impl TransportConfigBuilder {
 
     /// Sets the time threshold of loss detection: a packet sent before a later one that was
     /// acknowledged is lost once it is `numerator / denominator` of max(smoothed RTT, latest RTT)
-    /// old. Both terms non-zero. Default 5/4, as in mvfst; RFC 9002 recommends 9/8.
+    /// old. Both terms non-zero. Default 9/8, as RFC 9002 recommends; mvfst waits 5/4.
     pub fn time_threshold(mut self, numerator: u32, denominator: u32) -> Self {
         self.config.time_threshold = (numerator, denominator);
+        self
+    }
+
+    /// Sets kPacketThreshold: a packet this many numbers below the largest acknowledged is lost
+    /// (RFC 9002). At least 3; default 3, as RFC 9002 recommends. mvfst's threshold of 3, which the
+    /// distance must exceed there, is 4 here. With `adaptive_packet_threshold`, a connection raises
+    /// it past the distance of each spurious reordering loss.
+    pub fn packet_threshold(mut self, threshold: u32) -> Self {
+        self.config.packet_threshold = threshold;
         self
     }
 
@@ -1435,6 +1454,7 @@ impl TransportConfigBuilder {
             c.time_threshold.0 > 0 && c.time_threshold.1 > 0,
             "time_threshold",
         )?;
+        check(c.packet_threshold >= 3, "packet_threshold")?;
         check(
             (2..=TransportConfig::MAX_ACTIVE_CONNECTION_ID_LIMIT)
                 .contains(&c.active_connection_id_limit),
@@ -2552,13 +2572,14 @@ mod tests {
     }
 
     #[test]
-    fn the_time_threshold_defaults_to_mvfsts_five_quarters_and_refuses_a_zero_term() {
-        assert_eq!(TransportConfig::default().time_threshold(), (5, 4));
+    fn the_time_threshold_defaults_to_rfc_9002s_nine_eighths_and_refuses_a_zero_term() {
+        assert_eq!(TransportConfig::default().time_threshold(), (9, 8));
+        // mvfst's 5/4 goes through the setting.
         let config = TransportConfig::builder()
-            .time_threshold(3, 2)
+            .time_threshold(5, 4)
             .build()
             .unwrap();
-        assert_eq!(config.time_threshold(), (3, 2));
+        assert_eq!(config.time_threshold(), (5, 4));
         for (numerator, denominator) in [(0, 4), (5, 0)] {
             assert_eq!(
                 TransportConfig::builder()
@@ -2566,6 +2587,27 @@ mod tests {
                     .build(),
                 Err(out_of_range("time_threshold")),
                 "{numerator}/{denominator}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_packet_threshold_defaults_to_rfc_9002s_three_and_refuses_less() {
+        assert_eq!(TransportConfig::default().packet_threshold(), 3);
+        // mvfst's threshold under the RFC's rule goes through the setting.
+        let config = TransportConfig::builder()
+            .packet_threshold(4)
+            .build()
+            .unwrap();
+        assert_eq!(config.packet_threshold(), 4);
+        // RFC 9002 says a threshold SHOULD NOT be less than 3, and loss recovery refuses one.
+        for threshold in [2, 0] {
+            assert_eq!(
+                TransportConfig::builder()
+                    .packet_threshold(threshold)
+                    .build(),
+                Err(out_of_range("packet_threshold")),
+                "{threshold}"
             );
         }
     }

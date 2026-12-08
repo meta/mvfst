@@ -1065,11 +1065,14 @@ fn ack_to_client(pair: &mut Pair, now: Instant, ahead: u64, acked: RangeInclusiv
 }
 
 #[test]
-fn a_client_that_follows_a_retry_keeps_its_configured_time_threshold() {
+fn a_client_that_follows_a_retry_keeps_its_configured_loss_thresholds() {
     const SECRET: [u8; 32] = [0x42; 32];
     let setup = Setup {
         client_transport: transport(|builder| {
-            builder.time_threshold(3, 2).adaptive_packet_threshold(true)
+            builder
+                .time_threshold(3, 2)
+                .packet_threshold(5)
+                .adaptive_packet_threshold(true)
         }),
         ..Setup::default()
     };
@@ -1125,21 +1128,22 @@ fn a_client_that_follows_a_retry_keeps_its_configured_time_threshold() {
         "the first PING waits 3/2 of {rtt:?}"
     );
 
-    // The rebuilt recovery starts at mvfst's packet threshold and adapts as configured: a PING
-    // lost 4 below the largest acknowledged and acknowledged late raises the threshold to 5.
-    assert_eq!(client.recovery.packet_threshold(), 4);
+    // The rebuilt recovery starts at the configured packet threshold and adapts as configured: a
+    // PING lost 5 below the largest acknowledged and acknowledged late raises the threshold one
+    // past that distance, to 6.
+    assert_eq!(client.recovery.packet_threshold(), 5);
     let ms = Duration::from_millis(1);
     let at = sent + 2 * ms;
     let lost = client_ping(&mut pair, at);
-    for _ in 0..4 {
+    for _ in 0..5 {
         client_ping(&mut pair, at);
     }
-    ack_to_client(&mut pair, at + ms, 1, lost + 1..=lost + 4);
+    ack_to_client(&mut pair, at + ms, 1, lost + 1..=lost + 5);
     pair.client.conn_mut().take_counters();
-    ack_to_client(&mut pair, at + 2 * ms, 2, lost..=lost + 4);
+    ack_to_client(&mut pair, at + 2 * ms, 2, lost..=lost + 5);
     let client = pair.client.conn_mut();
     assert_eq!(client.take_counters().spurious_losses, 1);
-    assert_eq!(client.recovery.packet_threshold(), 5);
+    assert_eq!(client.recovery.packet_threshold(), 6);
 }
 
 /// Returns a pair after the handshake and a quiet half second.

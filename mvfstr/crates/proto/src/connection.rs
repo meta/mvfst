@@ -2229,17 +2229,13 @@ impl<P: Prioritizer> Connection<P> {
     }
 }
 
-/// mvfst's reordering threshold of 3, under its rule that a packet is lost only once the largest
-/// acknowledged is more than 3 above it.
-const PACKET_THRESHOLD: u32 = 4;
-
 /// Returns the loss detection settings of a connection with `config`.
 pub(crate) fn recovery_config(config: &TransportConfig) -> RecoveryConfig {
     RecoveryConfig {
         initial_rtt: config.initial_rtt(),
         rate_samples: crate::cc::takes_rate_samples(config.congestion_control()),
         time_threshold: config.time_threshold(),
-        packet_threshold: PACKET_THRESHOLD,
+        packet_threshold: config.packet_threshold(),
         adaptive_packet_threshold: config.adaptive_packet_threshold(),
         ..RecoveryConfig::default()
     }

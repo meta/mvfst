@@ -3004,7 +3004,7 @@ fn loss_and_reordering(mask: u16) {
     // before its retransmission, and one ACK frame then newly acknowledges the retransmission and
     // acknowledges the original after loss.
     let mut same_frame = 0;
-    for seed in 7..10 {
+    for seed in 15..18 {
         let mut config = Setup::default().pair();
         config.seed = seed;
         config.to_client.jitter = 30 * MS;

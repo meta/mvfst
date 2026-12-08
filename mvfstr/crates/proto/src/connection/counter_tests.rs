@@ -312,15 +312,14 @@ fn a_loss_past_both_thresholds_counts_under_both() {
     let first = server_ping(&mut pair, now);
     server_ping(&mut pair, now);
     server_ping(&mut pair, now);
-    server_ping(&mut pair, now);
     let later = now + Duration::from_secs(1);
     let last = server_ping(&mut pair, later);
-    assert_eq!(last, first + 4);
+    assert_eq!(last, first + 3);
     pair.server.conn_mut().take_counters();
-    // The four earlier packets are a time threshold old, and only the first is four below the
+    // The three earlier packets are a time threshold old, and only the first is three below the
     // packet acknowledged.
     ack_to_server(&mut pair, later + Duration::from_millis(1), 0, last..=last);
-    assert_eq!(losses(&pair.server.conn_mut().take_counters()), (4, 4, 1));
+    assert_eq!(losses(&pair.server.conn_mut().take_counters()), (3, 3, 1));
 }
 
 /// Returns the lifetime losses by time and by reordering in the stats of the server of `pair`,
@@ -434,11 +433,11 @@ fn a_hole_waiting_for_the_time_threshold(pair: &mut Pair) -> (Instant, Duration,
 }
 
 #[test]
-fn a_hole_waits_five_quarters_of_the_rtt_before_it_is_lost_by_time() {
+fn a_hole_waits_nine_eighths_of_the_rtt_before_it_is_lost_by_time() {
     let mut pair = settled();
     let (sent, rtt, at) = a_hole_waiting_for_the_time_threshold(&mut pair);
-    // As mvfst waits, and longer than RFC 9002's 9/8.
-    assert_eq!(at, sent + rtt * 5 / 4);
+    // RFC 9002's recommended 9/8.
+    assert_eq!(at, sent + rtt * 9 / 8);
     let server = pair.server.conn_mut();
     server.on_deadline(at - Duration::from_nanos(1), None);
     assert_eq!(losses(&server.take_counters()), (0, 0, 0), "1 ns early");
@@ -452,7 +451,7 @@ fn a_hole_waits_five_quarters_of_the_rtt_before_it_is_lost_by_time() {
 
 #[test]
 fn the_time_threshold_comes_from_the_transport_config() {
-    for (numerator, denominator) in [(9, 8), (3, 2)] {
+    for (numerator, denominator) in [(5, 4), (3, 2)] {
         let setup = Setup {
             server_transport: TransportConfig::builder()
                 .time_threshold(numerator, denominator)
@@ -480,13 +479,45 @@ fn server_pings(pair: &mut Pair, at: Instant, count: u64) -> u64 {
 }
 
 #[test]
-fn a_fresh_connection_declares_reordering_loss_four_packets_below_the_largest_acknowledged() {
+fn a_fresh_connection_declares_reordering_loss_three_packets_below_the_largest_acknowledged() {
     let mut pair = settled();
     let ms = Duration::from_millis(1);
     let now = pair.now;
     let first = server_pings(&mut pair, now, 4);
     pair.server.conn_mut().take_counters();
-    // mvfst declares the loss only once the largest acknowledged is more than 3 above it.
+    // RFC 9002's packet threshold of 3: the first PING is lost once the largest acknowledged is
+    // 3 above it. Over a 20 ms RTT it is far from the time threshold at both ACKs.
+    ack_to_server(&mut pair, now + ms, 0, first + 1..=first + 2);
+    assert_eq!(
+        losses(&pair.server.conn_mut().take_counters()),
+        (0, 0, 0),
+        "2 below"
+    );
+    ack_to_server(&mut pair, now + 2 * ms, 1, first + 3..=first + 3);
+    assert_eq!(
+        losses(&pair.server.conn_mut().take_counters()),
+        (1, 0, 1),
+        "3 below"
+    );
+}
+
+#[test]
+fn a_packet_threshold_of_four_declares_reordering_loss_four_packets_below_the_largest_acknowledged()
+{
+    // 4 is mvfst's threshold of 3 under mvfst's rule that the largest acknowledged must be more
+    // than 3 above.
+    let setup = Setup {
+        server_transport: TransportConfig::builder()
+            .packet_threshold(4)
+            .build()
+            .unwrap(),
+        ..Setup::default()
+    };
+    let mut pair = settled_with(&setup);
+    let ms = Duration::from_millis(1);
+    let now = pair.now;
+    let first = server_pings(&mut pair, now, 4);
+    pair.server.conn_mut().take_counters();
     ack_to_server(&mut pair, now + ms, 0, first + 1..=first + 3);
     assert_eq!(
         losses(&pair.server.conn_mut().take_counters()),
@@ -505,14 +536,17 @@ fn a_fresh_connection_declares_reordering_loss_four_packets_below_the_largest_ac
 #[test]
 fn a_late_ack_of_a_reordering_loss_raises_the_connections_packet_threshold() {
     let ms = Duration::from_millis(1);
-    for adaptive in [true, false] {
+    for (start, adaptive) in [(3, true), (3, false), (4, true), (4, false)] {
+        let mut builder = TransportConfig::builder().adaptive_packet_threshold(adaptive);
+        // 3 is the default.
+        if start != 3 {
+            builder = builder.packet_threshold(start);
+        }
         let setup = Setup {
-            server_transport: TransportConfig::builder()
-                .adaptive_packet_threshold(adaptive)
-                .build()
-                .unwrap(),
+            server_transport: builder.build().unwrap(),
             ..Setup::default()
         };
+        let case = format!("start {start}, adaptive {adaptive}");
         let mut pair = settled_with(&setup);
         let now = pair.now;
         let lost = server_pings(&mut pair, now, 5);
@@ -521,16 +555,17 @@ fn a_late_ack_of_a_reordering_loss_raises_the_connections_packet_threshold() {
         assert_eq!(
             losses(&pair.server.conn_mut().take_counters()),
             (1, 0, 1),
-            "lost 4 below, adaptive {adaptive}"
+            "lost 4 below, {case}"
         );
         // 1 ms later, well within mvfst's reap age of the packet.
         ack_to_server(&mut pair, now + 2 * ms, 1, lost..=lost + 4);
         let server = pair.server.conn_mut();
-        assert_eq!(server.take_counters().spurious_losses, 1);
+        assert_eq!(server.take_counters().spurious_losses, 1, "{case}");
+        // The raise goes one past the distance the packet was lost at, 4, from either start.
         assert_eq!(
             server.recovery.packet_threshold(),
-            if adaptive { 5 } else { 4 },
-            "adaptive {adaptive}"
+            if adaptive { 5 } else { start },
+            "{case}"
         );
 
         let at = now + 3 * ms;
@@ -538,16 +573,16 @@ fn a_late_ack_of_a_reordering_loss_raises_the_connections_packet_threshold() {
         ack_to_server(&mut pair, at + ms, 2, hole + 1..=hole + 4);
         let four_below = losses(&pair.server.conn_mut().take_counters());
         if !adaptive {
-            assert_eq!(four_below, (1, 0, 1), "a hole 4 below, adaptive off");
+            assert_eq!(four_below, (1, 0, 1), "a hole 4 below, {case}");
             continue;
         }
-        assert_eq!(four_below, (0, 0, 0), "a hole 4 below survives");
+        assert_eq!(four_below, (0, 0, 0), "a hole 4 below survives, {case}");
         let sixth = server_ping(&mut pair, at + ms);
         ack_to_server(&mut pair, at + 2 * ms, 3, sixth..=sixth);
         assert_eq!(
             losses(&pair.server.conn_mut().take_counters()),
             (1, 0, 1),
-            "a hole 5 below is lost"
+            "a hole 5 below is lost, {case}"
         );
     }
 }
@@ -911,11 +946,10 @@ fn crypto_bytes_sent_again_after_a_loss_count_as_a_retransmission() {
     let first = server_ping(&mut pair, now);
     server_ping(&mut pair, now);
     server_ping(&mut pair, now);
-    server_ping(&mut pair, now);
     let last = server_ping(&mut pair, now);
-    assert_eq!(last, first + 4);
+    assert_eq!(last, first + 3);
     pair.server.conn_mut().take_counters();
-    // The first packet, which carried the CRYPTO bytes, is four below the packet acknowledged.
+    // The first packet, which carried the CRYPTO bytes, is three below the packet acknowledged.
     let later = now + Duration::from_millis(1);
     ack_to_server(&mut pair, later, 0, last..=last);
     let server = pair.server.conn_mut();
@@ -1571,8 +1605,7 @@ fn each_form_acknowledges_as_the_plain_ack_with_its_fields() {
     let outcome = |bytes: &dyn Fn(&RangeInclusive<u64>) -> Vec<u8>| {
         let mut server = Server::new(everything());
         let first = *server.sent.start();
-        // The ACK leaves out the first two packets: reordering declares the first lost, and the
-        // second waits for the time threshold.
+        // The ACK leaves out the first two packets, which reordering declares lost.
         assert_eq!(server.receive(&bytes(&(first + 2..=first + 4))), None);
         let stats = server.server().stats();
         let stats = ConnStats {

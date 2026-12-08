@@ -367,10 +367,10 @@ fn send_more(conn: &mut Connection, id: StreamId, len: usize, now: Instant) -> T
 #[test]
 fn an_ack_reaching_back_into_the_recovery_period_grows_the_window_only_for_later_packets() {
     for cc in CONTROLLERS {
-        // The ACK of packet 4 of a flight of five declares packet 0 lost and starts a recovery
-        // period, with 1, 2 and 3 still in flight; packets sent after that fill the window. One
-        // ACK of 1-3 with the later packets grows the window as much as acknowledging 1-3 alone
-        // first, at the same instant, as RFC 9002 ties growth to each packet's send time.
+        // The ACK of packet 3 of a flight of four declares packet 0 lost and starts a recovery
+        // period, with 1 and 2 still in flight; packets sent after that fill the window. One ACK
+        // of 1 and 2 with the later packets grows the window as much as acknowledging 1 and 2
+        // alone first, at the same instant, as RFC 9002 ties growth to each packet's send time.
         let window = |together: bool| {
             let (_, mut pair) = handshake(setup(config(|c| c.congestion_control(cc))).pair());
             pair.run(pair.now + RTT);
@@ -380,8 +380,8 @@ fn an_ack_reaching_back_into_the_recovery_period_grows_the_window_only_for_later
             let (client, server) = (client.conn_mut(), server.conn());
             let id = client.open_stream(Dir::Uni, ORDER).unwrap();
             let first = client.recovery.space(Space::Data).next_pn();
-            send_more(client, id, 5_000, t0);
-            assert_eq!(client.recovery.space(Space::Data).next_pn(), first + 5);
+            send_more(client, id, 4_000, t0);
+            assert_eq!(client.recovery.space(Space::Data).next_pn(), first + 4);
             // Hand-built ACKs from the server, whose packet numbers it never used.
             let pn = server.recovery.space(Space::Data).next_pn() + 10;
             let ack = |range, pn| {
@@ -390,7 +390,7 @@ fn an_ack_reaching_back_into_the_recovery_period_grows_the_window_only_for_later
                 forge.seal(server)
             };
             let cwnd = client.stats().cwnd;
-            let loss = ack(first + 4..=first + 4, pn);
+            let loss = ack(first + 3..=first + 3, pn);
             deliver(client, t0 + rtt, server_addr(), loss);
             assert!(client.stats().cwnd < cwnd, "{cc:?}: packet 0 is lost");
             let after = t0 + rtt + Duration::from_millis(1);
@@ -401,10 +401,10 @@ fn an_ack_reaching_back_into_the_recovery_period_grows_the_window_only_for_later
             if together {
                 deliver(client, at, server_addr(), ack(first + 1..=last, pn + 1));
             } else {
-                // Packet 4 is acknowledged already, so this ACK does not produce an RTT sample.
-                let early = ack(first + 1..=first + 4, pn + 1);
+                // Packet 3 is acknowledged already, so this ACK does not produce an RTT sample.
+                let early = ack(first + 1..=first + 3, pn + 1);
                 deliver(client, at, server_addr(), early);
-                deliver(client, at, server_addr(), ack(first + 5..=last, pn + 2));
+                deliver(client, at, server_addr(), ack(first + 4..=last, pn + 2));
             }
             client.stats().cwnd
         };

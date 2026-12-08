@@ -643,8 +643,8 @@ struct Recovering {
     ack_at: Instant,
 }
 
-/// Returns a CUBIC client after an ACK of the last of five packets declared the first one lost
-/// and so began a recovery period. Three of the five stay in flight, more packets leave at the
+/// Returns a CUBIC client after an ACK of the last of four packets declared the first one lost
+/// and so began a recovery period. Two of the four stay in flight, more packets leave at the
 /// period's start and a window's worth 1 ms later, and then its ssthresh is lifted.
 fn cubic_recovering() -> Recovering {
     let cubic = config(|c| c.congestion_control(CongestionControl::Cubic));
@@ -655,13 +655,13 @@ fn cubic_recovering() -> Recovering {
     let conn = pair.client.conn_mut();
     let first = conn.recovery.space(Space::Data).next_pn();
     let id = conn.open_stream(Dir::Uni, ORDER).unwrap();
-    client_sends(&mut pair, id, 5_000, t0);
+    client_sends(&mut pair, id, 4_000, t0);
     assert_eq!(
         pair.client.conn().recovery.space(Space::Data).next_pn(),
-        first + 5
+        first + 4
     );
     let start = t0 + 20 * MS;
-    ack_to_client(&mut pair, ack_pn, first + 4..=first + 4, start);
+    ack_to_client(&mut pair, ack_pn, first + 3..=first + 3, start);
     let conn = pair.client.conn();
     assert!(
         conn.cc.in_recovery(start) && !conn.cc.in_recovery(start + NS),
