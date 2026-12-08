@@ -19,14 +19,15 @@
 //! ```text
 //! release      = max(now, v - c, last_release)
 //! v            = max(v, release) + paced_bytes / rate'
-//! burst_credit = min(N, max_burst - N) * D
+//! burst_credit = min(N, max_burst - N) * D, or 0 with the credit off
 //! ```
 //!
 //! A run takes one release and moves the clock once with all its paced bytes, so a full run
 //! moves it by T, or by N * D / r when the maximum burst lowered N. A run starts while the clock
 //! is at most `c` ahead of real time: a wake late by at most `c` keeps the schedule, more
-//! lateness is forfeited, and after idle at most the credit and one run leave at once. mvfst
-//! instead scales a late wake's batch by its lateness.
+//! lateness is forfeited, and after idle at most the credit and one run leave at once. With the
+//! credit off a run never starts before the clock: after idle one run leaves, and all lateness is
+//! forfeited. mvfst instead scales a late wake's batch by its lateness.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -34,8 +35,8 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
 
-/// How the pacer sizes runs: [`TransportConfig`](crate::TransportConfig)'s pacing granularity,
-/// minimum burst and maximum burst.
+/// How the pacer sizes runs and its credit: [`TransportConfig`](crate::TransportConfig)'s pacing
+/// granularity, minimum and maximum burst, and burst credit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bursts {
     /// The tick a run is sized for, a non-zero whole number of microseconds.
@@ -44,6 +45,9 @@ pub struct Bursts {
     pub min: u16,
     /// The most datagrams in a run, at least `min`.
     pub max: u16,
+    /// Whether the clock keeps a burst credit of one run, or of what `max` leaves of one; without
+    /// it a run never starts before the clock.
+    pub credit: bool,
 }
 
 /// The pacer of one path.
@@ -117,8 +121,13 @@ impl Pacer {
         RESCHEDULES.with(|n| n.set(n.get() + 1));
         (self.burst, self.run_time, self.capped) = schedule(self.rate.get(), self.mss, self.bursts);
         // A run may start while the clock is at most one run ahead, or what the maximum burst
-        // leaves of one, so that one release takes at most two runs or the maximum burst.
-        let credit = self.burst.min(self.bursts.max - self.burst);
+        // leaves of one, so that one release takes at most two runs or the maximum burst. Without
+        // the credit it is zero, and one release takes at most one run.
+        let credit = if self.bursts.credit {
+            self.burst.min(self.bursts.max - self.burst)
+        } else {
+            0
+        };
         self.credit = self.duration_of(u64::from(credit) * self.mss);
     }
 
@@ -293,6 +302,7 @@ mod tests {
             granularity: MS,
             min: 5,
             max: 44,
+            credit: true,
         }
     }
 
@@ -310,6 +320,7 @@ mod tests {
             granularity: 200 * US,
             min: 5,
             max: 44,
+            credit: true,
         }
     }
 
@@ -371,6 +382,7 @@ mod tests {
             granularity: MS,
             min: 5,
             max: 44,
+            credit: true,
         };
         let p = Pacer::new(1452, defaults, NonZeroU64::MAX);
         assert_eq!((p.burst(), p.run_time()), (44, Duration::from_nanos(1)));
@@ -564,6 +576,58 @@ mod tests {
     }
 
     #[test]
+    fn without_the_burst_credit_a_fresh_clock_releases_one_run() {
+        let t0 = crate::recovery::test_epoch();
+        // N = 18 and T = 209 µs at 1 Gbit/s, as with the credit.
+        let (full, t) = (18 * 1452, 209 * US);
+        let none = Bursts {
+            credit: false,
+            ..tperf()
+        };
+        let mut p = Pacer::new(1452, none, mbit(1000));
+        assert_eq!((p.burst(), p.run_time()), (18, t));
+        // One run leaves at once, and the next waits a full T for the clock.
+        assert_eq!(p.on_paced(t0, full), t0);
+        assert_eq!(p.next_release(t0), t0 + t);
+        assert_eq!(p.on_paced(t0, full), t0 + t);
+    }
+
+    #[test]
+    fn without_the_burst_credit_a_stale_clock_releases_one_run_or_one_datagram() {
+        let none = Bursts {
+            credit: false,
+            ..tperf()
+        };
+        // One full run of N = 18 at 1 Gbit/s, where the credit lets two leave.
+        assert_eq!(at_once(none, mbit(1000), 18), 1);
+        // N = 5 and T = 580 µs at 100 Mbit/s: the first datagram moves the clock 116 µs past now,
+        // so a second waits for it, where the credit lets five more leave.
+        assert_eq!(at_once(none, mbit(100), 1), 1);
+    }
+
+    #[test]
+    fn without_the_burst_credit_a_late_wake_forfeits_all_its_lateness() {
+        let t0 = crate::recovery::test_epoch();
+        let (full, t) = (18 * 1452, 209 * US);
+        let none = Bursts {
+            credit: false,
+            ..tperf()
+        };
+        // Due at 2T and 150 µs late. Without the credit one run leaves at once and the next
+        // follows it by T, so all the lateness is lost; with the credit of T, the 150 µs are
+        // within it, and a second run leaves at once to keep the schedule.
+        let late = t0 + 2 * t + 150 * US;
+        for (bursts, next) in [(none, late + t), (tperf(), late)] {
+            let mut p = Pacer::new(1452, bursts, mbit(1000));
+            // On time, the schedule holds.
+            assert_eq!(p.on_paced(t0, full), t0, "{bursts:?}");
+            assert_eq!(p.on_paced(t0 + t, full), t0 + t, "{bursts:?}");
+            assert_eq!(p.on_paced(late, full), late, "{bursts:?}");
+            assert_eq!(p.next_release(late), next, "{bursts:?}");
+        }
+    }
+
+    #[test]
     fn the_burst_credit_follows_the_datagram_size() {
         let t0 = crate::recovery::test_epoch();
         let mut p = pacer();
@@ -740,6 +804,7 @@ mod tests {
                     granularity,
                     min,
                     max,
+                    credit: true,
                 };
                 for &rate in &rates {
                     for &mss in &sizes {
@@ -759,6 +824,7 @@ mod tests {
                 granularity: Duration::from_micros(wide(&mut rng)),
                 min,
                 max,
+                credit: true,
             };
             let (rate, mss) = (wide(&mut rng).max(1), wide(&mut rng));
             assert_eq!(
@@ -813,6 +879,7 @@ mod tests {
                     granularity,
                     min,
                     max,
+                    credit: true,
                 };
                 for rate in rates {
                     for mss in [0, 1, 1200, 1452, u16::MAX] {
@@ -829,6 +896,7 @@ mod tests {
                 granularity: Duration::from_micros(wide(&mut rng)),
                 min,
                 max,
+                credit: true,
             };
             let mss = u16::try_from(rng.next_u64() % 65_536).unwrap();
             let rate = NonZeroU64::new(wide(&mut rng).max(1)).unwrap();

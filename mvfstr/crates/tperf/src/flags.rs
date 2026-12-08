@@ -136,6 +136,9 @@ pub struct Flags {
     pub(crate) pacing_granularity_us: Option<u32>,
     /// With `--pacing`, the minimum burst instead of mvfst's 5.
     pub(crate) pacing_min_burst: Option<u16>,
+    /// With `--pacing`, whether the pacer keeps one run of burst credit; false releases one run
+    /// after idle. Default true.
+    pub(crate) pacing_burst_credit: Option<bool>,
     /// Kernel release of the server's runs through SO_TXTIME.
     pub(crate) txtime: bool,
     /// With `--txtime`, how far ahead of its release, in µs, a server connection may build.
@@ -229,6 +232,7 @@ impl Default for Flags {
             stats: false,
             pacing_granularity_us: None,
             pacing_min_burst: None,
+            pacing_burst_credit: None,
             txtime: false,
             build_horizon_us: None,
             rx_timestamps: false,
@@ -342,6 +346,9 @@ impl Flags {
             if flags.pacing_min_burst.is_some() {
                 return Err(FlagError::NeedsPacing("pacing_min_burst"));
             }
+            if flags.pacing_burst_credit.is_some() {
+                return Err(FlagError::NeedsPacing("pacing_burst_credit"));
+            }
             // With a horizon an unpaced connection stamps its runs, due at once.
             if flags.txtime && horizon_us == 0 {
                 return Err(FlagError::TxtimeNeedsPacing);
@@ -429,6 +436,7 @@ impl Flags {
                 self.pacing_granularity_us = Some(positive(value).ok_or_else(bad)?)
             }
             "pacing_min_burst" => self.pacing_min_burst = Some(positive(value).ok_or_else(bad)?),
+            "pacing_burst_credit" => self.pacing_burst_credit = Some(bool_value()?),
             "txtime" => self.txtime = bool_value()?,
             "rx_timestamps" => self.rx_timestamps = bool_value()?,
             "build_horizon_us" => self.build_horizon_us = Some(value.parse().map_err(|_| bad())?),
@@ -524,10 +532,11 @@ impl Flags {
 }
 
 /// The boolean flags, which gflags also takes as `--flag` and `--noflag`.
-const BOOL_FLAGS: [&str; 11] = [
+const BOOL_FLAGS: [&str; 12] = [
     "pin",
     "autotune_window",
     "pacing",
+    "pacing_burst_credit",
     "txtime",
     "rx_timestamps",
     "gso",
@@ -745,6 +754,7 @@ mod tests {
             stats: false,
             pacing_granularity_us: None,
             pacing_min_burst: None,
+            pacing_burst_credit: None,
             txtime: false,
             build_horizon_us: None,
             rx_timestamps: false,
@@ -879,6 +889,7 @@ mod tests {
                 stats: true,
                 pacing_granularity_us: None,
                 pacing_min_burst: None,
+                pacing_burst_credit: None,
                 txtime: false,
                 build_horizon_us: None,
                 rx_timestamps: false,
@@ -1250,11 +1261,32 @@ mod tests {
             "--pacing_granularity_us=100",
             "--pacing_min_burst",
             "8",
+            "--pacing_burst_credit=false",
         ])
         .unwrap();
         assert_eq!(
-            (flags.pacing_granularity_us, flags.pacing_min_burst),
-            (Some(100), Some(8))
+            (
+                flags.pacing_granularity_us,
+                flags.pacing_min_burst,
+                flags.pacing_burst_credit
+            ),
+            (Some(100), Some(8), Some(false))
+        );
+        // The burst credit is a boolean flag, in each of gflags' forms.
+        for (arg, credit) in [
+            ("--nopacing_burst_credit", false),
+            ("--pacing_burst_credit", true),
+            ("--pacing_burst_credit=true", true),
+        ] {
+            assert_eq!(
+                parse(&["--pacing", arg]).map(|flags| flags.pacing_burst_credit),
+                Ok(Some(credit)),
+                "{arg}"
+            );
+        }
+        assert_eq!(
+            parse(&["--pacing"]).map(|flags| flags.pacing_burst_credit),
+            Ok(None)
         );
     }
 
@@ -1377,6 +1409,8 @@ mod tests {
         for (arg, flag) in [
             ("--pacing_granularity_us=100", "pacing_granularity_us"),
             ("--pacing_min_burst=8", "pacing_min_burst"),
+            ("--pacing_burst_credit=false", "pacing_burst_credit"),
+            ("--pacing_burst_credit", "pacing_burst_credit"),
         ] {
             assert_eq!(parse(&[arg]), Err(FlagError::NeedsPacing(flag)), "{arg}");
             assert_eq!(

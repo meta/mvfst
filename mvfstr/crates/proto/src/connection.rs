@@ -2284,6 +2284,7 @@ fn congestion_state(
         granularity: config.pacing_granularity(),
         min: config.pacing_min_burst(),
         max: config.pacing_max_burst(),
+        credit: config.pacing_burst_credit(),
     };
     let pacer = Pacer::new(max_datagram_size, bursts, cc.pacing_rate(rtt.smoothed()));
     (cc, pacer)

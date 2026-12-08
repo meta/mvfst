@@ -699,6 +699,7 @@ pub struct TransportConfig {
     pacing_granularity: Duration,
     pacing_min_burst: u16,
     pacing_max_burst: u16,
+    pacing_burst_credit: bool,
     initial_window: u32,
     min_window: u32,
     max_window: u32,
@@ -764,6 +765,7 @@ impl Default for TransportConfig {
             pacing_granularity: Duration::from_millis(1),
             pacing_min_burst: 5,
             pacing_max_burst: 44,
+            pacing_burst_credit: true,
             initial_window: 10,
             min_window: 2,
             max_window: 2000,
@@ -911,6 +913,11 @@ impl TransportConfig {
     /// Returns the most datagrams in a paced run.
     pub fn pacing_max_burst(&self) -> u16 {
         self.pacing_max_burst
+    }
+
+    /// Returns whether the pacer keeps a burst credit of one run.
+    pub fn pacing_burst_credit(&self) -> bool {
+        self.pacing_burst_credit
     }
 
     /// Returns the initial congestion window in datagrams.
@@ -1187,6 +1194,16 @@ impl TransportConfigBuilder {
     /// send of mvfst tperf's `--writes_per_loop`.
     pub fn pacing_max_burst(mut self, datagrams: u16) -> Self {
         self.config.pacing_max_burst = datagrams;
+        self
+    }
+
+    /// Sets whether the pacer's clock keeps a burst credit of one run, or of what the maximum
+    /// burst leaves of one. With it, a fresh or stale clock releases the credit and one run at
+    /// once, and a late wake keeps up to the credit's time of its lateness. Without it, a fresh or
+    /// stale clock releases one run, as mvfst's pacer does after a restart, and a late wake
+    /// forfeits all its lateness. Default on.
+    pub fn pacing_burst_credit(mut self, enabled: bool) -> Self {
+        self.config.pacing_burst_credit = enabled;
         self
     }
 
@@ -2060,6 +2077,8 @@ mod tests {
         assert_eq!(config.pacing_granularity(), Duration::from_millis(1));
         assert_eq!(config.pacing_min_burst(), 5);
         assert_eq!(config.pacing_max_burst(), 44);
+        // The pacer's clock keeps a burst credit of one run.
+        assert!(config.pacing_burst_credit());
         assert_eq!(config.initial_window(), 10);
         assert_eq!(config.min_window(), 2);
         assert_eq!(config.max_window(), 2000);
@@ -2103,6 +2122,7 @@ mod tests {
             .pacing_granularity(Duration::from_micros(200))
             .pacing_min_burst(2)
             .pacing_max_burst(64)
+            .pacing_burst_credit(false)
             .initial_window(32)
             .min_window(4)
             .max_window(860_000)
@@ -2140,6 +2160,7 @@ mod tests {
         assert_eq!(config.pacing_granularity(), Duration::from_micros(200));
         assert_eq!(config.pacing_min_burst(), 2);
         assert_eq!(config.pacing_max_burst(), 64);
+        assert!(!config.pacing_burst_credit());
         assert_eq!(config.initial_window(), 32);
         assert_eq!(config.min_window(), 4);
         assert_eq!(config.max_window(), 860_000);

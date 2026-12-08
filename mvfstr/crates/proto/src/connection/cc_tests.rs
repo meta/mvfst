@@ -966,6 +966,27 @@ fn a_backlogged_paced_sender_builds_one_full_run_per_wake_with_one_release() {
     }
 }
 
+#[test]
+fn without_the_burst_credit_a_paced_sender_starts_with_one_run_then_one_every_run_time() {
+    let mut pair = backlogged(|c| c.pacing_burst_credit(false), 100_000);
+    let pacer = &pair.client.conn().pacer;
+    let (burst, t) = (usize::from(pacer.burst()), pacer.run_time());
+    assert!(burst >= 5, "{pacer:?}");
+    // After idle one run leaves, without the credit's run beside it.
+    let mut now = pair.now;
+    let (first, runs) = attempt_runs(&mut pair, now);
+    assert_eq!(sizes(&runs), [burst], "{first:?}");
+    assert_eq!(first.stop, Stop::Pacing(now + t));
+    // Then one run of N datagrams per wake, T apart, each run with one release.
+    for _ in 0..5 {
+        now += t;
+        let (outcome, runs) = attempt_runs(&mut pair, now);
+        assert_eq!(sizes(&runs), [burst], "at {now:?}: {outcome:?}");
+        assert_eq!(runs[0][0].meta.release, Release::Asap);
+        assert_eq!(outcome.stop, Stop::Pacing(now + t), "{outcome:?}");
+    }
+}
+
 /// Returns how many datagrams the client sends in attempts at `now` until one stops for anything
 /// but a full batch, as the driver requeues it, and the last outcome.
 fn wake(pair: &mut Pair, now: Instant) -> (u16, TxOutcome) {
@@ -1002,6 +1023,31 @@ fn no_wake_releases_more_paced_datagrams_than_the_maximum_burst() {
             now = release + late * t / 2;
         }
         assert_eq!(most, if max < 2 * n { n } else { 2 * n }, "maximum {max}");
+    }
+}
+
+#[test]
+fn without_the_burst_credit_every_wake_releases_one_run_and_the_next_follows_it_by_a_run_time() {
+    let n = backlogged(|c| c, 0).client.conn().pacer.burst();
+    // The credit would be 3 datagrams, then a full run. Without it every wake sends one run,
+    // however late, and the next run is due T after it.
+    for max in [n + 3, 2 * n, 44] {
+        let mut pair = backlogged(
+            |c| c.pacing_max_burst(max).pacing_burst_credit(false),
+            150_000,
+        );
+        let t = pair.client.conn().pacer.run_time();
+        let mut now = pair.now;
+        // Wakes on time, and late by T / 2, T, 3T / 2 and 10T, which leaves the clock stale.
+        for late in [0, 1, 2, 3, 20, 0] {
+            let (sent, outcome) = wake(&mut pair, now);
+            assert_eq!(sent, n, "maximum {max}, at {now:?}: {outcome:?}");
+            let Stop::Pacing(release) = outcome.stop else {
+                panic!("not paced: {outcome:?}");
+            };
+            assert_eq!(release, now + t, "maximum {max}: {outcome:?}");
+            now = release + late * t / 2;
+        }
     }
 }
 
@@ -1370,6 +1416,7 @@ fn the_pacing_burst_follows_the_datagram_size_the_peer_allows() {
         granularity: Duration::from_millis(1),
         min: 5,
         max: 44,
+        credit: true,
     };
     let expected = Pacer::new(1452, bursts, rate);
     let (burst, t) = (conn.pacer.burst(), conn.pacer.run_time());

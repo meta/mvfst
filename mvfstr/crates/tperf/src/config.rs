@@ -101,9 +101,10 @@ pub(crate) fn client_transport(
 /// client's max_udp_payload_size up to 1,452 bytes once its transport parameters arrive, whatever
 /// `--max_receive_packet_size` advertises. A `--max_receive_packet_size` above 1,452 bytes, which
 /// mvfst does not send, is the cap instead. `--pacing` also sets mvfst tperf's 200 µs tick and
-/// minimum burst of 5, or the pacing flags' values, and `--writes_per_loop` as the maximum burst.
-/// `--initial_rtt_ms` sets the initial RTT and `--loss_recovery` the loss recovery, as on the
-/// client. Flow-control windows are mvfst's defaults.
+/// minimum burst of 5, or the pacing flags' values, `--writes_per_loop` as the maximum burst, and
+/// the burst credit from `--pacing_burst_credit`, on by default. `--initial_rtt_ms` sets the
+/// initial RTT and `--loss_recovery` the loss recovery, as on the client. Flow-control windows
+/// are mvfst's defaults.
 pub(crate) fn server_transport(flags: &Flags) -> Result<Arc<TransportConfig>, ConfigError> {
     let mut builder = loss_recovery(initial_rtt(TransportConfig::builder(), flags), flags);
     if flags.pacing {
@@ -111,7 +112,8 @@ pub(crate) fn server_transport(flags: &Flags) -> Result<Arc<TransportConfig>, Co
         builder = builder
             .pacing_granularity(Duration::from_micros(u64::from(tick)))
             .pacing_min_burst(flags.pacing_min_burst.unwrap_or(MIN_BURST))
-            .pacing_max_burst(flags.writes_per_loop);
+            .pacing_max_burst(flags.writes_per_loop)
+            .pacing_burst_credit(flags.pacing_burst_credit.unwrap_or(true));
     }
     builder
         .max_streams_bidi(MAX_STREAMS)
@@ -526,6 +528,7 @@ mod tests {
                 config.pacing_granularity(),
                 config.pacing_min_burst(),
                 config.pacing_max_burst(),
+                config.pacing_burst_credit(),
             )
         };
         let us = Duration::from_micros;
@@ -533,20 +536,32 @@ mod tests {
             pacing: true,
             ..Flags::default()
         };
-        assert_eq!(bursts(&paced), (us(200), 5, 44));
+        // The burst credit stays on without --pacing_burst_credit.
+        assert_eq!(bursts(&paced), (us(200), 5, 44, true));
+        for credit in [false, true] {
+            let flags = Flags {
+                pacing_burst_credit: Some(credit),
+                ..paced.clone()
+            };
+            assert_eq!(
+                bursts(&flags),
+                (us(200), 5, 44, credit),
+                "--pacing_burst_credit={credit}"
+            );
+        }
         let tuned = Flags {
             pacing_granularity_us: Some(100),
             pacing_min_burst: Some(8),
             writes_per_loop: 16,
             ..paced
         };
-        assert_eq!(bursts(&tuned), (us(100), 8, 16));
+        assert_eq!(bursts(&tuned), (us(100), 8, 16, true));
         // Unpaced, the library's defaults stay.
         let unpaced = Flags {
             writes_per_loop: 4,
             ..Flags::default()
         };
-        assert_eq!(bursts(&unpaced), (us(1000), 5, 44));
+        assert_eq!(bursts(&unpaced), (us(1000), 5, 44, true));
     }
 
     /// The initial RTTs `--initial_rtt_ms` may give, from the smallest to the largest the
