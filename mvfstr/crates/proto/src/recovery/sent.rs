@@ -21,6 +21,7 @@ use mvfstr_wire::StreamId;
 use mvfstr_wire::TransportErrorCode;
 
 use super::Space;
+use crate::config::LossRecoveryRules;
 use crate::transmit::TxSeqRange;
 
 /// What a sent packet carried and counts toward (RFC 9002).
@@ -262,8 +263,9 @@ impl std::error::Error for AckError {}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AckSummary {
     /// Of the packets counted in `spurious` and sent no earlier than the cutoff given to
-    /// [`SentPackets::on_ack`], the largest distance at which the largest acknowledged stood above
-    /// one declared lost by the packet threshold, when it was declared lost; 0 when none was.
+    /// [`SentPackets::on_ack`], the largest distance at which the loss reference
+    /// ([`LossParams::rules`]) stood above one declared lost by the packet threshold, when it was
+    /// declared lost; 0 when none was.
     pub spurious_reorder: u16,
     /// Packets newly acknowledged, in flight or not.
     pub newly_acked: u32,
@@ -272,6 +274,8 @@ pub struct AckSummary {
     pub acked_bytes: u64,
     /// The packet number and send time of the largest packet newly acknowledged.
     pub largest_newly_acked: Option<(u64, Instant)>,
+    /// The largest packet newly acknowledged that was ack-eliciting.
+    pub largest_newly_acked_eliciting: Option<u64>,
     /// `latest_rtt` when the frame yields an RTT sample: its Largest Acknowledged is newly
     /// acknowledged and some newly acknowledged packet was ack-eliciting, as RFC 9002 requires.
     /// Also, the ACK did not arrive before the largest packet's recorded send time, and that packet
@@ -286,9 +290,9 @@ pub struct AckSummary {
 #[derive(Clone, Copy, Debug)]
 struct Hole {
     pn: u64,
-    /// How far the largest acknowledged stood above it when loss detection declared it lost by
-    /// the packet threshold; 0 unless it did. A late acknowledgment reports it, since the largest
-    /// acknowledged has usually grown by then.
+    /// How far the loss reference stood above it when loss detection declared it lost by the
+    /// packet threshold; 0 unless it did. A late acknowledgment reports it, since the reference has
+    /// usually grown by then.
     reorder: u16,
 }
 
@@ -306,17 +310,21 @@ struct AckWalk {
     /// The packet number and send time offset of the largest packet newly acknowledged. Its
     /// `Instant` is built once, when the walk ends.
     largest_new: Option<(u64, u64)>,
+    largest_new_eliciting: Option<u64>,
 }
 
 /// The thresholds of one loss detection pass (RFC 9002).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LossParams {
+    /// Which packet losses are measured from (the loss reference): the largest acknowledged, or
+    /// under mvfst's rules the largest acknowledged ack-eliciting packet.
+    pub rules: LossRecoveryRules,
     /// `max(kTimeThreshold * max(smoothed_rtt, latest_rtt), kGranularity)`: packets sent this
     /// long before `now` are lost once a later packet is acknowledged.
     pub loss_delay: Duration,
     /// kTimeThreshold's dividend, which a packet lost by the time threshold reports.
     pub time_dividend: u32,
-    /// kPacketThreshold: packets this many numbers below the largest acknowledged are lost.
+    /// kPacketThreshold: packets this many numbers below the loss reference are lost.
     pub packet_threshold: u64,
     /// When the first RTT sample was taken. Only packets sent after it count toward persistent
     /// congestion, as RFC 9002 recommends.
@@ -435,8 +443,9 @@ pub struct SentPacket<'a> {
     /// On a `Lost` event of loss detection, if the packet passed the time threshold: the
     /// dividend of the threshold in force, [`LossParams::time_dividend`]; 0 otherwise.
     pub timeout_dividend: u32,
-    /// On a `Lost` event of loss detection, if the packet passed the packet threshold: the
-    /// largest acknowledged less its packet number, mvfst's lossReorderDistance; 0 otherwise.
+    /// On a `Lost` event of loss detection, if the packet passed the packet threshold: the loss
+    /// reference ([`LossParams::rules`]) less its packet number, mvfst's lossReorderDistance; 0
+    /// otherwise.
     pub reorder_distance: u32,
     frames: vec_deque::Iter<'a, SentFrame>,
     /// The epoch of the ring that holds it, from which `sent_offset` counts.
@@ -484,6 +493,9 @@ pub struct SentPackets {
     /// it belong to the packet being built.
     frames_end: u32,
     largest_acked: Option<u64>,
+    /// The largest ack-eliciting packet acknowledged while it was outstanding, or `u64::MAX`
+    /// before one is; read through [`SentPackets::largest_acked_eliciting`].
+    largest_acked_eliciting: u64,
     bytes_in_flight: u64,
     /// The first packet number sent on the current path; earlier packets went on a path the
     /// connection has left.
@@ -565,6 +577,7 @@ impl SentPackets {
             frames_front: 0,
             frames_end: 0,
             largest_acked: None,
+            largest_acked_eliciting: u64::MAX,
             bytes_in_flight: 0,
             path_from: 0,
             off_path_bytes: 0,
@@ -763,6 +776,9 @@ impl SentPackets {
             }
         }
         self.largest_acked = self.largest_acked.max(frame_largest);
+        if let Some(pn) = walk.largest_new_eliciting {
+            self.largest_acked_eliciting = self.largest_acked_eliciting().map_or(pn, |l| l.max(pn));
+        }
         let largest_newly_acked = walk.largest_new.map(|(pn, sent)| (pn, self.instant(sent)));
         let rtt_sample = largest_newly_acked
             .filter(|&(largest, _)| {
@@ -774,6 +790,7 @@ impl SentPackets {
             newly_acked: walk.newly_acked,
             acked_bytes: walk.acked_bytes,
             largest_newly_acked,
+            largest_newly_acked_eliciting: walk.largest_new_eliciting,
             rtt_sample,
             spurious: walk.spurious,
         })
@@ -816,6 +833,9 @@ impl SentPackets {
                     walk.acked_bytes += u64::from(pkt.size);
                 }
                 walk.eliciting_acked |= pkt.flags.contains(SentFlags::ACK_ELICITING);
+                if pkt.flags.contains(SentFlags::ACK_ELICITING) {
+                    walk.largest_new_eliciting = walk.largest_new_eliciting.max(Some(pkt.pn));
+                }
                 #[cfg(test)]
                 {
                     if pkt.flags.contains(SentFlags::IN_FLIGHT) {
@@ -862,8 +882,8 @@ impl SentPackets {
         }
     }
 
-    /// Declares lost every outstanding packet below the largest acknowledged that passed the packet
-    /// or time threshold (RFC 9002), reporting each to `on_event`, and sets
+    /// Declares lost every outstanding packet below the loss reference ([`LossParams::rules`])
+    /// that passed the packet or time threshold (RFC 9002), reporting each to `on_event`, and sets
     /// [`SentPackets::loss_time`] for the earliest one that has not yet.
     pub fn detect_lost(
         &mut self,
@@ -873,7 +893,14 @@ impl SentPackets {
     ) -> LossSummary {
         let mut summary = LossSummary::default();
         self.loss_time = None;
-        let Some(largest_acked) = self.largest_acked else {
+        // RFC 9002 measures losses from the largest acknowledged packet, whatever it was. mvfst
+        // measures them from the largest acknowledged ack-eliciting packet that was outstanding,
+        // which an acknowledgment of an ACK-only packet or of one declared lost does not raise.
+        let reference = match params.rules {
+            LossRecoveryRules::Rfc9002 => self.largest_acked,
+            LossRecoveryRules::Mvfst => self.largest_acked_eliciting(),
+        };
+        let Some(reference) = reference else {
             return summary;
         };
         let loss_delay = duration_nanos(params.loss_delay);
@@ -892,10 +919,16 @@ impl SentPackets {
         // `loss_scan_from` on. A gap between two holes is an acknowledged packet.
         let front = self.pkts.front().map_or(self.next_pn, |p| p.pn);
         let first = self.holes.partition_point(|h| h.pn < self.loss_scan_from);
-        let mut scan_from = largest_acked;
+        let mut scan_from = reference;
         let mut prev_hole = None;
         for k in first..self.holes.len() {
             let pn = self.holes[k].pn;
+            // Holes are sorted and lie below the largest acknowledged. Those at or above a smaller
+            // reference are neither lost nor timed; `scan_from` does not pass the reference, so a
+            // later pass visits them.
+            if pn >= reference {
+                break;
+            }
             if prev_hole.is_some_and(|prev| pn > prev + 1) {
                 run = None;
             }
@@ -912,11 +945,11 @@ impl SentPackets {
             let by_time = lost_send_time.is_some_and(|t| pkt.time_sent <= t);
             // Never lost before its release time, even if the peer acknowledged later packets.
             let by_reorder =
-                pkt.time_sent <= now_offset && largest_acked >= pkt.pn + params.packet_threshold;
+                pkt.time_sent <= now_offset && reference >= pkt.pn + params.packet_threshold;
             if by_time || by_reorder {
                 self.mark_lost(i, PktState::Lost, &mut summary);
                 if by_reorder {
-                    self.holes[k].reorder = reorder_distance(largest_acked, pn);
+                    self.holes[k].reorder = reorder_distance(reference, pn);
                 }
                 if pkt.flags.contains(SentFlags::IN_FLIGHT) {
                     summary.lost_by_time += u32::from(by_time);
@@ -935,8 +968,7 @@ impl SentPackets {
                     view.timeout_dividend = params.time_dividend;
                 }
                 if by_reorder {
-                    view.reorder_distance =
-                        u32::try_from(largest_acked - pkt.pn).unwrap_or(u32::MAX);
+                    view.reorder_distance = u32::try_from(reference - pkt.pn).unwrap_or(u32::MAX);
                 }
                 on_event(PacketEvent::Lost(view));
             } else {
@@ -949,8 +981,8 @@ impl SentPackets {
         summary
     }
 
-    /// Returns when the earliest outstanding packet below the largest acknowledged passes the
-    /// time threshold, if one is waiting for it.
+    /// Returns when the earliest outstanding packet below the loss reference passes the time
+    /// threshold, if one is waiting for it.
     pub fn loss_time(&self) -> Option<Instant> {
         self.loss_time.map(|t| self.instant(t))
     }
@@ -1154,6 +1186,11 @@ impl SentPackets {
         self.largest_acked
     }
 
+    /// Returns the largest ack-eliciting packet acknowledged while it was outstanding.
+    fn largest_acked_eliciting(&self) -> Option<u64> {
+        (self.largest_acked_eliciting != u64::MAX).then_some(self.largest_acked_eliciting)
+    }
+
     /// Returns the packet `pn`, if it is still tracked.
     pub fn get(&self, pn: u64) -> Option<SentPacket<'_>> {
         let i = self.index(pn)?;
@@ -1302,10 +1339,9 @@ fn duration_nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Returns how far the largest acknowledged packet, `largest`, stands above packet `pn`, at most
-/// `u16::MAX`.
-fn reorder_distance(largest: u64, pn: u64) -> u16 {
-    u16::try_from(largest.saturating_sub(pn)).unwrap_or(u16::MAX)
+/// Returns how far the loss reference, `reference`, stands above packet `pn`, at most `u16::MAX`.
+fn reorder_distance(reference: u64, pn: u64) -> u16 {
+    u16::try_from(reference.saturating_sub(pn)).unwrap_or(u16::MAX)
 }
 
 /// Returns the frame records of `pkts[i]`: from its first record to the next packet's first.
@@ -1580,8 +1616,13 @@ mod tests {
             .unwrap();
         let (summary, _) = ack(&mut s, &[1..=1], t0 + 10 * MS).unwrap();
         assert_eq!(summary.rtt_sample, None);
+        assert_eq!(summary.largest_newly_acked_eliciting, None);
         let (summary, _) = ack(&mut s, &[2..=2, 0..=0], t0 + 10 * MS).unwrap();
         assert_eq!(summary.rtt_sample, Some(8 * MS));
+        // The sample comes from the ACK-only 2, the largest newly acknowledged; 0 is the largest
+        // newly acknowledged ack-eliciting packet.
+        assert_eq!(summary.largest_newly_acked, Some((2, t0 + 2 * MS)));
+        assert_eq!(summary.largest_newly_acked_eliciting, Some(0));
     }
 
     /// Applies one ACK frame to `s`, whose events go to a consumer that reads only each packet's
@@ -1707,6 +1748,7 @@ mod tests {
 
     fn params(loss_delay: Duration) -> LossParams {
         LossParams {
+            rules: LossRecoveryRules::Rfc9002,
             loss_delay,
             time_dividend: 9,
             packet_threshold: 3,
@@ -1850,6 +1892,189 @@ mod tests {
         assert_eq!(events.iter().map(|e| e.1).collect::<Vec<_>>(), vec![0]);
     }
 
+    #[test]
+    fn under_mvfst_rules_trailing_ack_only_packets_do_not_raise_the_loss_reference() {
+        let t0 = crate::recovery::test_epoch();
+        // A loss delay of 1 s, longer than the test, so only the packet threshold of 3 declares
+        // losses. Each case gives the packets lost, their split as `splits` returns it, and the
+        // loss time.
+        let one_second = Duration::from_secs(1);
+        for (rules, lost, split, loss_time) in [
+            // Losses are measured from the frame's largest, 5, and 5 >= 0 + 3.
+            (LossRecoveryRules::Rfc9002, &[0][..], (1, 0, 1), None),
+            // They are measured from the largest acknowledged ack-eliciting packet, 2, and
+            // 2 < 0 + 3: 0 waits for the time threshold, a second after it was sent.
+            (
+                LossRecoveryRules::Mvfst,
+                &[][..],
+                (0, 0, 0),
+                Some(t0 + one_second),
+            ),
+        ] {
+            // Ack-eliciting 0-2, then ACK-only 3-5, each sent `pn` ms after `t0`.
+            let mut s = ring(t0, 3);
+            for pn in 3..6 {
+                s.push_frame(SentFrame::Ack { largest: pn });
+                s.on_sent(pn, t0 + pn as u32 * MS, 40, SentFlags::empty(), pn)
+                    .unwrap();
+            }
+            ack(&mut s, &[1..=5], t0 + 10 * MS).unwrap();
+            // The largest acknowledged stays the frame's largest under both rules.
+            assert_eq!(s.largest_acked(), Some(5), "{rules:?}");
+            let params = LossParams {
+                rules,
+                ..params(one_second)
+            };
+            let (summary, events) = detect(&mut s, t0 + 10 * MS, &params);
+            assert_eq!(
+                events.iter().map(|e| e.1).collect::<Vec<_>>(),
+                lost,
+                "{rules:?}"
+            );
+            assert_eq!(splits(&summary), split, "{rules:?}");
+            assert_eq!(s.loss_time(), loss_time, "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn under_mvfst_rules_holes_above_the_loss_reference_are_neither_lost_nor_timed() {
+        let t0 = crate::recovery::test_epoch();
+        // Ack-eliciting 0-3, ACK-only 4 and ack-eliciting 5, each sent `pn` ms after `t0`, and a
+        // loss delay of 5 ms. The ACK of 4 and 1 at 10 ms leaves holes at 0, 2 and 3; the ACK of
+        // 5 at 11 ms raises the largest acknowledged ack-eliciting packet to 5. Each case gives
+        // the packets each pass declares lost.
+        for (rules, first, second) in [
+            // Losses are measured from the frame's largest, 4: 0 is past both thresholds, and 2 and
+            // 3, sent at or before 10 - 5 = 5 ms, are past the time threshold.
+            (LossRecoveryRules::Rfc9002, &[0, 2, 3][..], &[][..]),
+            // They are measured from 1: 0 is past the time threshold, and the pass stops at 2,
+            // which it neither declares lost nor times. Once 5 is acknowledged, the next pass
+            // visits 2, past both thresholds, and 3, sent at or before 11 - 5 = 6 ms.
+            (LossRecoveryRules::Mvfst, &[0][..], &[2, 3][..]),
+        ] {
+            let mut s = ring(t0, 4);
+            s.push_frame(SentFrame::Ack { largest: 0 });
+            s.on_sent(4, t0 + 4 * MS, 40, SentFlags::empty(), 4)
+                .unwrap();
+            s.push_frame(stream_frame(5000));
+            s.on_sent(5, t0 + 5 * MS, 1200, ELICITING, 5).unwrap();
+            let params = LossParams {
+                rules,
+                ..params(5 * MS)
+            };
+            ack(&mut s, &[4..=4, 1..=1], t0 + 10 * MS).unwrap();
+            let (_, events) = detect(&mut s, t0 + 10 * MS, &params);
+            assert_eq!(
+                events.iter().map(|e| e.1).collect::<Vec<_>>(),
+                first,
+                "{rules:?}"
+            );
+            // Every hole below the reference was declared lost, and those above it are not timed.
+            assert_eq!(s.loss_time(), None, "{rules:?}");
+            ack(&mut s, &[5..=5], t0 + 11 * MS).unwrap();
+            let (_, events) = detect(&mut s, t0 + 11 * MS, &params);
+            assert_eq!(
+                events.iter().map(|e| e.1).collect::<Vec<_>>(),
+                second,
+                "{rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn under_mvfst_rules_an_acknowledged_dropped_packet_does_not_raise_the_loss_reference() {
+        let t0 = crate::recovery::test_epoch();
+        // A loss delay of 1 s, longer than the test, so only the packet threshold of 3 declares
+        // losses. Each case gives the packets lost, their split as `splits` returns it, and the
+        // loss time.
+        let one_second = Duration::from_secs(1);
+        for (rules, lost, split, loss_time) in [
+            // Losses are measured from the frame's largest, 3, and 3 >= 0 + 3; 1 and 2 wait for the
+            // time threshold, the first a second after 1 was sent.
+            (
+                LossRecoveryRules::Rfc9002,
+                &[0][..],
+                (1, 0, 1),
+                Some(t0 + MS + one_second),
+            ),
+            // No ack-eliciting packet that was outstanding has been acknowledged, so there is
+            // nothing to measure from: no loss and no loss time.
+            (LossRecoveryRules::Mvfst, &[][..], (0, 0, 0), None),
+        ] {
+            let mut s = ring(t0, 4);
+            // Packet 3's datagram did not leave.
+            s.on_tx_dropped(TxSeqRange { start: 3, end: 4 }, |_| {});
+            let (summary, events) = ack(&mut s, &[3..=3], t0 + 10 * MS).unwrap();
+            assert_eq!(
+                events,
+                [("acked-after-loss", 3, vec![stream_frame(3000)])],
+                "{rules:?}"
+            );
+            // A dropped packet is not newly acknowledged, so the frame gives no RTT sample under
+            // either rule, and it is not a spurious loss.
+            assert_eq!(
+                (
+                    summary.newly_acked,
+                    summary.spurious,
+                    summary.rtt_sample,
+                    summary.largest_newly_acked_eliciting
+                ),
+                (0, 0, None, None),
+                "{rules:?}"
+            );
+            let params = LossParams {
+                rules,
+                ..params(one_second)
+            };
+            let (summary, events) = detect(&mut s, t0 + 10 * MS, &params);
+            assert_eq!(
+                events.iter().map(|e| e.1).collect::<Vec<_>>(),
+                lost,
+                "{rules:?}"
+            );
+            assert_eq!(splits(&summary), split, "{rules:?}");
+            assert_eq!(s.loss_time(), loss_time, "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn under_mvfst_rules_the_loss_reference_is_the_largest_acked_ack_eliciting_packet() {
+        let t0 = crate::recovery::test_epoch();
+        // Ack-eliciting 0-12, each sent `pn` ms after `t0`, and a loss delay of 1 s, longer than
+        // the test, so only the packet threshold of 3 declares losses. Every packet is
+        // ack-eliciting, so both rules measure losses from 12 once it is acknowledged.
+        let one_second = Duration::from_secs(1);
+        for rules in [LossRecoveryRules::Rfc9002, LossRecoveryRules::Mvfst] {
+            let mut s = ring(t0, 13);
+            let params = LossParams {
+                rules,
+                ..params(one_second)
+            };
+            ack(&mut s, &[5..=5], t0 + 20 * MS).unwrap();
+            // The walk visits 12, then the holes 3 and 4 in the second range. The largest newly
+            // acknowledged ack-eliciting packet is 12, the largest it visits, not 4, the last.
+            let (summary, _) = ack(&mut s, &[12..=12, 3..=4], t0 + 20 * MS).unwrap();
+            assert_eq!(summary.largest_newly_acked_eliciting, Some(12), "{rules:?}");
+            // 12 >= pn + 3 for the holes 0-2 and 6-9. 10 and 11 wait for the time threshold, the
+            // first a second after 10 was sent.
+            let (_, events) = detect(&mut s, t0 + 20 * MS, &params);
+            assert_eq!(
+                events.iter().map(|e| e.1).collect::<Vec<_>>(),
+                [0, 1, 2, 6, 7, 8, 9],
+                "{rules:?}"
+            );
+            assert_eq!(s.loss_time(), Some(t0 + 10 * MS + one_second), "{rules:?}");
+            // A late acknowledgment of the outstanding 10, below 12, does not lower the reference:
+            // 11 lies below 12 and 12 < 11 + 3, so it is not lost and still waits for the time
+            // threshold, a second after it was sent.
+            let (summary, _) = ack(&mut s, &[10..=10], t0 + 21 * MS).unwrap();
+            assert_eq!(summary.largest_newly_acked_eliciting, Some(10), "{rules:?}");
+            let (_, events) = detect(&mut s, t0 + 21 * MS, &params);
+            assert_eq!(events.len(), 0, "{rules:?}");
+            assert_eq!(s.loss_time(), Some(t0 + 11 * MS + one_second), "{rules:?}");
+        }
+    }
+
     /// [`params`] with a packet threshold of 4, mvfst's threshold of 3 under RFC 9002's comparison.
     fn params_at_4(loss_delay: Duration) -> LossParams {
         LossParams {
@@ -1982,6 +2207,7 @@ mod tests {
         ranges.extend_from_slice(extra);
         ack(&mut s, &ranges, t0 + unit * 122 / 10).unwrap();
         let params = LossParams {
+            rules: LossRecoveryRules::Rfc9002,
             loss_delay: unit,
             time_dividend: 9,
             packet_threshold: 3,

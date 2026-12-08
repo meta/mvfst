@@ -564,6 +564,8 @@ pub enum LossRecoveryRules {
     ///   with no floor, starts at two initial RTTs, and sets the persistent congestion duration,
     ///   the closing and draining periods and the key timers.
     /// - the idle timeout has no floor of three PTOs.
+    /// - loss detection, the RTT sample and the PTO backoff reset count only newly acknowledged
+    ///   ack-eliciting packets.
     Mvfst,
 }
 

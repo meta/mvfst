@@ -119,7 +119,8 @@ impl Default for RecoveryConfig {
 /// The outcome of one ACK frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AckOutcome {
-    /// A summary of the packets it newly acknowledged.
+    /// A summary of the packets it newly acknowledged; under mvfst's rules its RTT sample also
+    /// needs the frame's largest to be ack-eliciting.
     pub ack: AckSummary,
     /// A summary of the packets loss detection then declared lost in the same space.
     pub loss: LossSummary,
@@ -738,15 +739,23 @@ impl LossRecovery {
         let largest_before = self.spaces[space.index()].largest_acked();
         let mut acked = AckedSnapshots::default();
         let reorder_sent_from = self.reorder_cutoff(space, now);
-        let ack = self.spaces[space.index()].on_ack(ranges, now, reorder_sent_from, |event| {
-            if let PacketEvent::Acked(p) = &event
-                && p.snapshot.is_some()
-                && p.on_path
-            {
-                acked.note(p);
-            }
-            on_event(event);
-        })?;
+        let mut ack =
+            self.spaces[space.index()].on_ack(ranges, now, reorder_sent_from, |event| {
+                if let PacketEvent::Acked(p) = &event
+                    && p.snapshot.is_some()
+                    && p.on_path
+                {
+                    acked.note(p);
+                }
+                on_event(event);
+            })?;
+        // Under mvfst's rules a sample needs the frame's largest to be ack-eliciting, as mvfst
+        // does.
+        if self.config.rules == LossRecoveryRules::Mvfst
+            && ack.largest_newly_acked_eliciting != ack.largest_newly_acked.map(|(pn, _)| pn)
+        {
+            ack.rtt_sample = None;
+        }
         // As in mvfst, the raise applies to this frame's loss detection.
         if ack.spurious > 0 && self.config.adaptive_packet_threshold {
             self.raise_packet_threshold(ack.spurious_reorder);
@@ -810,12 +819,18 @@ impl LossRecovery {
         if space == Space::Handshake {
             self.handshake_acked = true;
         }
-        // As RFC 9002 requires, a client keeps the backoff until an acknowledgment of a Handshake
-        // packet or handshake confirmation shows that the server validated its address.
+        // RFC 9002 resets the backoff on any newly acknowledged packet, and mvfst only on an
+        // ack-eliciting one. As RFC 9002 requires, a client keeps the backoff until an
+        // acknowledgment of a Handshake packet or handshake confirmation shows that the server
+        // validated its address.
+        let reset = match self.config.rules {
+            LossRecoveryRules::Rfc9002 => ack.newly_acked > 0,
+            LossRecoveryRules::Mvfst => ack.largest_newly_acked_eliciting.is_some(),
+        };
+        if reset && self.peer_completed_address_validation() {
+            self.pto_count = 0;
+        }
         if ack.newly_acked > 0 {
-            if self.peer_completed_address_validation() {
-                self.pto_count = 0;
-            }
             self.timer_base = now;
         }
         self.prune(space, now);
@@ -1149,6 +1164,7 @@ impl LossRecovery {
         let pto = self.unbacked_pto_period(Space::Data);
         let (time_dividend, _) = self.config.time_threshold;
         LossParams {
+            rules: self.config.rules,
             loss_delay: self.loss_delay(),
             time_dividend,
             packet_threshold: u64::from(self.config.packet_threshold),
@@ -1455,6 +1471,52 @@ mod tests {
             r.space(Space::Data).loss_time(),
             Some(t0 + Duration::from_micros(302_500))
         );
+    }
+
+    #[test]
+    fn under_mvfst_rules_an_rtt_sample_needs_the_frames_largest_to_be_ack_eliciting() {
+        let t0 = crate::recovery::test_epoch();
+        // A server sends ack-eliciting Data packet 0 at `t0` and ACK-only packet 1 1 ms later. One
+        // frame acknowledges both at 100 ms with a 5 ms ACK Delay: its largest, 1, is newly
+        // acknowledged, and so is the ack-eliciting 0.
+        let first_ack = |rules: LossRecoveryRules| {
+            let mut r = recovery_under(rules, Side::Server, t0);
+            send_one(&mut r, Space::Data, t0);
+            r.on_packet_sent(Space::Data, 1, t0 + MS, 50, SentFlags::empty(), 1)
+                .unwrap();
+            let outcome = ack(&mut r, Space::Data, &[0..=1], 5 * MS, t0 + 100 * MS);
+            // Rate samples and the controller still see 1 as the largest newly acknowledged.
+            assert_eq!(
+                outcome.ack.largest_newly_acked,
+                Some((1, t0 + MS)),
+                "{rules:?}"
+            );
+            (r, outcome)
+        };
+
+        // RFC 9002's two conditions hold: a sample of 100 - 1 = 99 ms, from 1's send.
+        let (r, outcome) = first_ack(LossRecoveryRules::Rfc9002);
+        assert!(outcome.rtt_updated);
+        assert_eq!(outcome.ack.rtt_sample, Some(99 * MS));
+        assert_eq!(r.rtt().first_sample_time(), Some(t0 + 100 * MS));
+
+        // mvfst takes a sample only when the frame's largest is ack-eliciting.
+        let (mut r, outcome) = first_ack(LossRecoveryRules::Mvfst);
+        assert!(
+            !outcome.rtt_updated,
+            "a frame whose largest is ACK-only updated the RTT"
+        );
+        assert_eq!(outcome.ack.rtt_sample, None);
+        assert_eq!(r.rtt().first_sample_time(), None);
+        // Ack-eliciting 2, sent at 100 ms and acknowledged alone at 150 ms, gives the first sample.
+        assert_eq!(send_one(&mut r, Space::Data, t0 + 100 * MS), 2);
+        let outcome = ack(&mut r, Space::Data, &[2..=2], Duration::ZERO, t0 + 150 * MS);
+        assert!(outcome.rtt_updated);
+        assert_eq!(outcome.ack.rtt_sample, Some(50 * MS));
+        assert_eq!(r.rtt().first_sample_time(), Some(t0 + 150 * MS));
+        // The 5 ms ACK Delay of the frame without a sample is not seen: smoothed 50 ms and rttvar
+        // 25 ms make the PTO 50 + 4 * 25 + 0 = 150 ms.
+        assert_eq!(r.unbacked_pto_period(Space::Data), 150 * MS);
     }
 
     #[test]
@@ -1891,6 +1953,57 @@ mod tests {
                 "{past:?} past mvfst's PTO"
             );
             assert_eq!(r.packet_threshold(), threshold, "{past:?} past mvfst's PTO");
+        }
+    }
+
+    #[test]
+    fn under_mvfst_rules_the_reorder_distance_is_measured_from_the_largest_acknowledged_ack_eliciting_packet()
+     {
+        let t0 = crate::recovery::test_epoch();
+        // A server sends ack-eliciting 0-4 and ACK-only 5 and 6 at `t0`, with the packet threshold
+        // of 3 raised on spurious reordering losses. Each case gives the packets the ACK of 4-6
+        // declares lost with their reorder distances, then the distance and the threshold after a
+        // late ACK of 0.
+        for (rules, lost, distance, threshold) in [
+            // The frame's largest, 6, stands 6, 5, 4 and 3 above 0-3.
+            (
+                LossRecoveryRules::Rfc9002,
+                &[(0, 6), (1, 5), (2, 4), (3, 3)][..],
+                6,
+                7,
+            ),
+            // The largest acknowledged ack-eliciting packet, 4, stands 4 and 3 above 0 and 1.
+            (LossRecoveryRules::Mvfst, &[(0, 4), (1, 3)][..], 4, 5),
+        ] {
+            let config = RecoveryConfig {
+                adaptive_packet_threshold: true,
+                rules,
+                ..RecoveryConfig::default()
+            };
+            let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+            send(&mut r, Space::Data, 5, t0);
+            for pn in 5..7 {
+                r.on_packet_sent(Space::Data, pn, t0, 50, SentFlags::empty(), pn)
+                    .unwrap();
+            }
+            let mut declared = Vec::new();
+            r.on_ack_received(Space::Data, [4..=6], Duration::ZERO, t0 + 10 * MS, |e| {
+                if let PacketEvent::Lost(p) = e {
+                    declared.push((p.pn, p.reorder_distance));
+                }
+            })
+            .unwrap();
+            assert_eq!(declared, lost, "{rules:?}");
+            // 0 is acknowledged 1 ms later, inside the bound on late acknowledgments that raise the
+            // threshold: mvfst's PTO, 10 + 4 * 5 = 30 ms after the 10 ms sample under RFC 9002's
+            // rules, and two initial RTTs, 666 ms, under mvfst's, whose frame gave no sample.
+            let late = ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0 + 11 * MS);
+            assert_eq!(
+                (late.ack.spurious, late.ack.spurious_reorder),
+                (1, distance),
+                "{rules:?}"
+            );
+            assert_eq!(r.packet_threshold(), threshold, "{rules:?}");
         }
     }
 
@@ -2527,77 +2640,134 @@ mod tests {
     fn acks_reset_the_backoff_once_the_peer_validated_the_address() {
         let t0 = crate::recovery::test_epoch();
         let second = t0 + Duration::from_millis(999);
-        // A server's address is validated by the client from the start.
-        let mut server = recovery(Side::Server, t0);
-        send_one(&mut server, Space::Initial, t0);
-        assert_eq!(
-            timeout(&mut server, second),
-            TimeoutOutcome::Probe(Space::Initial)
-        );
-        send_one(&mut server, Space::Initial, second);
-        ack(
-            &mut server,
-            Space::Initial,
-            &[0..=0],
-            Duration::ZERO,
-            second + 10 * MS,
-        );
-        assert_eq!(server.pto_count(), 0);
+        // Every packet is ack-eliciting, so both rules reset the backoff alike. The first PTO,
+        // 999 ms under RFC 9002's rules and 666 ms under mvfst's, has expired by `second`.
+        for rules in [LossRecoveryRules::Rfc9002, LossRecoveryRules::Mvfst] {
+            // A server's address is validated by the client from the start.
+            let mut server = recovery_under(rules, Side::Server, t0);
+            send_one(&mut server, Space::Initial, t0);
+            assert_eq!(
+                timeout(&mut server, second),
+                TimeoutOutcome::Probe(Space::Initial),
+                "{rules:?}"
+            );
+            send_one(&mut server, Space::Initial, second);
+            ack(
+                &mut server,
+                Space::Initial,
+                &[0..=0],
+                Duration::ZERO,
+                second + 10 * MS,
+            );
+            assert_eq!(server.pto_count(), 0, "{rules:?}");
 
-        // A client keeps the backoff until a Handshake packet is acknowledged.
-        let mut client = recovery(Side::Client, t0);
-        send_one(&mut client, Space::Initial, t0);
-        assert_eq!(
-            timeout(&mut client, second),
-            TimeoutOutcome::Probe(Space::Initial)
-        );
-        send_one(&mut client, Space::Initial, second);
-        ack(
-            &mut client,
-            Space::Initial,
-            &[0..=1],
-            Duration::ZERO,
-            second + 100 * MS,
-        );
-        assert_eq!(client.pto_count(), 1);
-        send_one(&mut client, Space::Handshake, second + 100 * MS);
-        ack(
-            &mut client,
-            Space::Handshake,
-            &[0..=0],
-            Duration::ZERO,
-            second + 200 * MS,
-        );
-        assert_eq!(client.pto_count(), 0);
+            // A client keeps the backoff until a Handshake packet is acknowledged.
+            let mut client = recovery_under(rules, Side::Client, t0);
+            send_one(&mut client, Space::Initial, t0);
+            assert_eq!(
+                timeout(&mut client, second),
+                TimeoutOutcome::Probe(Space::Initial),
+                "{rules:?}"
+            );
+            send_one(&mut client, Space::Initial, second);
+            ack(
+                &mut client,
+                Space::Initial,
+                &[0..=1],
+                Duration::ZERO,
+                second + 100 * MS,
+            );
+            assert_eq!(client.pto_count(), 1, "{rules:?}");
+            send_one(&mut client, Space::Handshake, second + 100 * MS);
+            ack(
+                &mut client,
+                Space::Handshake,
+                &[0..=0],
+                Duration::ZERO,
+                second + 200 * MS,
+            );
+            assert_eq!(client.pto_count(), 0, "{rules:?}");
+        }
     }
 
     #[test]
     fn an_ack_of_nothing_new_keeps_the_backoff() {
         let t0 = crate::recovery::test_epoch();
         let second = t0 + Duration::from_millis(999);
-        let mut server = recovery(Side::Server, t0);
-        send_one(&mut server, Space::Initial, t0);
-        send_one(&mut server, Space::Initial, t0);
-        ack(
-            &mut server,
-            Space::Initial,
-            &[0..=0],
-            Duration::ZERO,
-            t0 + 10 * MS,
-        );
-        // Base PTO 30 ms after the 10 ms sample.
-        assert_eq!(
-            timeout(&mut server, t0 + 30 * MS),
-            TimeoutOutcome::Probe(Space::Initial)
-        );
-        ack(
-            &mut server,
-            Space::Initial,
-            &[0..=0],
-            Duration::ZERO,
-            second,
-        );
-        assert_eq!(server.pto_count(), 1);
+        for rules in [LossRecoveryRules::Rfc9002, LossRecoveryRules::Mvfst] {
+            let mut server = recovery_under(rules, Side::Server, t0);
+            send_one(&mut server, Space::Initial, t0);
+            send_one(&mut server, Space::Initial, t0);
+            ack(
+                &mut server,
+                Space::Initial,
+                &[0..=0],
+                Duration::ZERO,
+                t0 + 10 * MS,
+            );
+            // Base PTO 30 ms after the 10 ms sample under both rules: 10 + 4 * 5, with no ACK
+            // Delay seen.
+            assert_eq!(
+                timeout(&mut server, t0 + 30 * MS),
+                TimeoutOutcome::Probe(Space::Initial),
+                "{rules:?}"
+            );
+            ack(
+                &mut server,
+                Space::Initial,
+                &[0..=0],
+                Duration::ZERO,
+                second,
+            );
+            assert_eq!(server.pto_count(), 1, "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn under_mvfst_rules_an_acknowledgment_of_only_ack_only_packets_keeps_the_pto_backoff() {
+        let t0 = crate::recovery::test_epoch();
+        // A server's ack-eliciting Data packet 0, sent at `t0` after handshake confirmation, has
+        // its PTO before any sample at 333 + 4 * 166.5 + 25 = 1024 ms under RFC 9002's rules and
+        // at 2 * 333 = 666 ms under mvfst's. Each case gives that PTO and the backoff after an ACK
+        // of only ACK-only packet 1, sent at the expiry.
+        for (rules, pto, after_ack_only) in [
+            // Any newly acknowledged packet resets the backoff.
+            (LossRecoveryRules::Rfc9002, 1024 * MS, 0),
+            // Only a newly acknowledged ack-eliciting packet does.
+            (LossRecoveryRules::Mvfst, 666 * MS, 1),
+        ] {
+            let mut r = recovery_under(rules, Side::Server, t0);
+            r.set_handshake_confirmed();
+            send_one(&mut r, Space::Data, t0);
+            assert_eq!(
+                timeout(&mut r, t0 + pto),
+                TimeoutOutcome::Probe(Space::Data),
+                "{rules:?}"
+            );
+            assert_eq!(r.pto_count(), 1, "{rules:?}");
+            r.on_packet_sent(Space::Data, 1, t0 + pto, 50, SentFlags::empty(), 1)
+                .unwrap();
+            let outcome = ack(
+                &mut r,
+                Space::Data,
+                &[1..=1],
+                Duration::ZERO,
+                t0 + pto + 10 * MS,
+            );
+            assert_eq!(outcome.ack.newly_acked, 1, "{rules:?}");
+            assert_eq!(r.pto_count(), after_ack_only, "{rules:?}");
+            if rules == LossRecoveryRules::Mvfst {
+                // A later ACK newly acknowledges the ack-eliciting 0, which resets it.
+                ack(
+                    &mut r,
+                    Space::Data,
+                    &[0..=1],
+                    Duration::ZERO,
+                    t0 + pto + 20 * MS,
+                );
+                assert_eq!(r.pto_count(), 0);
+            }
+        }
     }
 
     #[test]
