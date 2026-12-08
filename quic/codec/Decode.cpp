@@ -1152,22 +1152,29 @@ quic::Expected<void, QuicError> decodeRegularPacketFrames(
     BufPtr packetData) {
   BufQueue queue;
   queue.append(std::move(packetData));
-  if (UNLIKELY(queue.chainLength() == 0)) {
-    return {};
-  }
-  // Parse out one packet before any conditionals.
-  auto frameRes = parseFrame(queue, packet.header, params);
-  if (!frameRes.has_value()) {
-    return quic::make_unexpected(frameRes.error());
-  }
-  packet.frames.push_back(std::move(*frameRes));
-
   while (queue.chainLength() > 0) {
+    // STREAM frames carry most of the bytes, so they skip the QuicFrame round
+    // trip through parseFrame(). Their frame types are single-byte varints.
+    const auto* front = queue.front();
+    if (front->length() > 0 &&
+        front->data()[0] >= static_cast<uint8_t>(FrameType::STREAM) &&
+        front->data()[0] <=
+            static_cast<uint8_t>(FrameType::STREAM_OFF_LEN_FIN)) {
+      const StreamTypeField typeField(front->data()[0]);
+      queue.trimStart(1);
+      auto streamRes = decodeStreamFrame(queue, typeField);
+      if (!streamRes.has_value()) {
+        return quic::make_unexpected(streamRes.error());
+      }
+      packet.frames.emplace_back(std::move(*streamRes));
+      continue;
+    }
     auto fRes = parseFrame(queue, packet.header, params);
     if (!fRes.has_value()) {
       return quic::make_unexpected(fRes.error());
     }
-    if (packet.frames.back().asPaddingFrame() && fRes->asPaddingFrame()) {
+    if (!packet.frames.empty() && packet.frames.back().asPaddingFrame() &&
+        fRes->asPaddingFrame()) {
       auto& numFrames = packet.frames.back().asPaddingFrame()->numFrames;
       numFrames =
           static_cast<uint16_t>(numFrames + fRes->asPaddingFrame()->numFrames);
