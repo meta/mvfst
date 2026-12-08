@@ -557,18 +557,22 @@ pub enum LossRecoveryRules {
     /// RFC 9002's.
     #[default]
     Rfc9002,
-    /// The parity rules. Each rule below differs from RFC 9002:
-    /// - the peer's ACK Delay is not clamped to its max_ack_delay once the handshake is confirmed.
+    /// The parity rules. Each rule below differs from the default:
+    /// - the peer's ACK Delay is not clamped to its max_ack_delay once the handshake is confirmed,
+    ///   is used in the Initial space too, and is subtracted only when the sample exceeds min_rtt
+    ///   by more than the delay.
     /// - min_rtt is kept when persistent congestion is declared.
     /// - the PTO adds the largest ACK Delay seen, up to the peer's max_ack_delay, in every space,
-    ///   with no floor, starts at two initial RTTs, and sets the persistent congestion duration,
-    ///   the closing and draining periods and the key timers.
+    ///   with no floor once there is an RTT sample, starts at two initial RTTs but at least the
+    ///   timer granularity, and sets the persistent congestion duration, the closing and draining
+    ///   periods, the key timers and the bound on late acknowledgments that may raise the packet
+    ///   threshold.
     /// - the idle timeout has no floor of three PTOs.
     /// - loss detection, the RTT sample and the PTO backoff reset count only newly acknowledged
     ///   ack-eliciting packets.
-    /// - persistent congestion spans every packet an acknowledgment declares lost, packets sent
-    ///   before the first RTT sample included, is broken only by a packet that acknowledgment
-    ///   newly acknowledges, and needs a span of at least the duration.
+    /// - persistent congestion is judged only on an acknowledgment, spans every packet it declares
+    ///   lost, packets sent before the first RTT sample included, is broken only by a packet that
+    ///   acknowledgment newly acknowledges, and needs a span of at least the duration.
     Mvfst,
 }
 

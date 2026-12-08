@@ -335,8 +335,8 @@ pub struct LossParams {
     /// When the first RTT sample was taken. Under RFC 9002's rules, only packets sent after it
     /// count toward persistent congestion, as RFC 9002 recommends.
     pub first_rtt_sample: Option<Instant>,
-    /// The persistent congestion duration (RFC 9002): three PTOs on an acknowledgment after the
-    /// first RTT sample, `None` otherwise.
+    /// The persistent congestion duration (RFC 9002): three PTOs after the first RTT sample, on
+    /// every pass under RFC 9002's rules and on an acknowledgment under mvfst's; `None` otherwise.
     pub persistent_congestion: Option<Duration>,
 }
 
@@ -365,7 +365,7 @@ pub struct LossSummary {
     pub largest_lost_sent: Option<Instant>,
     /// Whether the lost packets that went on the current path establish persistent congestion
     /// (RFC 9002); never for a pass without a duration ([`LossParams::persistent_congestion`]),
-    /// such as a loss timer pass.
+    /// such as any pass before the first RTT sample or, under mvfst's rules, a loss timer pass.
     pub persistent_congestion: bool,
 }
 
@@ -955,15 +955,16 @@ impl SentPackets {
         // Packets sent at or before this are lost by time; `None` while `now` is too close to
         // the epoch for any to be.
         let lost_send_time = now_offset.checked_sub(loss_delay);
-        // Persistent congestion is judged only by a pass with a duration, which loss recovery gives
-        // a pass on an acknowledgment and never a loss timer pass. Under RFC 9002's rules it needs
-        // a run of lost ack-eliciting packets sent after the first RTT sample, where the peer did
-        // not acknowledge any packet between its ends, longer than the duration. Under mvfst's
-        // rules the span runs from the earliest to the latest send time of every ack-eliciting
-        // packet that this pass declares lost, needs at least the duration, and breaks only at a
-        // packet that the same ACK newly acknowledged inside it (`acked`). Under both, a lost
-        // packet sent on another path neither joins nor breaks a span, and only this space is
-        // considered, as RFC 9002 allows.
+        // Persistent congestion is judged only by a pass with a duration: loss recovery gives one
+        // to every pass after the first RTT sample under RFC 9002's rules, and only to a pass on an
+        // acknowledgment under mvfst's. Under RFC 9002's rules it needs a run of lost
+        // ack-eliciting packets sent after the first RTT sample, where the peer did not
+        // acknowledge any packet between its ends, longer than the duration. Under mvfst's rules
+        // the span runs from the earliest to the latest send time of every ack-eliciting packet
+        // that this pass declares lost, needs at least the duration, and breaks only at a packet
+        // that the same ACK newly acknowledged inside it (`acked`). Under both, a lost packet sent
+        // on another path neither joins nor breaks a span, and only this space is considered, as
+        // RFC 9002 allows.
         let pc_after = params.first_rtt_sample.map(|t| self.offset(t));
         let pc_duration = params.persistent_congestion.map(duration_nanos);
         let mut run: Option<(u64, u64)> = None;

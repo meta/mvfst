@@ -253,26 +253,16 @@ fn the_ack_timer_is_a_quarter_of_the_smoothed_rtt_at_least_1_ms_and_below_max_ac
     };
     // The policy, the one-way delay of the links, the smoothed RTT they make and the ACK timer.
     // The timer fires up to one granularity late, so it stays that much below max_ack_delay.
-    // After the handshake the client delays one ACK by its own timer, 1 ms, 5 ms and 24 ms at
-    // path RTTs of 1, 20 and 120 ms, and reports that delay exactly. The server's sample of RTT +
-    // timer is not above min_rtt (the RTT) plus the delay, so the delay is kept: smoothed =
-    // (7 * RTT + RTT + timer) / 8.
     let cases = [
-        // (7 + 2) / 8 = 1.125 ms, and a quarter of it is below the 1 ms timer granularity.
-        (AckPolicy::default(), 500 * US, 1125 * US, MS),
-        // (140 + 25) / 8 = 20.625 ms, a quarter of which is 5.15625 ms.
-        (
-            AckPolicy::default(),
-            10 * MS,
-            Duration::from_micros(20_625),
-            Duration::from_nanos(5_156_250),
-        ),
-        // (840 + 144) / 8 = 123 ms. A quarter of it is past the default max_ack_delay of 25 ms.
-        (AckPolicy::default(), 60 * MS, 123 * MS, 24 * MS),
-        (short, 10 * MS, Duration::from_micros(20_625), 3 * MS),
+        // A quarter of 1 ms is below the 1 ms timer granularity.
+        (AckPolicy::default(), 500 * US, MS, MS),
+        (AckPolicy::default(), 10 * MS, 20 * MS, 5 * MS),
+        // A quarter of 120 ms is past the default max_ack_delay of 25 ms.
+        (AckPolicy::default(), 60 * MS, 120 * MS, 24 * MS),
+        (short, 10 * MS, 20 * MS, 3 * MS),
         // Without the RTT timer, the timer runs to just below max_ack_delay whatever the RTT.
-        (fixed, 500 * US, 1125 * US, 24 * MS),
-        (fixed, 10 * MS, Duration::from_micros(20_625), 24 * MS),
+        (fixed, 500 * US, MS, 24 * MS),
+        (fixed, 10 * MS, 20 * MS, 24 * MS),
     ];
     for (policy, one_way, srtt, timer) in cases {
         let mut rx = Receiver::new(policy, one_way);
@@ -355,15 +345,10 @@ fn the_ack_delay_of_an_ack_frame_runs_from_the_arrival_of_the_largest_packet() {
 
 #[test]
 fn a_delayed_ack_falls_due_the_ack_timer_after_the_first_ack_eliciting_packet_arrived() {
-    // Links of 10 ms each way make a smoothed RTT of 20.625 ms, as in
-    // `the_ack_timer_is_a_quarter_of_the_smoothed_rtt_at_least_1_ms_and_below_max_ack_delay`, and
-    // an ACK timer of a quarter of that.
+    // Links of 10 ms each way make a smoothed RTT of 20 ms and an ACK timer of 5 ms.
     let mut rx = Receiver::new(AckPolicy::default(), 10 * MS);
     let arrived = rx.now;
     rx.now += 2 * MS;
     rx.receive_arrived(rx.next_pn..=rx.next_pn, arrived);
-    assert_eq!(
-        rx.ack_deadline(),
-        Some(arrived + Duration::from_nanos(5_156_250))
-    );
+    assert_eq!(rx.ack_deadline(), Some(arrived + 5 * MS));
 }

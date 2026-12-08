@@ -10,6 +10,8 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::config::LossRecoveryRules;
+
 /// Minimum, smoothed, variation and latest RTT of one path (RFC 9002).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RttEstimator {
@@ -57,17 +59,36 @@ impl RttEstimator {
         self.first_sample
     }
 
-    /// Takes the RTT sample `latest` with the peer's reported `ack_delay` (RFC 9002).
-    /// `max_ack_delay` clamps the delay when given (the peer's limit once the handshake is
-    /// confirmed, under RFC 9002's rules), and `None` leaves it unclamped. The delay is
-    /// subtracted only when the sample exceeds min_rtt by more than the delay, as mvfst does.
-    /// RFC 9002 forbids a result below min_rtt, and a result equal to it is left unadjusted too.
+    /// Takes the RTT sample `latest` with the peer's reported `ack_delay` under RFC 9002's rules:
+    /// the delay is subtracted when the result is at least min_rtt. `max_ack_delay` clamps the
+    /// delay when given (the peer's limit once the handshake is confirmed), and `None` leaves it
+    /// unclamped.
     pub fn update(
         &mut self,
         now: Instant,
         latest: Duration,
         ack_delay: Duration,
         max_ack_delay: Option<Duration>,
+    ) {
+        self.update_with_rules(
+            now,
+            latest,
+            ack_delay,
+            max_ack_delay,
+            LossRecoveryRules::Rfc9002,
+        );
+    }
+
+    /// Takes the RTT sample as [`RttEstimator::update`], but under [`LossRecoveryRules::Mvfst`]
+    /// the delay is subtracted only when the sample exceeds min_rtt by more than the delay, as
+    /// mvfst does.
+    pub(crate) fn update_with_rules(
+        &mut self,
+        now: Instant,
+        latest: Duration,
+        ack_delay: Duration,
+        max_ack_delay: Option<Duration>,
+        rules: LossRecoveryRules,
     ) {
         self.latest = latest;
         if self.first_sample.is_none() {
@@ -79,17 +100,26 @@ impl RttEstimator {
         }
         self.min = self.min.min(latest);
         let ack_delay = max_ack_delay.map_or(ack_delay, |max| ack_delay.min(max));
-        // Peer input: a delay too large to add to min_rtt is implausible and ignored, never a
-        // panic.
-        let adjusted = if latest > ack_delay
-            && self
-                .min
-                .checked_add(ack_delay)
-                .is_some_and(|floor| latest > floor)
-        {
-            latest - ack_delay
-        } else {
-            latest
+        let adjusted = match rules {
+            // Peer input: a delay too large to subtract is implausible and ignored, never a panic.
+            LossRecoveryRules::Rfc9002 => latest
+                .checked_sub(ack_delay)
+                .filter(|adjusted| *adjusted >= self.min)
+                .unwrap_or(latest),
+            // Peer input: a delay too large to add to min_rtt is implausible and ignored, never a
+            // panic.
+            LossRecoveryRules::Mvfst => {
+                if latest > ack_delay
+                    && self
+                        .min
+                        .checked_add(ack_delay)
+                        .is_some_and(|floor| latest > floor)
+                {
+                    latest - ack_delay
+                } else {
+                    latest
+                }
+            }
         };
         // rttvar uses the smoothed RTT before this sample, as RFC 9002 and RFC 6298 do.
         self.var = (3 * self.var + self.smoothed.abs_diff(adjusted)) / 4;
@@ -171,12 +201,28 @@ mod tests {
     }
 
     #[test]
-    fn an_ack_delay_that_leaves_exactly_min_rtt_is_not_subtracted() {
+    fn an_ack_delay_that_leaves_exactly_min_rtt_is_subtracted() {
+        let t0 = crate::recovery::test_epoch();
+        let mut rtt = after_first_sample(t0);
+        // 110 is at least min 100 + delay 10, so adjusted = 100, as RFC 9002 subtracts when
+        // latest_rtt >= min_rtt + ack_delay: rttvar = (3 * 50 + 0) / 4 = 37.5; smoothed =
+        // (7 * 100 + 100) / 8 = 100.
+        rtt.update(t0 + MS, 110 * MS, 10 * MS, None);
+        assert_eq!(rtt.var(), Duration::from_micros(37_500));
+        assert_eq!(rtt.smoothed(), 100 * MS);
+        // RFC 9002's rules give the same estimator.
+        let mut rfc = after_first_sample(t0);
+        rfc.update_with_rules(t0 + MS, 110 * MS, 10 * MS, None, LossRecoveryRules::Rfc9002);
+        assert_eq!(rfc, rtt);
+    }
+
+    #[test]
+    fn under_mvfst_rules_an_ack_delay_that_leaves_exactly_min_rtt_is_not_subtracted() {
         let t0 = crate::recovery::test_epoch();
         let mut rtt = after_first_sample(t0);
         // 110 is not above min 100 + delay 10, so adjusted = 110; rttvar = (3 * 50 + 10) / 4 =
         // 40; smoothed = (7 * 100 + 110) / 8 = 101.25.
-        rtt.update(t0 + MS, 110 * MS, 10 * MS, None);
+        rtt.update_with_rules(t0 + MS, 110 * MS, 10 * MS, None, LossRecoveryRules::Mvfst);
         assert_eq!(rtt.var(), 40 * MS);
         assert_eq!(rtt.smoothed(), Duration::from_micros(101_250));
     }
@@ -188,7 +234,7 @@ mod tests {
         rtt.update(t0, 100 * US, Duration::ZERO, None);
         // 1000 is above min 100 + delay 300, so adjusted = 700; smoothed = (7 * 100 + 700) / 8 =
         // 175; rttvar = (3 * 50 + |100 - 700|) / 4 = 187.5. latest and min ignore the delay.
-        rtt.update(t0 + MS, 1000 * US, 300 * US, None);
+        rtt.update_with_rules(t0 + MS, 1000 * US, 300 * US, None, LossRecoveryRules::Mvfst);
         assert_eq!(rtt.smoothed(), 175 * US);
         assert_eq!(rtt.var(), Duration::from_nanos(187_500));
         assert_eq!(rtt.latest(), 1000 * US);
@@ -202,7 +248,7 @@ mod tests {
         rtt.update(t0, 700 * US, Duration::ZERO, None);
         // 900 is not above min 700 + delay 300, so adjusted = 900; smoothed = (7 * 700 + 900) / 8
         // = 725; rttvar = (3 * 350 + |700 - 900|) / 4 = 312.5.
-        rtt.update(t0 + MS, 900 * US, 300 * US, None);
+        rtt.update_with_rules(t0 + MS, 900 * US, 300 * US, None, LossRecoveryRules::Mvfst);
         assert_eq!(rtt.smoothed(), 725 * US);
         assert_eq!(rtt.var(), Duration::from_nanos(312_500));
         assert_eq!(rtt.latest(), 900 * US);
@@ -216,7 +262,7 @@ mod tests {
         rtt.update(t0, 10 * US, Duration::ZERO, None);
         // The 300 µs delay exceeds the 10 µs sample, so adjusted = 10: smoothed stays 10 and
         // rttvar = (3 * 5 + 0) / 4 = 3.75.
-        rtt.update(t0 + MS, 10 * US, 300 * US, None);
+        rtt.update_with_rules(t0 + MS, 10 * US, 300 * US, None, LossRecoveryRules::Mvfst);
         assert_eq!(rtt.smoothed(), 10 * US);
         assert_eq!(rtt.var(), Duration::from_nanos(3_750));
         assert_eq!(rtt.latest(), 10 * US);

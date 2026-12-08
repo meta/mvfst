@@ -282,13 +282,14 @@ fn persistent_congestion_collapses_the_window_to_the_minimum() {
             (4 * 1200..=6 * 1200).contains(&smallest),
             "{rules:?}, {cc:?}: smallest window {smallest}"
         );
-        // Under both rules persistent congestion is judged only on an acknowledgment. The server
-        // receives nothing in the blackout, so no ACK raises the largest acknowledged above the
-        // packets sent before it, and the client's loss timer has nothing to declare. The first ACK
-        // after it acknowledges the probes that got through and declares lost every earlier
-        // packet: those sent in the blackout, a span far longer than three PTOs, with no packet
-        // acknowledged between them. Under mvfst's rules no packet that ACK acknowledges was sent
-        // inside that span either. So that one ACK establishes persistent congestion under both.
+        // Under mvfst's rules persistent congestion is judged only on an acknowledgment; under RFC
+        // 9002's a loss timer pass may judge it too. The server receives nothing in the blackout,
+        // so no ACK raises the largest acknowledged above the packets sent before it, and the
+        // client's loss timer has nothing to declare. The first ACK after it acknowledges the
+        // probes that got through and declares lost every earlier packet: those sent in the
+        // blackout, a span far longer than three PTOs, with no packet acknowledged between them.
+        // Under mvfst's rules no packet that ACK acknowledges was sent inside that span either. So
+        // that one ACK establishes persistent congestion under both.
         let counters = pair.client.conn_mut().take_counters();
         assert_eq!(counters.persistent_congestion, 1, "{rules:?}, {cc:?}");
         assert!(counters.ptos > 0, "{rules:?}, {cc:?}");
