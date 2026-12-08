@@ -1052,8 +1052,8 @@ impl LossRecovery {
         self.side == Side::Server || self.handshake_acked || self.handshake_confirmed
     }
 
-    /// Runs loss detection in `space`; persistent congestion also resets min_rtt (RFC 9002).
-    /// Each loss with a send snapshot adds a [`LostSample`] and grows C.lost.
+    /// Runs loss detection in `space`; under RFC 9002's rules, persistent congestion also resets
+    /// min_rtt. Each loss with a send snapshot adds a [`LostSample`] and grows C.lost.
     fn detect_lost(
         &mut self,
         space: Space,
@@ -1092,7 +1092,7 @@ impl LossRecovery {
             self.episode_start = Some(now);
             self.loss_confirmed = false;
         }
-        if loss.persistent_congestion {
+        if loss.persistent_congestion && self.config.rules == LossRecoveryRules::Rfc9002 {
             self.rtt.on_persistent_congestion();
         }
         loss
@@ -1864,6 +1864,84 @@ mod tests {
         assert_eq!(outcome.loss.lost_packets, 2);
         assert!(outcome.loss.persistent_congestion);
         assert_eq!(r.rtt().min(), 200 * MS);
+    }
+
+    /// Runs the scenario of `persistent_congestion_resets_min_rtt` under `rules`: a server takes a
+    /// 100 ms sample and a 200 ms sample, and the ACK of the second declares packets 1 and 2
+    /// lost by time across 1300 ms. Returns the recovery and that ACK's outcome.
+    fn persistent_congestion_under(
+        rules: LossRecoveryRules,
+        t0: Instant,
+    ) -> (LossRecovery, AckOutcome) {
+        let mut r = recovery_under(rules, Side::Server, t0);
+        send_one(&mut r, Space::Data, t0);
+        ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0 + 100 * MS);
+        send_one(&mut r, Space::Data, t0 + 200 * MS);
+        send_one(&mut r, Space::Data, t0 + 1500 * MS);
+        send_one(&mut r, Space::Data, t0 + 1600 * MS);
+        let outcome = ack(
+            &mut r,
+            Space::Data,
+            &[3..=3],
+            Duration::ZERO,
+            t0 + 1800 * MS,
+        );
+        (r, outcome)
+    }
+
+    #[test]
+    fn under_mvfst_rules_persistent_congestion_keeps_min_rtt() {
+        let t0 = crate::recovery::test_epoch();
+        // The 200 ms sample makes smoothed 112.5 ms and rttvar 62.5 ms, so the persistent
+        // congestion duration is (112.5 + 250 + 25) * 3 = 1162.5 ms; packets 1 and 2 are lost by
+        // time (225 ms) and span 1300 ms.
+        let (r, outcome) = persistent_congestion_under(LossRecoveryRules::Mvfst, t0);
+        assert_eq!(outcome.loss.lost_packets, 2);
+        assert!(outcome.loss.persistent_congestion);
+        // min_rtt moves only with samples: the 100 ms sample is still the smallest.
+        assert_eq!(r.rtt().min(), 100 * MS);
+    }
+
+    #[test]
+    fn after_persistent_congestion_a_later_ack_delay_is_subtracted_against_the_kept_min_rtt_only_under_mvfst_rules()
+     {
+        let t0 = crate::recovery::test_epoch();
+        // Both scenarios leave latest 200 ms, smoothed 112.5 ms and rttvar 62.5 ms; min_rtt is
+        // 200 ms under RFC 9002's rules and 100 ms under mvfst's. The next sample is 215 ms with a
+        // 20 ms ACK delay; the handshake is not confirmed and 20 ms is below max_ack_delay, so
+        // neither rule clamps it.
+        for (rules, smoothed, var) in [
+            // 215 is not above 200 + 20, so the delay is kept and adjusted = 215: rttvar = (3 *
+            // 62.5 + |112.5 - 215|) / 4 = (187.5 + 102.5) / 4 = 72.5, smoothed = (7 * 112.5 +
+            // 215) / 8 = 1002.5 / 8 = 125.3125.
+            (
+                LossRecoveryRules::Rfc9002,
+                Duration::from_nanos(125_312_500),
+                Duration::from_micros(72_500),
+            ),
+            // 215 > 100 + 20, so the delay is subtracted and adjusted = 195: rttvar = (187.5 +
+            // |112.5 - 195|) / 4 = (187.5 + 82.5) / 4 = 67.5, smoothed = (787.5 + 195) / 8 =
+            // 982.5 / 8 = 122.8125.
+            (
+                LossRecoveryRules::Mvfst,
+                Duration::from_nanos(122_812_500),
+                Duration::from_micros(67_500),
+            ),
+        ] {
+            let (mut r, outcome) = persistent_congestion_under(rules, t0);
+            assert!(outcome.loss.persistent_congestion, "{rules:?}");
+            send_one(&mut r, Space::Data, t0 + 1800 * MS);
+            assert!(
+                ack(&mut r, Space::Data, &[4..=4], 20 * MS, t0 + 2015 * MS).rtt_updated,
+                "{rules:?}"
+            );
+            assert_eq!(r.rtt().latest(), 215 * MS, "{rules:?}");
+            assert_eq!(
+                (r.rtt().smoothed(), r.rtt().var()),
+                (smoothed, var),
+                "{rules:?}"
+            );
+        }
     }
 
     #[test]
