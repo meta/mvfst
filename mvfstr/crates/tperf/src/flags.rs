@@ -168,8 +168,8 @@ pub struct Flags {
     /// This side's initial RTT in milliseconds, from 1 to an hour: the RTT assumed before the first
     /// sample. Without it the transport's default applies.
     pub(crate) initial_rtt_ms: Option<u32>,
-    /// `--loss_recovery`: `mvfst` runs mvfst's loss recovery: its rules, its time threshold of 5/4
-    /// and its packet threshold, 4 here. Default `rfc9002`.
+    /// `--loss_recovery`: `mvfst` runs mvfst's loss recovery: its rules, its fixed time threshold of
+    /// 5/4 and its packet threshold, 4 here. Default `rfc9002`.
     pub(crate) loss_recovery: LossRecoveryRules,
     /// With `--txtime` and a build horizon, how long the server socket may hold a run that is due
     /// at once, so that one flush hands the kernel the runs of many connections; `Duration::MAX`

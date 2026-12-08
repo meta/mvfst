@@ -1073,6 +1073,7 @@ fn a_client_that_follows_a_retry_keeps_its_configured_loss_thresholds() {
             builder
                 .loss_recovery_rules(LossRecoveryRules::Mvfst)
                 .time_threshold(3, 2)
+                .adaptive_time_threshold(false)
                 .packet_threshold(5)
                 .adaptive_packet_threshold(true)
         }),
@@ -1126,6 +1127,10 @@ fn a_client_that_follows_a_retry_keeps_its_configured_loss_thresholds() {
         client.recovery.config().rules,
         LossRecoveryRules::Mvfst,
         "the rebuilt recovery keeps the configured rules"
+    );
+    assert!(
+        !client.recovery.config().adaptive_time_threshold,
+        "the rebuilt recovery keeps the configured switch"
     );
     let rtt = client.recovery.rtt();
     let rtt = rtt.smoothed().max(rtt.latest());

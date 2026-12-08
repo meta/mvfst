@@ -1291,7 +1291,11 @@ fn census_a_loss_and_retransmit_cycle_under_mvfst_rules_allocates_nothing() {
 /// Runs the census of a loss and retransmit cycle on a connection built from `transport()`.
 fn loss_and_retransmit_census(transport: impl Fn() -> TransportConfigBuilder) {
     for mask in CENSUS_MASKS {
-        let mut pair = connected(census_config_with(transport()));
+        // The time threshold stays fixed: raised by the first late arrivals, it would stop
+        // declaring the later ones lost.
+        let mut pair = connected(census_config_with(
+            transport().adaptive_time_threshold(false),
+        ));
         // The losses run through the warm-up and the counted packets.
         lose_one_in_100(&mut pair);
         pair.server.conn_mut().set_tap_mask(mask);

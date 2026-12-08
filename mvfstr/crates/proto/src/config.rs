@@ -710,6 +710,7 @@ pub struct TransportConfig {
     initial_rtt: Duration,
     loss_recovery_rules: LossRecoveryRules,
     time_threshold: (u32, u32),
+    adaptive_time_threshold: bool,
     packet_threshold: u32,
     adaptive_packet_threshold: bool,
     active_connection_id_limit: u64,
@@ -776,6 +777,7 @@ impl Default for TransportConfig {
             initial_rtt: Duration::from_millis(333),
             loss_recovery_rules: LossRecoveryRules::Rfc9002,
             time_threshold: (9, 8),
+            adaptive_time_threshold: true,
             packet_threshold: 3,
             adaptive_packet_threshold: true,
             active_connection_id_limit: 2,
@@ -950,9 +952,19 @@ impl TransportConfig {
     }
 
     /// Returns the time threshold of loss detection as (numerator, denominator), a fraction of
-    /// max(smoothed RTT, latest RTT).
+    /// max(smoothed RTT, latest RTT). With `adaptive_time_threshold`, a connection raises it when
+    /// its losses prove spurious.
     pub fn time_threshold(&self) -> (u32, u32) {
         self.time_threshold
+    }
+
+    /// Returns whether a connection raises its time threshold when a packet that loss detection
+    /// declared lost by it proves to be lost spuriously: by ⌊denominator / 8⌋ on the numerator, at
+    /// least 1 (an eighth of the RTT at the default 9/8), once for each threshold so disproved, up
+    /// to twice the RTT, as RFC 9002 allows. mvfst can adapt its threshold too, off by default
+    /// there, but raises it to the age at which such a packet was declared lost.
+    pub fn adaptive_time_threshold(&self) -> bool {
+        self.adaptive_time_threshold
     }
 
     /// Returns kPacketThreshold: a packet this many numbers below the largest acknowledged is lost
@@ -1249,9 +1261,20 @@ impl TransportConfigBuilder {
 
     /// Sets the time threshold of loss detection: a packet sent before a later one that was
     /// acknowledged is lost once it is `numerator / denominator` of max(smoothed RTT, latest RTT)
-    /// old. Both terms non-zero. Default 9/8, as RFC 9002 recommends; mvfst waits 5/4.
+    /// old. Both terms non-zero. Default 9/8, as RFC 9002 recommends; mvfst waits 5/4. With
+    /// `adaptive_time_threshold`, a connection raises it when its losses prove spurious.
     pub fn time_threshold(mut self, numerator: u32, denominator: u32) -> Self {
         self.config.time_threshold = (numerator, denominator);
+        self
+    }
+
+    /// Sets whether a connection raises its time threshold when a packet that loss detection
+    /// declared lost by it proves to be lost spuriously: by ⌊denominator / 8⌋ on the numerator, at
+    /// least 1 (an eighth of the RTT at the default 9/8), once for each threshold so disproved, up
+    /// to twice the RTT, as RFC 9002 allows. mvfst can adapt its threshold too, off by default
+    /// there, but raises it to the age at which such a packet was declared lost. On by default.
+    pub fn adaptive_time_threshold(mut self, adaptive: bool) -> Self {
+        self.config.adaptive_time_threshold = adaptive;
         self
     }
 
@@ -2670,6 +2693,16 @@ mod tests {
                 "{numerator}/{denominator}"
             );
         }
+    }
+
+    #[test]
+    fn the_time_threshold_adapts_by_default_and_can_be_fixed() {
+        assert!(TransportConfig::default().adaptive_time_threshold());
+        let config = TransportConfig::builder()
+            .adaptive_time_threshold(false)
+            .build()
+            .unwrap();
+        assert!(!config.adaptive_time_threshold());
     }
 
     #[test]

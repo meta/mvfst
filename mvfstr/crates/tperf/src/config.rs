@@ -156,13 +156,15 @@ fn initial_rtt(builder: TransportConfigBuilder, flags: &Flags) -> TransportConfi
     }
 }
 
-/// Sets `--loss_recovery=mvfst`'s loss recovery: mvfst's rules, its time threshold of 5/4 and its
-/// packet threshold of 3, which the distance must exceed there, so 4 under RFC 9002's comparison.
+/// Sets `--loss_recovery=mvfst`'s loss recovery: mvfst's rules, its time threshold of 5/4, fixed
+/// as mvfst's is by default, and its packet threshold of 3, which the distance must exceed there,
+/// so 4 under RFC 9002's comparison.
 fn loss_recovery(builder: TransportConfigBuilder, flags: &Flags) -> TransportConfigBuilder {
     match flags.loss_recovery {
         LossRecoveryRules::Mvfst => builder
             .loss_recovery_rules(LossRecoveryRules::Mvfst)
             .time_threshold(5, 4)
+            .adaptive_time_threshold(false)
             .packet_threshold(4),
         LossRecoveryRules::Rfc9002 => builder,
     }
@@ -649,22 +651,28 @@ mod tests {
         );
     }
 
-    /// Returns `transport`'s loss recovery rules, time threshold and packet threshold.
-    fn recovery_settings(transport: &TransportConfig) -> (LossRecoveryRules, (u32, u32), u32) {
+    /// Returns `transport`'s loss recovery rules, time threshold, packet threshold and whether
+    /// the time threshold adapts.
+    fn recovery_settings(
+        transport: &TransportConfig,
+    ) -> (LossRecoveryRules, (u32, u32), u32, bool) {
         (
             transport.loss_recovery_rules(),
             transport.time_threshold(),
             transport.packet_threshold(),
+            transport.adaptive_time_threshold(),
         )
     }
 
     #[test]
     fn loss_recovery_mvfst_gives_both_sides_mvfsts_rules_and_thresholds_and_without_it_rfc_9002s() {
-        // mvfst's rules, its time threshold of 5/4, and its packet threshold of 3, which the
-        // distance must exceed there, so 4 under RFC 9002's comparison.
-        let mvfst = (LossRecoveryRules::Mvfst, (5, 4), 4);
-        // RFC 9002's rules and recommended thresholds, the transport's defaults.
-        let rfc = (LossRecoveryRules::Rfc9002, (9, 8), 3);
+        // mvfst's rules, its time threshold of 5/4, fixed as mvfst's is by default, and its
+        // packet threshold of 3, which the distance must exceed there, so 4 under RFC 9002's
+        // comparison.
+        let mvfst = (LossRecoveryRules::Mvfst, (5, 4), 4, false);
+        // RFC 9002's rules and recommended thresholds, with the time threshold adapting: the
+        // transport's defaults.
+        let rfc = (LossRecoveryRules::Rfc9002, (9, 8), 3, true);
         let server = Flags {
             loss_recovery: LossRecoveryRules::Mvfst,
             ..Flags::default()

@@ -51,6 +51,11 @@ pub struct RecoveryConfig {
     pub rules: LossRecoveryRules,
     /// kTimeThreshold as (numerator, denominator). RFC 9/8; mvfst 5/4.
     pub time_threshold: (u32, u32),
+    /// Whether a packet that loss detection declared lost by the time threshold in force, and
+    /// that is later acknowledged, raises the connection's time threshold by one step of
+    /// ⌊denominator / 8⌋ on the numerator, at least 1 (an eighth of the RTT at 9/8), up to twice
+    /// the RTT, as RFC 9002 allows. Off by default: the RFC specifies no algorithm.
+    pub adaptive_time_threshold: bool,
     /// kGranularity: the floor of the loss delay, of how long records are kept, under RFC 9002's
     /// rules of the PTO's variation term and, under mvfst's rules, of the PTO before the first RTT
     /// sample; nonzero and at most [`RecoveryConfig::MAX_TIMER_SETTING`]. RFC 1 ms.
@@ -108,6 +113,7 @@ impl Default for RecoveryConfig {
             adaptive_packet_threshold: false,
             rules: LossRecoveryRules::Rfc9002,
             time_threshold: (9, 8),
+            adaptive_time_threshold: false,
             granularity: Duration::from_millis(1),
             persistent_congestion_threshold: 3,
             pto_probes: 2,
@@ -558,6 +564,13 @@ impl LossRecovery {
         self.config.packet_threshold
     }
 
+    /// Returns the time threshold loss detection uses now, as (numerator, denominator): the
+    /// configured one, raised by spurious losses while [`RecoveryConfig::adaptive_time_threshold`]
+    /// is on.
+    pub fn time_threshold(&self) -> (u32, u32) {
+        self.config.time_threshold
+    }
+
     /// Starts over for a new current path (RFC 9000): the RTT estimator restarts from the initial
     /// RTT, and Application Data packets sent before no longer give samples, leave
     /// [`LossRecovery::bytes_in_flight`] and do not feed the congestion controller acknowledged
@@ -775,9 +788,12 @@ impl LossRecovery {
         {
             ack.rtt_sample = None;
         }
-        // As in mvfst, the raise applies to this frame's loss detection.
+        // As in mvfst, the raises apply to this frame's loss detection.
         if ack.spurious > 0 && self.config.adaptive_packet_threshold {
             self.raise_packet_threshold(ack.spurious_reorder);
+        }
+        if ack.spurious > 0 && self.config.adaptive_time_threshold {
+            self.raise_time_threshold(ack.spurious_timeout);
         }
         let mut outcome = AckOutcome {
             ack,
@@ -898,6 +914,21 @@ impl LossRecovery {
     fn raise_packet_threshold(&mut self, distance: u16) {
         let threshold = &mut self.config.packet_threshold;
         *threshold = (*threshold).max(u32::from(distance) + 1);
+    }
+
+    /// Raises the time threshold by one step of ⌊denominator / 8⌋ on the numerator, at least 1, so
+    /// by an eighth of the RTT at 9/8 whatever the terms' scale, when `dividend`, the largest
+    /// dividend under which a packet that proved to be lost spuriously was declared lost by the
+    /// time threshold, is the one in force, up to twice the RTT. A loss declared under a threshold
+    /// since raised does not raise it again, and 0, for losses by the packet threshold alone,
+    /// never does. The threshold never falls.
+    #[cold]
+    fn raise_time_threshold(&mut self, dividend: u32) {
+        let (num, den) = &mut self.config.time_threshold;
+        let cap = den.saturating_mul(2);
+        if dividend >= *num && *num < cap {
+            *num = num.saturating_add((*den / 8).max(1)).min(cap);
+        }
     }
 
     /// Counts the in-flight packets declared lost, in every space, that may still be acknowledged
@@ -2108,6 +2139,258 @@ mod tests {
             );
             assert_eq!(r.packet_threshold(), threshold, "{rules:?}");
         }
+    }
+
+    /// Runs ten rounds, `period` apart from `t0`, over a path that delays every other packet: at a
+    /// round's start t a server sends Data packets a = 2k and b = 2k + 1, b is acknowledged alone
+    /// at t + 80 ms, an 80 ms sample, and a with b at `t + late`, a frame that takes no sample. A
+    /// loss timer due before that fires at its deadline. Returns the `Lost` events as (packet
+    /// number, time, dividend), and for each round when a's loss timer was due after the sample,
+    /// counted from t, with the spurious losses and the new acknowledgments of the late ACK.
+    fn jittered_rounds(
+        r: &mut LossRecovery,
+        t0: Instant,
+        period: Duration,
+        late: Duration,
+    ) -> (Vec<(u64, Instant, u32)>, Vec<(Duration, u32, u32)>) {
+        let mut lost = Vec::new();
+        let mut rounds = Vec::new();
+        for k in 0..10 {
+            let t = t0 + period * k;
+            let a = send_one(r, Space::Data, t);
+            let b = send_one(r, Space::Data, t);
+            let sample = ack(r, Space::Data, &[b..=b], Duration::ZERO, t + 80 * MS);
+            assert_eq!(sample.ack.rtt_sample, Some(80 * MS), "round {k}");
+            let Some((at, timer)) = r.loss_detection_timer(false) else {
+                panic!("round {k}: a should wait for the time threshold");
+            };
+            assert_eq!(timer, LossTimer::LossTime(Space::Data), "round {k}");
+            if at < t + late {
+                let outcome = r.on_timeout(at, false, |event| {
+                    if let PacketEvent::Lost(p) = event {
+                        lost.push((p.pn, at, p.timeout_dividend));
+                    }
+                });
+                assert!(
+                    matches!(outcome, TimeoutOutcome::Lost(Space::Data, _)),
+                    "round {k}: {outcome:?}"
+                );
+            }
+            let late_ack = ack(r, Space::Data, &[a..=b], Duration::ZERO, t + late);
+            assert!(!late_ack.rtt_updated, "round {k}");
+            rounds.push((at - t, late_ack.ack.spurious, late_ack.ack.newly_acked));
+        }
+        (lost, rounds)
+    }
+
+    #[test]
+    fn on_a_jittered_path_the_adaptive_time_threshold_stops_the_spurious_losses_the_fixed_one_keeps_declaring()
+     {
+        let t0 = crate::recovery::test_epoch();
+        for rules in [LossRecoveryRules::Rfc9002, LossRecoveryRules::Mvfst] {
+            for adaptive in [false, true] {
+                let case = format!("{rules:?}, adaptive {adaptive}");
+                let config = RecoveryConfig {
+                    rules,
+                    adaptive_time_threshold: adaptive,
+                    ..RecoveryConfig::default()
+                };
+                let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+                let (lost, rounds) = jittered_rounds(&mut r, t0, 200 * MS, 105 * MS);
+                let spurious: u32 = rounds.iter().map(|&(_, spurious, _)| spurious).sum();
+                if !adaptive {
+                    // The smoothed RTT stays at 80 ms, so at 9/8 every round's timer is due at
+                    // t + 90 ms, 15 ms before a arrives: it declares a lost with dividend 9, and
+                    // a's late ACK proves the loss spurious, round after round.
+                    assert_eq!((spurious, r.time_threshold()), (10, (9, 8)), "{case}");
+                    let declared: Vec<_> = (0..10u32)
+                        .map(|k| (u64::from(2 * k), t0 + (200 * k + 90) * MS, 9))
+                        .collect();
+                    assert_eq!(lost, declared, "{case}");
+                    assert_eq!(rounds, vec![(90 * MS, 1, 0); 10], "{case}");
+                    continue;
+                }
+                // Round 0 declares 0 at 90 ms under 9/8, and its late ACK raises the threshold to
+                // 10/8. Round 1's timer is then due at t + 100 ms, 300 ms, and declares 2 under
+                // 10/8, whose late ACK raises it to 11/8. From round 2 on a would be lost at
+                // t + 110 ms, and its ACK at t + 105 ms newly acknowledges it.
+                assert_eq!((spurious, r.time_threshold()), (2, (11, 8)), "{case}");
+                assert_eq!(
+                    lost,
+                    [(0, t0 + 90 * MS, 9), (2, t0 + 300 * MS, 10)],
+                    "{case}"
+                );
+                let mut declared = vec![(110 * MS, 0, 1); 10];
+                declared[0] = (90 * MS, 1, 0);
+                declared[1] = (100 * MS, 1, 0);
+                assert_eq!(rounds, declared, "{case}");
+            }
+        }
+    }
+
+    /// Returns a server's recovery with the adaptive time threshold on and RFC 9002's other
+    /// defaults, whose loss timer at 90 ms has declared Data packets 0 and 1, sent at `t0`, lost
+    /// by the time threshold of 9/8: the ACK of 2 at 80 ms, the first sample, left them two and
+    /// one below the largest acknowledged, under the packet threshold of 3, and 80 ms old.
+    fn two_lost_under_nine_eighths(t0: Instant) -> LossRecovery {
+        let config = RecoveryConfig {
+            adaptive_time_threshold: true,
+            ..RecoveryConfig::default()
+        };
+        let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+        send(&mut r, Space::Data, 3, t0);
+        ack(&mut r, Space::Data, &[2..=2], Duration::ZERO, t0 + 80 * MS);
+        let mut declared = Vec::new();
+        let outcome = r.on_timeout(t0 + 90 * MS, false, |event| {
+            if let PacketEvent::Lost(p) = event {
+                declared.push((p.pn, p.timeout_dividend));
+            }
+        });
+        assert!(matches!(outcome, TimeoutOutcome::Lost(Space::Data, _)));
+        assert_eq!(declared, [(0, 9), (1, 9)]);
+        r
+    }
+
+    #[test]
+    fn one_disproved_time_threshold_raises_it_once_however_many_of_its_losses_prove_spurious() {
+        let t0 = crate::recovery::test_epoch();
+        // The first frame proves 0's loss spurious and raises 9/8 to 10/8. The second proves 1's
+        // loss spurious too, but 1 was declared under 9/8, which the threshold has left.
+        let mut r = two_lost_under_nine_eighths(t0);
+        let late = ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0 + 95 * MS);
+        assert_eq!((late.ack.spurious, late.ack.spurious_timeout), (1, 9));
+        assert_eq!(r.time_threshold(), (10, 8));
+        let late = ack(&mut r, Space::Data, &[1..=1], Duration::ZERO, t0 + 97 * MS);
+        assert_eq!((late.ack.spurious, late.ack.spurious_timeout), (1, 9));
+        assert_eq!(r.time_threshold(), (10, 8), "1 was declared under 9/8");
+
+        // One frame that proves both losses spurious raises the threshold once.
+        let mut r = two_lost_under_nine_eighths(t0);
+        let late = ack(&mut r, Space::Data, &[0..=2], Duration::ZERO, t0 + 95 * MS);
+        assert_eq!((late.ack.spurious, late.ack.spurious_timeout), (2, 9));
+        assert_eq!(r.time_threshold(), (10, 8));
+        // The raise lives in the settings, which neither a new path nor a key discard resets.
+        r.reset_for_new_path();
+        assert_eq!(r.time_threshold(), (10, 8), "after a new path");
+        r.discard_space(Space::Initial, t0 + 96 * MS);
+        assert_eq!(r.time_threshold(), (10, 8), "after a key discard");
+    }
+
+    #[test]
+    fn the_time_threshold_rises_by_an_eighth_of_the_rtt_at_most_to_twice_the_rtt() {
+        let t0 = crate::recovery::test_epoch();
+        // Rounds every 300 ms whose late ACK comes 180 ms after the sends. Every loss delay a
+        // threshold reaches here, 90-160 ms at 9/8 and 90/80, 100-160 ms at 5/4 and 160 ms at 2/1,
+        // is under 180 ms, so every round declares a lost and proves the loss spurious. The
+        // records outlive 180 ms: they are kept a loss delay and a PTO period, at least
+        // 90 + (80 + 1) + 25 ms, and the ACK walk runs before they are pruned. Each case gives the
+        // dividend of each round's loss and the threshold the connection ends at, twice the RTT
+        // at most.
+        for (start, dividends, end) in [
+            // Steps of one, an eighth of the RTT, in rounds 0-6, then 16/8 stays.
+            ((9, 8), [9, 10, 11, 12, 13, 14, 15, 16, 16, 16], (16, 8)),
+            // The same fraction written large steps by ⌊80 / 8⌋ = 10, in the same rounds.
+            (
+                (90, 80),
+                [90, 100, 110, 120, 130, 140, 150, 160, 160, 160],
+                (160, 80),
+            ),
+            // ⌊4 / 8⌋ is 0, so steps of one, a quarter of the RTT, in rounds 0-2.
+            ((5, 4), [5, 6, 7, 8, 8, 8, 8, 8, 8, 8], (8, 4)),
+            // At the cap from the start: it never rises.
+            ((2, 1), [2; 10], (2, 1)),
+        ] {
+            let config = RecoveryConfig {
+                time_threshold: start,
+                adaptive_time_threshold: true,
+                ..RecoveryConfig::default()
+            };
+            let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+            let (lost, rounds) = jittered_rounds(&mut r, t0, 300 * MS, 180 * MS);
+            let spurious: u32 = rounds.iter().map(|&(_, spurious, _)| spurious).sum();
+            assert_eq!((spurious, r.time_threshold()), (10, end), "from {start:?}");
+            let declared: Vec<u32> = lost.iter().map(|&(_, _, dividend)| dividend).collect();
+            assert_eq!(declared, dividends, "from {start:?}");
+        }
+    }
+
+    #[test]
+    fn the_time_threshold_raise_applies_to_the_loss_detection_of_the_same_ack() {
+        let t0 = crate::recovery::test_epoch();
+        for adaptive in [false, true] {
+            let config = RecoveryConfig {
+                adaptive_time_threshold: adaptive,
+                ..RecoveryConfig::default()
+            };
+            let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+            // a = 0 and 1 at `t0`, c = 2 at 15 ms and x = 3 at 30 ms. The ACK of 1 at 80 ms is
+            // the first sample, 80 ms, and leaves a waiting for the loss timer at 9/8 of it,
+            // 90 ms; c and x are above the largest acknowledged.
+            send(&mut r, Space::Data, 2, t0);
+            send_one(&mut r, Space::Data, t0 + 15 * MS);
+            send_one(&mut r, Space::Data, t0 + 30 * MS);
+            ack(&mut r, Space::Data, &[1..=1], Duration::ZERO, t0 + 80 * MS);
+            assert_eq!(r.space(Space::Data).loss_time(), Some(t0 + 90 * MS));
+            let mut declared = Vec::new();
+            let outcome = r.on_timeout(t0 + 90 * MS, false, |event| {
+                if let PacketEvent::Lost(p) = event {
+                    declared.push((p.pn, p.timeout_dividend));
+                }
+            });
+            assert!(matches!(outcome, TimeoutOutcome::Lost(Space::Data, _)));
+            assert_eq!(declared, [(0, 9)], "adaptive {adaptive}");
+            // One frame at 110 ms newly acknowledges x, an 80 ms sample that keeps the smoothed
+            // RTT at 80 ms, proves a's loss spurious, and leaves c a hole one below the largest
+            // acknowledged, 95 ms old.
+            let (outcome, lost) = ack_lost(&mut r, Space::Data, &[3..=3, 0..=0], t0 + 110 * MS);
+            assert_eq!(outcome.ack.rtt_sample, Some(80 * MS), "adaptive {adaptive}");
+            assert_eq!(outcome.ack.spurious, 1, "adaptive {adaptive}");
+            if adaptive {
+                // As in mvfst, the raise to 10/8 comes before the frame's loss detection: the
+                // loss delay is 100 ms, and c waits until 15 + 100 ms.
+                assert_eq!(lost, Vec::<u64>::new());
+                assert_eq!(r.space(Space::Data).loss_time(), Some(t0 + 115 * MS));
+                assert_eq!(r.time_threshold(), (10, 8));
+            } else {
+                // At 9/8 the loss delay is 90 ms, so c is lost by time.
+                assert_eq!(lost, [2]);
+                assert_eq!(r.time_threshold(), (9, 8));
+            }
+        }
+    }
+
+    #[test]
+    fn a_spurious_loss_by_the_packet_threshold_alone_leaves_the_time_threshold() {
+        let t0 = crate::recovery::test_epoch();
+        let config = RecoveryConfig {
+            packet_threshold: 4,
+            adaptive_packet_threshold: true,
+            adaptive_time_threshold: true,
+            ..RecoveryConfig::default()
+        };
+        let mut r = LossRecovery::new(config, Side::Server, t0, [0, 0, 0]).unwrap();
+        lose_0_1_2(&mut r, Space::Data, 0, t0);
+        // 0 was lost 6 below by the packet threshold alone, 10 ms old against a loss delay of
+        // 11.25 ms: its late ACK raises the packet threshold to 7 and reports no dividend, which
+        // leaves the time threshold.
+        let late = ack(&mut r, Space::Data, &[0..=0], Duration::ZERO, t0 + 11 * MS);
+        let reported = |late: &AckOutcome| {
+            let ack = late.ack;
+            (ack.spurious, ack.spurious_reorder, ack.spurious_timeout)
+        };
+        assert_eq!(reported(&late), (1, 6, 0));
+        assert_eq!((r.packet_threshold(), r.time_threshold()), (7, (9, 8)));
+        // 3, 4 and 5 pass the time threshold alone at 11.25 ms, under 9/8. 3's late ACK raises the
+        // time threshold, and the distance 0 it reports leaves the packet threshold.
+        let at = r.space(Space::Data).loss_time().unwrap();
+        assert_eq!(at, t0 + Duration::from_micros(11_250));
+        let TimeoutOutcome::Lost(Space::Data, loss) = r.on_timeout(at, false, |_| {}) else {
+            panic!("the loss timer should fire");
+        };
+        assert_eq!((loss.lost_by_time, loss.lost_by_reorder), (3, 0));
+        let late = ack(&mut r, Space::Data, &[3..=3], Duration::ZERO, t0 + 12 * MS);
+        assert_eq!(reported(&late), (1, 0, 9));
+        assert_eq!((r.packet_threshold(), r.time_threshold()), (7, (10, 8)));
     }
 
     #[test]

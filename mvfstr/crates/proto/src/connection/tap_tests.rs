@@ -3003,9 +3003,18 @@ fn loss_and_reordering(mask: u16) {
     // With a wider jitter on the server's packets, an original declared lost can arrive just
     // before its retransmission, and one ACK frame then newly acknowledges the retransmission and
     // acknowledges the original after loss.
+    // The server's time threshold stays fixed: raised by the first late originals, it would stop
+    // declaring the later ones lost.
+    let setup = Setup {
+        server_transport: TransportConfig::builder()
+            .adaptive_time_threshold(false)
+            .build()
+            .unwrap(),
+        ..Setup::default()
+    };
     let mut same_frame = 0;
     for seed in 15..18 {
-        let mut config = Setup::default().pair();
+        let mut config = setup.pair();
         config.seed = seed;
         config.to_client.jitter = 30 * MS;
         config.to_server.jitter = 15 * MS;

@@ -406,6 +406,48 @@ fn a_loss_the_timer_finds_counts_by_time_and_its_late_ack_as_spurious() {
     assert_eq!(pair.server.conn_mut().take_counters().spurious_losses, 1);
 }
 
+#[test]
+fn a_late_ack_of_a_time_threshold_loss_raises_the_connections_time_threshold_by_default() {
+    let fixed = Setup {
+        server_transport: TransportConfig::builder()
+            .adaptive_time_threshold(false)
+            .build()
+            .unwrap(),
+        ..Setup::default()
+    };
+    // The first PING is declared lost under 9/8, and its late ACK disproves that threshold once:
+    // one step of an eighth of the RTT by default, none with the switch off.
+    for (case, setup, raised) in [
+        ("default", Setup::default(), (10, 8)),
+        ("switched off", fixed, (9, 8)),
+    ] {
+        let mut pair = settled_with(&setup);
+        let now = pair.now;
+        let first = server_ping(&mut pair, now);
+        let second = server_ping(&mut pair, now);
+        pair.server.conn_mut().take_counters();
+        ack_to_server(
+            &mut pair,
+            now + Duration::from_millis(1),
+            0,
+            second..=second,
+        );
+        let server = pair.server.conn_mut();
+        let at = server
+            .recovery
+            .space(Space::Data)
+            .loss_time()
+            .expect("should wait for the time threshold");
+        server.on_deadline(at, None);
+        assert_eq!(losses(&server.take_counters()), (1, 1, 0), "{case}");
+        assert_eq!(server.recovery.time_threshold(), (9, 8), "{case}");
+        ack_to_server(&mut pair, at, 1, first..=second);
+        let server = pair.server.conn_mut();
+        assert_eq!(server.take_counters().spurious_losses, 1, "{case}");
+        assert_eq!(server.recovery.time_threshold(), raised, "{case}");
+    }
+}
+
 /// Has the server of `pair` send two PINGs at the pair's time, and the client acknowledge only the
 /// second 1 ms later, which leaves the first waiting for the time threshold. Returns when the PINGs
 /// went, the larger of the server's smoothed and latest RTT after that ACK, and the server's loss

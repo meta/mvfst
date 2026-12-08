@@ -2240,6 +2240,7 @@ pub(crate) fn recovery_config(config: &TransportConfig) -> RecoveryConfig {
         initial_rtt: config.initial_rtt(),
         rate_samples: crate::cc::takes_rate_samples(config.congestion_control()),
         time_threshold: config.time_threshold(),
+        adaptive_time_threshold: config.adaptive_time_threshold(),
         packet_threshold: config.packet_threshold(),
         adaptive_packet_threshold: config.adaptive_packet_threshold(),
         rules: config.loss_recovery_rules(),
