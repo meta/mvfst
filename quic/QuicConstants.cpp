@@ -90,11 +90,8 @@ QuicBatchingMode getQuicBatchingMode(uint32_t val) {
 std::vector<QuicVersion> filterSupportedVersions(
     const std::vector<QuicVersion>& versions) {
   std::vector<QuicVersion> filteredVersions;
-  std::copy_if(
-      versions.begin(),
-      versions.end(),
-      std::back_inserter(filteredVersions),
-      [](auto version) {
+  std::ranges::copy_if(
+      versions, std::back_inserter(filteredVersions), [](auto version) {
         return version == QuicVersion::MVFST ||
             version == QuicVersion::QUIC_V1 ||
             version == QuicVersion::QUIC_V1_ALIAS ||
