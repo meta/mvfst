@@ -1352,6 +1352,21 @@ PriorityQueue* FOLLY_NULLABLE QuicTransportBaseLite::getPriorityQueue() {
   return nullptr;
 }
 
+HTTPPriorityQueueWithBroker* FOLLY_NULLABLE
+QuicTransportBaseLite::getBrokerPriorityQueue() {
+  if (conn_ && conn_->streamManager) {
+    return conn_->streamManager->brokerPriorityQueue();
+  }
+  return nullptr;
+}
+
+Optional<uint64_t> QuicTransportBaseLite::getPeerPriorityQueueConfig() const {
+  if (conn_) {
+    return conn_->peerPriorityQueueConfig;
+  }
+  return std::nullopt;
+}
+
 quic::Expected<void, LocalErrorCode> QuicTransportBaseLite::setStreamPriority(
     StreamId id,
     PriorityQueue::Priority priority) {

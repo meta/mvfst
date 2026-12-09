@@ -10,6 +10,7 @@
 #include <quic/logging/QLoggerMacros.h>
 #include <quic/logging/oops_logger/OopsLogger.h>
 #include <quic/priority/HTTPPriorityQueue.h>
+#include <quic/priority/HTTPPriorityQueueWithBroker.h>
 #include <quic/state/QuicStreamManager.h>
 #include <quic/state/QuicStreamUtilities.h>
 #include <quic/state/QuicTransportStatsCallback.h>
@@ -225,6 +226,8 @@ QuicStreamManager::QuicStreamManager(
   readableStreams_ = std::move(other.readableStreams_);
   peekableStreams_ = std::move(other.peekableStreams_);
   writeQueue_ = std::move(other.writeQueue_);
+  brokerPriorityQueue_ = other.brokerPriorityQueue_;
+  other.brokerPriorityQueue_ = nullptr;
   controlWriteQueue_ = std::move(other.controlWriteQueue_);
   txStreams_ = std::move(other.txStreams_);
   deliverableStreams_ = std::move(other.deliverableStreams_);
@@ -695,7 +698,19 @@ quic::Expected<void, LocalErrorCode> QuicStreamManager::setPriorityQueue(
     writeQueue().erase(id);
   }
   writeQueue_ = std::move(newQueue);
+  brokerPriorityQueue_ = nullptr;
   return {};
+}
+
+quic::Expected<void, LocalErrorCode> QuicStreamManager::setBrokerPriorityQueue(
+    std::unique_ptr<HTTPPriorityQueueWithBroker> broker) {
+  auto* installed = broker.get();
+  auto result = setPriorityQueue(std::move(broker));
+  if (result.hasError()) {
+    return result;
+  }
+  brokerPriorityQueue_ = installed;
+  return result;
 }
 
 bool QuicStreamManager::setStreamPriority(

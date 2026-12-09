@@ -223,6 +223,17 @@ enum class LossWriteOrder : uint8_t {
 // which the server installs with LossWriteOrder::ByLevelBeforeHead unless it
 // writes one stream frame per packet.
 constexpr uint64_t kPriorityQueueConfigBroker = 1ULL << 0;
+//
+// A client that sets this as well tells the application it may gate streams
+// in that broker. mvfst itself doesn't act on it, and without
+// kPriorityQueueConfigBroker it means nothing.
+constexpr uint64_t kPriorityQueueConfigBrokerGate = 1ULL << 1;
+//
+// A client that sets this as well tells the application that its
+// PRIORITY_UPDATE frames carry the rate (r) and burst (b), so each update may
+// replace them. mvfst itself doesn't act on it, and without both bits above it
+// means nothing.
+constexpr uint64_t kPriorityQueueConfigUpdatesCarryRate = 1ULL << 2;
 
 // JSON-serialized transport knobs
 struct SerializedKnob {

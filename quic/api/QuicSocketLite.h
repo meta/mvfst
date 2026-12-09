@@ -23,6 +23,8 @@
 
 namespace quic {
 
+class HTTPPriorityQueueWithBroker;
+
 /**
  * Options for the connection callback; see
  * QuicSocketLite::setConnectionCallback().
@@ -855,6 +857,25 @@ class QuicSocketLite {
    */
   [[nodiscard]] virtual PriorityQueue* FOLLY_NULLABLE getPriorityQueue() {
     return nullptr;
+  }
+
+  /**
+   * The connection's priority queue when the transport installed the
+   * HTTPPriorityQueueWithBroker its peer asked for, so the application can
+   * gate streams in it. Null otherwise, including once setPriorityQueue
+   * replaced it.
+   */
+  [[nodiscard]] virtual HTTPPriorityQueueWithBroker* FOLLY_NULLABLE
+  getBrokerPriorityQueue() {
+    return nullptr;
+  }
+
+  /**
+   * The peer's priority_queue_config transport parameter, the
+   * kPriorityQueueConfig* bits it asked for; none when it sent none.
+   */
+  [[nodiscard]] virtual Optional<uint64_t> getPeerPriorityQueueConfig() const {
+    return std::nullopt;
   }
 
   /**
