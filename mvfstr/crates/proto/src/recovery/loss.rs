@@ -288,8 +288,8 @@ pub struct LossRecovery {
     delivery: Delivery,
     /// The per-packet losses of the last ACK frame or loss timeout, reused.
     lost_samples: Vec<LostSample>,
-    /// Under mvfst's rules, the send time intervals of the packets the last ACK frame newly
-    /// acknowledged ([`SentPackets::on_ack`]), reused; reserved only under those rules.
+    /// Under mvfst's rules, the send time intervals of the packets the last Application Data ACK
+    /// frame newly acknowledged ([`SentPackets::on_ack`]), reused; reserved only under those rules.
     acked_intervals: Vec<(u64, u64)>,
     /// The low 32 bits of the Data space's next packet number at the last grown drain
     /// ([`LossRecovery::give_back`]), or at its start before one.
@@ -767,8 +767,8 @@ impl LossRecovery {
         let largest_before = self.spaces[space.index()].largest_acked();
         let mut acked = AckedSnapshots::default();
         let reorder_sent_from = self.reorder_cutoff(space, now);
-        // Persistent congestion depends on what the frame newly acknowledged only under mvfst's
-        // rules, and only in the Application Data space.
+        // Only mvfst's rules judge persistent congestion by what the frame newly acknowledged, and
+        // only on an Application Data acknowledgment.
         let spans = (self.config.rules == LossRecoveryRules::Mvfst && space == Space::Data)
             .then_some(&mut self.acked_intervals);
         let mut ack =
@@ -970,11 +970,15 @@ impl LossRecovery {
                 earliest = Some((at, LossTimer::Pto(space)));
             }
         }
-        if earliest.is_some() || self.peer_completed_address_validation() {
+        if earliest.is_some() || self.side == Side::Server || self.handshake_confirmed {
             return earliest;
         }
-        // As RFC 9002 requires, the client probes to unblock a server that may be at its
-        // anti-amplification limit, or to send a Handshake flight held back behind 0-RTT data.
+        if self.handshake_acked && !in_flight(Space::Data) {
+            return None;
+        }
+        // As RFC 9002 requires, a client that the server has not validated keeps a probe armed.
+        // The probe unblocks a server at its anti-amplification limit and sends a Handshake flight
+        // that the congestion window holds behind 0-RTT data, even after a Handshake ACK.
         let space = if self.handshake_keys {
             Space::Handshake
         } else {
@@ -1167,8 +1171,8 @@ impl LossRecovery {
 
     /// Runs loss detection in `space`, for an acknowledgment if `on_ack`, else for the loss timer.
     /// Under RFC 9002's rules persistent congestion is judged on loss timer passes too, and resets
-    /// min_rtt; under mvfst's rules it is judged on acknowledgments only. Each loss with a send
-    /// snapshot adds a [`LostSample`] and grows C.lost.
+    /// min_rtt; under mvfst's rules it is judged on Application Data acknowledgments only. Each
+    /// loss with a send snapshot adds a [`LostSample`] and grows C.lost.
     fn detect_lost(
         &mut self,
         space: Space,
@@ -1226,10 +1230,10 @@ impl LossRecovery {
 
     /// Returns the thresholds of a loss detection pass in `space`, for an acknowledgment if
     /// `on_ack`. Under RFC 9002's rules every pass after the first RTT sample has a persistent
-    /// congestion duration. Under mvfst's rules only an Application Data acknowledgment has one,
-    /// as mvfst judges persistent congestion on Application Data acknowledgments with an RTT
-    /// estimate. Before the first sample neither rule has one; RFC 9002's rules do not count
-    /// packets sent before it anyway.
+    /// congestion duration. Under mvfst's rules only a pass on an Application Data acknowledgment
+    /// has one, as mvfst judges persistent congestion on Application Data acknowledgments with an
+    /// RTT estimate. A pass before the first sample does not have one under either rule; RFC
+    /// 9002's rules do not count packets sent before it anyway.
     fn loss_params(&self, space: Space, on_ack: bool) -> LossParams {
         let first_rtt_sample = self.rtt.first_sample_time();
         let judged = match self.config.rules {
@@ -2631,19 +2635,23 @@ mod tests {
     #[test]
     fn under_mvfst_rules_only_data_acknowledgments_establish_persistent_congestion() {
         let t0 = crate::recovery::test_epoch();
-        for space in [Space::Initial, Space::Handshake] {
+        for (space, expected) in [
+            (Space::Initial, false),
+            (Space::Handshake, false),
+            (Space::Data, true),
+        ] {
             let mut r = recovery_under(LossRecoveryRules::Mvfst, Side::Client, t0);
-            // Three retransmissions sent over 400 ms before the first RTT sample; acknowledging
-            // the last with a 10 ms RTT declares the earlier two lost across more than three PTOs.
+            // Three copies sent over 400 ms before the first RTT sample; acknowledging the last
+            // with a 10 ms RTT declares the earlier two lost across more than three PTOs.
             send_one(&mut r, space, t0);
             send_one(&mut r, space, t0 + 300 * MS);
             send_one(&mut r, space, t0 + 400 * MS);
             let outcome = ack(&mut r, space, &[2..=2], Duration::ZERO, t0 + 410 * MS);
             assert_eq!(outcome.loss.lost_packets, 2, "{space:?}");
-            assert!(!outcome.loss.persistent_congestion, "{space:?}");
+            assert_eq!(outcome.loss.persistent_congestion, expected, "{space:?}");
             assert_eq!(
-                r.loss_params(space, true).persistent_congestion,
-                None,
+                r.loss_params(space, true).persistent_congestion.is_some(),
+                expected,
                 "{space:?}"
             );
         }
@@ -3533,7 +3541,8 @@ mod tests {
         let t0 = crate::recovery::test_epoch();
         let mut r = recovery(Side::Client, t0);
         // Client sends an Initial and a 0-RTT packet (in the Data space). The Initial is
-        // acknowledged and discarded, leaving only the 0-RTT packet in flight before confirmation.
+        // acknowledged, then discarded, leaving only the 0-RTT packet in flight before
+        // confirmation.
         send_one(&mut r, Space::Initial, t0);
         send_one(&mut r, Space::Data, t0);
         ack(
@@ -3560,6 +3569,21 @@ mod tests {
         );
         assert_eq!(r.probes_due(Space::Handshake), 2);
         assert_eq!(r.probes_due(Space::Data), 1);
+        // Even after a Handshake packet is acknowledged, Handshake PTO stays armed while 0-RTT
+        // data remains in flight before confirmation so a lost Finished can still be resent.
+        send_one(&mut r, Space::Handshake, t0 + 405 * MS);
+        ack(
+            &mut r,
+            Space::Handshake,
+            &[0..=0],
+            Duration::ZERO,
+            t0 + 415 * MS,
+        );
+        let hs_pto = r.pto_period(Space::Handshake);
+        assert_eq!(
+            r.loss_detection_timer(false),
+            Some((t0 + 415 * MS + hs_pto, LossTimer::Pto(Space::Handshake)))
+        );
         // Once the handshake is confirmed, the Data PTO takes over for the 0-RTT packet.
         r.set_handshake_confirmed();
         let data_pto = r.pto_period(Space::Data);
@@ -3567,6 +3591,19 @@ mod tests {
             r.loss_detection_timer(false),
             Some((t0 + data_pto, LossTimer::Pto(Space::Data)))
         );
+
+        // After a Handshake ACK with Data space empty, an unconfirmed client disarms PTO.
+        let mut r2 = recovery(Side::Client, t0);
+        r2.set_handshake_keys();
+        send_one(&mut r2, Space::Handshake, t0);
+        ack(
+            &mut r2,
+            Space::Handshake,
+            &[0..=0],
+            Duration::ZERO,
+            t0 + 100 * MS,
+        );
+        assert_eq!(r2.loss_detection_timer(false), None);
     }
 
     #[test]

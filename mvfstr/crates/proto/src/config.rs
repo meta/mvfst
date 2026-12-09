@@ -570,9 +570,10 @@ pub enum LossRecoveryRules {
     /// - the idle timeout has no floor of three PTOs.
     /// - loss detection, the RTT sample and the PTO backoff reset count only newly acknowledged
     ///   ack-eliciting packets.
-    /// - persistent congestion is judged only on an acknowledgment, spans every packet it declares
-    ///   lost, packets sent before the first RTT sample included, is broken only by a packet that
-    ///   acknowledgment newly acknowledges, and needs a span of at least the duration.
+    /// - persistent congestion is judged only on an Application Data acknowledgment, spans every
+    ///   packet it declares lost, packets sent before the first RTT sample included, is broken
+    ///   only by a packet that acknowledgment newly acknowledges, and needs a span of at least the
+    ///   duration.
     Mvfst,
 }
 
