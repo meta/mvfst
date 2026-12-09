@@ -1732,18 +1732,27 @@ TEST_F(QuicLossFunctionsTest, PTOAvoidPointless) {
   EXPECT_EQ(conn->pendingEvents.numProbePackets[PacketNumberSpace::AppData], 1);
 }
 
-TEST_F(QuicLossFunctionsTest, PTOLegacyPendingCryptoDoesNotAddProbe) {
+TEST_F(QuicLossFunctionsTest, PTOPendingCryptoAddsProbe) {
   auto conn = createConn();
   conn->initialWriteCipher = createNoOpAead();
   conn->initialHeaderCipher = createNoOpHeaderCipher().value();
+  conn->handshakeWriteCipher = createNoOpAead();
+  conn->handshakeWriteHeaderCipher = createNoOpHeaderCipher().value();
   conn->outstandings.packetCount[PacketNumberSpace::Initial] = 1;
   conn->cryptoState->initialStream.pendingWrites.append(
-      folly::IOBuf::copyBuffer("pending"));
+      folly::IOBuf::copyBuffer("pending-initial"));
+  conn->cryptoState->handshakeStream.pendingWrites.append(
+      folly::IOBuf::copyBuffer("pending-handshake"));
 
   const auto result = onPTOAlarm(*conn);
 
   EXPECT_FALSE(result.hasError());
-  EXPECT_EQ(conn->pendingEvents.numProbePackets[PacketNumberSpace::Initial], 1);
+  EXPECT_EQ(
+      conn->pendingEvents.numProbePackets[PacketNumberSpace::Initial],
+      kPacketToSendForPTO);
+  EXPECT_EQ(
+      conn->pendingEvents.numProbePackets[PacketNumberSpace::Handshake],
+      kPacketToSendForPTO);
 }
 
 TEST_F(QuicLossFunctionsTest, EmptyOutstandingNoTimeout) {

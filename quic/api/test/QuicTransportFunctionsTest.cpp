@@ -4660,6 +4660,77 @@ TEST_F(QuicTransportFunctionsTest, ResetNumProbePackets) {
   EXPECT_FALSE(clientConn->pendingEvents.anyProbePackets());
 }
 
+TEST_F(
+    QuicTransportFunctionsTest,
+    PtoWritesPendingHandshakeCryptoWhenCwndBlocked) {
+  auto conn = createClientConn();
+  conn->handshakeWriteCipher = createNoOpAead();
+  conn->handshakeWriteHeaderCipher = createNoOpHeaderCipher().value();
+  conn->oneRttWriteCipher = createNoOpAead();
+  conn->oneRttWriteHeaderCipher = createNoOpHeaderCipher().value();
+
+  auto mockCc = std::make_unique<NiceMock<MockCongestionController>>();
+  ON_CALL(*mockCc, getWritableBytes()).WillByDefault(Return(0));
+  conn->congestionController = std::move(mockCc);
+
+  writeDataToQuicStream(
+      conn->cryptoState->handshakeStream, IOBuf::copyBuffer("client-finished"));
+  ASSERT_FALSE(conn->cryptoState->handshakeStream.pendingWrites.empty());
+  ASSERT_EQ(conn->outstandings.packetCount[PacketNumberSpace::Handshake], 0);
+
+  EventBase evb;
+  auto qEvb = std::make_shared<FollyQuicEventBase>(&evb);
+  auto socket =
+      std::make_unique<NiceMock<quic::test::MockAsyncUDPSocket>>(qEvb);
+  ON_CALL(*socket, getGSO).WillByDefault(Return(0));
+  ON_CALL(*socket, write(_, _, _))
+      .WillByDefault(
+          [](const SocketAddress&, const struct iovec* vec, size_t iovec_len) {
+            return getTotalIovecLen(vec, iovec_len);
+          });
+
+  // Congestion control blocks regular Handshake CRYPTO writes.
+  auto blockedRes = writeCryptoAndAckDataToSocket(
+      *socket,
+      *conn,
+      *conn->clientConnectionId,
+      *conn->serverConnectionId,
+      LongHeader::Types::Handshake,
+      *conn->handshakeWriteCipher,
+      *conn->handshakeWriteHeaderCipher,
+      getVersion(*conn),
+      conn->transportSettings.writeConnectionDataPacketsLimit);
+  ASSERT_FALSE(blockedRes.hasError());
+  EXPECT_EQ(blockedRes->packetsWritten, 0);
+  EXPECT_EQ(blockedRes->probesWritten, 0);
+  EXPECT_FALSE(conn->cryptoState->handshakeStream.pendingWrites.empty());
+
+  // PTO must schedule Handshake probes and send the unsent Finished despite
+  // zero congestion-control writable bytes.
+  ASSERT_FALSE(onPTOAlarm(*conn).hasError());
+  EXPECT_EQ(
+      conn->pendingEvents.numProbePackets[PacketNumberSpace::Handshake],
+      kPacketToSendForPTO);
+
+  auto ptoRes = writeCryptoAndAckDataToSocket(
+      *socket,
+      *conn,
+      *conn->clientConnectionId,
+      *conn->serverConnectionId,
+      LongHeader::Types::Handshake,
+      *conn->handshakeWriteCipher,
+      *conn->handshakeWriteHeaderCipher,
+      getVersion(*conn),
+      conn->transportSettings.writeConnectionDataPacketsLimit);
+  ASSERT_FALSE(ptoRes.hasError());
+  EXPECT_EQ(ptoRes->probesWritten, kPacketToSendForPTO);
+  EXPECT_EQ(conn->outstandings.packetCount[PacketNumberSpace::Handshake], 1);
+  EXPECT_EQ(
+      conn->outstandings.clonedPacketCount[PacketNumberSpace::Handshake], 2);
+  EXPECT_TRUE(conn->cryptoState->handshakeStream.pendingWrites.empty());
+  EXPECT_FALSE(conn->cryptoState->handshakeStream.retransmissionBuffer.empty());
+}
+
 TEST_F(QuicTransportFunctionsTest, WritePureAckWhenNoWritableBytes) {
   auto conn = createConn();
   auto mockCongestionController =

@@ -29,11 +29,6 @@ bool cryptoStreamHasWritableData(const QuicCryptoStream& stream) {
   return !stream.pendingWrites.empty() || !stream.lossBuffer.empty();
 }
 
-bool cryptoStreamHasPtoData(const QuicCryptoStream& stream) {
-  return stream.streamSendBuffer ? cryptoStreamHasWritableData(stream)
-                                 : !stream.lossBuffer.empty();
-}
-
 } // namespace
 
 std::chrono::microseconds calculatePTO(const QuicConnectionStateBase& conn) {
@@ -130,7 +125,7 @@ quic::Expected<void, QuicError> onPTOAlarm(QuicConnectionStateBase& conn) {
   numProbePackets = {};
   if (conn.initialWriteCipher) {
     numProbePackets[PacketNumberSpace::Initial] = kPacketToSendForPTO;
-    if (!cryptoStreamHasPtoData(conn.cryptoState->initialStream) &&
+    if (!cryptoStreamHasWritableData(conn.cryptoState->initialStream) &&
         packetCount[PacketNumberSpace::Initial] < kPacketToSendForPTO) {
       numProbePackets[PacketNumberSpace::Initial] =
           packetCount[PacketNumberSpace::Initial];
@@ -138,7 +133,7 @@ quic::Expected<void, QuicError> onPTOAlarm(QuicConnectionStateBase& conn) {
   }
   if (conn.handshakeWriteCipher) {
     numProbePackets[PacketNumberSpace::Handshake] = kPacketToSendForPTO;
-    if (!cryptoStreamHasPtoData(conn.cryptoState->handshakeStream) &&
+    if (!cryptoStreamHasWritableData(conn.cryptoState->handshakeStream) &&
         packetCount[PacketNumberSpace::Handshake] < kPacketToSendForPTO) {
       numProbePackets[PacketNumberSpace::Handshake] =
           packetCount[PacketNumberSpace::Handshake];
@@ -146,7 +141,7 @@ quic::Expected<void, QuicError> onPTOAlarm(QuicConnectionStateBase& conn) {
   }
   if (conn.oneRttWriteCipher) {
     numProbePackets[PacketNumberSpace::AppData] = kPacketToSendForPTO;
-    if (!cryptoStreamHasPtoData(conn.cryptoState->oneRttStream) &&
+    if (!cryptoStreamHasWritableData(conn.cryptoState->oneRttStream) &&
         !conn.streamManager->hasLoss() &&
         packetCount[PacketNumberSpace::AppData] < kPacketToSendForPTO) {
       numProbePackets[PacketNumberSpace::AppData] =
