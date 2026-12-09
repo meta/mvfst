@@ -297,9 +297,6 @@ class QuicTransportBaseLite : virtual public QuicSocketLite,
 
   [[nodiscard]] PriorityQueue* FOLLY_NULLABLE getPriorityQueue() override;
 
-  [[nodiscard]] HTTPPriorityQueueWithBroker* FOLLY_NULLABLE
-  getBrokerPriorityQueue() override;
-
   [[nodiscard]] Optional<uint64_t> getPeerPriorityQueueConfig() const override;
 
   quic::Expected<void, LocalErrorCode> setStreamPriority(

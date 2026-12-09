@@ -498,13 +498,9 @@ class ServerStateMachinePriorityQueueConfigTest : public Test {
                      .hasError());
   }
 
-  // Whether the write queue is the broker. The stream manager's typed pointer
-  // must agree: the broker when installed, else null.
   [[nodiscard]] bool brokerInstalled() const {
-    auto* broker = dynamic_cast<HTTPPriorityQueueWithBroker*>(
-        &serverConn.streamManager->writeQueue());
-    EXPECT_EQ(serverConn.streamManager->brokerPriorityQueue(), broker);
-    return broker != nullptr;
+    return dynamic_cast<HTTPPriorityQueueWithBroker*>(
+               &serverConn.streamManager->writeQueue()) != nullptr;
   }
 
   QuicServerConnectionState serverConn{
@@ -595,19 +591,6 @@ TEST_F(
   EXPECT_TRUE(brokerInstalled());
 }
 
-// A queue that replaces the broker leaves no pointer to it.
-TEST_F(
-    ServerStateMachinePriorityQueueConfigTest,
-    ReplacingTheBrokerClearsItsPointer) {
-  processConfig(kPriorityQueueConfigBroker);
-  ASSERT_TRUE(brokerInstalled());
-
-  ASSERT_FALSE(serverConn.streamManager
-                   ->setPriorityQueue(std::make_unique<HTTPPriorityQueue>())
-                   .hasError());
-  EXPECT_EQ(serverConn.streamManager->brokerPriorityQueue(), nullptr);
-}
-
 // With one stream frame per packet the scheduler has no loss pass, which the
 // broker needs.
 TEST_F(
@@ -649,7 +632,6 @@ TEST_F(ServerStateMachinePriorityQueueConfigTest, ApplicationQueueIsKept) {
   processConfig(kPriorityQueueConfigBroker);
 
   EXPECT_EQ(&serverConn.streamManager->writeQueue(), expected);
-  EXPECT_EQ(serverConn.streamManager->brokerPriorityQueue(), nullptr);
   EXPECT_EQ(
       serverConn.transportSettings.lossWriteOrder,
       LossWriteOrder::AtStreamTurn);

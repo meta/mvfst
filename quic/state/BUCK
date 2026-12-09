@@ -138,7 +138,6 @@ mvfst_cpp_library(
     deps = [
         "fbsource//xplat/quic/logging:qlogger_macros",
         "fbsource//xplat/quic/priority:http_priority_queue",
-        "fbsource//xplat/quic/priority:http_priority_queue_with_broker",
     ],
     exported_deps = [
         "fbsource//xplat/folly/container:f14_hash",

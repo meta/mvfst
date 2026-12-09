@@ -61,7 +61,7 @@ void installRequestedPriorityQueue(QuicServerConnectionState& conn) {
   // The transport set this on the queue it built, from the same settings.
   broker->setDisablePausedPriority(
       conn.transportSettings.disablePausedPriority);
-  if (streams.setBrokerPriorityQueue(std::move(broker)).hasError()) {
+  if (streams.setPriorityQueue(std::move(broker)).hasError()) {
     return;
   }
   conn.transportSettings.lossWriteOrder = LossWriteOrder::ByLevelBeforeHead;

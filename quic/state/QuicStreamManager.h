@@ -24,7 +24,6 @@
 #include <vector>
 
 namespace quic {
-class HTTPPriorityQueueWithBroker;
 class QLogger;
 
 // Default priority for datagrams when scheduling with streams
@@ -258,18 +257,6 @@ class QuicStreamManager {
 
   quic::Expected<void, LocalErrorCode> setPriorityQueue(
       std::unique_ptr<PriorityQueue> queue);
-
-  // Replaces the write queue with `broker`, as setPriorityQueue does, and keeps
-  // a typed pointer to it for brokerPriorityQueue().
-  quic::Expected<void, LocalErrorCode> setBrokerPriorityQueue(
-      std::unique_ptr<HTTPPriorityQueueWithBroker> broker);
-
-  // The write queue when setBrokerPriorityQueue installed it; null otherwise,
-  // and again once setPriorityQueue replaces it.
-  [[nodiscard]] HTTPPriorityQueueWithBroker* brokerPriorityQueue()
-      const noexcept {
-    return brokerPriorityQueue_;
-  }
 
   /**
    * Update stream priority if the stream indicated by id exists.
@@ -642,8 +629,6 @@ class QuicStreamManager {
   UnorderedSet<StreamId> peekableStreams_;
 
   std::unique_ptr<PriorityQueue> writeQueue_;
-  // writeQueue_ when setBrokerPriorityQueue installed it, else null.
-  HTTPPriorityQueueWithBroker* brokerPriorityQueue_{nullptr};
   std::set<StreamId> controlWriteQueue_;
   UnorderedSet<StreamId> txStreams_;
   UnorderedSet<StreamId> deliverableStreams_;

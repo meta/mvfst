@@ -82,7 +82,6 @@ mvfst_add_library(mvfst_state_quic_state_machine
   DEPS
     mvfst_logging_qlogger_macros
     mvfst_priority_http_priority_queue
-    mvfst_priority_http_priority_queue_with_broker
   EXPORTED_DEPS
     mvfst_codec
     mvfst_codec_types

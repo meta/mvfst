@@ -310,6 +310,25 @@ enum class ExtendedAckFeatureMask : uint8_t {
 using ExtendedAckFeatureMaskType =
     std::underlying_type<ExtendedAckFeatureMask>::type;
 
+// Bits of the priority_queue_config transport parameter
+// (TransportSettings::priorityQueueConfig on a client).
+//
+// A client that sets this asks the server for HTTPPriorityQueueWithBroker,
+// which the server installs with LossWriteOrder::ByLevelBeforeHead unless it
+// writes one stream frame per packet.
+constexpr uint64_t kPriorityQueueConfigBroker = 1ULL << 0;
+//
+// A client that sets this as well tells the application it may gate streams
+// in that broker. mvfst itself doesn't act on it, and without
+// kPriorityQueueConfigBroker it means nothing.
+constexpr uint64_t kPriorityQueueConfigBrokerGate = 1ULL << 1;
+//
+// A client that sets this as well tells the application that its
+// PRIORITY_UPDATE frames carry the rate (r) and burst (b), so each update may
+// replace them. mvfst itself doesn't act on it, and without both bits above it
+// means nothing.
+constexpr uint64_t kPriorityQueueConfigUpdatesCarryRate = 1ULL << 2;
+
 // Identifies which wire format an endpoint uses for receive-timestamp ACK
 // frames in a given direction. Tracked independently from the ACK_EXTENDED
 // feature bits because draft-02 uses distinct frame types

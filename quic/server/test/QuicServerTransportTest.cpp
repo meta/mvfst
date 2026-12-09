@@ -2848,8 +2848,7 @@ TEST_F(
   EXPECT_EQ(&server->getConn().streamManager->writeQueue(), broker);
   EXPECT_TRUE(
       broker->contains(PriorityQueue::Identifier::fromStreamID(streamId)));
-  // The application reaches it, and what the client asked for, on the socket.
-  EXPECT_EQ(server->getBrokerPriorityQueue(), broker);
+  // The application reads what the client asked for on the socket.
   EXPECT_EQ(server->getPeerPriorityQueueConfig(), kPriorityQueueConfigBroker);
 }
 
@@ -2864,7 +2863,6 @@ TEST_F(QuicUnencryptedServerTransportTest, NoBrokerWithoutTheBrokerBit) {
   EXPECT_EQ(
       server->getConn().transportSettings.lossWriteOrder,
       LossWriteOrder::AtStreamTurn);
-  EXPECT_EQ(server->getBrokerPriorityQueue(), nullptr);
   EXPECT_FALSE(server->getPeerPriorityQueueConfig().has_value());
 }
 
