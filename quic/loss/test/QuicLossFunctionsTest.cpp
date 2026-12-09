@@ -2444,6 +2444,25 @@ TEST_F(QuicLossFunctionsTest, PersistentCongestionNoPTO) {
       std::nullopt, currentTime + 1s, currentTime + 8s, ack));
 }
 
+TEST_F(QuicLossFunctionsTest, PersistentCongestionNonAppDataSpaceReturnsFalse) {
+  auto conn = createConn();
+  auto currentTime = Clock::now();
+  conn->lossState.srtt = 1s;
+
+  for (auto pnSpace :
+       {PacketNumberSpace::Initial, PacketNumberSpace::Handshake}) {
+    auto ack = AckEvent::Builder()
+                   .setAckTime(currentTime)
+                   .setAdjustedAckTime(currentTime)
+                   .setAckDelay(0us)
+                   .setPacketNumberSpace(pnSpace)
+                   .setLargestAckedPacket(1)
+                   .build();
+    EXPECT_FALSE(isPersistentCongestion(
+        calculatePTO(*conn), currentTime - 10s, currentTime, ack));
+  }
+}
+
 TEST_F(QuicLossFunctionsTest, ObserverLossEventReorder) {
   auto conn = createConn();
 

@@ -49,7 +49,7 @@ bool isPersistentCongestion(
     TimePoint lostPeriodStart,
     TimePoint lostPeriodEnd,
     const CongestionController::AckEvent& ack) noexcept {
-  if (!pto.has_value()) {
+  if (ack.packetNumberSpace != PacketNumberSpace::AppData || !pto.has_value()) {
     return false;
   }
 

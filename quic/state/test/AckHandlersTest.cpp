@@ -8948,4 +8948,65 @@ TEST_F(AckReceiveTimestampsStatsTest, DoesNotReportAckWithoutTimestamps) {
   ASSERT_FALSE(processAck(frame).hasError());
 }
 
+TEST(AckHandlersPersistentCongestionTest, InitialAckSkipsPersistentCongestion) {
+  QuicServerConnectionState conn(
+      FizzServerQuicHandshakeContext::Builder().build());
+  NiceMock<MockQuicStats> stats;
+  conn.statsCallback = &stats;
+  auto mockCc = std::make_unique<NiceMock<MockCongestionController>>();
+  auto* rawCc = mockCc.get();
+  conn.congestionController = std::move(mockCc);
+
+  // Three Initial packets sent over 400 ms before any RTT sample; ACKing the
+  // last with a 5 ms RTT declares the earlier two lost across > 3 PTOs.
+  const auto baseTime = Clock::now();
+  const std::array<std::chrono::milliseconds, 3> offsets{0ms, 300ms, 400ms};
+  for (PacketNum pn = 0; pn < offsets.size(); ++pn) {
+    auto pkt = createNewPacket(pn, PacketNumberSpace::Initial);
+    conn.outstandings.packetCount[PacketNumberSpace::Initial]++;
+    conn.outstandings.packets.emplace_back(
+        std::move(pkt),
+        baseTime + offsets[pn],
+        0,
+        1200,
+        1200,
+        1200 * (pn + 1),
+        1200 * (pn + 1),
+        LossState(),
+        0,
+        OutstandingPacketMetadata::DetailsPerStream());
+    conn.lossState.inflightBytes += 1200;
+  }
+  getAckState(conn, PacketNumberSpace::Initial).nextPacketNum = offsets.size();
+
+  ReadAckFrame ackFrame;
+  ackFrame.largestAcked = 2;
+  ackFrame.ackBlocks.emplace_back(2, 2);
+
+  bool sawLoss = false;
+  EXPECT_CALL(stats, onPersistentCongestion()).Times(0);
+  EXPECT_CALL(*rawCc, onPacketAckOrLoss(_, _))
+      .WillOnce([&](const auto*, const auto* loss) {
+        ASSERT_NE(loss, nullptr);
+        sawLoss = true;
+        EXPECT_FALSE(loss->persistentCongestion);
+      });
+
+  const auto ackReceiveTime = baseTime + 405ms;
+  auto res = processAckFrame(
+      conn,
+      PacketNumberSpace::Initial,
+      ackFrame,
+      [](auto&) -> quic::Expected<void, QuicError> { return {}; },
+      [](const auto&, const auto&) -> quic::Expected<void, QuicError> {
+        return {};
+      },
+      [](auto&, auto, auto&, bool) -> quic::Expected<void, QuicError> {
+        return {};
+      },
+      ackReceiveTime);
+  ASSERT_FALSE(res.hasError());
+  EXPECT_TRUE(sawLoss);
+}
+
 } // namespace quic::test
