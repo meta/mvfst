@@ -78,6 +78,7 @@ use crate::TokenCipher;
 use crate::TransportConfig;
 use crate::config::TransportConfigBuilder;
 use crate::recovery::Space;
+use crate::recovery::loss::LossTimer;
 use crate::testing::Loss;
 use crate::testing::Pair;
 use crate::testing::PairConfig;
@@ -1830,4 +1831,126 @@ fn a_connection_that_advertises_datagrams_does_not_accept_0rtt() {
         pair.client.events
     );
     assert_eq!(pair.client.conn_mut().peer_max_datagram_frame_size(), 65535);
+}
+
+#[test]
+fn lost_0rtt_and_initial_retransmissions_do_not_stall_the_handshake_under_mvfst_rules() {
+    let setup = Setup {
+        client_transport: transport(|builder| {
+            builder
+                .loss_recovery_rules(LossRecoveryRules::Mvfst)
+                .initial_rtt(Duration::from_millis(50))
+        }),
+        ..early_setup()
+    };
+    let mut config = resumable(&setup);
+    // Drop the initial flight (4 datagrams: ClientHello + ~4 KB of 0-RTT), the first PTO cycle
+    // (2 datagrams), and the coalesced [Initial, ZeroRtt] probe of the second PTO so the pure
+    // Initial probe reaches the server while all 0-RTT packets remain lost in flight and the lost
+    // Initial copies span more than three PTOs once the server's first ACK sets the RTT.
+    config.to_server.loss = Loss::Drop((0..7).collect());
+    let (epoch, mut pair) = start(config);
+    let client = pair.client.conn_mut();
+    let id = client.open_stream(Dir::Bi, ORDER).unwrap();
+    send_all(client, id, 4_000);
+
+    // Wait for the server's Initial + Handshake flight to arrive at the client.
+    assert!(pair.run_until(epoch + LIMIT, |pair| {
+        pair.to_client.next_arrival().is_some()
+    }));
+    pair.now = pair.to_client.next_arrival().expect("server flight queued");
+    pair.step();
+
+    // The server's Initial ACK declared earlier ClientHello copies lost across > 3 PTOs, yet
+    // under mvfst rules Initial ACKs do not establish persistent congestion, so cwnd stays above
+    // the lost 0-RTT bytes and Finished goes out immediately.
+    let counters = pair.client.conn_mut().take_counters();
+    assert_eq!(
+        counters.persistent_congestion, 0,
+        "Initial losses do not establish persistent congestion under mvfst rules"
+    );
+    assert!(
+        !pair.client.conn().sources.crypto[Space::Handshake.index()].has_data(),
+        "Finished leaves right away instead of waiting on cwnd"
+    );
+
+    assert!(pair.run_until(epoch + LIMIT, |pair| {
+        pair.client.has_event(&ConnEvent::Confirmed)
+    }));
+    let quiet = pair.now + Duration::from_secs(2);
+    pair.run(quiet);
+    assert!(
+        pair.client
+            .has_event(&ConnEvent::EarlyData { accepted: true })
+    );
+    assert_eq!(read_all(pair.server.conn_mut(), id), (4_000, true));
+}
+
+#[test]
+fn a_handshake_finished_held_by_cwnd_behind_0rtt_data_leaves_on_handshake_pto() {
+    let mut config = resumable(&early_setup());
+    // Let datagram 0 ([Initial, ZeroRtt]) reach the server, and drop datagrams 1..8 (~7.4 KB of
+    // trailing 0-RTT packets). Because the server only acknowledges packet 0 in Data space, the
+    // dropped 0-RTT packets 1..7 remain in flight while the server accepts 0-RTT and sends its
+    // handshake flight.
+    config.to_server.loss = Loss::Drop((1..8).collect());
+    let (epoch, mut pair) = start(config);
+    let client = pair.client.conn_mut();
+    let id = client.open_stream(Dir::Bi, ORDER).unwrap();
+    send_all(client, id, 8_000);
+
+    // Run until the server accepts 0-RTT and puts its handshake flight on the wire to the client.
+    assert!(pair.run_until(epoch + LIMIT, |pair| {
+        pair.to_client.next_arrival().is_some()
+    }));
+
+    // Collapse the client's congestion window well below the dropped 0-RTT bytes in flight before
+    // the server's handshake flight arrives, so Finished cannot leave as a normal write.
+    let client = pair.client.conn_mut();
+    client.cc.on_persistent_congestion();
+    assert!(client.recovery.bytes_in_flight() > client.cc.cwnd());
+
+    // Deliver the server's handshake flight: the client queues Finished (blocked by cwnd) and
+    // sends only a Handshake ACK, which discards the Initial space.
+    pair.now = pair.to_client.next_arrival().expect("server flight queued");
+    pair.step();
+    let client = pair.client.conn();
+    assert!(
+        client.sources.crypto[Space::Handshake.index()].has_data(),
+        "Finished stays queued while cwnd is full (in_flight={}, cwnd={})",
+        client.recovery.bytes_in_flight(),
+        client.cc.cwnd(),
+    );
+    assert_eq!(
+        client
+            .recovery
+            .space(Space::Handshake)
+            .ack_eliciting_in_flight(),
+        0
+    );
+    assert!(
+        client.recovery.space(Space::Data).ack_eliciting_in_flight() > 0,
+        "lost 0-RTT packets stay in flight in Data space"
+    );
+    assert!(
+        matches!(
+            client.recovery.loss_detection_timer(false),
+            Some((_, LossTimer::Pto(Space::Handshake)))
+        ),
+        "Handshake PTO must remain armed while Finished is blocked behind 0-RTT data: {:?}",
+        client.recovery.loss_detection_timer(false)
+    );
+
+    // Once the Handshake PTO fires, the probe carries Finished past cwnd, the handshake confirms,
+    // and the 0-RTT stream completes.
+    assert!(pair.run_until(epoch + LIMIT, |pair| {
+        pair.client.has_event(&ConnEvent::Confirmed)
+    }));
+    let quiet = pair.now + Duration::from_secs(2);
+    pair.run(quiet);
+    assert!(
+        pair.client
+            .has_event(&ConnEvent::EarlyData { accepted: true })
+    );
+    assert_eq!(read_all(pair.server.conn_mut(), id), (8_000, true));
 }
