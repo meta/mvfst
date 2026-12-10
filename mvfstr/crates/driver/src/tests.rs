@@ -8587,16 +8587,26 @@ fn a_burst_forwarded_between_two_workers_on_one_address_is_recorded_against_thei
         peer.send_to(&datagram, servers.addr)
             .expect("the datagram goes out");
     }
+    // `both` reads one worker after the other, so a read of the receiving worker can come before
+    // it has handed off the whole burst, and the read of the target after it has taken it. Wait
+    // until each has counted the whole burst.
     let deadline = Instant::now() + WAIT;
     let after = loop {
         let after = both();
-        if after[target].forwarded_in - before[target].forwarded_in >= BURST {
+        let handled = |index: usize| {
+            after[index].forwarded_out + after[index].forward_dropped
+                - before[index].forwarded_out
+                - before[index].forward_dropped
+        };
+        let taken = after[target].forwarded_in - before[target].forwarded_in;
+        if handled(receiver) >= BURST && taken >= BURST {
             break after;
         }
         assert!(
             Instant::now() < deadline,
-            "worker {target} took {} of the burst: {after:?}",
-            after[target].forwarded_in - before[target].forwarded_in
+            "worker {receiver} handled {} and worker {target} took {taken} of the burst: \
+             {after:?}",
+            handled(receiver)
         );
     };
     let wakes = servers.group.woke() - woke;
