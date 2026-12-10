@@ -2318,6 +2318,237 @@ TYPED_TEST(
   this->destroyTransport();
 }
 
+namespace {
+
+// The oldest outstanding AppData packet with a STREAM frame for streamId that
+// carries the byte at offset or, when fin is set, the FIN at offset.
+const OutstandingPacketWrapper* FOLLY_NULLABLE findPacketCarrying(
+    const QuicConnectionStateBase& conn,
+    const StreamId streamId,
+    const uint64_t offset,
+    const bool fin = false) {
+  for (const auto& packet : conn.outstandings.packets) {
+    if (packet.packet.header.getPacketNumberSpace() !=
+        PacketNumberSpace::AppData) {
+      continue;
+    }
+    for (const auto& frame : packet.packet.frames) {
+      const auto* streamFrame = frame.asWriteStreamFrame();
+      if (streamFrame == nullptr || streamFrame->streamId != streamId) {
+        continue;
+      }
+      const auto frameEnd = streamFrame->offset + streamFrame->len;
+      if (fin ? streamFrame->fin && frameEnd == offset
+              : streamFrame->offset <= offset && offset < frameEnd) {
+        return &packet;
+      }
+    }
+  }
+  return nullptr;
+}
+
+// Registers cb for the TX of streamId's byte at offset, expecting a single TX
+// event, which is saved to event.
+void expectOneTxEvent(
+    QuicTransportBase& transport,
+    MockByteEventCallback& cb,
+    const StreamId streamId,
+    const uint64_t offset,
+    ByteEvent& event) {
+  const auto matcher = MockByteEventCallback::getTxMatcher(streamId, offset);
+  EXPECT_CALL(cb, onByteEventRegistered(matcher));
+  EXPECT_CALL(cb, onByteEvent(matcher)).WillOnce(SaveArg<0>(&event));
+  EXPECT_FALSE(transport.registerTxCallback(streamId, offset, &cb).hasError());
+}
+
+void expectEventCarriesPacket(
+    const ByteEvent& event,
+    const OutstandingPacketWrapper* FOLLY_NULLABLE packet) {
+  ASSERT_NE(packet, nullptr);
+  ASSERT_TRUE(event.packetNum.has_value());
+  EXPECT_EQ(*event.packetNum, packet->getPacketSequenceNum());
+  ASSERT_TRUE(event.txTime.has_value());
+  EXPECT_EQ(*event.txTime, packet->metadata.time);
+}
+
+} // namespace
+
+// A TX event carries the number and send time of the packet that sent its
+// byte.
+TYPED_TEST(
+    QuicTypedTransportAfterStartTest,
+    TxByteEventCarriesThePacketThatSentItsByte) {
+  auto transport = this->getTransport();
+  const auto streamId = this->createBidirectionalStream();
+  StrictMock<MockByteEventCallback> txCb;
+  ByteEvent txEvent{};
+  expectOneTxEvent(*transport, txCb, streamId, 5, txEvent);
+
+  ASSERT_FALSE(
+      transport->writeChain(streamId, buildRandomInputData(10), false /* eof */)
+          .hasError());
+  const auto written = this->loopForWrites();
+  ASSERT_TRUE(written.has_value());
+  EXPECT_EQ(1, this->getNumPacketsWritten(written));
+
+  expectEventCarriesPacket(
+      txEvent, findPacketCarrying(this->getConn(), streamId, 5));
+  this->destroyTransport();
+}
+
+// The TX events of bytes one write sends in different packets each carry
+// their own packet, and the FIN's carries the packet with the last byte.
+TYPED_TEST(
+    QuicTypedTransportAfterStartTest,
+    TxByteEventsOfOneWriteCarryTheirOwnPackets) {
+  auto transport = this->getTransport();
+  const auto streamId = this->createBidirectionalStream();
+  // More than two packets' worth, sent with the FIN in one write.
+  const uint64_t streamBytes = this->getConn().udpSendPacketLen * 2 + 100;
+  StrictMock<MockByteEventCallback> firstByteTxCb;
+  StrictMock<MockByteEventCallback> lastByteTxCb;
+  StrictMock<MockByteEventCallback> finTxCb;
+  ByteEvent firstByteTxEvent{};
+  ByteEvent lastByteTxEvent{};
+  ByteEvent finTxEvent{};
+  expectOneTxEvent(*transport, firstByteTxCb, streamId, 0, firstByteTxEvent);
+  expectOneTxEvent(
+      *transport, lastByteTxCb, streamId, streamBytes - 1, lastByteTxEvent);
+  expectOneTxEvent(*transport, finTxCb, streamId, streamBytes, finTxEvent);
+
+  ASSERT_FALSE(
+      transport
+          ->writeChain(
+              streamId, buildRandomInputData(streamBytes), true /* eof */)
+          .hasError());
+  const auto written = this->loopForWrites();
+  ASSERT_TRUE(written.has_value());
+  EXPECT_GE(this->getNumPacketsWritten(written), 3);
+
+  const auto& conn = this->getConn();
+  const auto* firstBytePacket = findPacketCarrying(conn, streamId, 0);
+  const auto* lastBytePacket =
+      findPacketCarrying(conn, streamId, streamBytes - 1);
+  const auto* finPacket =
+      findPacketCarrying(conn, streamId, streamBytes, true /* fin */);
+  ASSERT_NE(firstBytePacket, nullptr);
+  ASSERT_NE(lastBytePacket, nullptr);
+  EXPECT_NE(
+      firstBytePacket->getPacketSequenceNum(),
+      lastBytePacket->getPacketSequenceNum());
+  EXPECT_EQ(finPacket, lastBytePacket);
+  expectEventCarriesPacket(firstByteTxEvent, firstBytePacket);
+  expectEventCarriesPacket(lastByteTxEvent, lastBytePacket);
+  expectEventCarriesPacket(finTxEvent, finPacket);
+  this->destroyTransport();
+}
+
+// The FIN's TX event carries its packet when the FIN goes out alone, after the
+// stream's last byte was sent.
+TYPED_TEST(
+    QuicTypedTransportAfterStartTest,
+    TxByteEventOfAFinSentAloneCarriesItsPacket) {
+  auto transport = this->getTransport();
+  const auto streamId = this->createBidirectionalStream();
+  ASSERT_FALSE(
+      transport->writeChain(streamId, buildRandomInputData(10), false /* eof */)
+          .hasError());
+  ASSERT_TRUE(this->loopForWrites().has_value());
+
+  StrictMock<MockByteEventCallback> finTxCb;
+  ByteEvent finTxEvent{};
+  expectOneTxEvent(*transport, finTxCb, streamId, 10, finTxEvent);
+  ASSERT_FALSE(
+      transport->writeChain(streamId, nullptr, true /* eof */).hasError());
+  const auto written = this->loopForWrites();
+  ASSERT_TRUE(written.has_value());
+
+  const auto* finPacket =
+      findPacketCarrying(this->getConn(), streamId, 10, true /* fin */);
+  ASSERT_NE(finPacket, nullptr);
+  EXPECT_GE(finPacket->getPacketSequenceNum(), written->start);
+  expectEventCarriesPacket(finTxEvent, finPacket);
+  this->destroyTransport();
+}
+
+// A TX event fired by a write that resends its byte, which an earlier write
+// sent first, carries no packet; the new byte's event in that write carries
+// its own.
+TYPED_TEST(
+    QuicTypedTransportAfterStartTest,
+    TxByteEventOfAByteItsWriteOnlyResendsHasNoPacket) {
+  this->ackAllOutstandingPackets();
+  auto& conn = this->getNonConstConn();
+  // Only the packet-threshold loss configured below declares a packet lost.
+  conn.lossState.reorderingThreshold = 100;
+  conn.transportSettings.timeReorderingThreshDividend = 1000000;
+  conn.transportSettings.timeReorderingThreshDivisor = 1;
+  auto transport = this->getTransport();
+  const auto streamId = this->createBidirectionalStream();
+  ASSERT_FALSE(
+      transport->writeChain(streamId, buildRandomInputData(10), false /* eof */)
+          .hasError());
+  const auto original = this->loopForWrites();
+  ASSERT_TRUE(original.has_value());
+
+  // ACKing a later packet of another stream declares the packet with bytes
+  // 0-9 lost.
+  const auto otherStreamId = this->createBidirectionalStream();
+  ASSERT_FALSE(
+      transport
+          ->writeChain(otherStreamId, IOBuf::copyBuffer("a"), false /* eof */)
+          .hasError());
+  const auto later = this->loopForWrites();
+  ASSERT_TRUE(later.has_value());
+  conn.lossState.reorderingThreshold =
+      static_cast<uint32_t>(later->end - original->end - 1);
+  this->deliverPacketNoWrites(this->buildAckPacketForSentAppDataPackets(later));
+  const auto* stream = conn.streamManager->findStream(streamId);
+  ASSERT_NE(stream, nullptr);
+  ASSERT_TRUE(stream->hasLoss());
+
+  // The next write resends bytes 0-9 and sends bytes 10-19. Byte 5's callback
+  // is registered from byte 15's, so that write fires it.
+  StrictMock<MockByteEventCallback> newByteTxCb;
+  StrictMock<MockByteEventCallback> resentByteTxCb;
+  ByteEvent newByteTxEvent{};
+  ByteEvent resentByteTxEvent{};
+  const auto resentByteMatcher =
+      MockByteEventCallback::getTxMatcher(streamId, 5);
+  EXPECT_CALL(resentByteTxCb, onByteEventRegistered(resentByteMatcher));
+  EXPECT_CALL(resentByteTxCb, onByteEvent(resentByteMatcher))
+      .WillOnce(SaveArg<0>(&resentByteTxEvent));
+  const auto newByteMatcher = MockByteEventCallback::getTxMatcher(streamId, 15);
+  EXPECT_CALL(newByteTxCb, onByteEventRegistered(newByteMatcher));
+  EXPECT_CALL(newByteTxCb, onByteEvent(newByteMatcher))
+      .WillOnce([&](const ByteEvent& event) {
+        newByteTxEvent = event;
+        EXPECT_FALSE(transport->registerTxCallback(streamId, 5, &resentByteTxCb)
+                         .hasError());
+      });
+  ASSERT_FALSE(
+      transport->registerTxCallback(streamId, 15, &newByteTxCb).hasError());
+  ASSERT_FALSE(
+      transport->writeChain(streamId, buildRandomInputData(10), false /* eof */)
+          .hasError());
+  const auto resending = this->loopForWrites();
+  ASSERT_TRUE(resending.has_value());
+
+  EXPECT_TRUE(
+      std::ranges::any_of(
+          this->getFramesInWrites(*resending), [&](const auto& frame) {
+            const auto* streamFrame = frame.asWriteStreamFrame();
+            return streamFrame && streamFrame->streamId == streamId &&
+                streamFrame->offset <= 5 &&
+                5 < streamFrame->offset + streamFrame->len;
+          }));
+  expectEventCarriesPacket(
+      newByteTxEvent, findPacketCarrying(conn, streamId, 15));
+  EXPECT_FALSE(resentByteTxEvent.packetNum.has_value());
+  EXPECT_FALSE(resentByteTxEvent.txTime.has_value());
+  this->destroyTransport();
+}
+
 /**
  * Handle a successful incoming key update. This verifies that the write phase
  * is advanced whenever a key update is detected.

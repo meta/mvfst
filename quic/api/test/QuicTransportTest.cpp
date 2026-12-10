@@ -4348,6 +4348,216 @@ TEST_F(QuicTransportTest, InvokeTxCallbacksMultipleBytesMultipleWrites) {
   Mock::VerifyAndClearExpectations(&txCb3);
 }
 
+TEST_F(QuicTransportTest, TxCallbackCarriesThePacketThatSentItsByte) {
+  auto& conn = transport_->getConnectionState();
+  StrictMock<MockByteEventCallback> txCb;
+  auto stream = transport_->createBidirectionalStream().value();
+  ASSERT_FALSE(
+      transport_->writeChain(stream, buildRandomInputData(10), false /* eof */)
+          .hasError());
+  EXPECT_CALL(txCb, onByteEventRegistered(getTxMatcher(stream, 5)));
+  ASSERT_FALSE(transport_->registerTxCallback(stream, 5, &txCb).hasError());
+
+  ByteEvent txEvent{};
+  EXPECT_CALL(txCb, onByteEvent(getTxMatcher(stream, 5)))
+      .WillOnce(SaveArg<0>(&txEvent));
+  loopForWrites();
+
+  ASSERT_EQ(conn.outstandings.packets.size(), 1);
+  const auto& packet = conn.outstandings.packets.front();
+  ASSERT_TRUE(txEvent.packetNum.has_value());
+  EXPECT_EQ(*txEvent.packetNum, packet.getPacketSequenceNum());
+  ASSERT_TRUE(txEvent.txTime.has_value());
+  EXPECT_EQ(*txEvent.txTime, packet.metadata.time);
+}
+
+TEST_F(QuicTransportTest, TxCallbacksInOneWriteCarryTheirOwnPackets) {
+  auto& conn = transport_->getConnectionState();
+  StrictMock<MockByteEventCallback> firstByteTxCb;
+  StrictMock<MockByteEventCallback> lastByteTxCb;
+  auto stream = transport_->createBidirectionalStream().value();
+  // More than two packets' worth, sent in a single write.
+  const uint64_t streamBytes = kDefaultUDPSendPacketLen * 2 + 100;
+  const uint64_t lastByte = streamBytes - 1;
+  ASSERT_FALSE(
+      transport_
+          ->writeChain(
+              stream, buildRandomInputData(streamBytes), false /* eof */)
+          .hasError());
+  EXPECT_CALL(firstByteTxCb, onByteEventRegistered(getTxMatcher(stream, 0)));
+  EXPECT_CALL(
+      lastByteTxCb, onByteEventRegistered(getTxMatcher(stream, lastByte)));
+  ASSERT_FALSE(
+      transport_->registerTxCallback(stream, 0, &firstByteTxCb).hasError());
+  ASSERT_FALSE(transport_->registerTxCallback(stream, lastByte, &lastByteTxCb)
+                   .hasError());
+
+  ByteEvent firstByteTxEvent{};
+  ByteEvent lastByteTxEvent{};
+  EXPECT_CALL(firstByteTxCb, onByteEvent(getTxMatcher(stream, 0)))
+      .WillOnce(SaveArg<0>(&firstByteTxEvent));
+  EXPECT_CALL(lastByteTxCb, onByteEvent(getTxMatcher(stream, lastByte)))
+      .WillOnce(SaveArg<0>(&lastByteTxEvent));
+  loopForWrites();
+
+  ASSERT_GE(conn.outstandings.packets.size(), 3);
+  const auto& firstPacket = conn.outstandings.packets.front();
+  const auto& lastPacket = conn.outstandings.packets.back();
+  EXPECT_EQ(firstPacket.metadata.writeCount, lastPacket.metadata.writeCount);
+  ASSERT_TRUE(firstByteTxEvent.packetNum.has_value());
+  EXPECT_EQ(*firstByteTxEvent.packetNum, firstPacket.getPacketSequenceNum());
+  ASSERT_TRUE(firstByteTxEvent.txTime.has_value());
+  EXPECT_EQ(*firstByteTxEvent.txTime, firstPacket.metadata.time);
+  ASSERT_TRUE(lastByteTxEvent.packetNum.has_value());
+  EXPECT_EQ(*lastByteTxEvent.packetNum, lastPacket.getPacketSequenceNum());
+  ASSERT_TRUE(lastByteTxEvent.txTime.has_value());
+  EXPECT_EQ(*lastByteTxEvent.txTime, lastPacket.metadata.time);
+}
+
+TEST_F(QuicTransportTest, TxCallbackOnAFinOnlyFrameCarriesItsPacket) {
+  auto& conn = transport_->getConnectionState();
+  StrictMock<MockByteEventCallback> finTxCb;
+  auto stream = transport_->createBidirectionalStream().value();
+  ASSERT_FALSE(
+      transport_->writeChain(stream, buildRandomInputData(10), false /* eof */)
+          .hasError());
+  loopForWrites();
+  ASSERT_EQ(conn.outstandings.packets.size(), 1);
+
+  // The FIN goes out alone, in a frame with no stream bytes at offset 10.
+  EXPECT_CALL(finTxCb, onByteEventRegistered(getTxMatcher(stream, 10)));
+  ASSERT_FALSE(transport_->registerTxCallback(stream, 10, &finTxCb).hasError());
+  ASSERT_FALSE(
+      transport_->writeChain(stream, nullptr, true /* eof */).hasError());
+  ByteEvent finTxEvent{};
+  EXPECT_CALL(finTxCb, onByteEvent(getTxMatcher(stream, 10)))
+      .WillOnce(SaveArg<0>(&finTxEvent));
+  loopForWrites();
+
+  ASSERT_EQ(conn.outstandings.packets.size(), 2);
+  const auto& finPacket = conn.outstandings.packets.back();
+  const auto finFrame =
+      std::ranges::find_if(finPacket.packet.frames, [&](const auto& frame) {
+        const auto* streamFrame = frame.asWriteStreamFrame();
+        return streamFrame && streamFrame->streamId == stream &&
+            streamFrame->fin && streamFrame->len == 0 &&
+            streamFrame->offset == 10;
+      });
+  ASSERT_NE(finFrame, finPacket.packet.frames.end());
+  ASSERT_TRUE(finTxEvent.packetNum.has_value());
+  EXPECT_EQ(*finTxEvent.packetNum, finPacket.getPacketSequenceNum());
+  ASSERT_TRUE(finTxEvent.txTime.has_value());
+  EXPECT_EQ(*finTxEvent.txTime, finPacket.metadata.time);
+}
+
+TEST_F(QuicTransportTest, TxCallbackRegisteredAfterItsByteWasSentHasNoPacket) {
+  StrictMock<MockByteEventCallback> txCb;
+  auto stream = transport_->createBidirectionalStream().value();
+  ASSERT_FALSE(
+      transport_->writeChain(stream, buildRandomInputData(10), false /* eof */)
+          .hasError());
+  loopForWrites();
+
+  EXPECT_CALL(txCb, onByteEventRegistered(getTxMatcher(stream, 0)));
+  ASSERT_FALSE(transport_->registerTxCallback(stream, 0, &txCb).hasError());
+  ByteEvent txEvent{};
+  EXPECT_CALL(txCb, onByteEvent(getTxMatcher(stream, 0)))
+      .WillOnce(SaveArg<0>(&txEvent));
+  loopForWrites(); // delivered asynchronously
+
+  EXPECT_FALSE(txEvent.packetNum.has_value());
+  EXPECT_FALSE(txEvent.txTime.has_value());
+}
+
+TEST_F(QuicTransportTest, TxCallbackForAResentByteHasNoPacket) {
+  auto& conn = transport_->getConnectionState();
+  StrictMock<MockByteEventCallback> newByteTxCb;
+  StrictMock<MockByteEventCallback> resentByteTxCb;
+  auto stream = transport_->createBidirectionalStream().value();
+  ASSERT_FALSE(
+      transport_->writeChain(stream, buildRandomInputData(10), false /* eof */)
+          .hasError());
+  loopForWrites();
+  // Bytes 0-9 are lost, so the next write resends them with new bytes 10-19.
+  dropPackets(conn);
+  ASSERT_FALSE(
+      transport_->writeChain(stream, buildRandomInputData(10), false /* eof */)
+          .hasError());
+  EXPECT_CALL(newByteTxCb, onByteEventRegistered(getTxMatcher(stream, 15)));
+  ASSERT_FALSE(
+      transport_->registerTxCallback(stream, 15, &newByteTxCb).hasError());
+
+  // Registered from a TX callback of the resending write, so that write's
+  // packets are searched for byte 5, which they only resend.
+  ByteEvent newByteTxEvent{};
+  ByteEvent resentByteTxEvent{};
+  EXPECT_CALL(resentByteTxCb, onByteEventRegistered(getTxMatcher(stream, 5)));
+  EXPECT_CALL(newByteTxCb, onByteEvent(getTxMatcher(stream, 15)))
+      .WillOnce([&](const ByteEvent& event) {
+        newByteTxEvent = event;
+        EXPECT_FALSE(transport_->registerTxCallback(stream, 5, &resentByteTxCb)
+                         .hasError());
+      });
+  EXPECT_CALL(resentByteTxCb, onByteEvent(getTxMatcher(stream, 5)))
+      .WillOnce(SaveArg<0>(&resentByteTxEvent));
+  loopForWrites();
+
+  ASSERT_TRUE(newByteTxEvent.packetNum.has_value());
+  EXPECT_EQ(
+      *newByteTxEvent.packetNum,
+      conn.outstandings.packets.back().getPacketSequenceNum());
+  EXPECT_FALSE(resentByteTxEvent.packetNum.has_value());
+  EXPECT_FALSE(resentByteTxEvent.txTime.has_value());
+}
+
+TEST_F(QuicTransportTest, TxCallbackFindsItsPacketPastAnOlderHandshakePacket) {
+  auto& conn = transport_->getConnectionState();
+  StrictMock<MockByteEventCallback> txCb;
+  auto stream = transport_->createBidirectionalStream().value();
+  ASSERT_FALSE(
+      transport_->writeChain(stream, buildRandomInputData(10), false /* eof */)
+          .hasError());
+  EXPECT_CALL(txCb, onByteEventRegistered(getTxMatcher(stream, 5)));
+  ASSERT_FALSE(transport_->registerTxCallback(stream, 5, &txCb).hasError());
+
+  // Outstanding packets are ordered by packet number across spaces, so this
+  // older Handshake packet, numbered above the write's AppData packet, ends
+  // up after it.
+  LongHeader handshakeHeader(
+      LongHeader::Types::Handshake,
+      getTestConnectionId(1),
+      getTestConnectionId(),
+      getNextPacketNum(conn, PacketNumberSpace::AppData) + 100,
+      QuicVersion::MVFST);
+  conn.outstandings.packets.emplace_back(
+      RegularQuicWritePacket(std::move(handshakeHeader)),
+      Clock::now(),
+      conn.currentPathId,
+      0 /* encodedSize */,
+      0 /* encodedBodySize */,
+      0 /* totalBytesSent */,
+      0 /* inflightBytes */,
+      LossState(),
+      conn.writeCount,
+      OutstandingPacketMetadata::DetailsPerStream());
+  conn.outstandings.packetCount[PacketNumberSpace::Handshake]++;
+
+  ByteEvent txEvent{};
+  EXPECT_CALL(txCb, onByteEvent(getTxMatcher(stream, 5)))
+      .WillOnce(SaveArg<0>(&txEvent));
+  loopForWrites();
+
+  ASSERT_EQ(conn.outstandings.packets.size(), 2);
+  const auto& appDataPacket = conn.outstandings.packets.front();
+  ASSERT_EQ(
+      appDataPacket.packet.header.getPacketNumberSpace(),
+      PacketNumberSpace::AppData);
+  ASSERT_TRUE(txEvent.packetNum.has_value());
+  EXPECT_EQ(*txEvent.packetNum, appDataPacket.getPacketSequenceNum());
+  ASSERT_TRUE(txEvent.txTime.has_value());
+  EXPECT_EQ(*txEvent.txTime, appDataPacket.metadata.time);
+}
+
 TEST_F(
     QuicTransportTest,
     InvokeTxAndDeliveryCallbacksMultipleBytesMultipleWrites) {

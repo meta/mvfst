@@ -3527,6 +3527,7 @@ void QuicTransportBaseLite::processCallbacksAfterWriteData() {
     auto largestOffsetTxed = getLargestWriteOffsetTxed(*stream);
     // if it's in the set of streams with TX, we should have a valid offset
     MVCHECK(largestOffsetTxed.has_value());
+    const auto finalWriteOffset = stream->finalWriteOffset;
 
     // lambda to help get the next callback to call for this stream
     auto getNextTxCallbackForStreamAndCleanup =
@@ -3552,12 +3553,56 @@ void QuicTransportBaseLite::processCallbacksAfterWriteData() {
       return result;
     };
 
+    // lambda to find the packet of the current write that first sent the byte
+    // at `offset` of this stream, or its FIN when `offset` is the FIN's
+    // offset; resent and cloned copies don't count. The write's AppData packets
+    // are the newest AppData packets, so the scan stops at the first older one;
+    // Initial and Handshake packets sort among them by packet number and are
+    // skipped.
+    auto findPacketOfWriteFirstSending =
+        [this, streamId, &finalWriteOffset](
+            uint64_t offset) -> const OutstandingPacketWrapper* FOLLY_NULLABLE {
+      const bool isFinOffset =
+          finalWriteOffset.has_value() && *finalWriteOffset == offset;
+      for (auto it = conn_->outstandings.packets.rbegin();
+           it != conn_->outstandings.packets.rend();
+           ++it) {
+        if (it->packet.header.getPacketNumberSpace() !=
+            PacketNumberSpace::AppData) {
+          continue;
+        }
+        if (it->metadata.writeCount != conn_->writeCount) {
+          break;
+        }
+        for (const auto& frame : it->packet.frames) {
+          const auto* streamFrame = frame.asWriteStreamFrame();
+          if (!streamFrame || streamFrame->streamId != streamId ||
+              streamFrame->origin != WriteStreamFrame::Origin::NewData) {
+            continue;
+          }
+          const auto frameEnd = streamFrame->offset + streamFrame->len;
+          // The FIN takes no stream bytes, so only the frame carrying it
+          // reaches its offset.
+          if ((offset >= streamFrame->offset && offset < frameEnd) ||
+              (isFinOffset && streamFrame->fin && frameEnd == offset)) {
+            return &*it;
+          }
+        }
+      }
+      return nullptr;
+    };
+
     Optional<ByteEventDetail> nextOffsetAndCallback;
     while (
         (nextOffsetAndCallback =
              getNextTxCallbackForStreamAndCleanup(streamId))) {
       ByteEvent byteEvent{
           streamId, nextOffsetAndCallback->offset, ByteEvent::Type::TX};
+      if (const auto* packet =
+              findPacketOfWriteFirstSending(byteEvent.offset)) {
+        byteEvent.packetNum = packet->getPacketSequenceNum();
+        byteEvent.txTime = packet->metadata.time;
+      }
       nextOffsetAndCallback->callback->onByteEvent(byteEvent);
 
       // connection may be closed by callback
