@@ -20,7 +20,7 @@ categories = ["network-programming"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
-bytes = "1.12.1"
+bytes = "1.12.2"
 ferroxygen_runtime = { version = "0.1.0", git = "https://github.com/facebookincubator/roxygen.git", branch = "main" }
 mvfstr_io = { version = "0.1.0", path = "../io", default-features = false }
 mvfstr_proto = { version = "0.1.0", path = "../proto", default-features = false }

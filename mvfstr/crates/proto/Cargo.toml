@@ -20,7 +20,7 @@ categories = ["network-programming"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
-bytes = "1.12.1"
+bytes = "1.12.2"
 ferroxygen_bufqueue = { version = "0.1.0", git = "https://github.com/facebookincubator/roxygen.git", branch = "main" }
 mvfstr_crypto = { version = "0.1.0", path = "../crypto", default-features = false }
 mvfstr_tls = { version = "0.1.0", path = "../tls", default-features = false }

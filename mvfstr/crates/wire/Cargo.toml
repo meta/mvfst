@@ -20,7 +20,7 @@ categories = ["network-programming"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
-bytes = "1.12.1"
+bytes = "1.12.2"
 
 [lints]
 workspace = true
