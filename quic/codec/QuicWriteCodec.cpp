@@ -1295,7 +1295,7 @@ quic::Expected<Optional<WriteAckFrameResult>, QuicError> writeAckFrameDraft02(
 quic::Expected<size_t, QuicError> writeSimpleFrame(
     QuicSimpleFrame&& frame,
     PacketBuilderInterface& builder) {
-  using FrameTypeType = std::underlying_type<FrameType>::type;
+  using FrameTypeType = std::underlying_type_t<FrameType>;
 
   uint64_t spaceLeft = builder.remainingSpaceInPkt();
 
@@ -1617,7 +1617,7 @@ quic::Expected<size_t, QuicError> getTimestampFrameEncodedSize(
 quic::Expected<size_t, QuicError> writeFrame(
     QuicWriteFrame&& frame,
     PacketBuilderInterface& builder) {
-  using FrameTypeType = std::underlying_type<FrameType>::type;
+  using FrameTypeType = std::underlying_type_t<FrameType>;
 
   uint64_t spaceLeft = builder.remainingSpaceInPkt();
 
