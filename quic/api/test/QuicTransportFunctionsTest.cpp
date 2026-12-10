@@ -2805,6 +2805,7 @@ TEST_F(QuicTransportFunctionsTest, StreamDetailsGrowWithConnectionStreamBytes) {
     }
     EXPECT_EQ(conn->lossState.totalStreamBytesSent, sent);
     EXPECT_EQ(conn->lossState.totalNewStreamBytesSent, newSent);
+    EXPECT_EQ(stream->streamBytesSentIncludingRetransmissions, sent);
   };
 
   ASSERT_FALSE(
@@ -2898,6 +2899,10 @@ TEST_F(
           conn->lossState.totalStreamBytesSent - sent,
           conn->lossState.totalNewStreamBytesSent - newSent),
       sumDetails(otherStream->id));
+  EXPECT_EQ(stream->streamBytesSentIncludingRetransmissions, sent);
+  EXPECT_EQ(
+      otherStream->streamBytesSentIncludingRetransmissions,
+      conn->lossState.totalStreamBytesSent - sent);
 }
 
 TEST_F(

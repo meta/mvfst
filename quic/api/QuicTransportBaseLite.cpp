@@ -1470,6 +1470,8 @@ QuicTransportBaseLite::getStreamTransportInfo(StreamId id) const {
       .streamBytesReceived = stream->finalReadOffset,
       .streamReadError = stream->streamReadError,
       .streamWriteError = stream->streamWriteError,
+      .streamBytesSentIncludingRetransmissions =
+          stream->streamBytesSentIncludingRetransmissions,
   };
 }
 

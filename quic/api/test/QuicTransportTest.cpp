@@ -1504,6 +1504,26 @@ TEST_F(QuicTransportTest, ObserverStreamEventBidirectionalLocalOpenClose) {
   transport_ = nullptr;
 }
 
+TEST_F(
+    QuicTransportTest,
+    StreamBytesSentIncludingRetransmissionsReachTransportInfo) {
+  auto& conn = transport_->getConnectionState();
+  const auto id = transport_->createBidirectionalStream().value();
+  ASSERT_FALSE(
+      transport_->writeChain(id, buildRandomInputData(10), false /* eof */)
+          .hasError());
+  loopForWrites();
+  // All 10 bytes are lost and sent again.
+  dropPackets(conn);
+  transport_->updateWriteLooper(true);
+  loopForWrites();
+  const auto streamInfo = transport_->getStreamTransportInfo(id);
+  ASSERT_FALSE(streamInfo.hasError());
+  EXPECT_EQ(
+      streamInfo->streamBytesSentIncludingRetransmissions,
+      Optional<uint64_t>(20));
+}
+
 TEST_F(QuicTransportTest, ObserverStreamEventBidirectionalRemoteOpenClose) {
   LegacyObserver::EventSet eventSet;
   eventSet.enable(SocketObserverInterface::Events::streamEvents);

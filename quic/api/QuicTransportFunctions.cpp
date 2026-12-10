@@ -971,6 +971,7 @@ quic::Expected<void, QuicError> updateConnection(
         conn.streamManager->updateWritableStreams(
             *stream, getSendConnFlowControlBytesWire(conn) > 0);
         streamBytesSent += writeStreamFrame.len;
+        stream->streamBytesSentIncludingRetransmissions += writeStreamFrame.len;
         break;
       }
       case QuicWriteFrame::Type::WriteCryptoFrame: {

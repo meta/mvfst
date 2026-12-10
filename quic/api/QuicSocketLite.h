@@ -252,8 +252,8 @@ class QuicSocketLite {
     // declared to be lost
     uint64_t streamLossCount{0};
 
-    // Total number of 'new' stream bytes sent on this stream.
-    // Does not include retransmissions of stream bytes.
+    // The stream's final size: the stream bytes the app wrote before EOF,
+    // whether or not they have been sent. Unset until the app writes EOF.
     Optional<uint64_t> streamBytesSent{0};
 
     // Largest contiguous stream offset ACKed starting at offset zero. Once the
@@ -268,6 +268,13 @@ class QuicSocketLite {
     Optional<QuicErrorCode> streamReadError;
     // Stream write error (if one occurred)
     Optional<QuicErrorCode> streamWriteError;
+
+    // Stream bytes this stream has sent in STREAM frames, counting resent
+    // bytes again each time: loss retransmissions, PTO probes and clones.
+    // Unlike streamBytesSent, the stream's final size once the app writes EOF,
+    // it grows only as frames are sent. Unset when the transport doesn't count
+    // them.
+    Optional<uint64_t> streamBytesSentIncludingRetransmissions;
   };
 
   /**

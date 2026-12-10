@@ -9109,6 +9109,403 @@ TYPED_TEST(QuicTypedTransportCloneAckAfterLossTest, UnifiedSendBuffer) {
   this->verifyBytesCreditedOnce(true /* useUnifiedSendBuffer */);
 }
 
+// How a stream buffers its bytes for resending, and how a probe timeout
+// resends them.
+enum class StreamResendPath : std::uint8_t {
+  // The legacy send buffer; a probe clones the outstanding packet.
+  LegacyBufferProbeClones,
+  // The unified send buffer; a probe clones the outstanding packet.
+  UnifiedBufferProbeClones,
+  // The unified send buffer; a probe resends the outstanding bytes in a new
+  // packet.
+  UnifiedBufferProbeRetransmits,
+};
+
+/**
+ * Drives the transport's real write, probe timeout and loss detection paths
+ * and checks, after each step, every stream's
+ * streamBytesSentIncludingRetransmissions and the connection's
+ * totalStreamBytesSent against the STREAM frame bytes the test expects each
+ * stream to have sent, which must also be the bytes the peer decodes from the
+ * wire.
+ */
+template <typename T>
+class QuicTypedTransportStreamBytesSentTest
+    : public QuicTypedTransportAfterStartTest<T> {
+ public:
+  void SetUp() override {
+    QuicTypedTransportAfterStartTest<T>::SetUp();
+    this->ackAllOutstandingPackets();
+    auto& conn = this->getNonConstConn();
+    // Packet number skipping would make write intervals non-contiguous.
+    conn.transportSettings.skipOneInNPacketSequenceNumber = 0;
+    // Only declareLost() declares packets lost.
+    conn.lossState.reorderingThreshold = kNoReorderingLoss;
+    conn.transportSettings.timeReorderingThreshDividend = 1000000;
+    conn.transportSettings.timeReorderingThreshDivisor = 1;
+    connectionStreamBytesAtStart_ =
+        this->getTransport()->getTransportInfo().totalStreamBytesSent;
+    transportWrites().clear();
+  }
+
+ protected:
+  using StreamBytes = std::map<StreamId, uint64_t>;
+  using WriteInterval =
+      typename QuicTypedTransportTestBase<T>::NewOutstandingPacketInterval;
+
+  static constexpr uint32_t kNoReorderingLoss = 100;
+
+  // Must come before the test creates its streams.
+  void useResendPath(const StreamResendPath path) {
+    auto& settings = this->getNonConstConn().transportSettings;
+    settings.useUnifiedAppStreamSendBuffer =
+        path != StreamResendPath::LegacyBufferProbeClones;
+    settings.useNonCloningPto =
+        path == StreamResendPath::UnifiedBufferProbeRetransmits;
+  }
+
+  // Checks each stream's count, and the connection's since the test started,
+  // against expected, which names every stream that has sent bytes, and checks
+  // that the peer decoded those bytes from the wire.
+  void expectStreamBytesSent(const char* step, const StreamBytes& expected) {
+    SCOPED_TRACE(step);
+    takeStreamBytesOnWire();
+    EXPECT_EQ(streamBytesOnWire_, expected);
+    uint64_t connectionBytes = 0;
+    for (const auto& [streamId, bytes] : expected) {
+      const auto info = this->getTransport()->getStreamTransportInfo(streamId);
+      ASSERT_FALSE(info.hasError());
+      ASSERT_TRUE(info->streamBytesSentIncludingRetransmissions.has_value());
+      EXPECT_EQ(*info->streamBytesSentIncludingRetransmissions, bytes)
+          << "stream " << streamId;
+      connectionBytes += bytes;
+    }
+    EXPECT_EQ(
+        this->getTransport()->getTransportInfo().totalStreamBytesSent -
+            connectionStreamBytesAtStart_,
+        connectionBytes);
+  }
+
+  // Declares lostPacketNum lost by packet threshold as the peer ACKs
+  // ackedPacketNums, the largest of which comes after it; unACKed packets
+  // after it aren't lost.
+  void declareLost(
+      const PacketNum lostPacketNum,
+      const std::vector<PacketNum>& ackedPacketNums) {
+    auto& conn = this->getNonConstConn();
+    const auto markedLostBefore = conn.lossState.totalPacketsMarkedLost;
+    // A packet is lost when the largest ACKed packet is more than
+    // reorderingThreshold packets after it.
+    conn.lossState.reorderingThreshold = static_cast<uint32_t>(
+        *std::ranges::max_element(ackedPacketNums) - lostPacketNum - 1);
+    this->deliverPacketNoWrites(
+        this->buildAckPacketForSentAppDataPackets(ackedPacketNums));
+    conn.lossState.reorderingThreshold = kNoReorderingLoss;
+    EXPECT_EQ(conn.lossState.totalPacketsMarkedLost - markedLostBefore, 1);
+    // A lost packet stays outstanding, marked lost, only until it's older than
+    // a probe timeout.
+    EXPECT_TRUE(
+        std::ranges::none_of(conn.outstandings.packets, [&](const auto& pkt) {
+          return pkt.packet.header.getPacketSequenceNum() == lostPacketNum &&
+              !pkt.declaredLost;
+        }));
+  }
+
+  // How the packets of interval sent streamId's bytes from offset 0.
+  Optional<WriteStreamFrame::Origin> streamFrameOrigin(
+      const WriteInterval& interval,
+      const StreamId streamId) {
+    const auto frames = this->getFramesInWrites(interval);
+    const auto* frame = findStreamFrame(frames, streamId, 0);
+    return frame ? Optional<WriteStreamFrame::Origin>(frame->origin)
+                 : std::nullopt;
+  }
+
+  // The number of the packet of interval that sent streamId's bytes from
+  // offset 0.
+  Optional<PacketNum> streamPacketNum(
+      const WriteInterval& interval,
+      const StreamId streamId) {
+    for (const auto& packet : this->getConn().outstandings.packets) {
+      const auto& header = packet.packet.header;
+      const auto packetNum = header.getPacketSequenceNum();
+      if (header.getPacketNumberSpace() != PacketNumberSpace::AppData ||
+          packetNum < interval.start || packetNum > interval.end) {
+        continue;
+      }
+      for (const auto& frame : packet.packet.frames) {
+        const auto* streamFrame = frame.asWriteStreamFrame();
+        if (streamFrame && streamFrame->streamId == streamId &&
+            streamFrame->offset == 0) {
+          return packetNum;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  // The bytes of streamId's STREAM frames in outstanding packet packetNum.
+  uint64_t streamBytesInPacket(
+      const PacketNum packetNum,
+      const StreamId streamId) {
+    uint64_t bytes = 0;
+    for (const auto& packet : this->getConn().outstandings.packets) {
+      if (packet.packet.header.getPacketSequenceNum() != packetNum) {
+        continue;
+      }
+      for (const auto& frame : packet.packet.frames) {
+        const auto* streamFrame = frame.asWriteStreamFrame();
+        if (streamFrame && streamFrame->streamId == streamId) {
+          bytes += streamFrame->len;
+        }
+      }
+    }
+    return bytes;
+  }
+
+  // A stream's bytes are sent, resent by a probe timeout, and resent again
+  // once loss detection declares the packet that first sent them lost. Every
+  // copy counts.
+  void verifyEveryCopyCounts(const StreamResendPath path) {
+    constexpr uint64_t kLen = 500;
+    useResendPath(path);
+    auto transport = this->getTransport();
+    const auto streamId = this->createBidirectionalStream();
+    ASSERT_FALSE(
+        transport->writeChain(streamId, buildRandomInputData(kLen), false)
+            .hasError());
+    const auto original = this->loopForWrites();
+    ASSERT_TRUE(original.has_value());
+    ASSERT_EQ(original->start, original->end);
+    expectStreamBytesSent("sent", {{streamId, kLen}});
+
+    const auto probes = this->fireLossTimeout();
+    ASSERT_TRUE(probes.has_value());
+    EXPECT_EQ(
+        streamFrameOrigin(*probes, streamId),
+        path == StreamResendPath::UnifiedBufferProbeRetransmits
+            ? WriteStreamFrame::Origin::PtoRetransmission
+            : WriteStreamFrame::Origin::Clone);
+    expectStreamBytesSent("resent by the probe", {{streamId, 2 * kLen}});
+
+    // ACKing a later packet of another stream declares the packet that first
+    // sent the bytes lost, but not the probe.
+    const auto otherStreamId = this->createBidirectionalStream();
+    ASSERT_FALSE(
+        transport->writeChain(otherStreamId, IOBuf::copyBuffer("a"), false)
+            .hasError());
+    const auto later = this->loopForWrites();
+    ASSERT_TRUE(later.has_value());
+    expectStreamBytesSent(
+        "another stream sent", {{streamId, 2 * kLen}, {otherStreamId, 1}});
+    declareLost(original->end, {later->end});
+    const auto retransmissions = this->loopForWrites();
+    ASSERT_TRUE(retransmissions.has_value());
+    EXPECT_EQ(
+        streamFrameOrigin(*retransmissions, streamId),
+        WriteStreamFrame::Origin::LossRetransmission);
+    expectStreamBytesSent(
+        "resent after the loss", {{streamId, 3 * kLen}, {otherStreamId, 1}});
+    this->destroyTransport();
+  }
+
+ private:
+  auto& transportWrites() {
+    if constexpr (std::is_same_v<T, QuicClientTransportTestBase>) {
+      return this->socketWrites;
+    } else {
+      return this->serverWrites;
+    }
+  }
+
+  // Adds the bytes of each stream's STREAM frames that the transport wrote to
+  // its socket since the last call, decoded as the peer decodes them, to
+  // streamBytesOnWire_.
+  void takeStreamBytesOnWire() {
+    auto codec = [this]() {
+      if constexpr (std::is_same_v<T, QuicClientTransportTestBase>) {
+        return this->makeEncryptedCodec(true);
+      } else {
+        return this->makeClientEncryptedCodec();
+      }
+    }();
+    AckStates ackStates;
+    auto& writes = transportWrites();
+    for (const auto& write : writes) {
+      auto queue = bufToQueue(write->clone());
+      auto result = codec->parsePacket(queue, ackStates);
+      const auto* packet = result.regularPacket();
+      EXPECT_NE(packet, nullptr);
+      if (packet == nullptr) {
+        continue;
+      }
+      for (const auto& frame : packet->frames) {
+        if (const auto* streamFrame = frame.asReadStreamFrame()) {
+          streamBytesOnWire_[streamFrame->streamId] += streamFrame->data
+              ? streamFrame->data->computeChainDataLength()
+              : 0;
+        }
+      }
+    }
+    writes.clear();
+  }
+
+  StreamBytes streamBytesOnWire_;
+  uint64_t connectionStreamBytesAtStart_{0};
+};
+
+TYPED_TEST_SUITE(
+    QuicTypedTransportStreamBytesSentTest,
+    ::TransportTypes,
+    ::TransportTypeNames);
+
+TYPED_TEST(
+    QuicTypedTransportStreamBytesSentTest,
+    EveryCopyCountsWithLegacyBufferAndClonedProbe) {
+  this->verifyEveryCopyCounts(StreamResendPath::LegacyBufferProbeClones);
+}
+
+TYPED_TEST(
+    QuicTypedTransportStreamBytesSentTest,
+    EveryCopyCountsWithUnifiedBufferAndClonedProbe) {
+  this->verifyEveryCopyCounts(StreamResendPath::UnifiedBufferProbeClones);
+}
+
+TYPED_TEST(
+    QuicTypedTransportStreamBytesSentTest,
+    EveryCopyCountsWithUnifiedBufferAndRetransmittedProbe) {
+  this->verifyEveryCopyCounts(StreamResendPath::UnifiedBufferProbeRetransmits);
+}
+
+// When one of a stream's packets is lost, only its bytes are resent and
+// counted again.
+TYPED_TEST(
+    QuicTypedTransportStreamBytesSentTest,
+    PartialLossCountsOnlyTheLostBytesAgain) {
+  auto transport = this->getTransport();
+  const auto streamId = this->createBidirectionalStream();
+  // Three packets' worth.
+  const uint64_t streamBytes = this->getConn().udpSendPacketLen * 2 + 100;
+  ASSERT_FALSE(
+      transport->writeChain(streamId, buildRandomInputData(streamBytes), false)
+          .hasError());
+  const auto written = this->loopForWrites();
+  ASSERT_TRUE(written.has_value());
+  ASSERT_EQ(this->getNumPacketsWritten(written), 3);
+  this->expectStreamBytesSent("sent", {{streamId, streamBytes}});
+
+  // The middle packet is lost, and the peer ACKs the others.
+  const auto lostPacketNum = written->start + 1;
+  const auto lostBytes = this->streamBytesInPacket(lostPacketNum, streamId);
+  ASSERT_GT(lostBytes, 0);
+  ASSERT_LT(lostBytes, streamBytes);
+  this->declareLost(lostPacketNum, {written->start, written->end});
+  ASSERT_TRUE(this->loopForWrites().has_value());
+  this->expectStreamBytesSent(
+      "lost packet's bytes resent", {{streamId, streamBytes + lostBytes}});
+  this->destroyTransport();
+}
+
+// Streams whose bytes share packets each count only their own, resends
+// included, and together they count what the connection does.
+TYPED_TEST(
+    QuicTypedTransportStreamBytesSentTest,
+    StreamsSharingPacketsCountOnlyTheirOwnBytes) {
+  auto transport = this->getTransport();
+  const auto firstStreamId = this->createBidirectionalStream();
+  const auto secondStreamId = this->createBidirectionalStream();
+  ASSERT_FALSE(
+      transport->writeChain(firstStreamId, buildRandomInputData(100), false)
+          .hasError());
+  ASSERT_FALSE(
+      transport->writeChain(secondStreamId, buildRandomInputData(200), false)
+          .hasError());
+  const auto shared = this->loopForWrites();
+  ASSERT_TRUE(shared.has_value());
+  ASSERT_EQ(shared->start, shared->end);
+  this->expectStreamBytesSent(
+      "sent in one packet", {{firstStreamId, 100}, {secondStreamId, 200}});
+
+  // More of the second stream's bytes go out alone, and ACKing them declares
+  // the shared packet lost, so both streams' bytes in it are resent.
+  ASSERT_FALSE(
+      transport->writeChain(secondStreamId, buildRandomInputData(50), false)
+          .hasError());
+  const auto later = this->loopForWrites();
+  ASSERT_TRUE(later.has_value());
+  this->expectStreamBytesSent(
+      "second stream sent more", {{firstStreamId, 100}, {secondStreamId, 250}});
+  this->declareLost(shared->end, {later->end});
+  const auto retransmissions = this->loopForWrites();
+  ASSERT_TRUE(retransmissions.has_value());
+  ASSERT_EQ(retransmissions->start, retransmissions->end);
+  EXPECT_EQ(
+      this->streamFrameOrigin(*retransmissions, firstStreamId),
+      WriteStreamFrame::Origin::LossRetransmission);
+  EXPECT_EQ(
+      this->streamFrameOrigin(*retransmissions, secondStreamId),
+      WriteStreamFrame::Origin::LossRetransmission);
+  this->expectStreamBytesSent(
+      "shared packet's bytes resent",
+      {{firstStreamId, 200}, {secondStreamId, 450}});
+
+  // A probe timeout clones the retransmission, again with both streams' bytes.
+  const auto probes = this->fireLossTimeout();
+  ASSERT_TRUE(probes.has_value());
+  EXPECT_EQ(
+      this->streamFrameOrigin(*probes, firstStreamId),
+      WriteStreamFrame::Origin::Clone);
+  EXPECT_EQ(
+      this->streamFrameOrigin(*probes, secondStreamId),
+      WriteStreamFrame::Origin::Clone);
+  this->expectStreamBytesSent(
+      "resent by the probe", {{firstStreamId, 300}, {secondStreamId, 650}});
+  this->destroyTransport();
+}
+
+// A stream's count, resends included, can still be read when it closes.
+TYPED_TEST(
+    QuicTypedTransportStreamBytesSentTest,
+    CountIsReadableWhenTheStreamCloses) {
+  constexpr uint64_t kLen = 300;
+  auto transport = this->getTransport();
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::streamEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(observer.get());
+  const auto streamId = this->createUnidirectionalStream();
+  ASSERT_FALSE(
+      transport
+          ->writeChain(streamId, buildRandomInputData(kLen), true /* eof */)
+          .hasError());
+  ASSERT_TRUE(this->loopForWrites().has_value());
+  this->expectStreamBytesSent("sent with the FIN", {{streamId, kLen}});
+  const auto probes = this->fireLossTimeout();
+  ASSERT_TRUE(probes.has_value());
+  const auto probePacketNum = this->streamPacketNum(*probes, streamId);
+  ASSERT_TRUE(probePacketNum.has_value());
+  this->expectStreamBytesSent("resent by the probe", {{streamId, 2 * kLen}});
+
+  // ACKing the probe delivers every byte and the FIN, so the stream closes.
+  Optional<uint64_t> countAtClose;
+  EXPECT_CALL(
+      *observer,
+      streamClosed(
+          transport,
+          Field(&SocketObserverInterface::StreamEvent::streamId, streamId)))
+      .WillOnce([&](QuicSocketLite* socket, const auto&) {
+        const auto streamInfo = socket->getStreamTransportInfo(streamId);
+        ASSERT_FALSE(streamInfo.hasError());
+        countAtClose = streamInfo->streamBytesSentIncludingRetransmissions;
+      });
+  this->deliverPacket(
+      this->buildAckPacketForSentAppDataPacket(*probePacketNum));
+  Mock::VerifyAndClearExpectations(observer.get());
+  EXPECT_EQ(countAtClose, Optional<uint64_t>(2 * kLen));
+  EXPECT_TRUE(transport->getStreamTransportInfo(streamId).hasError());
+  this->destroyTransport();
+}
+
 // Answers what yes() returns.
 class RecordingStreamGate : public HTTPPriorityQueueWithBroker::StreamGate {
  public:

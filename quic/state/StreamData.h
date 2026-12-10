@@ -384,6 +384,8 @@ struct QuicStreamState : public QuicStreamLike {
     holbCount = other.holbCount;
     priority = other.priority;
     streamLossCount = other.streamLossCount;
+    streamBytesSentIncludingRetransmissions =
+        other.streamBytesSentIncludingRetransmissions;
     inLossSet_ = other.inLossSet_;
     retransmissionDisabled_ = other.retransmissionDisabled_;
   }
@@ -476,6 +478,13 @@ struct QuicStreamState : public QuicStreamLike {
   PriorityQueue::Priority priority;
 
   uint64_t streamLossCount{0};
+
+  // Stream bytes this stream has sent in STREAM frames, counting resent bytes
+  // again each time: loss retransmissions, PTO probes and clones. This
+  // stream's share of the connection's lossState.totalStreamBytesSent. Unlike
+  // finalWriteOffset, the stream's final size once the app writes EOF, it
+  // grows only as frames are sent.
+  uint64_t streamBytesSentIncludingRetransmissions{0};
 
   // Whether this stream is in its stream manager's lossStreams(), so it's
   // entered and left once each.
