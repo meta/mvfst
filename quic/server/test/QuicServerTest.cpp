@@ -3766,7 +3766,7 @@ struct UDPReader : public FollyAsyncUDPSocketAlias::ReadCallback {
       size_t len,
       bool truncated,
       OnDataAvailableParams /*params*/) noexcept override {
-    std::lock_guard<std::mutex> guard(bufLock_);
+    std::scoped_lock guard(bufLock_);
     if (truncated) {
       bufPromise_->setException(std::runtime_error("truncated buf"));
       return;
@@ -3778,7 +3778,7 @@ struct UDPReader : public FollyAsyncUDPSocketAlias::ReadCallback {
   }
 
   void onReadError(const AsyncSocketException& ex) noexcept override {
-    std::lock_guard<std::mutex> guard(bufLock_);
+    std::scoped_lock guard(bufLock_);
     if (bufPromise_) {
       bufPromise_->setException(ex);
     }
@@ -3791,7 +3791,7 @@ struct UDPReader : public FollyAsyncUDPSocketAlias::ReadCallback {
   }
 
   folly::Future<std::unique_ptr<folly::IOBuf>> readOne() {
-    std::lock_guard<std::mutex> guard(bufLock_);
+    std::scoped_lock guard(bufLock_);
     if (!bufPromise_) {
       bufPromise_ =
           std::make_unique<folly::Promise<std::unique_ptr<folly::IOBuf>>>();
