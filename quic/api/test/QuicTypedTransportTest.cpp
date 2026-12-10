@@ -2320,13 +2320,17 @@ TYPED_TEST(
 
 namespace {
 
-// The oldest outstanding AppData packet with a STREAM frame for streamId that
-// carries the byte at offset or, when fin is set, the FIN at offset.
+// A stream's byte at offset or, when fin is set, its FIN at offset.
+struct StreamByte {
+  StreamId streamId{0};
+  uint64_t offset{0};
+  bool fin{false};
+};
+
+// The oldest outstanding AppData packet with a STREAM frame that carries byte.
 const OutstandingPacketWrapper* FOLLY_NULLABLE findPacketCarrying(
     const QuicConnectionStateBase& conn,
-    const StreamId streamId,
-    const uint64_t offset,
-    const bool fin = false) {
+    const StreamByte& byte) {
   for (const auto& packet : conn.outstandings.packets) {
     if (packet.packet.header.getPacketNumberSpace() !=
         PacketNumberSpace::AppData) {
@@ -2334,12 +2338,13 @@ const OutstandingPacketWrapper* FOLLY_NULLABLE findPacketCarrying(
     }
     for (const auto& frame : packet.packet.frames) {
       const auto* streamFrame = frame.asWriteStreamFrame();
-      if (streamFrame == nullptr || streamFrame->streamId != streamId) {
+      if (streamFrame == nullptr || streamFrame->streamId != byte.streamId) {
         continue;
       }
       const auto frameEnd = streamFrame->offset + streamFrame->len;
-      if (fin ? streamFrame->fin && frameEnd == offset
-              : streamFrame->offset <= offset && offset < frameEnd) {
+      if (byte.fin
+              ? streamFrame->fin && frameEnd == byte.offset
+              : streamFrame->offset <= byte.offset && byte.offset < frameEnd) {
         return &packet;
       }
     }
@@ -2392,7 +2397,8 @@ TYPED_TEST(
   EXPECT_EQ(1, this->getNumPacketsWritten(written));
 
   expectEventCarriesPacket(
-      txEvent, findPacketCarrying(this->getConn(), streamId, 5));
+      txEvent,
+      findPacketCarrying(this->getConn(), {.streamId = streamId, .offset = 5}));
   this->destroyTransport();
 }
 
@@ -2426,11 +2432,12 @@ TYPED_TEST(
   EXPECT_GE(this->getNumPacketsWritten(written), 3);
 
   const auto& conn = this->getConn();
-  const auto* firstBytePacket = findPacketCarrying(conn, streamId, 0);
-  const auto* lastBytePacket =
-      findPacketCarrying(conn, streamId, streamBytes - 1);
-  const auto* finPacket =
-      findPacketCarrying(conn, streamId, streamBytes, true /* fin */);
+  const auto* firstBytePacket =
+      findPacketCarrying(conn, {.streamId = streamId, .offset = 0});
+  const auto* lastBytePacket = findPacketCarrying(
+      conn, {.streamId = streamId, .offset = streamBytes - 1});
+  const auto* finPacket = findPacketCarrying(
+      conn, {.streamId = streamId, .offset = streamBytes, .fin = true});
   ASSERT_NE(firstBytePacket, nullptr);
   ASSERT_NE(lastBytePacket, nullptr);
   EXPECT_NE(
@@ -2463,8 +2470,8 @@ TYPED_TEST(
   const auto written = this->loopForWrites();
   ASSERT_TRUE(written.has_value());
 
-  const auto* finPacket =
-      findPacketCarrying(this->getConn(), streamId, 10, true /* fin */);
+  const auto* finPacket = findPacketCarrying(
+      this->getConn(), {.streamId = streamId, .offset = 10, .fin = true});
   ASSERT_NE(finPacket, nullptr);
   EXPECT_GE(finPacket->getPacketSequenceNum(), written->start);
   expectEventCarriesPacket(finTxEvent, finPacket);
@@ -2507,12 +2514,21 @@ TYPED_TEST(
   ASSERT_NE(stream, nullptr);
   ASSERT_TRUE(stream->hasLoss());
 
-  // The next write resends bytes 0-9 and sends bytes 10-19. Byte 5's callback
-  // is registered from byte 15's, so that write fires it.
+  // The next write resends bytes 0-9 and sends bytes 10-19. Byte 5's and
+  // byte 12's callbacks are registered from byte 15's, so that write fires
+  // them too: byte 12, which it first sends, with its packet, and byte 5,
+  // which it only resends, with neither field.
   StrictMock<MockByteEventCallback> newByteTxCb;
+  StrictMock<MockByteEventCallback> lateNewByteTxCb;
   StrictMock<MockByteEventCallback> resentByteTxCb;
   ByteEvent newByteTxEvent{};
+  ByteEvent lateNewByteTxEvent{};
   ByteEvent resentByteTxEvent{};
+  const auto lateNewByteMatcher =
+      MockByteEventCallback::getTxMatcher(streamId, 12);
+  EXPECT_CALL(lateNewByteTxCb, onByteEventRegistered(lateNewByteMatcher));
+  EXPECT_CALL(lateNewByteTxCb, onByteEvent(lateNewByteMatcher))
+      .WillOnce(SaveArg<0>(&lateNewByteTxEvent));
   const auto resentByteMatcher =
       MockByteEventCallback::getTxMatcher(streamId, 5);
   EXPECT_CALL(resentByteTxCb, onByteEventRegistered(resentByteMatcher));
@@ -2525,6 +2541,9 @@ TYPED_TEST(
         newByteTxEvent = event;
         EXPECT_FALSE(transport->registerTxCallback(streamId, 5, &resentByteTxCb)
                          .hasError());
+        EXPECT_FALSE(
+            transport->registerTxCallback(streamId, 12, &lateNewByteTxCb)
+                .hasError());
       });
   ASSERT_FALSE(
       transport->registerTxCallback(streamId, 15, &newByteTxCb).hasError());
@@ -2543,7 +2562,11 @@ TYPED_TEST(
                 5 < streamFrame->offset + streamFrame->len;
           }));
   expectEventCarriesPacket(
-      newByteTxEvent, findPacketCarrying(conn, streamId, 15));
+      newByteTxEvent,
+      findPacketCarrying(conn, {.streamId = streamId, .offset = 15}));
+  expectEventCarriesPacket(
+      lateNewByteTxEvent,
+      findPacketCarrying(conn, {.streamId = streamId, .offset = 12}));
   EXPECT_FALSE(resentByteTxEvent.packetNum.has_value());
   EXPECT_FALSE(resentByteTxEvent.txTime.has_value());
   this->destroyTransport();

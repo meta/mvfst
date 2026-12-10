@@ -115,10 +115,11 @@ struct ByteEvent {
   // desired.
   std::chrono::microseconds srtt{0us};
 
-  // TX events only: the packet number of the earliest packet in the write
-  // that triggered the event to carry the byte at `offset`, or the FIN at it,
-  // and when that packet was sent. Unset when no packet of that write carried
-  // it, as for a callback registered after its offset was sent.
+  // TX events only: the packet number of the packet in the write that
+  // triggered the event that first sent the byte at `offset`, or the FIN at
+  // it, and when that packet was sent. Resent and cloned copies don't count,
+  // so both are unset when that write didn't first send it, as for a callback
+  // whose offset was first sent by an earlier write.
   Optional<uint64_t> packetNum{};
   Optional<TimePoint> txTime{};
 };
