@@ -10,6 +10,7 @@
 #include <quic/common/MvfstLogging.h>
 #include <quic/common/TransportKnobs.h>
 
+#include <algorithm>
 #include <chrono>
 
 namespace quic {
@@ -175,7 +176,7 @@ Optional<TransportKnobParams> parseTransportKnobs(
     return std::nullopt;
   }
 
-  std::sort(knobParams.begin(), knobParams.end(), compareTransportKnobParam);
+  std::ranges::sort(knobParams, compareTransportKnobParam);
   return knobParams;
 }
 
