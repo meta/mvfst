@@ -26,7 +26,7 @@ path = "src/main.rs"
 
 [dependencies]
 ferroxygen_runtime = { version = "0.1.0", git = "https://github.com/facebookincubator/roxygen.git", branch = "main" }
-libc = "0.2.186"
+libc = "0.2.191"
 mvfstr_crypto = { version = "0.1.0", path = "../crypto", default-features = false }
 mvfstr_driver = { version = "0.1.0", path = "../driver", default-features = false }
 mvfstr_io = { version = "0.1.0", path = "../io", default-features = false }

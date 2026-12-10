@@ -24,7 +24,7 @@ name = "mvfstr_io_host_test"
 path = "tests/host.rs"
 
 [dependencies]
-libc = "0.2.186"
+libc = "0.2.191"
 mvfstr_proto = { version = "0.1.0", path = "../proto", default-features = false }
 socket2 = { version = "0.6.5", features = ["all"] }
 tokio = { version = "1.54.1", features = ["net", "rt"] }
