@@ -541,9 +541,9 @@ class QuicTypedTransportTestBase : protected QuicTransportTestClass {
       class T0,
       class... Ts,
       class = std::enable_if_t<
-          std::is_same<
+          std::is_same_v<
               std::remove_const_t<std::remove_reference_t<T0>>,
-              quic::PacketNum>::value,
+              quic::PacketNum>,
           void>>
   quic::BufPtr buildAckPacketForSentAppDataPackets(T0&& first, Ts&&... args)
     requires are_same<T0, Ts...>::value
