@@ -64,9 +64,8 @@ bool RoundRobin::empty() const {
 }
 
 void RoundRobin::insert(quic::PriorityQueue::Identifier value) {
-  if (useIndexMap_
-          ? indexMap_.contains(value)
-          : std::find(list_.begin(), list_.end(), value) != list_.end()) {
+  if (useIndexMap_ ? indexMap_.contains(value)
+                   : std::ranges::find(list_, value) != list_.end()) {
     return;
   }
   // Insert new integer at the tail of the list
