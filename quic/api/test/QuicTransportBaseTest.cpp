@@ -5917,6 +5917,21 @@ TEST_F(QuicTransportImplTestBase, Cmsgs) {
   transport->appendCmsgs(cmsgs);
 }
 
+TEST_F(QuicTransportImplTestBase, SocketCmsgsAreRecorded) {
+  transport->setServerConnectionId();
+  const auto& state = transport->transportConn->socketCmsgsState;
+  folly::SocketCmsgMap cmsgs;
+  cmsgs[{IPPROTO_IP, IP_TOS}] = 123;
+  EXPECT_CALL(*socketPtr, setCmsgs(_)).Times(2);
+  EXPECT_CALL(*socketPtr, appendCmsgs(_)).Times(1);
+  transport->setCmsgs(cmsgs);
+  EXPECT_TRUE(state.socketHasCmsgs);
+  transport->setCmsgs(folly::SocketCmsgMap{});
+  EXPECT_FALSE(state.socketHasCmsgs);
+  transport->appendCmsgs(cmsgs);
+  EXPECT_TRUE(state.socketHasCmsgs);
+}
+
 class QuicTransportImplTestCounters : public QuicTransportImplTest {};
 
 TEST_F(QuicTransportImplTestCounters, TransportResetClosesStreams) {
