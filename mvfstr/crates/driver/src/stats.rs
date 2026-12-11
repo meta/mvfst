@@ -51,6 +51,8 @@ use mvfstr_proto::TransportErrorCode;
 use mvfstr_proto::TxOutcome;
 use mvfstr_proto::VarInt;
 
+use crate::MeteredPhase;
+use crate::PhaseTotals;
 use crate::turn::add_buckets;
 
 /// The code of a connection's close as mvfst's `QuicErrorCode` carries it: what a close is counted
@@ -627,6 +629,12 @@ pub(crate) struct Collector {
     /// `UnknownConnection` drops that another worker or the endpoint's 0-RTT buffer took, which the
     /// endpoint's counters include.
     taken_unknown: u64,
+    /// The packets the connections sent that carry an ack-eliciting frame, and their bytes, since
+    /// the driver started.
+    tracked: PhaseTotals,
+    /// The datagrams read and their bytes that takes moved out of the block, so that a take inside
+    /// a metered phase leaves its totals whole.
+    taken: PhaseTotals,
     /// The driver's cumulative counts as of the last fold.
     seen_tx: TxCounters,
     seen_src_port_drops: u64,
@@ -885,6 +893,19 @@ impl Collector {
         self.block.bytes_received += bytes;
     }
 
+    /// Returns the counts that the totals of a metered phase of kind `phase` are the change in:
+    /// the datagrams read and their bytes, or the packets sent with an ack-eliciting frame and
+    /// their bytes.
+    pub(crate) fn phase_totals(&self, phase: MeteredPhase) -> PhaseTotals {
+        match phase {
+            MeteredPhase::Receive => PhaseTotals {
+                bytes: self.taken.bytes + self.block.bytes_received,
+                packets: self.taken.packets + self.block.datagrams_received,
+            },
+            MeteredPhase::Transmit => self.tracked,
+        }
+    }
+
     /// Counts what a receive batch processed, buffered and dropped.
     pub(crate) fn summary(&mut self, summary: &RecvSummary) {
         self.block.packets_processed += u64::from(summary.packets);
@@ -894,14 +915,17 @@ impl Collector {
         }
     }
 
-    /// Counts what a transmit attempt sent, `packets` packets, whether its write check found the
-    /// congestion window full, and whether the anti-amplification limit stopped it. `rx_or_timer`
-    /// is whether a receive, or one of the connection's own timers that ran, queued the attempt. A
-    /// full window counts when the attempt sent, and otherwise only for a receive or such a timer,
-    /// not for application work, which includes what the session does at its own deadline.
+    /// Counts what a transmit attempt sent, `packets` packets and those of them with an
+    /// ack-eliciting frame, whether its write check found the congestion window full, and whether
+    /// the anti-amplification limit stopped it. `rx_or_timer` is whether a receive, or one of the
+    /// connection's own timers that ran, queued the attempt. A full window counts when the attempt
+    /// sent, and otherwise only for a receive or such a timer, not for application work, which
+    /// includes what the session does at its own deadline.
     pub(crate) fn attempt(&mut self, packets: u64, outcome: &TxOutcome, rx_or_timer: bool) {
         self.block.packets_sent += packets;
         self.block.bytes_sent += u64::from(outcome.bytes);
+        self.tracked.packets += u64::from(outcome.tracked_packets);
+        self.tracked.bytes += u64::from(outcome.tracked_bytes);
         if outcome.cwnd_blocked && (outcome.datagrams > 0 || rx_or_timer) {
             self.block.cwnd_blocked += 1;
         }
@@ -1093,6 +1117,8 @@ impl Collector {
     /// Hands the counts since the last take and the side array's samples to `delta`, and starts
     /// counting from zero again.
     pub(crate) fn take(&mut self, delta: &mut StatsDelta) {
+        self.taken.bytes += self.block.bytes_received;
+        self.taken.packets += self.block.datagrams_received;
         delta.counters = std::mem::take(&mut self.block);
         self.epoch = self.epoch.wrapping_add(1);
         self.carried.copy_from_slice(&self.unharvested);
@@ -1291,6 +1317,46 @@ mod tests {
     }
 
     #[test]
+    fn the_phase_totals_count_on_across_a_take() {
+        let mut collector = Collector::default();
+        let outcome = TxOutcome {
+            datagrams: 1,
+            bytes: 1_200,
+            stop: Stop::Idle,
+            pacing_at: None,
+            ahead: None,
+            due: true,
+            cwnd_blocked: false,
+            tracked_packets: 1,
+            tracked_bytes: 1_150,
+        };
+        collector.received(3, 3_600);
+        collector.attempt(2, &outcome, false);
+        let receive = collector.phase_totals(MeteredPhase::Receive);
+        let transmit = collector.phase_totals(MeteredPhase::Transmit);
+        // A take inside a phase, by a callback the phase makes.
+        take(&mut collector);
+        collector.received(2, 2_400);
+        collector.attempt(2, &outcome, false);
+        assert_eq!(
+            collector.phase_totals(MeteredPhase::Receive).since(receive),
+            PhaseTotals {
+                bytes: 2_400,
+                packets: 2,
+            }
+        );
+        assert_eq!(
+            collector
+                .phase_totals(MeteredPhase::Transmit)
+                .since(transmit),
+            PhaseTotals {
+                bytes: 1_150,
+                packets: 1,
+            }
+        );
+    }
+
+    #[test]
     fn an_attempt_counts_what_it_sent_its_write_check_and_the_amplification_stop() {
         let mut collector = Collector::default();
         let outcome = |stop, cwnd_blocked| TxOutcome {
@@ -1301,6 +1367,8 @@ mod tests {
             ahead: None,
             due: true,
             cwnd_blocked,
+            tracked_packets: 0,
+            tracked_bytes: 0,
         };
         collector.attempt(3, &outcome(Stop::Cwnd, false), false);
         assert_eq!(
@@ -1329,6 +1397,8 @@ mod tests {
             ahead: None,
             due: datagrams > 0,
             cwnd_blocked,
+            tracked_packets: 0,
+            tracked_bytes: 0,
         };
         collector.attempt(1, &outcome(1, true), false);
         collector.attempt(1, &outcome(1, true), true);

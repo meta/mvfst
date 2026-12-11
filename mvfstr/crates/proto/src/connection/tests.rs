@@ -244,7 +244,7 @@ pub(super) struct Accepted {
     pub(super) server: Connection,
 }
 
-fn accepted(setup: &Setup) -> Accepted {
+pub(super) fn accepted(setup: &Setup) -> Accepted {
     accepted_from(setup, |mut sent| {
         assert_eq!(sent.len(), 1, "a ClientHello in one datagram");
         sent.remove(0).data

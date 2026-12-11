@@ -42,6 +42,10 @@ use mvfstr_driver::ConnHandle;
 use mvfstr_driver::ConnInfo;
 use mvfstr_driver::EndpointHandle;
 use mvfstr_driver::EndpointStats;
+use mvfstr_driver::MeterSampling;
+use mvfstr_driver::MeteredPhase;
+use mvfstr_driver::PhaseMeter;
+use mvfstr_driver::PhaseTotals;
 use mvfstr_driver::QuicApplication;
 use mvfstr_driver::QuicSession;
 use mvfstr_driver::Refusal;
@@ -81,6 +85,8 @@ use crate::object::HEADER_LEN;
 use crate::object::ObjectHeader;
 use crate::object::ObjectQueue;
 use crate::object::monotonic_ns;
+use crate::report::MeterTally;
+use crate::report::PhaseTally;
 use crate::report::ServerTally;
 use crate::report::TapTally;
 
@@ -220,6 +226,8 @@ pub(crate) struct Settings {
     /// Where a session tells that the server has finished with its connection, under
     /// `--handshakes`.
     finished: mpsc::Sender<()>,
+    /// The sampling of the driver's phase meter, if `--phase_meter` installs one.
+    pub(crate) phase_meter: Option<MeterSampling>,
     /// What the server has done, for its summary line.
     counters: Arc<ServerCounters>,
     /// Objects per second per stream under `--object_rate`, else 0.
@@ -261,8 +269,13 @@ impl Settings {
             forward_group: (flags.forward_group > 0).then_some(flags.forward_group),
             answer: flags.handshakes.is_some(),
             finished,
+            phase_meter: flags.phase_meter.map(|one_in| MeterSampling {
+                one_in,
+                seed: flags.phase_meter_seed,
+            }),
             counters: Arc::new(ServerCounters {
                 tap: (flags.tap != Tap::Off).then(TapCounters::default),
+                meter: flags.phase_meter.is_some().then(MeterCounts::default),
                 ..ServerCounters::default()
             }),
             object_rate: flags.object_rate,
@@ -929,6 +942,8 @@ pub(crate) struct ServerCounters {
     driver: Mutex<ServerTally>,
     /// What the null drain took under `--tap`.
     tap: Option<TapCounters>,
+    /// What the driver's phase meter counts, if the server installs one.
+    meter: Option<MeterCounts>,
 }
 
 impl ServerCounters {
@@ -970,6 +985,7 @@ impl ServerCounters {
             objects_dropped: self.objects_dropped.load(Ordering::Relaxed),
             late_ticks: self.late_ticks.load(Ordering::Relaxed),
             tap: self.tap.as_ref().map(TapCounters::tally),
+            meter: self.meter.as_ref().map(MeterCounts::tally),
             ..*self.driver.lock().unwrap_or_else(PoisonError::into_inner)
         }
     }
@@ -1050,6 +1066,78 @@ fn group_records(group: &TapGroup<'_>) -> usize {
     1 + group.payload.len().saturating_sub(lead) / Outcome::SIZE
 }
 
+/// What the server's phase meter counts on the driver's worker, for the summary line.
+#[derive(Debug, Default)]
+struct MeterCounts {
+    receive: PhaseCounts,
+    transmit: PhaseCounts,
+}
+
+impl MeterCounts {
+    fn tally(&self) -> MeterTally {
+        MeterTally {
+            receive: self.receive.tally(),
+            transmit: self.transmit.tally(),
+        }
+    }
+}
+
+/// What the phase meter counts for the phases of one kind: its starts and stops, and the totals
+/// its stops carried.
+#[derive(Debug, Default)]
+struct PhaseCounts {
+    starts: AtomicU64,
+    stops: AtomicU64,
+    packets: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl PhaseCounts {
+    fn tally(&self) -> PhaseTally {
+        PhaseTally {
+            starts: self.starts.load(Ordering::Relaxed),
+            stops: self.stops.load(Ordering::Relaxed),
+            packets: self.packets.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The phase meter the server installs under `--phase_meter`, which counts its calls and their
+/// totals in the server's counters.
+pub(crate) struct CountingMeter(Arc<ServerCounters>);
+
+impl CountingMeter {
+    pub(crate) fn new(counters: Arc<ServerCounters>) -> Self {
+        Self(counters)
+    }
+
+    /// Returns the counts of the phases of kind `phase`, if the server counts them.
+    fn counts(&self, phase: MeteredPhase) -> Option<&PhaseCounts> {
+        let meter = self.0.meter.as_ref()?;
+        Some(match phase {
+            MeteredPhase::Receive => &meter.receive,
+            MeteredPhase::Transmit => &meter.transmit,
+        })
+    }
+}
+
+impl PhaseMeter for CountingMeter {
+    fn start(&mut self, phase: MeteredPhase) {
+        if let Some(counts) = self.counts(phase) {
+            counts.starts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn stop(&mut self, phase: MeteredPhase, totals: PhaseTotals) {
+        if let Some(counts) = self.counts(phase) {
+            counts.stops.fetch_add(1, Ordering::Relaxed);
+            counts.packets.fetch_add(totals.packets, Ordering::Relaxed);
+            counts.bytes.fetch_add(totals.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 /// How many recent ticks [`Pace`] remembers counting late. A connection that starts a tick more
 /// than this many ticks after another counted it may count it again; connections differ by the
 /// ticks of one driver turn, far fewer.
@@ -1106,10 +1194,14 @@ impl Pace {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use mvfstr_proto::Side;
 
     use super::*;
+    use crate::flags::FlagError;
     use crate::flags::Mode;
+    use crate::flags::PHASE_METER_SEED;
     use crate::object::Found;
     use crate::object::ObjectReader;
     use crate::report;
@@ -1231,6 +1323,89 @@ mod tests {
     fn a_server_given_a_signal_bucket_sends_no_more_than_its_burst_and_its_rate() {
         let bytes = one_second_from(&["--signal_bucket=1000000,100000"]);
         assert!((1..=1_375_000).contains(&bytes), "{bytes} B in 1 s");
+    }
+
+    #[test]
+    fn the_phase_meter_flag_gives_the_driver_a_meter_at_its_sampling_unless_off() {
+        let (closed, _) = mpsc::channel();
+        let sampling = |args: &[&str]| {
+            let flags = Flags::parse(args.iter().map(|arg| (*arg).to_owned())).unwrap();
+            Settings::new(&flags, closed.clone(), mpsc::channel().0).phase_meter
+        };
+        assert_eq!(
+            sampling(&["--phase_meter=inf"]),
+            Some(MeterSampling {
+                one_in: None,
+                seed: PHASE_METER_SEED,
+            })
+        );
+        assert_eq!(
+            sampling(&["--phase_meter=16", "--phase_meter_seed=9"]),
+            Some(MeterSampling {
+                one_in: NonZeroU32::new(16),
+                seed: 9,
+            })
+        );
+        assert_eq!(sampling(&["--phase_meter=off"]), None);
+        assert_eq!(sampling(&[]), None);
+        for refused in ["--phase_meter=0", "--phase_meter=often"] {
+            assert!(
+                matches!(
+                    Flags::parse([refused.to_owned()]),
+                    Err(FlagError::BadValue { .. })
+                ),
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            Flags::parse(["--mode=client".to_owned(), "--phase_meter=inf".to_owned()]),
+            Err(FlagError::ServerOnly("phase_meter"))
+        );
+    }
+
+    #[test]
+    fn the_counting_meter_counts_its_calls_and_totals_for_the_summary_when_installed() {
+        let (closed, _) = mpsc::channel();
+        let flags = Flags::parse(["--phase_meter=1".to_owned()]).unwrap();
+        let settings = Settings::new(&flags, closed.clone(), mpsc::channel().0);
+        let mut meter = CountingMeter::new(settings.counters());
+        meter.start(MeteredPhase::Receive);
+        meter.stop(
+            MeteredPhase::Receive,
+            PhaseTotals {
+                bytes: 2_400,
+                packets: 2,
+            },
+        );
+        meter.start(MeteredPhase::Transmit);
+        meter.stop(MeteredPhase::Transmit, PhaseTotals::default());
+        meter.start(MeteredPhase::Transmit);
+        meter.stop(
+            MeteredPhase::Transmit,
+            PhaseTotals {
+                bytes: 1_200,
+                packets: 1,
+            },
+        );
+        assert_eq!(
+            settings.counters().tally().meter,
+            Some(MeterTally {
+                receive: PhaseTally {
+                    starts: 1,
+                    stops: 1,
+                    packets: 2,
+                    bytes: 2_400,
+                },
+                transmit: PhaseTally {
+                    starts: 2,
+                    stops: 2,
+                    packets: 1,
+                    bytes: 1_200,
+                },
+            })
+        );
+        let unmetered = Settings::new(&Flags::default(), closed, mpsc::channel().0);
+        assert_eq!(unmetered.counters().tally().meter, None);
     }
 
     #[test]

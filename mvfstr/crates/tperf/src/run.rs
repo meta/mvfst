@@ -77,6 +77,7 @@ use crate::report::server_summary_line;
 use crate::report::startup_line;
 use crate::report::summary_line;
 use crate::server::Closed;
+use crate::server::CountingMeter;
 use crate::server::Driver;
 use crate::server::MakeHost;
 use crate::server::ServerApp;
@@ -798,6 +799,9 @@ fn spawn_server<B: Backend>(
     let (rx_calls, rx_probe) = (settings.server_rx_calls, settings.rx_probe);
     let forward_group = settings.forward_group;
     let tap = (settings.tap != Tap::Off).then(|| (settings.counters(), Rc::clone(&driver)));
+    let meter = settings
+        .phase_meter
+        .map(|sampling| (CountingMeter::new(settings.counters()), sampling));
     let app = ServerApp::new(settings, Rc::clone(&driver));
     // tperf's one worker, the endpoint config's default.
     let mut builder = socket(EndpointDriver::<_, B>::builder(endpoint, app))
@@ -822,6 +826,9 @@ fn spawn_server<B: Backend>(
     }
     if let Some((counters, driver)) = tap {
         builder = builder.on_tap(move |records, _| counters.drain_tap(records, driver.get()));
+    }
+    if let Some((meter, sampling)) = meter {
+        builder = builder.phase_meter(Box::new(meter), sampling);
     }
     let handle = spawn.spawn(builder).map_err(|error| error.to_string())?;
     if let (Some(set), Some(waker)) = (on_waker, handle.tls_waker()) {

@@ -344,6 +344,8 @@ impl<P: Prioritizer> Connection<P> {
                 ahead: None,
                 due: false,
                 cwnd_blocked: false,
+                tracked_packets: 0,
+                tracked_bytes: 0,
             };
         }
         // A connection configured without pacing never paces, so its attempts run an instance whose
@@ -375,6 +377,8 @@ impl<P: Prioritizer> Connection<P> {
             ahead: None,
             due: false,
             cwnd_blocked: false,
+            tracked_packets: 0,
+            tracked_bytes: 0,
         };
         let (mut tap, sends) = self.tap.for_attempt(tap);
         if let Some(buf) = tap.as_deref_mut() {
@@ -400,6 +404,7 @@ impl<P: Prioritizer> Connection<P> {
         let allowance = throttle
             .as_ref()
             .map_or(u64::MAX, |&(_, level)| Throttle::allowance(level));
+        let sent_before = self.stats.sent_packets;
         loop {
             // A paced run holds the pacer's current run limit: a send can change the rate (BBR3's
             // restart from idle) after the run opened, and a burst program's balance can run
@@ -579,6 +584,11 @@ impl<P: Prioritizer> Connection<P> {
             bucket.level = level - i128::from(out.bytes) * BYTE;
             bucket.at = bucket.at.max(lim.now);
         }
+        // `commit` counts the packets without an ack-eliciting frame, so that a sender of data
+        // counts nothing per packet. A datagram's length is the sum of its packets' lengths.
+        let untracked = std::mem::take(&mut self.tx_untracked_packets);
+        out.tracked_packets = (self.stats.sent_packets - sent_before) as u32 - untracked;
+        out.tracked_bytes = out.bytes - std::mem::take(&mut self.tx_untracked_bytes);
         if out.datagrams == 0 && skipped.any() {
             out.stop = Stop::Inconsistent;
         }
@@ -1268,6 +1278,9 @@ impl<P: Prioritizer> Connection<P> {
                 if packet.probe {
                     flags = flags | SentFlags::PROBE;
                 }
+            } else {
+                self.tx_untracked_packets += 1;
+                self.tx_untracked_bytes += packet.layout.len as u32;
             }
             if packet.padded {
                 flags = flags | SentFlags::IN_FLIGHT;
@@ -1732,6 +1745,8 @@ mod full_scans {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use bytes::Bytes;
     use mvfstr_wire::Dir;
     use mvfstr_wire::Frame;
@@ -1743,14 +1758,22 @@ mod tests {
     use super::*;
     use crate::AppCode;
     use crate::InlineSealer;
+    use crate::SealError;
     use crate::SendOrder;
     use crate::TransportConfig;
     use crate::cid::lookups;
     use crate::connection::stream_tests::ORDER;
     use crate::connection::stream_tests::pattern;
+    use crate::connection::tests::Accepted;
     use crate::connection::tests::LIMIT;
+    use crate::connection::tests::accepted;
+    use crate::connection::tests::client_addr;
+    use crate::connection::tests::deliver;
+    use crate::connection::tests::every_other_packet;
     use crate::connection::tests::handshake;
+    use crate::connection::tests::limits;
     use crate::connection::tests::open_own_one_rtt;
+    use crate::connection::tests::server_addr;
     use crate::sources::Chosen;
     use crate::sources::min_lens;
     use crate::sources::source_polls;
@@ -2744,6 +2767,8 @@ mod tests {
             ahead: None,
             due: false,
             cwnd_blocked: false,
+            tracked_packets: 0,
+            tracked_bytes: 0,
         };
         conn.end_run(
             &mut sink,
@@ -3077,5 +3102,89 @@ mod tests {
             ..scan
         };
         server.assert_continued(&stale, now, &joins, false);
+    }
+
+    /// A sealer that seals as [`InlineSealer`] does, and first reads each packet's plaintext to
+    /// record its length and whether one of its frames is ack-eliciting.
+    #[derive(Default)]
+    struct Reading(Vec<(u16, bool)>);
+
+    impl Sealer for Reading {
+        fn seal(&mut self, job: SealJob<'_>, pkt: &mut [u8]) -> Result<(), SealError> {
+            let plaintext = &pkt[usize::from(job.hdr_len)..usize::from(job.len) - TAG_LEN];
+            let eliciting =
+                Frames::new(plaintext).any(|frame| frame.unwrap().kind().is_ack_eliciting());
+            self.0.push((job.len, eliciting));
+            InlineSealer.seal(job, pkt)
+        }
+    }
+
+    /// Makes a transmit attempt of `conn` at `now` and hands its datagrams to `peer`, from `src`.
+    /// Checks that the outcome counts the packets the sealer read an ack-eliciting frame in and
+    /// their lengths, and returns the outcome and what the sealer read.
+    fn attempt_into(
+        conn: &mut Connection,
+        peer: &mut Connection,
+        now: Instant,
+        src: SocketAddr,
+    ) -> (TxOutcome, Vec<(u16, bool)>) {
+        let mut sink = VecSink::new(1500);
+        let mut sealer = Reading::default();
+        let outcome = conn.poll_transmit(&limits(now), &mut sink, &mut sealer, None);
+        let packets = sealer.0;
+        let eliciting = packets.iter().filter(|(_, eliciting)| *eliciting);
+        assert_eq!(
+            (outcome.tracked_packets, outcome.tracked_bytes),
+            (
+                eliciting.clone().count() as u32,
+                eliciting.map(|(len, _)| u32::from(*len)).sum::<u32>()
+            ),
+            "{packets:?}"
+        );
+        for datagram in sink.take() {
+            deliver(peer, now, src, datagram.data);
+        }
+        (outcome, packets)
+    }
+
+    #[test]
+    fn an_attempt_counts_the_packets_with_an_ack_eliciting_frame_and_their_bytes() {
+        let transport = TransportConfig::builder()
+            .ack_policy(every_other_packet())
+            .build()
+            .unwrap();
+        let Accepted {
+            now,
+            mut client,
+            mut server,
+        } = accepted(&Setup::default().transport(transport));
+        let (outcome, packets) = attempt_into(&mut server, &mut client, now, server_addr());
+        assert!(outcome.tracked_packets > 0, "{packets:?}");
+        // The client's second flight coalesces its ACK-only Initial with a Handshake packet.
+        let (outcome, packets) = attempt_into(&mut client, &mut server, now, client_addr());
+        assert_eq!(outcome.datagrams, 1, "{packets:?}");
+        assert!(
+            packets.iter().any(|(_, eliciting)| !eliciting)
+                && packets.iter().any(|(_, eliciting)| *eliciting),
+            "{packets:?}"
+        );
+        attempt_into(&mut server, &mut client, now, server_addr());
+        attempt_into(&mut client, &mut server, now, client_addr());
+        let id = client.open_stream(Dir::Uni, ORDER).unwrap();
+        let mut data = Bytes::from(pattern(10_000));
+        assert_eq!(client.stream(id).unwrap().send(&mut data), Ok(10_000));
+        let (outcome, packets) = attempt_into(&mut client, &mut server, now, client_addr());
+        assert!(
+            outcome.tracked_packets >= 8 && packets.iter().all(|(_, eliciting)| *eliciting),
+            "{packets:?}"
+        );
+        // The server has nothing to send but the acknowledgment of the data.
+        let (outcome, packets) = attempt_into(&mut server, &mut client, now, server_addr());
+        assert!(outcome.datagrams > 0, "the server acknowledges the data");
+        assert_eq!(
+            (outcome.tracked_packets, outcome.tracked_bytes),
+            (0, 0),
+            "{packets:?}"
+        );
     }
 }

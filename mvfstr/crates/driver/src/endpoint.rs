@@ -15,6 +15,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
+use std::num::NonZeroU32;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::rc::Rc;
@@ -48,7 +49,9 @@ use crate::ChainError;
 use crate::CloseCode;
 use crate::ConnHandle;
 use crate::HostTimers;
+use crate::MeterSampling;
 use crate::NewConnLimits;
+use crate::PhaseMeter;
 use crate::QuicApplication;
 use crate::RxProbe;
 use crate::StatsDelta;
@@ -98,6 +101,7 @@ impl<A: QuicApplication, B: Backend> EndpointDriver<A, B> {
             abort_on_panic: false,
             tap_cap: TapBuf::DEFAULT_CAP,
             on_tap: None,
+            meter: None,
         }
     }
 }
@@ -132,6 +136,7 @@ pub struct EndpointDriverBuilder<A: QuicApplication, B: Backend> {
     abort_on_panic: bool,
     tap_cap: usize,
     on_tap: Option<TapHook>,
+    meter: Option<(Box<dyn PhaseMeter>, MeterSampling)>,
 }
 
 impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
@@ -311,6 +316,17 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
         self
     }
 
+    /// Calls `meter` around the receive and transmit phases of the turns that `sampling` picks, as
+    /// [`PhaseMeter`] describes: one turn in [`MeterSampling::one_in`] on average, at gaps drawn
+    /// uniformly from 1 to twice that less one turns, so periodic traffic does not lock to them.
+    /// [`EndpointHandle::set_meter_sampling`] changes how often on the running driver. A turn the
+    /// sampling does not pick costs one countdown step, and with `one_in` set to `None` one branch.
+    /// Without a meter, the driver meters nothing.
+    pub fn phase_meter(mut self, meter: Box<dyn PhaseMeter>, sampling: MeterSampling) -> Self {
+        self.meter = Some((meter, sampling));
+        self
+    }
+
     /// Sets the socket settings of every backend the driver opens. Default `B::Options::default()`.
     pub fn backend_options(mut self, options: B::Options) -> Self {
         self.backend_options = options;
@@ -373,7 +389,8 @@ impl<A: QuicApplication, B: Backend> EndpointDriverBuilder<A, B> {
             .with_budget(self.budget)
             .with_tls_host(self.tls_host)
             .with_abort_on_panic(self.abort_on_panic)
-            .with_tap(self.tap_cap, self.on_tap),
+            .with_tap(self.tap_cap, self.on_tap)
+            .with_meter(self.meter),
         );
         let task = Rc::clone(&core);
         worker
@@ -512,6 +529,17 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
     /// while the driver runs.
     pub fn pools(&self) -> Option<EndpointPools> {
         self.core.upgrade().map(|core| core.pools())
+    }
+
+    /// Changes how often the driver's phase meter meters a turn, to one turn in `one_in` on
+    /// average, or none with `None`, from the next turn that starts at its intake; a metered turn
+    /// that a work budget stopped stays metered to its end. A new `one_in` draws the gap to the
+    /// next metered turn at once, from the generator the meter's seed started. Returns whether the
+    /// driver runs with a meter; without one, or once the driver has ended, nothing changes.
+    pub fn set_meter_sampling(&self, one_in: Option<NonZeroU32>) -> bool {
+        self.core
+            .upgrade()
+            .is_some_and(|core| core.set_meter_sampling(one_in))
     }
 
     /// Returns the driver's counters, or their last values once the driver has finished.

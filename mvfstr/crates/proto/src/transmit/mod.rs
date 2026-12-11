@@ -274,6 +274,14 @@ pub struct TxOutcome {
     /// or probe. mvfst runs that check at the end of each write and after each receive, timeout
     /// and stream write, and counts each one that finds the window full as cwnd-blocked.
     pub cwnd_blocked: bool,
+    /// The packets the attempt sent that carry an ack-eliciting frame, each packet of a coalesced
+    /// datagram counted: those mvfst tracks, and the only ones it shows its packet processors.
+    /// Packets whose only ack-eliciting frames are DATAGRAM frames count too, though mvfst tracks
+    /// them only in its `ConstrainedAndTracked` datagram mode, not in its default `Constrained`
+    /// one.
+    pub tracked_packets: u32,
+    /// The bytes of those packets, header and AEAD tag included.
+    pub tracked_bytes: u32,
 }
 
 /// A description of what the next attempt would do and why, for logs and dumps. Its contents are

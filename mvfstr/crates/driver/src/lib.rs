@@ -13,7 +13,8 @@
 //! their sessions. Each time it is woken it runs one turn: intake, application phase, transmit
 //! and flush, receive, application phase, transmit and flush. Under a [`WorkBudget`], which the
 //! drivers of one host share, a poll stops once the host's slice of time has closed and its next
-//! poll continues where it stopped.
+//! poll continues where it stopped. A [`PhaseMeter`] brackets the receive and transmit phases of a
+//! seeded sample of turns, so that a caller can measure what the protocol work costs.
 //! Applications implement [`QuicApplication`] (one per driver) and [`QuicSession`] (one per
 //! connection); sessions run only between transport operations, through [`Conn`], so re-entry is
 //! impossible. A panic in a session or its connection tears down that connection alone.
@@ -50,6 +51,9 @@ mod lab_census;
 mod limits;
 #[cfg(test)]
 mod loss_tests;
+mod meter;
+#[cfg(test)]
+mod meter_tests;
 #[cfg(test)]
 mod random_tests;
 #[cfg(test)]
@@ -97,6 +101,10 @@ pub use endpoint::EndpointHandle;
 pub use limits::NewConnLimits;
 pub use limits::SlidingWindowLimiter;
 pub use limits::UnfinishedHandshakes;
+pub use meter::MeterSampling;
+pub use meter::MeteredPhase;
+pub use meter::PhaseMeter;
+pub use meter::PhaseTotals;
 pub use roxygen_runtime::worker::SubmitError;
 pub use stats::CloseCode;
 pub use stats::CodeCounts;

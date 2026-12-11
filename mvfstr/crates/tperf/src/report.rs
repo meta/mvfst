@@ -221,6 +221,8 @@ pub(crate) struct ServerTally {
     pub(crate) empty_app_visits: u64,
     /// What the null drain took under `--tap`; `None` without it.
     pub(crate) tap: Option<TapTally>,
+    /// What the driver's phase meter counted, if `--phase_meter` installed one.
+    pub(crate) meter: Option<MeterTally>,
 }
 
 /// What a server's null drain took under `--tap`.
@@ -234,6 +236,23 @@ pub(crate) struct TapTally {
     pub(crate) high_water: u64,
     /// The driver's `tap_overflows`, as of the last take of its stats.
     pub(crate) overflows: u64,
+}
+
+/// What the server's phase meter counted, for the summary line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MeterTally {
+    pub(crate) receive: PhaseTally,
+    pub(crate) transmit: PhaseTally,
+}
+
+/// What a phase meter counted for the phases of one kind: its starts and stops, and the totals
+/// its stops carried.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PhaseTally {
+    pub(crate) starts: u64,
+    pub(crate) stops: u64,
+    pub(crate) packets: u64,
+    pub(crate) bytes: u64,
 }
 
 /// Returns the value at `per_mille` thousandths of `sorted`, by nearest rank: the smallest value
@@ -395,7 +414,8 @@ fn comma_list(counts: &[u64]) -> String {
 
 /// Returns the server's summary line, for a server in `mode` that has done what `tally` counts.
 /// The driver's counters follow in every mode, each histogram as its counts in bucket order, and
-/// under `--tap` what the null drain took ends it.
+/// under `--tap` what the null drain took; the phase meter's counts end it when the server has a
+/// meter.
 pub(crate) fn server_summary_line(mode: WriteMode, tally: &ServerTally) -> String {
     let mut line = format!(
         "tperf_server_summary stack={STACK} mode={} conns={}",
@@ -443,6 +463,15 @@ pub(crate) fn server_summary_line(mode: WriteMode, tally: &ServerTally) -> Strin
             " tap_records={} tap_bytes={} tap_high_water={} tap_overflows={}",
             tap.records, tap.bytes, tap.high_water, tap.overflows
         ));
+    }
+    if let Some(meter) = &tally.meter {
+        for (name, phase) in [("rx", &meter.receive), ("tx", &meter.transmit)] {
+            line.push_str(&format!(
+                " meter_{name}_starts={} meter_{name}_stops={} meter_{name}_packets={} \
+                 meter_{name}_bytes={}",
+                phase.starts, phase.stops, phase.packets, phase.bytes
+            ));
+        }
     }
     line
 }
@@ -1466,6 +1495,33 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
         server_rx_probes=0 server_rx_probes_empty=0 server_rx_bound_hits=0 empty_app_visits=0";
 
     #[test]
+    fn the_server_summary_line_ends_with_the_phase_meters_counts_only_with_a_meter() {
+        let phase = |n| PhaseTally {
+            starts: n,
+            stops: n,
+            packets: 10 * n,
+            bytes: 12_000 * n,
+        };
+        let tally = ServerTally {
+            meter: Some(MeterTally {
+                receive: phase(1),
+                transmit: phase(2),
+            }),
+            ..ServerTally::default()
+        };
+        let line = server_summary_line(WriteMode::Saturate, &tally);
+        assert!(
+            line.ends_with(
+                " meter_rx_starts=1 meter_rx_stops=1 meter_rx_packets=10 meter_rx_bytes=12000 \
+                 meter_tx_starts=2 meter_tx_stops=2 meter_tx_packets=20 meter_tx_bytes=24000"
+            ),
+            "{line}"
+        );
+        let line = server_summary_line(WriteMode::Saturate, &ServerTally::default());
+        assert!(!line.contains("meter_"), "{line}");
+    }
+
+    #[test]
     fn the_server_summary_line_adds_its_object_counts_in_paced_mode() {
         let tally = ServerTally {
             conns: 8,
@@ -1579,6 +1635,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             server_rx_bound_hits: 65,
             empty_app_visits: 66,
             tap: None,
+            meter: None,
         };
         // The attempts by lead are those that built nothing, only runs due at once, only runs
         // released later, and both; the histograms list their buckets in order.

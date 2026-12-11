@@ -9,6 +9,7 @@
 //! defaults, in gflags syntax.
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::time::Duration;
@@ -205,6 +206,11 @@ pub struct Flags {
     /// The rate in bytes per second and the burst in bytes of the throttle bucket the server sets
     /// on each established connection, full.
     pub(crate) signal_bucket: Option<(u64, u64)>,
+    /// The server driver's phase meter: `None` installs none, `Some(None)` installs one that
+    /// meters no turn, and `Some(Some(n))` one that meters one turn in `n`.
+    pub(crate) phase_meter: Option<Option<NonZeroU32>>,
+    /// The seed of the phase meter's sampling.
+    pub(crate) phase_meter_seed: u64,
 }
 
 /// The pacing tick mvfst tperf's `--pacing` sets, in µs.
@@ -215,6 +221,9 @@ pub(crate) const MIN_BURST: u16 = 5;
 
 /// The default `--object_size`, about one datagram's payload.
 const OBJECT_SIZE: u32 = 1200;
+
+/// The default `--phase_meter_seed`.
+pub(crate) const PHASE_METER_SEED: u64 = 0x7470_6572_665f_6d74;
 
 impl Default for Flags {
     /// The defaults of mvfst's tperf.
@@ -267,6 +276,8 @@ impl Default for Flags {
             pacing_cap: None,
             burst_program: None,
             signal_bucket: None,
+            phase_meter: None,
+            phase_meter_seed: PHASE_METER_SEED,
         }
     }
 }
@@ -314,7 +325,8 @@ impl Flags {
         // client never builds ahead, and the cap, program and bucket it sets on its connections.
         // Only the client takes `--handshake_kind`, the handshakes it makes. The client takes
         // `--num_streams`, `--object_rate` and `--object_size` too, with the server's values, to
-        // read what it receives and label its summary line.
+        // read what it receives and label its summary line. Only the server takes a
+        // phase meter, since TRC, which the meter serves, runs on the server.
         if flags.mode == Mode::Client {
             if flags.bytes_per_stream != 0 {
                 return Err(FlagError::ServerOnly("bytes_per_stream"));
@@ -348,6 +360,9 @@ impl Flags {
             }
             if flags.signal_bucket.is_some() {
                 return Err(FlagError::ServerOnly("signal_bucket"));
+            }
+            if flags.phase_meter.is_some() {
+                return Err(FlagError::ServerOnly("phase_meter"));
             }
         } else if flags.num_conns != 1 {
             return Err(FlagError::ClientOnly("num_conns"));
@@ -565,6 +580,15 @@ impl Flags {
                         .ok_or_else(bad)?,
                 )
             }
+            // `off` installs no meter, and `inf` one that meters no turn.
+            "phase_meter" => {
+                self.phase_meter = match value {
+                    "off" => None,
+                    "inf" => Some(None),
+                    _ => Some(Some(value.parse().map_err(|_| bad())?)),
+                }
+            }
+            "phase_meter_seed" => self.phase_meter_seed = value.parse().map_err(|_| bad())?,
             // glog's flags, which mvfst tperf needs to print its results.
             "minloglevel" | "v" => {}
             "logtostderr" => {
@@ -593,7 +617,7 @@ const BOOL_FLAGS: [&str; 12] = [
 ];
 
 /// The flags that take a value, which gflags also takes from the next argument.
-const VALUE_FLAGS: [&str; 38] = [
+const VALUE_FLAGS: [&str; 40] = [
     "mode",
     "host",
     "port",
@@ -630,6 +654,8 @@ const VALUE_FLAGS: [&str; 38] = [
     "pacing_cap",
     "burst_program",
     "signal_bucket",
+    "phase_meter",
+    "phase_meter_seed",
     "minloglevel",
     "v",
 ];
@@ -861,6 +887,8 @@ mod tests {
             pacing_cap: None,
             burst_program: None,
             signal_bucket: None,
+            phase_meter: None,
+            phase_meter_seed: PHASE_METER_SEED,
         };
         assert_eq!(flags, expected);
     }
@@ -999,6 +1027,8 @@ mod tests {
                 pacing_cap: None,
                 burst_program: None,
                 signal_bucket: None,
+                phase_meter: None,
+                phase_meter_seed: PHASE_METER_SEED,
             }
         );
         let server = parse(&[

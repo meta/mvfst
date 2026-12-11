@@ -16,7 +16,9 @@
 //! `--object_rate` and `--object_size` too, and its summary line reports them rather than what it
 //! infers from the streams. Under `--object_rate` it reports each object's latency, which holds
 //! only when both run on one host, and counts the objects that do not match its flags as bad. The
-//! server prints a `tperf_server_summary` line when SIGINT or SIGTERM ends it.
+//! server prints a `tperf_server_summary` line when SIGINT or SIGTERM ends it. Under
+//! `--phase_meter` its driver calls a meter around sampled receive and transmit phases, and the
+//! line ends with the meter's counts.
 //!
 //! Under `--handshakes` the client measures handshakes instead: it makes that many connections one
 //! after another, each with a request and an answer of 64 bytes, as full, resumed or 0-RTT

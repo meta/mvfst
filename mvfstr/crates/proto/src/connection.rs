@@ -519,6 +519,10 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     tx_seq: u64,
     /// The instrumentation mask and the state its records continue from.
     tap: TapState,
+    /// The packets without an ack-eliciting frame that the running transmit attempt has sent, and
+    /// their bytes. The attempt takes them when it ends to count the others.
+    tx_untracked_packets: u32,
+    tx_untracked_bytes: u32,
     /// The DATAGRAM frames (RFC 9221) received and not yet read.
     datagrams_received: datagram::RecvQueue,
     /// What [`stats`](Self::stats) reports from the connection's own counts.
@@ -748,6 +752,8 @@ impl<P: Prioritizer> Connection<P> {
             sent_frames: Default::default(),
             tx_seq: 0,
             tap: TapState::default(),
+            tx_untracked_packets: 0,
+            tx_untracked_bytes: 0,
             datagrams_received: datagram::RecvQueue::new(config.datagram_recv_queue()),
             stats: StatsCounts::default(),
             counters: ConnCounters {

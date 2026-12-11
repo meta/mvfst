@@ -25,6 +25,7 @@ use std::io::Write;
 use std::mem;
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
+use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -106,7 +107,10 @@ use crate::ConnHandle;
 use crate::ConnInfo;
 use crate::DatagramSink;
 use crate::DriverConnectError;
+use crate::MeterSampling;
+use crate::MeteredPhase;
 use crate::NewConnLimits;
+use crate::PhaseMeter;
 use crate::PollOutcome;
 use crate::QuicApplication;
 use crate::QuicSession;
@@ -121,6 +125,7 @@ use crate::chain;
 use crate::chain::ChainMember;
 use crate::chain::Linked;
 use crate::limits::RetryPolicy;
+use crate::meter::Sampler;
 use crate::slab::Slab;
 use crate::stats::CloseCode;
 use crate::stats::Collector;
@@ -412,6 +417,10 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     tap: RefCell<TapBuf>,
     /// What takes the records at the end of each poll, if anything.
     on_tap: Cell<Option<TapHook>>,
+    /// The phase meter, if one is installed.
+    meter: Option<RefCell<Box<dyn PhaseMeter>>>,
+    /// Which turns the meter meters.
+    sampler: Sampler,
     /// The phase the next turn starts at: the intake, or the phase after the one a check stopped.
     resume: Cell<Phase>,
     /// Whether a transmit phase has stopped since the last receive phase began.
@@ -1317,6 +1326,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             abort_on_panic: false,
             tap: RefCell::new(TapBuf::default()),
             on_tap: Cell::new(None),
+            meter: None,
+            sampler: Sampler::default(),
             resume: Cell::new(Phase::Intake),
             rx_owed: Cell::new(false),
             stopped: Cell::new(false),
@@ -1430,6 +1441,29 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     pub(crate) fn tap_buffer(&self) -> (usize, Option<Instant>) {
         let tap = self.tap.borrow();
         (tap.capacity(), tap.epoch())
+    }
+
+    /// Calls the meter, if any, around the receive and transmit phases of the turns its sampling
+    /// picks.
+    pub(crate) fn with_meter(
+        mut self,
+        meter: Option<(Box<dyn PhaseMeter>, MeterSampling)>,
+    ) -> Self {
+        if let Some((meter, sampling)) = meter {
+            self.meter = Some(RefCell::new(meter));
+            self.sampler = Sampler::new(sampling);
+        }
+        self
+    }
+
+    /// Meters one turn in `one_in` from the next turn that starts at its intake, or none with
+    /// `None`; returns whether the driver has a meter.
+    pub(crate) fn set_meter_sampling(&self, one_in: Option<NonZeroU32>) -> bool {
+        if self.meter.is_none() {
+            return false;
+        }
+        self.sampler.set(one_in);
+        true
     }
 
     /// Returns the waker the TLS host wakes when it completes a step, if the driver has a host.
@@ -1647,6 +1681,18 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     pub(crate) fn run_turn(&self) -> bool {
         let mut cx = Context::from_waker(Waker::noop());
         matches!(self.turn(&mut cx, None), Next::Again)
+    }
+
+    /// Returns the sampler's countdown decrements so far.
+    #[cfg(test)]
+    pub(crate) fn meter_decrements(&self) -> u64 {
+        self.sampler.decrements()
+    }
+
+    /// Returns the counts that the meter's totals for phases of kind `phase` are the change in.
+    #[cfg(test)]
+    pub(crate) fn phase_totals(&self, phase: MeteredPhase) -> crate::PhaseTotals {
+        self.stats.borrow().phase_totals(phase)
     }
 
     /// Returns what the transmit phases have done so far.
@@ -2221,13 +2267,33 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 ..self.rx_mark.get()
             });
         }
-        if start == Phase::Intake {
+        // A turn that resumes after a stop keeps the decision made at its intake.
+        let metered = if start == Phase::Intake {
             #[cfg(test)]
             self.record.borrow_mut().marks.push(Mark::Turn);
             self.turns.set(self.turns.get() + 1);
             self.turn_polls.set(0);
             self.turn_handshakes.set(0);
+            self.sampler.decide()
+        } else {
+            self.sampler.resumed()
+        };
+        if metered {
+            self.phases::<true>(cx, start, now)
+        } else {
+            self.phases::<false>(cx, start, now)
         }
+    }
+
+    /// Runs the phases of a turn from `start`, at the turn's reading `now`, and then decides what
+    /// follows, as [`turn`](Self::turn) describes. With `METERED` the meter brackets each receive
+    /// and transmit phase.
+    fn phases<const METERED: bool>(
+        &self,
+        cx: &mut Context<'_>,
+        start: Phase,
+        now: Instant,
+    ) -> Next {
         // Whether the intake left connections that a host-ID change has not reached.
         let mut pushing = false;
         for phase in Phase::ALL.into_iter().skip_while(|&phase| phase != start) {
@@ -2259,14 +2325,18 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 }
                 Phase::FirstApp => self.app_phase(now),
                 Phase::FirstTransmit | Phase::SecondTransmit => {
-                    if self.has_transmit_work() {
-                        self.transmit_phase(at(), cx);
-                    }
+                    self.bracket::<METERED>(MeteredPhase::Transmit, || {
+                        if self.has_transmit_work() {
+                            self.transmit_phase(at(), cx);
+                        }
+                    });
                 }
                 Phase::Receive => {
                     self.rx_owed.set(false);
-                    self.receive(cx);
-                    self.serve_held(now);
+                    self.bracket::<METERED>(MeteredPhase::Receive, || {
+                        self.receive(cx);
+                        self.serve_held(now);
+                    });
                 }
                 Phase::Tls => {
                     if let Some(tls) = &self.tls {
@@ -2286,8 +2356,14 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     self.rx_owed.set(true);
                 }
                 self.resume.set(phase.next());
+                if METERED && phase.next() == Phase::Intake {
+                    self.sampler.end_turn();
+                }
                 return Next::Stop;
             }
+        }
+        if METERED {
+            self.sampler.end_turn();
         }
         // A turn that resumed after its intake has not taken the wakes, which only the intake
         // takes, so another turn runs before the task may wait.
@@ -2305,6 +2381,21 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         !sched.tx_queue.is_empty()
             || !sched.dirty.is_empty()
             || sched.timers.next_pacing().is_some()
+    }
+
+    /// Runs `work`, the work of a phase of kind `phase`. With `METERED` and a meter, the meter's
+    /// start comes just before it and its stop just after, with the totals the phase moved; the
+    /// meter is not borrowed while the work runs.
+    fn bracket<const METERED: bool>(&self, phase: MeteredPhase, work: impl FnOnce()) {
+        let meter = match &self.meter {
+            Some(meter) if METERED => meter,
+            _ => return work(),
+        };
+        let before = self.stats.borrow().phase_totals(phase);
+        meter.borrow_mut().start(phase);
+        work();
+        let moved = self.stats.borrow().phase_totals(phase).since(before);
+        meter.borrow_mut().stop(phase, moved);
     }
 
     /// Returns whether a unit of `kind` may run. Without a work budget, and for a poll's first
