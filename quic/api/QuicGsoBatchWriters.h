@@ -55,6 +55,41 @@ class GSOInplacePacketBatchWriter : public BatchWriter {
   size_t nextPacketSize_{0};
 };
 
+// Groups packets into GSO batches like GSOInplacePacketBatchWriter, but write()
+// hands each batch to conn.sharedWriteBatch and leaves its bytes in the shared
+// buffer, so that the batches of many connections go out in one sendmmsg.
+class DeferredGSOInplacePacketBatchWriter : public BatchWriter {
+ public:
+  DeferredGSOInplacePacketBatchWriter(
+      QuicConnectionStateBase& conn,
+      size_t maxPackets);
+  ~DeferredGSOInplacePacketBatchWriter() override = default;
+
+  void reset() override;
+  bool needsFlush(size_t size) override;
+  bool append(
+      BufPtr&& buf,
+      size_t size,
+      const quic::SocketAddress& addr,
+      QuicAsyncUDPSocket* sock) override;
+  ssize_t write(QuicAsyncUDPSocket& sock, const quic::SocketAddress& address)
+      override;
+  [[nodiscard]] bool empty() const override;
+  [[nodiscard]] size_t size() const override;
+
+  [[nodiscard]] bool defersWrites() const override {
+    return true;
+  }
+
+ private:
+  QuicConnectionStateBase& conn_;
+  size_t maxPackets_;
+  const uint8_t* batchStart_{nullptr};
+  const uint8_t* lastPacketEnd_{nullptr};
+  size_t prevSize_{0};
+  size_t numPackets_{0};
+};
+
 class SendmmsgGSOInplacePacketBatchWriter : public BatchWriter {
  public:
   explicit SendmmsgGSOInplacePacketBatchWriter(

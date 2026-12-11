@@ -281,6 +281,8 @@ class CongestionControllerFactory;
 class LoopDetectorCallback;
 class EcnL4sTracker;
 class BatchWriter;
+class SharedWriteBatch;
+class SharedWriteBatchClient;
 
 // Full definition required (not just a forward decl) because libc++'s
 // std::unique_ptr stores the deleter in a __compressed_pair whose default
@@ -335,6 +337,11 @@ struct QuicConnectionStateBase : public folly::DelayedDestruction {
 
   // Accessor to output buffer for continuous memory GSO writes
   BufAccessor* bufAccessor{nullptr};
+  // Set when the connections sharing bufAccessor send their GSO batches
+  // together. sharedWriteBatchClient receives the send errors of this
+  // connection's batches.
+  SharedWriteBatch* sharedWriteBatch{nullptr};
+  SharedWriteBatchClient* sharedWriteBatchClient{nullptr};
 
   std::unique_ptr<Handshake> handshakeLayer;
 
@@ -787,6 +794,9 @@ struct QuicConnectionStateBase : public folly::DelayedDestruction {
     // This is used to make sure this cmsgs list does not end up used
     // for multiple writes.
     uint64_t targetWriteCount;
+    // True when setCmsgs() or appendCmsgs() put cmsgs on the transport's own
+    // socket, which a shared write batch does not send through.
+    bool socketHasCmsgs{false};
   };
 
   SocketCmsgsState socketCmsgsState;

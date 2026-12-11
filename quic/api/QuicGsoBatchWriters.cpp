@@ -126,6 +126,67 @@ size_t GSOInplacePacketBatchWriter::size() const {
   return ret;
 }
 
+DeferredGSOInplacePacketBatchWriter::DeferredGSOInplacePacketBatchWriter(
+    QuicConnectionStateBase& conn,
+    size_t maxPackets)
+    : conn_(conn), maxPackets_(maxPackets) {
+  MVCHECK(conn_.sharedWriteBatch);
+}
+
+void DeferredGSOInplacePacketBatchWriter::reset() {
+  batchStart_ = nullptr;
+  lastPacketEnd_ = nullptr;
+  prevSize_ = 0;
+  numPackets_ = 0;
+}
+
+bool DeferredGSOInplacePacketBatchWriter::needsFlush(size_t size) {
+  return prevSize_ && size > prevSize_;
+}
+
+bool DeferredGSOInplacePacketBatchWriter::append(
+    BufPtr&& /*buf*/,
+    size_t size,
+    const quic::SocketAddress& /* addr */,
+    QuicAsyncUDPSocket* /* sock */) {
+  MVCHECK(!needsFlush(size));
+  const auto& bufAccessor = *conn_.bufAccessor;
+  lastPacketEnd_ = bufAccessor.tail();
+  if (numPackets_ == 0) {
+    batchStart_ = lastPacketEnd_ - size;
+    prevSize_ = size;
+  }
+  ++numPackets_;
+  // The batch also ends when the shared buffer cannot fit another packet.
+  return prevSize_ > size || numPackets_ == maxPackets_ ||
+      bufAccessor.tailroom() < conn_.udpSendPacketLen;
+}
+
+ssize_t DeferredGSOInplacePacketBatchWriter::write(
+    QuicAsyncUDPSocket& /* sock */,
+    const quic::SocketAddress& address) {
+  MVCHECK(lastPacketEnd_);
+  const auto len = size();
+  conn_.sharedWriteBatch->add(
+      conn_.sharedWriteBatchClient,
+      address,
+      batchStart_,
+      len,
+      numPackets_ > 1 ? static_cast<int>(prevSize_) : 0);
+  if (conn_.bufAccessor->tailroom() < conn_.udpSendPacketLen) {
+    conn_.sharedWriteBatch->flush();
+  }
+  return static_cast<ssize_t>(len);
+}
+
+bool DeferredGSOInplacePacketBatchWriter::empty() const {
+  return numPackets_ == 0;
+}
+
+size_t DeferredGSOInplacePacketBatchWriter::size() const {
+  return empty() ? 0 : lastPacketEnd_ - batchStart_;
+}
+
 SendmmsgGSOInplacePacketBatchWriter::SendmmsgGSOInplacePacketBatchWriter(
     QuicConnectionStateBase& conn,
     size_t maxBufs)

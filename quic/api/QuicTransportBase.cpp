@@ -747,11 +747,15 @@ bool QuicTransportBase::isReliableResetSupported() const {
 void QuicTransportBase::setCmsgs(const folly::SocketCmsgMap& options) {
   // TODO figure out what we want to do here in the unlikely error case.
   (void)socket_->setCmsgs(options);
+  conn_->socketCmsgsState.socketHasCmsgs = !options.empty();
 }
 
 void QuicTransportBase::appendCmsgs(const folly::SocketCmsgMap& options) {
   // TODO figure out what we want to do here in the unlikely error case.
   (void)socket_->appendCmsgs(options);
+  if (!options.empty()) {
+    conn_->socketCmsgsState.socketHasCmsgs = true;
+  }
 }
 
 quic::Expected<void, LocalErrorCode>

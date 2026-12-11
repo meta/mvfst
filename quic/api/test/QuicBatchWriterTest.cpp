@@ -1078,4 +1078,398 @@ TEST_F(SinglePacketInplaceBatchWriterTest, TestWrite) {
   EXPECT_TRUE(batchWriter->empty());
 }
 
+class MockSharedWriteBatchClient : public SharedWriteBatchClient {
+ public:
+  MOCK_METHOD(void, onSharedWriteError, (int), (noexcept, override));
+};
+
+// Connections that share one write buffer and one SharedWriteBatch, the way the
+// transports of a server worker do.
+class SharedWriteBatchTest : public ::testing::Test {
+ public:
+  SharedWriteBatchTest()
+      : qEvb_(std::make_shared<FollyQuicEventBase>(&evb_)),
+        sock_(qEvb_),
+        bufAccessor_(kDefaultUDPSendPacketLen * 8),
+        batch_(sock_, bufAccessor_, *qEvb_) {
+    for (size_t i = 0; i < conns_.size(); ++i) {
+      conns_[i] = std::make_unique<QuicServerConnectionState>(
+          FizzServerQuicHandshakeContext::Builder().build());
+      conns_[i]->bufAccessor = &bufAccessor_;
+      conns_[i]->sharedWriteBatch = &batch_;
+      conns_[i]->sharedWriteBatchClient = &clients_[i];
+      peers_[i] = quic::SocketAddress("::1", 1000 + i);
+    }
+  }
+
+  BatchWriterPtr makeWriter(size_t conn) {
+    auto writer = BatchWriterFactory::makeBatchWriter(
+        QuicBatchingMode::BATCHING_MODE_GSO,
+        kBatchNum,
+        *conns_[conn],
+        true /* gsoSupported */);
+    EXPECT_TRUE(writer->defersWrites());
+    return writer;
+  }
+
+  // Writes a packet of len bytes filled with fill at the tail of the buffer.
+  void writePacket(size_t len, char fill) {
+    memset(bufAccessor_.writableTail(), fill, len);
+    bufAccessor_.append(len);
+  }
+
+  // Writes one packet and records it as a message of conn.
+  void writeMessage(size_t conn, size_t len, char fill) {
+    auto writer = makeWriter(conn);
+    writePacket(len, fill);
+    writer->append(nullptr, len, peers_[conn], nullptr);
+    writer->write(sock_, peers_[conn]);
+    writer->reset();
+  }
+
+  static std::string bytes(const iovec& vec) {
+    return std::string(static_cast<const char*>(vec.iov_base), vec.iov_len);
+  }
+
+ protected:
+  folly::EventBase evb_;
+  std::shared_ptr<FollyQuicEventBase> qEvb_;
+  quic::test::MockAsyncUDPSocket sock_;
+  BufAccessor bufAccessor_;
+  SharedWriteBatch batch_;
+  std::array<std::unique_ptr<QuicServerConnectionState>, 3> conns_;
+  std::array<MockSharedWriteBatchClient, 3> clients_;
+  std::array<quic::SocketAddress, 3> peers_;
+};
+
+TEST_F(SharedWriteBatchTest, SendsConnectionsTogetherAtEndOfLoop) {
+  auto writer = makeWriter(0);
+  writePacket(100, 'a');
+  EXPECT_FALSE(writer->append(nullptr, 100, peers_[0], nullptr));
+  writePacket(100, 'a');
+  EXPECT_FALSE(writer->append(nullptr, 100, peers_[0], nullptr));
+  EXPECT_EQ(writer->write(sock_, peers_[0]), 200);
+  writer->reset();
+  writeMessage(1, 80, 'b');
+
+  bool looping = false;
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .WillOnce(Invoke([&](folly::Range<quic::SocketAddress const*> addrs,
+                           iovec* iov,
+                           size_t* numIovecsInBuffer,
+                           size_t count,
+                           const QuicAsyncUDPSocket::WriteOptions* options) {
+        EXPECT_TRUE(looping);
+        EXPECT_EQ(count, 2);
+        EXPECT_EQ(addrs[0], peers_[0]);
+        EXPECT_EQ(addrs[1], peers_[1]);
+        EXPECT_EQ(numIovecsInBuffer[0], 1);
+        EXPECT_EQ(numIovecsInBuffer[1], 1);
+        EXPECT_EQ(bytes(iov[0]), std::string(200, 'a'));
+        EXPECT_EQ(bytes(iov[1]), std::string(80, 'b'));
+        EXPECT_EQ(options[0].gso, 100);
+        EXPECT_EQ(options[1].gso, 0);
+        return 2;
+      }));
+  looping = true;
+  evb_.loopOnce();
+  EXPECT_EQ(bufAccessor_.length(), 0);
+  EXPECT_TRUE(batch_.empty());
+}
+
+TEST_F(SharedWriteBatchTest, SendsEarlyWhenBufferIsFull) {
+  const auto packetLen = conns_[0]->udpSendPacketLen;
+  // Leaves room for one more packet and 10 bytes.
+  writeMessage(0, bufAccessor_.tailroom() - packetLen - 10, 'a');
+
+  bool flushed = false;
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .WillOnce(Invoke([&](folly::Range<quic::SocketAddress const*> addrs,
+                           iovec*,
+                           size_t*,
+                           size_t count,
+                           const QuicAsyncUDPSocket::WriteOptions*) {
+        EXPECT_EQ(count, 2);
+        EXPECT_EQ(addrs[1], peers_[1]);
+        flushed = true;
+        return 2;
+      }));
+  auto writer = makeWriter(1);
+  writePacket(20, 'b');
+  // The next packet would not fit, so the batch ends and goes out now.
+  EXPECT_TRUE(writer->append(nullptr, 20, peers_[1], nullptr));
+  writer->write(sock_, peers_[1]);
+  EXPECT_TRUE(flushed);
+  writer->reset();
+  EXPECT_EQ(bufAccessor_.length(), 0);
+  evb_.loopOnce();
+}
+
+TEST_F(SharedWriteBatchTest, SendsEarlyWhenBatchHoldsMaxMessages) {
+  for (size_t i = 0; i + 1 < SharedWriteBatch::kMaxMessages; ++i) {
+    writeMessage(i % conns_.size(), 10, 'a');
+  }
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .WillOnce(Invoke([&](folly::Range<quic::SocketAddress const*>,
+                           iovec*,
+                           size_t*,
+                           size_t count,
+                           const QuicAsyncUDPSocket::WriteOptions*) {
+        EXPECT_EQ(count, SharedWriteBatch::kMaxMessages);
+        return static_cast<int>(count);
+      }));
+  writeMessage(0, 10, 'b');
+  EXPECT_TRUE(batch_.empty());
+  evb_.loopOnce();
+}
+
+TEST_F(SharedWriteBatchTest, EarlySendDeliversErrorsFromTheLoop) {
+  writeMessage(0, 100, 'a');
+  const auto packetLen = conns_[1]->udpSendPacketLen;
+  bool writing = false;
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .WillOnce(Invoke([&](folly::Range<quic::SocketAddress const*>,
+                           iovec*,
+                           size_t*,
+                           size_t count,
+                           const QuicAsyncUDPSocket::WriteOptions*) {
+        EXPECT_EQ(count, 2);
+        errno = EPERM;
+        return -1;
+      }))
+      .WillOnce(Return(1));
+  // The first connection hears about its failed send only after the second
+  // connection's write returns.
+  EXPECT_CALL(clients_[0], onSharedWriteError(EPERM)).WillOnce(Invoke([&](int) {
+    EXPECT_FALSE(writing);
+  }));
+  writing = true;
+  // This packet leaves no room for another, so its write sends the batch.
+  writeMessage(1, bufAccessor_.tailroom() - packetLen + 10, 'b');
+  writing = false;
+  evb_.loopOnce();
+}
+
+TEST_F(SharedWriteBatchTest, SendsEarlyWhenBatchHoldsMaxBytes) {
+  BufAccessor bufAccessor(
+      SharedWriteBatch::kMaxBytes + kDefaultUDPSendPacketLen);
+  SharedWriteBatch batch(sock_, bufAccessor, *qEvb_);
+  for (auto& conn : conns_) {
+    conn->bufAccessor = &bufAccessor;
+    conn->sharedWriteBatch = &batch;
+  }
+  auto writeOne = [&](size_t conn, size_t len) {
+    auto writer = makeWriter(conn);
+    memset(bufAccessor.writableTail(), 'a', len);
+    bufAccessor.append(len);
+    writer->append(nullptr, len, peers_[conn], nullptr);
+    writer->write(sock_, peers_[conn]);
+    writer->reset();
+  };
+  writeOne(0, SharedWriteBatch::kMaxBytes / 2 - 100);
+  writeOne(1, SharedWriteBatch::kMaxBytes / 2 - 100);
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .WillOnce(Invoke([&](folly::Range<quic::SocketAddress const*>,
+                           iovec*,
+                           size_t*,
+                           size_t count,
+                           const QuicAsyncUDPSocket::WriteOptions*) {
+        EXPECT_EQ(count, 3);
+        return static_cast<int>(count);
+      }))
+      .WillOnce(Invoke([&](folly::Range<quic::SocketAddress const*>,
+                           iovec*,
+                           size_t*,
+                           size_t count,
+                           const QuicAsyncUDPSocket::WriteOptions*) {
+        EXPECT_EQ(count, 2);
+        return static_cast<int>(count);
+      }));
+  writeOne(2, 200);
+  EXPECT_TRUE(batch.empty());
+  // A message of half the limit goes out right away, with the one before it.
+  writeOne(0, 100);
+  writeOne(1, SharedWriteBatch::kMaxBytes / 2);
+  EXPECT_TRUE(batch.empty());
+  evb_.loopOnce();
+}
+
+TEST_F(SharedWriteBatchTest, EarlySendKeepsPacketOfNextBatch) {
+  const auto packetLen = conns_[0]->udpSendPacketLen;
+  writeMessage(1, bufAccessor_.tailroom() - packetLen - 300, 'b');
+
+  auto writer = makeWriter(0);
+  writePacket(100, 'a');
+  EXPECT_FALSE(writer->append(nullptr, 100, peers_[0], nullptr));
+  writePacket(100, 'a');
+  EXPECT_FALSE(writer->append(nullptr, 100, peers_[0], nullptr));
+  // A larger packet starts a new GSO batch. It is already in the buffer when
+  // the full buffer sends the first two messages.
+  writePacket(150, 'c');
+  EXPECT_TRUE(writer->needsFlush(150));
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .WillOnce(Invoke([&](folly::Range<quic::SocketAddress const*>,
+                           iovec* iov,
+                           size_t*,
+                           size_t count,
+                           const QuicAsyncUDPSocket::WriteOptions*) {
+        EXPECT_EQ(count, 2);
+        EXPECT_EQ(bytes(iov[1]), std::string(200, 'a'));
+        return 2;
+      }));
+  // A lone message goes out with sendmsg.
+  EXPECT_CALL(sock_, writeGSO(_, _, _, _))
+      .WillOnce(Invoke([&](const quic::SocketAddress& addr,
+                           const struct iovec* iov,
+                           size_t iovecLen,
+                           QuicAsyncUDPSocket::WriteOptions options) {
+        EXPECT_EQ(addr, peers_[0]);
+        EXPECT_EQ(iovecLen, 1);
+        EXPECT_EQ(iov[0].iov_base, bufAccessor_.buf()->buffer());
+        EXPECT_EQ(bytes(iov[0]), std::string(150, 'c'));
+        EXPECT_EQ(options.gso, 0);
+        return 150;
+      }));
+  writer->write(sock_, peers_[0]);
+  writer->reset();
+  EXPECT_EQ(bufAccessor_.length(), 150);
+  EXPECT_FALSE(writer->append(nullptr, 150, peers_[0], nullptr));
+  writer->write(sock_, peers_[0]);
+  writer->reset();
+  evb_.loopOnce();
+}
+
+TEST_F(SharedWriteBatchTest, ResumesAfterPartialSendAndRoutesErrors) {
+  writeMessage(0, 100, 'a');
+  writeMessage(1, 100, 'b');
+  writeMessage(2, 100, 'c');
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .WillOnce(Invoke([&](folly::Range<quic::SocketAddress const*>,
+                           iovec*,
+                           size_t*,
+                           size_t count,
+                           const QuicAsyncUDPSocket::WriteOptions*) {
+        EXPECT_EQ(count, 3);
+        return 1;
+      }))
+      .WillOnce(Invoke([&](folly::Range<quic::SocketAddress const*> addrs,
+                           iovec*,
+                           size_t*,
+                           size_t count,
+                           const QuicAsyncUDPSocket::WriteOptions*) {
+        EXPECT_EQ(count, 2);
+        EXPECT_EQ(addrs[0], peers_[1]);
+        errno = EPERM;
+        return -1;
+      }))
+      .WillOnce(Invoke([&](folly::Range<quic::SocketAddress const*> addrs,
+                           iovec* iov,
+                           size_t*,
+                           size_t count,
+                           const QuicAsyncUDPSocket::WriteOptions*) {
+        EXPECT_EQ(count, 1);
+        EXPECT_EQ(addrs[0], peers_[2]);
+        EXPECT_EQ(bytes(iov[0]), std::string(100, 'c'));
+        return 1;
+      }));
+  EXPECT_CALL(clients_[0], onSharedWriteError(_)).Times(0);
+  EXPECT_CALL(clients_[1], onSharedWriteError(EPERM));
+  EXPECT_CALL(clients_[2], onSharedWriteError(_)).Times(0);
+  evb_.loopOnce();
+}
+
+TEST_F(SharedWriteBatchTest, ForgottenClientMessagesStillGoOut) {
+  writeMessage(0, 100, 'a');
+  writeMessage(1, 100, 'b');
+  // The first connection goes away with a message pending.
+  batch_.forget(&clients_[0]);
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .WillOnce(Invoke([&](folly::Range<quic::SocketAddress const*>,
+                           iovec* iov,
+                           size_t*,
+                           size_t count,
+                           const QuicAsyncUDPSocket::WriteOptions*) {
+        EXPECT_EQ(count, 2);
+        EXPECT_EQ(bytes(iov[0]), std::string(100, 'a'));
+        errno = EPERM;
+        return -1;
+      }))
+      .WillOnce(Return(1));
+  EXPECT_CALL(clients_[0], onSharedWriteError(_)).Times(0);
+  evb_.loopOnce();
+}
+
+TEST_F(SharedWriteBatchTest, ForgetDropsQueuedErrors) {
+  writeMessage(0, 100, 'a');
+  EXPECT_CALL(sock_, writeGSO(_, _, _, _))
+      .WillOnce(Invoke([&](const quic::SocketAddress&,
+                           const struct iovec*,
+                           size_t,
+                           QuicAsyncUDPSocket::WriteOptions) {
+        errno = EPERM;
+        return -1;
+      }));
+  batch_.flush();
+  batch_.forget(&clients_[0]);
+  EXPECT_CALL(clients_[0], onSharedWriteError(_)).Times(0);
+  evb_.loopOnce();
+}
+
+TEST_F(SharedWriteBatchTest, ErrorCallbackMayReleaseTheBatch) {
+  // The worker holds the only reference, and a client's error callback can
+  // shut the server down, which drops it.
+  auto batch = std::make_shared<SharedWriteBatch>(sock_, bufAccessor_, *qEvb_);
+  for (auto& conn : conns_) {
+    conn->sharedWriteBatch = batch.get();
+  }
+  writeMessage(0, 100, 'a');
+  writeMessage(1, 100, 'b');
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .Times(2)
+      .WillRepeatedly(Invoke([](folly::Range<quic::SocketAddress const*>,
+                                iovec*,
+                                size_t*,
+                                size_t,
+                                const QuicAsyncUDPSocket::WriteOptions*) {
+        errno = EPERM;
+        return -1;
+      }));
+  EXPECT_CALL(clients_[0], onSharedWriteError(EPERM)).WillOnce(Invoke([&](int) {
+    batch.reset();
+  }));
+  EXPECT_CALL(clients_[1], onSharedWriteError(EPERM));
+  evb_.loopOnce();
+  EXPECT_EQ(batch, nullptr);
+}
+
+TEST_F(SharedWriteBatchTest, StartWriteDropsBytesOfFailedWrite) {
+  writeMessage(0, 100, 'a');
+  // A write loop that failed left a packet that never became a message.
+  writePacket(50, 'x');
+  batch_.startWrite(conns_[1]->udpSendPacketLen);
+  EXPECT_EQ(bufAccessor_.length(), 100);
+  EXPECT_CALL(sock_, writeGSO(_, _, _, _)).WillOnce(Return(100));
+  evb_.loopOnce();
+}
+
+TEST_F(SharedWriteBatchTest, FactorySkipsDeferralForSocketCmsgs) {
+  conns_[0]->socketCmsgsState.socketHasCmsgs = true;
+  auto writer = BatchWriterFactory::makeBatchWriter(
+      QuicBatchingMode::BATCHING_MODE_GSO,
+      kBatchNum,
+      *conns_[0],
+      true /* gsoSupported */);
+  EXPECT_FALSE(writer->defersWrites());
+}
+
+TEST_F(SharedWriteBatchTest, FactorySkipsDeferralForPerWriteCmsgs) {
+  conns_[0]->socketCmsgsState.additionalCmsgs = folly::SocketCmsgMap{};
+  auto writer = BatchWriterFactory::makeBatchWriter(
+      QuicBatchingMode::BATCHING_MODE_GSO,
+      kBatchNum,
+      *conns_[0],
+      true /* gsoSupported */);
+  EXPECT_FALSE(writer->defersWrites());
+}
+
 } // namespace quic::testing
