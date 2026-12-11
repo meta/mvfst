@@ -13,9 +13,11 @@
 #include <quic/congestion_control/ServerCongestionControllerFactory.h>
 #include <quic/fizz/client/handshake/FizzClientQuicHandshakeContext.h>
 #include <quic/server/QuicServer.h>
+#include <quic/server/QuicSharedUDPSocketFactory.h>
 #include <quic/server/ThreadedQuicServer.h>
 
 #include <folly/container/F14Map.h>
+#include <folly/io/async/AsyncTimeout.h>
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
 #include <chrono>
@@ -168,12 +170,19 @@ class ServerTransportParameters : public testing::Test {
 
   void clientConnect() {
     CHECK(client_) << "client not initialized";
+    bool replaySafe = false;
     EXPECT_CALL(clientSetupCb_, onReplaySafe()).WillOnce([&] {
+      replaySafe = true;
       evb_.terminateLoopSoon();
     });
     client_->start(&clientSetupCb_, &clientConnCb_);
 
+    // A handshake that never completes fails the test instead of hanging it.
+    auto timeout = folly::AsyncTimeout::make(
+        evb_, [&]() noexcept { evb_.terminateLoopSoon(); });
+    timeout->scheduleTimeout(std::chrono::seconds(30));
     evb_.loopForever();
+    EXPECT_TRUE(replaySafe) << "the handshake did not complete";
   }
 
   // start server with the transport settings that unit test can set accordingly
@@ -181,6 +190,7 @@ class ServerTransportParameters : public testing::Test {
     serverTs_.statelessResetTokenSecret = getRandSecret();
     quic::ServerOptions options;
     options.transportSettings = serverTs_;
+    options.socketFactory = std::move(serverSocketFactory_);
     server_ = std::make_unique<quic::ThreadedQuicServer>(
         std::move(options),
         std::make_unique<QuicTransportFactory>(
@@ -259,6 +269,8 @@ class ServerTransportParameters : public testing::Test {
   std::unique_ptr<quic::ThreadedQuicServer> server_;
   std::shared_ptr<ServerTransportCapture> serverCapture_;
   TransportSettings serverTs_{};
+  // The server's default socket factory when null.
+  std::unique_ptr<QuicUDPSocketFactory> serverSocketFactory_;
   folly::EventBase evb_;
   std::shared_ptr<FollyQuicEventBase> qEvb_;
   NiceMock<MockConnectionSetupCallback> clientSetupCb_;
@@ -414,6 +426,106 @@ INSTANTIATE_TEST_SUITE_P(
                  info.param.clientUnified ? "ClientUnified" : "ClientLegacy") +
           (info.param.serverUnified ? "ServerUnified" : "ServerLegacy");
     });
+
+// The server's handshake and stream data go out through the worker's shared
+// write batch, which only Linux servers use.
+TEST_F(ServerTransportParameters, BatchedWritesAcrossConnectionsDeliverData) {
+#ifdef FOLLY_HAVE_MSG_ERRQUEUE
+  serverTs_.batchingMode = QuicBatchingMode::BATCHING_MODE_GSO;
+  serverTs_.batchWritesAcrossConnections = true;
+  startServer();
+  client_ = createQuicClient();
+  clientConnect();
+
+  auto serverTransport = serverCapture_->get();
+  ASSERT_NE(serverTransport, nullptr);
+  ON_CALL(clientConnCb_, onNewBidirectionalStream(_))
+      .WillByDefault([this](StreamId id) {
+        client_->setReadCallback(id, &clientReadCb_);
+      });
+  ON_CALL(clientReadCb_, readAvailable(_)).WillByDefault([this](StreamId id) {
+    auto result = client_->read(id, std::numeric_limits<uint64_t>::max());
+    if (result.has_value()) {
+      clientReadState_.append(
+          id, result->first.get(), result->second /* eof */);
+    }
+  });
+
+  // Several packets, so that the server sends GSO batches.
+  const std::string serverData(20000, 's');
+  std::optional<StreamId> serverStreamId;
+  bool usesSharedBatch = false;
+  serverTransport->getEventBase()->runInEventBaseThreadAndWait([&] {
+    auto* serverConn = dynamic_cast<const QuicServerConnectionState*>(
+        serverTransport->getState());
+    usesSharedBatch = serverConn && serverConn->sharedWriteBatch;
+    auto streamResult = serverTransport->createBidirectionalStream();
+    if (streamResult.hasError()) {
+      return;
+    }
+    serverStreamId = streamResult.value();
+    if (serverTransport
+            ->writeChain(
+                *serverStreamId, folly::IOBuf::copyBuffer(serverData), true)
+            .hasError()) {
+      serverStreamId.reset();
+    }
+  });
+  EXPECT_TRUE(usesSharedBatch);
+  ASSERT_TRUE(serverStreamId.has_value());
+  ASSERT_TRUE(waitUntil(
+      [&] { return clientReadState_.received(*serverStreamId, serverData); }));
+  bool gsoSupported = false;
+  uint64_t messagesSent = 0;
+  serverTransport->getEventBase()->runInEventBaseThreadAndWait([&] {
+    auto* serverConn = dynamic_cast<const QuicServerConnectionState*>(
+        serverTransport->getState());
+    if (serverConn && serverConn->sharedWriteBatch) {
+      gsoSupported =
+          serverConn->gsoSupported.has_value() && *serverConn->gsoSupported;
+      messagesSent = serverConn->sharedWriteBatch->messagesSent();
+    }
+  });
+  // Without GSO the connection keeps its own writer.
+  if (gsoSupported) {
+    EXPECT_GT(messagesSent, 0);
+  }
+#else // !FOLLY_HAVE_MSG_ERRQUEUE
+  GTEST_SKIP();
+#endif
+}
+
+// A socket factory whose sockets may write differently from the listener keeps
+// each connection on its own socket.
+TEST_F(ServerTransportParameters, BatchedWritesNeedListenerLikeSockets) {
+#ifdef FOLLY_HAVE_MSG_ERRQUEUE
+  class OwnSocketsFactory : public QuicSharedUDPSocketFactory {
+   public:
+    [[nodiscard]] bool socketsWriteLikeListener() const override {
+      return false;
+    }
+  };
+
+  serverTs_.batchingMode = QuicBatchingMode::BATCHING_MODE_GSO;
+  serverTs_.batchWritesAcrossConnections = true;
+  serverSocketFactory_ = std::make_unique<OwnSocketsFactory>();
+  startServer();
+  client_ = createQuicClient();
+  clientConnect();
+
+  auto serverTransport = serverCapture_->get();
+  ASSERT_NE(serverTransport, nullptr);
+  bool usesSharedBatch = true;
+  serverTransport->getEventBase()->runInEventBaseThreadAndWait([&] {
+    auto* serverConn = dynamic_cast<const QuicServerConnectionState*>(
+        serverTransport->getState());
+    usesSharedBatch = serverConn && serverConn->sharedWriteBatch;
+  });
+  EXPECT_FALSE(usesSharedBatch);
+#else // !FOLLY_HAVE_MSG_ERRQUEUE
+  GTEST_SKIP();
+#endif
+}
 
 /**
  * Tests the parameters that are sent with the default TransportSettings. Test

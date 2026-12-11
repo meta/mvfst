@@ -9,6 +9,7 @@
 
 #include <folly/io/async/AsyncUDPSocket.h>
 #include <folly/io/async/EventBase.h>
+#include <quic/api/QuicBatchWriter.h>
 #include <quic/api/QuicTransportBase.h>
 #include <quic/api/QuicTransportFunctions.h>
 #include <quic/codec/ConnectionIdAlgo.h>
@@ -41,6 +42,8 @@ struct ServerAcceptParams {
   BufAccessor* bufAccessor{nullptr};
   const QuicTimer::SharedPtr& pacingTimer;
   QuicTransportStatsCallback* statsCallback{nullptr};
+  // Sends the batches that the worker's connections leave in bufAccessor.
+  std::shared_ptr<SharedWriteBatch> sharedWriteBatch;
 };
 
 struct CipherInfo {
@@ -53,6 +56,7 @@ class QuicServerTransport
     : public QuicTransportBase,
       public ServerHandshake::HandshakeCallback,
       public QuicPathManager::PathValidationCallback,
+      public SharedWriteBatchClient,
       public std::enable_shared_from_this<QuicServerTransport> {
  public:
   using Ptr = std::shared_ptr<QuicServerTransport>;
@@ -278,6 +282,8 @@ class QuicServerTransport
 
   void onPathValidationResult(const PathInfo& pathInfo) override;
 
+  void onSharedWriteError(int err) noexcept override;
+
   folly::Executor* getFollyEventbase() const {
     // TODO (jbeshay): handle nullptr
     if (auto* follyEvb{
@@ -292,9 +298,14 @@ class QuicServerTransport
   }
 
  private:
+  void detachSharedWriteBatch();
+
   RoutingCallback* routingCb_{nullptr};
   HandshakeFinishedCallback* handshakeFinishedCb_{nullptr};
   std::shared_ptr<const fizz::server::FizzServerContext> ctx_;
+  // The worker owns the batch, and conn_->sharedWriteBatch points to it while
+  // the connection is bound.
+  std::weak_ptr<SharedWriteBatch> sharedWriteBatch_;
   bool notifiedRouting_{false};
   bool notifiedConnIdBound_{false};
   Optional<TimePoint> newSessionTicketWrittenTimestamp_;
