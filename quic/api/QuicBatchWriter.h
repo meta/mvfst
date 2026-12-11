@@ -15,6 +15,10 @@
 #include <quic/common/udpsocket/QuicAsyncUDPSocket.h>
 #include <quic/state/StateData.h>
 
+#include <memory>
+#include <utility>
+#include <vector>
+
 namespace quic {
 class BatchWriter {
  public:
@@ -33,6 +37,13 @@ class BatchWriter {
 
   // returns true if we need to flush before adding a new packet
   virtual bool needsFlush(size_t /*unused*/);
+
+  // True if write() leaves the batch in conn.bufAccessor for
+  // conn.sharedWriteBatch to send. The buffer then holds other connections'
+  // packets in front of this batch.
+  [[nodiscard]] virtual bool defersWrites() const {
+    return false;
+  }
 
   virtual void setTxTime(std::chrono::microseconds) {
     MVLOG_WARNING
@@ -130,4 +141,85 @@ class SendmmsgInplacePacketBatchWriter : public BatchWriter {
 };
 
 using BatchWriterPtr = std::unique_ptr<BatchWriter, BatchWriterDeleter>;
+
+// Receives the send errors of the messages that a connection adds to a
+// SharedWriteBatch.
+class SharedWriteBatchClient {
+ public:
+  virtual ~SharedWriteBatchClient() = default;
+
+  // err is the errno of the failed send. This runs from the event loop, never
+  // while a connection is writing into the shared buffer.
+  virtual void onSharedWriteError(int err) noexcept = 0;
+};
+
+// Sends the GSO batches that the connections sharing one write buffer add
+// during an event loop pass, with as few sendmmsg calls as possible. The
+// messages go out at the end of the pass, or earlier when the batch is full or
+// the buffer runs out of room. folly's sendmmsg carries a GSO segment size per
+// message only where FOLLY_HAVE_MSG_ERRQUEUE is defined; elsewhere a message
+// of several packets would leave as one datagram.
+class SharedWriteBatch : public QuicEventBaseLoopCallback,
+                         public std::enable_shared_from_this<SharedWriteBatch> {
+ public:
+  SharedWriteBatch(
+      QuicAsyncUDPSocket& sock,
+      BufAccessor& bufAccessor,
+      QuicEventBase& evb);
+  ~SharedWriteBatch() override = default;
+
+  // Adds [data, data + len) of the shared buffer as one message to peer.
+  // gsoSize is the segment size, or 0 when the message is one datagram.
+  void add(
+      SharedWriteBatchClient* client,
+      const quic::SocketAddress& peer,
+      const uint8_t* data,
+      size_t len,
+      int gsoSize);
+
+  // Runs before a connection starts writing packets into the buffer. Bytes
+  // after the last message are the remains of a write loop that failed, and
+  // are dropped. The pending messages go out if a packet would not fit.
+  void startWrite(size_t packetLen);
+
+  // Sends the pending messages. Bytes after the last message belong to a batch
+  // that is still being built, and move to the front of the buffer.
+  void flush();
+
+  // client's pending messages still go out, but their errors are dropped.
+  void forget(SharedWriteBatchClient* client);
+
+  [[nodiscard]] bool empty() const {
+    return iovecs_.empty();
+  }
+
+  // Messages handed to the socket so far.
+  [[nodiscard]] uint64_t messagesSent() const {
+    return messagesSent_;
+  }
+
+  void runLoopCallback() noexcept override;
+
+  // The batch goes out once it holds this many messages or bytes, or a
+  // message of half that many bytes. Each message waits for the ones added
+  // after it, so a larger count raises latency, and larger bursts overflow the
+  // peers' receive buffers.
+  static constexpr size_t kMaxMessages = 8;
+  static constexpr size_t kMaxBytes = 64 * 1024;
+
+ private:
+  QuicAsyncUDPSocket& sock_;
+  BufAccessor& bufAccessor_;
+  QuicEventBase& evb_;
+  // One entry per message, in the layout writemGSO takes.
+  std::vector<SharedWriteBatchClient*> clients_;
+  std::vector<quic::SocketAddress> peers_;
+  std::vector<iovec> iovecs_;
+  std::vector<QuicAsyncUDPSocket::WriteOptions> options_;
+  // Each message is one iovec.
+  std::vector<size_t> iovecCounts_;
+  size_t pendingBytes_{0};
+  uint64_t messagesSent_{0};
+  std::vector<std::pair<SharedWriteBatchClient*, int>> errors_;
+};
 } // namespace quic

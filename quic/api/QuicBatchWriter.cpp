@@ -8,6 +8,8 @@
 #include <quic/api/QuicBatchWriter.h>
 #include <quic/common/MvfstLogging.h>
 
+#include <cerrno>
+
 namespace quic {
 // BatchWriter
 bool BatchWriter::needsFlush(size_t /*unused*/) {
@@ -122,6 +124,134 @@ ssize_t SendmmsgInplacePacketBatchWriter::write(
   // this is a partial write - we just need to
   // return a different number than currSize_
   return 0;
+}
+
+SharedWriteBatch::SharedWriteBatch(
+    QuicAsyncUDPSocket& sock,
+    BufAccessor& bufAccessor,
+    QuicEventBase& evb)
+    : sock_(sock), bufAccessor_(bufAccessor), evb_(evb) {}
+
+void SharedWriteBatch::add(
+    SharedWriteBatchClient* client,
+    const quic::SocketAddress& peer,
+    const uint8_t* data,
+    size_t len,
+    int gsoSize) {
+  clients_.push_back(client);
+  peers_.push_back(peer);
+  iovecs_.push_back(iovec{const_cast<uint8_t*>(data), len});
+  options_.emplace_back(gsoSize, false /* zerocopyVal */);
+  pendingBytes_ += len;
+  // A large GSO batch already spreads its send over many packets, and gains
+  // nothing from waiting.
+  if (iovecs_.size() >= kMaxMessages || pendingBytes_ >= kMaxBytes ||
+      len >= kMaxBytes / 2) {
+    flush();
+  }
+  // The loop callback also delivers the errors of earlier sends.
+  if (!isLoopCallbackScheduled()) {
+    // Runs after the loop callbacks already queued for this pass, which
+    // include the write loopers of the other connections.
+    evb_.runInLoop(this, true /* thisIteration */);
+  }
+}
+
+void SharedWriteBatch::startWrite(size_t packetLen) {
+  const auto* pendingEnd = iovecs_.empty()
+      ? bufAccessor_.data()
+      : static_cast<const uint8_t*>(iovecs_.back().iov_base) +
+          iovecs_.back().iov_len;
+  bufAccessor_.trimEnd(bufAccessor_.tail() - pendingEnd);
+  if (bufAccessor_.tailroom() < packetLen) {
+    flush();
+  }
+}
+
+void SharedWriteBatch::flush() {
+  const size_t count = iovecs_.size();
+  if (count == 0) {
+    return;
+  }
+  messagesSent_ += count;
+  if (iovecCounts_.size() < count) {
+    iovecCounts_.resize(count, 1);
+  }
+  size_t next = 0;
+  // A lone message, such as a full GSO batch, costs less with sendmsg.
+  if (count == 1) {
+    if (sock_.writeGSO(peers_[0], iovecs_.data(), 1, options_[0]) < 0 &&
+        clients_[0]) {
+      errors_.emplace_back(clients_[0], errno);
+    }
+    next = 1;
+  }
+  while (next < count) {
+    const int sent = sock_.writemGSO(
+        AddressRange(peers_.data() + next, count - next),
+        iovecs_.data() + next,
+        iovecCounts_.data() + next,
+        count - next,
+        options_.data() + next);
+    if (sent > 0) {
+      next += sent;
+      continue;
+    }
+    // sendmmsg fails only when its first message does. The message counts as
+    // sent, as it would after a failed sendmsg, and the rest still go out.
+    if (clients_[next]) {
+      errors_.emplace_back(clients_[next], errno);
+    }
+    ++next;
+  }
+
+  auto& buf = bufAccessor_.buf();
+  const auto* lastEnd = static_cast<const uint8_t*>(iovecs_.back().iov_base) +
+      iovecs_.back().iov_len;
+  MVCHECK(lastEnd >= buf->data() && lastEnd <= buf->tail());
+  if (lastEnd == buf->tail()) {
+    buf->clear();
+  } else {
+    const auto consumed = lastEnd - buf->data();
+    buf->trimStart(consumed);
+    buf->retreat(consumed);
+  }
+  clients_.clear();
+  peers_.clear();
+  iovecs_.clear();
+  options_.clear();
+  pendingBytes_ = 0;
+}
+
+void SharedWriteBatch::forget(SharedWriteBatchClient* client) {
+  for (auto& messageClient : clients_) {
+    if (messageClient == client) {
+      messageClient = nullptr;
+    }
+  }
+  for (auto& error : errors_) {
+    if (error.first == client) {
+      error.first = nullptr;
+    }
+  }
+}
+
+void SharedWriteBatch::runLoopCallback() noexcept {
+  // A client's error callback can shut the server down, which drops the
+  // worker's reference to this batch.
+  const auto self = weak_from_this().lock();
+  flush();
+  // No connection is writing now, so anything left in the buffer is the
+  // remains of a write loop that failed.
+  bufAccessor_.clear();
+  // A client that closes here sends the batch, which can add errors, and can
+  // forget clients, so each step reads the list again.
+  for (size_t i = 0; i < errors_.size(); ++i) {
+    if (auto* client = errors_[i].first) {
+      client->onSharedWriteError(errors_[i].second);
+    }
+  }
+  errors_.clear();
 }
 
 } // namespace quic

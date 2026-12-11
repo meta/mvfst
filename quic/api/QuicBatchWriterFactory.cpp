@@ -58,6 +58,14 @@ BatchWriterPtr BatchWriterFactory::makeBatchWriter(
     case quic::QuicBatchingMode::BATCHING_MODE_NONE:
       return BatchWriterPtr(new SinglePacketInplaceBatchWriter(conn));
     case quic::QuicBatchingMode::BATCHING_MODE_GSO: {
+      // The shared sendmmsg cannot carry one connection's cmsgs, from its
+      // socket or from this write.
+      if (gsoSupported && conn.sharedWriteBatch &&
+          !conn.socketCmsgsState.additionalCmsgs &&
+          !conn.socketCmsgsState.socketHasCmsgs) {
+        return BatchWriterPtr(
+            new DeferredGSOInplacePacketBatchWriter(conn, batchSize));
+      }
       if (gsoSupported) {
         return makeGsoInPlaceBatchWriter(batchSize, conn);
       }

@@ -1775,6 +1775,10 @@ void writeCloseCommon(
   BufPtr packetBufPtr = packetBuf.clone();
   iovec vec[kNumIovecBufferChains]; // NOLINT(modernize-avoid-c-arrays)
   size_t iovec_len = fillIovec(packetBufPtr, vec);
+  // The connection's packets that wait in the shared batch go out first.
+  if (connection.sharedWriteBatch) {
+    connection.sharedWriteBatch->flush();
+  }
   auto ret = sock.write(connection.peerAddress, vec, iovec_len);
   connection.lossState.totalBytesSent += packetSize;
   if (ret < 0) {
@@ -2028,8 +2032,15 @@ quic::Expected<WriteQuicDataResult, QuicError> writeConnectionDataToSocket(
              << " writing data using scheduler=" << scheduler.name() << " "
              << connection;
 
-  // Reset the shared buffer at the start of each write loop.
-  if (connection.bufAccessor && connection.bufAccessor->ownsBuffer() &&
+  // Reset the shared buffer at the start of each write loop. With a shared
+  // write batch, the buffer can hold other connections' packets.
+  if (connection.sharedWriteBatch) {
+    // An override can replace the buffer when it makes its writer.
+    if (connection.batchWriterFactoryOverride) {
+      connection.sharedWriteBatch->flush();
+    }
+  } else if (
+      connection.bufAccessor && connection.bufAccessor->ownsBuffer() &&
       connection.bufAccessor->length() > 0) {
     connection.bufAccessor->clear();
   }
@@ -2056,6 +2067,18 @@ quic::Expected<WriteQuicDataResult, QuicError> writeConnectionDataToSocket(
       connection.transportSettings.maxBatchSize,
       connection,
       *connection.gsoSupported);
+  const bool defersWrites = batchWriter->defersWrites();
+  if (defersWrites) {
+    connection.sharedWriteBatch->startWrite(connection.udpSendPacketLen);
+  } else if (connection.sharedWriteBatch) {
+    // Other writers start at the front of the buffer, so the packets that
+    // other connections left there go out first.
+    connection.sharedWriteBatch->flush();
+    if (connection.bufAccessor->ownsBuffer() &&
+        connection.bufAccessor->length() > 0) {
+      connection.bufAccessor->clear();
+    }
+  }
 
   auto happyEyeballsState = connection.nodeType == QuicNodeType::Server
       ? nullptr
@@ -2264,7 +2287,7 @@ quic::Expected<WriteQuicDataResult, QuicError> writeConnectionDataToSocket(
 
   MVCHECK(connection.bufAccessor->ownsBuffer());
   MVCHECK(
-      connection.bufAccessor->length() == 0 &&
+      (defersWrites || connection.bufAccessor->length() == 0) &&
       connection.bufAccessor->headroom() == 0);
   return WriteQuicDataResult{ioBufBatch.getPktSent(), 0, bytesWritten};
 }

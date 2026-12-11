@@ -6007,6 +6007,190 @@ TEST_F(QuicTransportFunctionsTest, WriteWithInplaceBuilderGSOMultiplePackets) {
   EXPECT_EQ(0, bufPtr->headroom());
 }
 
+class NoopSharedWriteBatchClient : public SharedWriteBatchClient {
+ public:
+  void onSharedWriteError(int) noexcept override {}
+};
+
+// A connection whose GSO batches go out through a SharedWriteBatch, which
+// sends on its own socket.
+struct SharedWriteBatchConn {
+  explicit SharedWriteBatchConn(std::unique_ptr<QuicServerConnectionState> c)
+      : conn(std::move(c)),
+        qEvb(std::make_shared<FollyQuicEventBase>(&evb)),
+        connSock(qEvb),
+        batchSock(qEvb),
+        bufAccessor(conn->udpSendPacketLen * 64),
+        batch(batchSock, bufAccessor, *qEvb) {
+    conn->transportSettings.batchingMode = QuicBatchingMode::BATCHING_MODE_GSO;
+    conn->bufAccessor = &bufAccessor;
+    conn->sharedWriteBatch = &batch;
+    conn->sharedWriteBatchClient = &client;
+    ON_CALL(connSock, getGSO()).WillByDefault(Return(1));
+  }
+
+  std::unique_ptr<QuicServerConnectionState> conn;
+  EventBase evb;
+  std::shared_ptr<FollyQuicEventBase> qEvb;
+  NiceMock<quic::test::MockAsyncUDPSocket> connSock;
+  quic::test::MockAsyncUDPSocket batchSock;
+  BufAccessor bufAccessor;
+  SharedWriteBatch batch;
+  NoopSharedWriteBatchClient client;
+};
+
+TEST_F(QuicTransportFunctionsTest, WriteWithSharedWriteBatchDefersGsoBatches) {
+  SharedWriteBatchConn s(createConn());
+  auto& conn = *s.conn;
+  auto stream = conn.streamManager->createNextBidirectionalStream().value();
+  auto buf = buildRandomInputData(conn.udpSendPacketLen * 10);
+  ASSERT_FALSE(writeDataToQuicStream(*stream, buf->clone(), true).hasError());
+  EXPECT_CALL(s.connSock, writeGSO(_, _, _, _)).Times(0);
+  auto result = writeQuicDataToSocket(
+      s.connSock,
+      conn,
+      *conn.clientConnectionId,
+      *conn.serverConnectionId,
+      *aead,
+      *headerCipher,
+      getVersion(conn),
+      conn.transportSettings.writeConnectionDataPacketsLimit);
+  ASSERT_FALSE(result.hasError());
+  EXPECT_GT(result->packetsWritten, 1u);
+  // The packets wait in the shared buffer until the end of the loop.
+  EXPECT_EQ(s.bufAccessor.length(), result->bytesWritten);
+
+  // The packets form one GSO batch, which goes out alone with sendmsg.
+  uint64_t sentBytes = 0;
+  EXPECT_CALL(s.batchSock, writeGSO(_, _, _, _))
+      .WillOnce(Invoke([&](const quic::SocketAddress&,
+                           const struct iovec* vec,
+                           size_t iovecLen,
+                           QuicAsyncUDPSocket::WriteOptions options) {
+        EXPECT_GT(options.gso, 0);
+        EXPECT_LE(options.gso, conn.udpSendPacketLen);
+        sentBytes = getTotalIovecLen(vec, iovecLen);
+        return static_cast<ssize_t>(sentBytes);
+      }));
+  s.evb.loopOnce();
+  EXPECT_EQ(sentBytes, result->bytesWritten);
+  EXPECT_EQ(s.bufAccessor.length(), 0);
+}
+
+TEST_F(QuicTransportFunctionsTest, WriteWithoutDeferralSendsSharedBatchFirst) {
+  SharedWriteBatchConn s(createConn());
+  auto& conn = *s.conn;
+  auto stream = conn.streamManager->createNextBidirectionalStream().value();
+  ASSERT_FALSE(writeDataToQuicStream(*stream, buildRandomInputData(100), false)
+                   .hasError());
+  auto write = [&] {
+    return writeQuicDataToSocket(
+        s.connSock,
+        conn,
+        *conn.clientConnectionId,
+        *conn.serverConnectionId,
+        *aead,
+        *headerCipher,
+        getVersion(conn),
+        conn.transportSettings.writeConnectionDataPacketsLimit);
+  };
+  ASSERT_FALSE(write().hasError());
+  EXPECT_FALSE(s.batch.empty());
+
+  // A writer that does not defer starts at the front of the buffer, so the
+  // pending batch goes out before it writes.
+  conn.transportSettings.batchingMode = QuicBatchingMode::BATCHING_MODE_NONE;
+  ASSERT_FALSE(writeDataToQuicStream(*stream, buildRandomInputData(100), true)
+                   .hasError());
+  InSequence seq;
+  EXPECT_CALL(s.batchSock, writeGSO(_, _, _, _)).WillOnce(Return(1));
+  EXPECT_CALL(s.connSock, write(_, _, _))
+      .WillOnce(Invoke([](const quic::SocketAddress&,
+                          const struct iovec* vec,
+                          size_t iovec_len) {
+        return static_cast<ssize_t>(getTotalIovecLen(vec, iovec_len));
+      }));
+  ASSERT_FALSE(write().hasError());
+  EXPECT_TRUE(s.batch.empty());
+  s.evb.loopOnce();
+}
+
+TEST_F(
+    QuicTransportFunctionsTest,
+    WriteWithSocketCmsgsSendsOnOwnSocketAfterBatch) {
+  SharedWriteBatchConn s(createConn());
+  auto& conn = *s.conn;
+  auto stream = conn.streamManager->createNextBidirectionalStream().value();
+  auto write = [&] {
+    return writeQuicDataToSocket(
+        s.connSock,
+        conn,
+        *conn.clientConnectionId,
+        *conn.serverConnectionId,
+        *aead,
+        *headerCipher,
+        getVersion(conn),
+        conn.transportSettings.writeConnectionDataPacketsLimit);
+  };
+  ASSERT_FALSE(writeDataToQuicStream(*stream, buildRandomInputData(100), false)
+                   .hasError());
+  ASSERT_FALSE(write().hasError());
+  EXPECT_FALSE(s.batch.empty());
+
+  // Cmsgs on the connection's socket only apply to sends on that socket, so the
+  // pending batch goes out first and the packet then leaves on that socket.
+  conn.socketCmsgsState.socketHasCmsgs = true;
+  ASSERT_FALSE(writeDataToQuicStream(*stream, buildRandomInputData(100), true)
+                   .hasError());
+  InSequence seq;
+  EXPECT_CALL(s.batchSock, writeGSO(_, _, _, _)).WillOnce(Return(1));
+  EXPECT_CALL(s.connSock, writeGSO(_, _, _, _))
+      .WillOnce(Invoke([](const quic::SocketAddress&,
+                          const struct iovec* vec,
+                          size_t iovec_len,
+                          QuicAsyncUDPSocket::WriteOptions) {
+        return static_cast<ssize_t>(getTotalIovecLen(vec, iovec_len));
+      }));
+  ASSERT_FALSE(write().hasError());
+  EXPECT_TRUE(s.batch.empty());
+  s.evb.loopOnce();
+}
+
+TEST_F(QuicTransportFunctionsTest, CloseSendsSharedBatchFirst) {
+  SharedWriteBatchConn s(createConn());
+  auto& conn = *s.conn;
+  auto stream = conn.streamManager->createNextBidirectionalStream().value();
+  ASSERT_FALSE(writeDataToQuicStream(*stream, buildRandomInputData(100), false)
+                   .hasError());
+  ASSERT_FALSE(writeQuicDataToSocket(
+                   s.connSock,
+                   conn,
+                   *conn.clientConnectionId,
+                   *conn.serverConnectionId,
+                   *aead,
+                   *headerCipher,
+                   getVersion(conn),
+                   conn.transportSettings.writeConnectionDataPacketsLimit)
+                   .hasError());
+
+  InSequence seq;
+  EXPECT_CALL(s.batchSock, writeGSO(_, _, _, _)).WillOnce(Return(1));
+  EXPECT_CALL(s.connSock, write(_, _, _))
+      .WillOnce(Invoke([](const quic::SocketAddress&,
+                          const struct iovec* vec,
+                          size_t iovec_len) {
+        return static_cast<ssize_t>(getTotalIovecLen(vec, iovec_len));
+      }));
+  writeShortClose(
+      s.connSock,
+      conn,
+      *conn.clientConnectionId,
+      QuicError(TransportErrorCode::NO_ERROR, std::string("bye")),
+      *aead,
+      *headerCipher);
+  s.evb.loopOnce();
+}
+
 TEST_F(QuicTransportFunctionsTest, WriteWithInplaceSinglePacketWriter) {
   for (uint32_t maxBatchSize : {1u, 16u}) {
     SCOPED_TRACE(maxBatchSize);
