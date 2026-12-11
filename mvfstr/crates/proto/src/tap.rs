@@ -209,7 +209,7 @@ pub mod outcome {
 pub mod progress {
     /// The stream's FIN is acknowledged.
     pub const FIN_ACKED: u8 = 1 << 0;
-    /// A frame of the stream was in a packet the ACK frame newly acknowledged, not one it
+    /// A nonempty frame of the stream was in a packet the ACK frame newly acknowledged, not one it
     /// acknowledged after loss.
     pub const NEWLY_ACKED: u8 = 1 << 1;
 }

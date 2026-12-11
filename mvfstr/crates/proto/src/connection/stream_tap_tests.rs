@@ -1694,3 +1694,92 @@ fn without_the_detail_bit_the_base_and_sent_records_keep_their_sizes_and_content
     assert!(of_kind(most.tap(), kind::STREAM_PROGRESS).len() > 1);
     assert!(of_kind(most.tap(), kind::TX_SUMMARY).is_empty());
 }
+
+/// Returns the STREAM frames of the server's 1-RTT packet `pn`.
+fn stream_frames(scene: &Scene, pn: u64) -> Vec<SentFrame> {
+    let sent = scene.server().recovery.space(Space::Data);
+    sent.get(pn)
+        .expect("a packet in the record")
+        .frames()
+        .filter(|frame| matches!(frame, SentFrame::Stream { .. }))
+        .copied()
+        .collect()
+}
+
+#[test]
+fn a_fin_acknowledged_alone_marks_no_newly_acknowledged_frame() {
+    // mvfst lists no stream for a zero-length STREAM frame, so the frame that acknowledges only
+    // the FIN's packet gives the stream's record without NEWLY_ACKED.
+    let mut scene = Scene::new(PROGRESS);
+    let id = scene.stream;
+    let data = scene.send(100);
+    scene.advance(MS);
+    scene.ack(&[data], 0);
+    let fin = send_on(&mut scene, id, 0, true);
+    assert_eq!(fin.start(), fin.end(), "the FIN in one packet");
+    assert_eq!(
+        stream_frames(&scene, *fin.start()),
+        [SentFrame::Stream {
+            id,
+            offset: 100,
+            len: 0,
+            fin: true,
+            retx: false,
+        }]
+    );
+    scene.advance(MS);
+    let now = scene.pair.now;
+    scene.ack(&[fin], 0);
+    let t_recv = record_time(scene.tap(), now);
+    let records = progress_groups(scene.tap());
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        records[1],
+        [StreamProgress {
+            id: id.into_inner(),
+            acked_end: 100,
+            sent_end: 100,
+            retx_acked: 0,
+            t_recv,
+            flags: progress::FIN_ACKED,
+            reserved: [0; 3],
+        }]
+    );
+}
+
+#[test]
+fn a_fin_acknowledged_with_its_data_keeps_the_newly_acknowledged_frame() {
+    // The data's packet and the FIN's, acknowledged by one frame: the data's frame was newly
+    // acknowledged, as mvfst lists the stream for it.
+    let mut scene = Scene::new(PROGRESS);
+    let id = scene.stream;
+    let data = scene.send(100);
+    scene.advance(MS);
+    let fin = send_on(&mut scene, id, 0, true);
+    assert_eq!(
+        stream_frames(&scene, *fin.end()),
+        [SentFrame::Stream {
+            id,
+            offset: 100,
+            len: 0,
+            fin: true,
+            retx: false,
+        }]
+    );
+    scene.advance(MS);
+    let now = scene.pair.now;
+    scene.ack(&[*data.start()..=*fin.end()], 0);
+    let t_recv = record_time(scene.tap(), now);
+    assert_eq!(
+        progress_groups(scene.tap()),
+        [vec![StreamProgress {
+            id: id.into_inner(),
+            acked_end: 100,
+            sent_end: 100,
+            retx_acked: 0,
+            t_recv,
+            flags: progress::FIN_ACKED | progress::NEWLY_ACKED,
+            reserved: [0; 3],
+        }]]
+    );
+}

@@ -2034,7 +2034,7 @@ struct Oracle {
     /// The bytes first delivered by a frame with the retransmission bit in a packet newly
     /// acknowledged, by stream.
     retx: BTreeMap<u64, u64>,
-    /// The streams with a frame in a packet newly acknowledged.
+    /// The streams with a frame of bytes in a packet newly acknowledged.
     newly: BTreeSet<u64>,
     /// Whether a packet acknowledged after loss first delivered bytes that a frame with the
     /// retransmission bit in a later packet, newly acknowledged, also carried.
@@ -2442,7 +2442,9 @@ impl Ledger {
                 let range = tx.offset..tx.offset + u64::from(tx.len);
                 let retx = tx.flags & stream::RETX != 0;
                 if !after_loss {
-                    oracle.newly.insert(tx.id);
+                    if tx.len > 0 {
+                        oracle.newly.insert(tx.id);
+                    }
                     oracle.same_frame |= retx
                         && late_fresh.iter().any(|(id, r, late_pn)| {
                             *id == tx.id
@@ -3291,4 +3293,53 @@ fn overflow(mask: u16) {
     let id = suite.server_writes(100);
     suite.deliver(id, 100);
     assert_eq!(suite.server().gaps, 1);
+}
+
+#[test]
+fn the_records_reconcile_through_a_fin_acknowledged_alone() {
+    MASKS.into_iter().for_each(fin_acknowledged_alone);
+}
+
+fn fin_acknowledged_alone(mask: u16) {
+    let mut suite = Suite::new("a FIN acknowledged alone", Setup::default().pair(), mask);
+    suite.handshake();
+    // The stream's bytes are delivered and acknowledged before the application ends it, so its
+    // FIN goes alone, in a zero-length frame, and its packet is acknowledged alone.
+    let len = 3_000;
+    let id = suite
+        .pair
+        .server
+        .conn_mut()
+        .open_stream(Dir::Uni, ORDER)
+        .unwrap();
+    suite.apps[1].write(id, pattern(len), false);
+    let streams = &mut suite.books[1].ledger.streams;
+    streams.insert(id.into_inner(), StreamBook::new(id));
+    suite.deliver(id, len);
+    suite.apps[1].write(id, Bytes::new(), true);
+    suite.deliver(id, len);
+    if mask & mask::VERBOSE != 0 {
+        let fin = suite
+            .server()
+            .tx
+            .values()
+            .flatten()
+            .rev()
+            .find(|tx| tx.id == id.into_inner())
+            .copied();
+        let fin = fin.expect("StreamTx records of the stream");
+        assert_eq!(
+            (fin.offset, fin.len, fin.flags),
+            (len as u64, 0, stream::FIN)
+        );
+        assert_eq!(suite.server().tx[&fin.pn], [fin], "the FIN alone");
+    }
+    if mask & mask::STREAM_PROGRESS != 0 {
+        let record = suite.server().streams[&id.into_inner()].progress;
+        let record = record.expect("a StreamProgress record of the stream");
+        assert_eq!(
+            (record.acked_end, record.flags),
+            (len as u64, progress::FIN_ACKED)
+        );
+    }
 }

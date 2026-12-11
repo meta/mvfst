@@ -413,7 +413,7 @@ fn staged_ack(buf: &mut SendBuffer, run: &Delivery, len: usize, stage: &mut Stre
         } else {
             0
         };
-        let newly = if run.after_loss {
+        let newly = if run.len == 0 || run.after_loss {
             0
         } else {
             progress::NEWLY_ACKED
