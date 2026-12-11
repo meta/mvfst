@@ -2188,7 +2188,8 @@ TEST_F(
           .connIdRejector = nullptr,
           .bufAccessor = nullptr,
           .pacingTimer = noPacingTimer,
-          .statsCallback = quicStats_.get()});
+          .statsCallback = quicStats_.get(),
+          .sharedWriteBatch = nullptr});
 
   ASSERT_TRUE(server->getConn().congestionController);
   EXPECT_EQ(

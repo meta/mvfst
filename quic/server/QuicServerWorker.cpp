@@ -45,6 +45,14 @@ static void (*mvfst_hook_on_socket_create)(int fd) = nullptr;
 #endif
 
 namespace {
+// Only Linux servers batch writes across connections: folly's sendmmsg carries
+// a GSO segment size per message only where FOLLY_HAVE_MSG_ERRQUEUE is defined.
+#ifdef FOLLY_HAVE_MSG_ERRQUEUE
+constexpr bool kCanBatchWritesAcrossConnections = true;
+#else
+constexpr bool kCanBatchWritesAcrossConnections = false;
+#endif
+
 bool isValidConnIdLength(const quic::ConnectionId& connId) {
   return quic::kMinInitialDestinationConnIdLength <= connId.size() &&
       connId.size() <= quic::kMaxConnectionIdSize;
@@ -101,11 +109,15 @@ QuicServerWorker::QuicServerWorker(
   pending0RttData_.setPruneHook(
       [&](auto, auto) { QUIC_STATS(statsCallback_, onZeroRttBufferedPruned); });
 
-  // TODO: maxBatchSize is only a good start value when each transport does
-  // its own socket writing. If we experiment with multiple transports GSO
-  // together, we will need a better value.
-  bufAccessor_ = std::make_unique<BufAccessor>(
-      kDefaultMaxUDPPayload * transportSettings_.maxBatchSize);
+  // Each transport needs room for one full batch. With batched writes, the
+  // buffer also holds the batches of other transports until they go out.
+  size_t capacity = static_cast<size_t>(kDefaultMaxUDPPayload) *
+      transportSettings_.maxBatchSize;
+  if (kCanBatchWritesAcrossConnections &&
+      transportSettings_.batchWritesAcrossConnections) {
+    capacity += SharedWriteBatch::kMaxBytes;
+  }
+  bufAccessor_ = std::make_unique<BufAccessor>(capacity);
 }
 
 folly::EventBase* QuicServerWorker::getEventBase() const {
@@ -260,6 +272,15 @@ void QuicServerWorker::prepareForStart() {
     auto qEvb = std::make_shared<FollyQuicEventBase>(evb_.get());
     quicSocket_ = std::make_shared<FollyQuicAsyncUDPSocket>(qEvb, *socket_);
     quicReadCallbackAdapter_ = std::make_unique<QuicReadCallbackAdapter>(this);
+  }
+  if (kCanBatchWritesAcrossConnections &&
+      transportSettings_.batchWritesAcrossConnections && !zeroCopyEnabled_ &&
+      socketFactory_ && socketFactory_->socketsWriteLikeListener()) {
+    sharedWriteEvb_ = std::make_shared<FollyQuicEventBase>(evb_.get());
+    sharedWriteSocket_ =
+        std::make_unique<FollyQuicAsyncUDPSocket>(sharedWriteEvb_, *socket_);
+    sharedWriteBatch_ = std::make_shared<SharedWriteBatch>(
+        *sharedWriteSocket_, *bufAccessor_, *sharedWriteEvb_);
   }
   prepared_ = true;
 }
@@ -882,7 +903,9 @@ QuicServerTransport::Ptr QuicServerWorker::makeTransport(
             .connIdRejector = this,
             .bufAccessor = bufAccessor_.get(),
             .pacingTimer = pacingTimer_,
-            .statsCallback = statsCallback_.get()});
+            .statsCallback = statsCallback_.get(),
+            .sharedWriteBatch =
+                zeroCopyEnabled_ ? nullptr : sharedWriteBatch_});
     trans->setRoutingCallback(this);
     trans->setHandshakeFinishedCallback(this);
     if (retryOriginalDstConnId) {
@@ -1879,6 +1902,13 @@ void QuicServerWorker::shutdownAllConnections(LocalErrorCode error) {
         QuicError(QuicErrorCode(error), std::string("shutting down")));
   }
   transports.clear();
+  if (sharedWriteBatch_) {
+    // The close packets go out before the socket closes.
+    sharedWriteBatch_->flush();
+    sharedWriteBatch_.reset();
+    sharedWriteSocket_.reset();
+    sharedWriteEvb_.reset();
+  }
   if (unfinishedHandshakes_ != 0) {
     MVCHECK_GE(
         globalUnfinishedHandshakes.fetch_sub(

@@ -34,6 +34,7 @@ mvfst_add_library(mvfst_server_server
     mvfst_common_mvfst_logging
     mvfst_common_optional
     mvfst_common_socket_util
+    mvfst_common_string_utils
     mvfst_congestion_control_bbr
     mvfst_congestion_control_copa
     mvfst_congestion_control_server_congestion_controller_factory
@@ -55,6 +56,7 @@ mvfst_add_library(mvfst_server_server
     Folly::folly_system_thread_id
     fmt::fmt
   EXPORTED_DEPS
+    mvfst_api_quic_batch_writer
     mvfst_api_transport
     mvfst_api_transport_helpers
     mvfst_codec_types

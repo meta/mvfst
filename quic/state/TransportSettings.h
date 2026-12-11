@@ -360,6 +360,14 @@ struct TransportSettings {
   uint16_t maxRecvBatchSize{5};
   // Whether to use new receive path for recvmmsg.
   bool shouldUseWrapperRecvmmsgForBatchRecv{false};
+  // Server only, read by the worker. Its connections leave their GSO batches
+  // in the worker's shared write buffer, and the worker sends them together
+  // with sendmmsg by the end of the event loop pass. A write with cmsgs, set on
+  // the transport's socket or for that write, goes out on the transport's own
+  // socket after the pending batch. Ignored with zero copy, on platforms other
+  // than Linux, and when the server's socket factory does not declare
+  // QuicUDPSocketFactory::socketsWriteLikeListener().
+  bool batchWritesAcrossConnections{false};
   // Whether or not use recvmmsg.
   bool shouldUseRecvmmsgForBatchRecv{false};
   // Config struct for congestion controllers

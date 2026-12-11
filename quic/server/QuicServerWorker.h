@@ -741,6 +741,12 @@ class QuicServerWorker : public FollyAsyncUDPSocketAlias::ReadCallback,
   // Output buffer to be used for continuous memory GSO write
   std::unique_ptr<BufAccessor> bufAccessor_;
 
+  // Set with transportSettings_.batchWritesAcrossConnections. Sends the
+  // batches that the connections leave in bufAccessor_ through socket_.
+  std::shared_ptr<FollyQuicEventBase> sharedWriteEvb_;
+  std::unique_ptr<FollyQuicAsyncUDPSocket> sharedWriteSocket_;
+  std::shared_ptr<SharedWriteBatch> sharedWriteBatch_;
+
   // Rate limits the creation of new connections for this worker.
   std::unique_ptr<RateLimiter> newConnRateLimiter_;
 

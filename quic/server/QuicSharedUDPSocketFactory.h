@@ -17,6 +17,10 @@ class QuicSharedUDPSocketFactory : public QuicUDPSocketFactory {
 
   QuicSharedUDPSocketFactory() = default;
 
+  [[nodiscard]] bool socketsWriteLikeListener() const override {
+    return true;
+  }
+
   std::unique_ptr<FollyAsyncUDPSocketAlias> make(folly::EventBase* evb, int fd)
       override {
     auto sock = std::make_unique<FollyAsyncUDPSocketAlias>(evb);

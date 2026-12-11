@@ -7,6 +7,8 @@
 
 #include <quic/QuicConstants.h>
 #include <quic/common/MvfstLogging.h>
+#include <quic/common/SocketUtil.h>
+#include <quic/common/StringUtils.h>
 #include <quic/congestion_control/Bbr.h>
 #include <quic/congestion_control/ServerCongestionControllerFactory.h>
 #include <quic/fizz/server/handshake/FizzServerQuicHandshakeContext.h>
@@ -19,6 +21,7 @@
 
 #include <quic/common/Optional.h>
 #include <quic/common/TransportKnobs.h>
+#include <cerrno>
 #include <chrono>
 #include <memory>
 
@@ -88,6 +91,8 @@ QuicServerTransport::~QuicServerTransport() {
       false /* drainConnection */);
   // closeImpl may have been called earlier with drain = true, so force close.
   closeUdpSocket();
+  // A draining connection is not unbound yet.
+  detachSharedWriteBatch();
 }
 
 QuicServerTransport::Ptr QuicServerTransport::make(
@@ -250,6 +255,11 @@ void QuicServerTransport::configureForAccept(ServerAcceptParams&& params) {
   }
   if (params.bufAccessor) {
     setBufAccessor(params.bufAccessor);
+  }
+  if (params.sharedWriteBatch) {
+    conn_->sharedWriteBatch = params.sharedWriteBatch.get();
+    conn_->sharedWriteBatchClient = this;
+    sharedWriteBatch_ = params.sharedWriteBatch;
   }
   setPacingTimer(params.pacingTimer);
   setSupportedVersions(params.supportedVersions);
@@ -488,6 +498,7 @@ void QuicServerTransport::unbindConnection() {
   setConnectionIdAlgo(nullptr);
   setServerConnectionIdRejector(nullptr);
   conn_->bufAccessor = nullptr;
+  detachSharedWriteBatch();
   if (auto* handshakeCb = std::exchange(handshakeFinishedCb_, nullptr)) {
     if (serverConn_->serverHandshakeLayer->isHandshakeDone()) {
       handshakeCb->onHandshakeFinished();
@@ -956,6 +967,40 @@ void QuicServerTransport::registerTransportKnobParamHandler(
 void QuicServerTransport::setBufAccessor(BufAccessor* bufAccessor) {
   MVCHECK(bufAccessor);
   conn_->bufAccessor = bufAccessor;
+}
+
+void QuicServerTransport::detachSharedWriteBatch() {
+  // The connection's pending messages still go out.
+  if (auto sharedWriteBatch = sharedWriteBatch_.lock()) {
+    sharedWriteBatch->forget(this);
+  }
+  sharedWriteBatch_.reset();
+  conn_->sharedWriteBatch = nullptr;
+  conn_->sharedWriteBatchClient = nullptr;
+}
+
+void QuicServerTransport::onSharedWriteError(int err) noexcept {
+  QUIC_STATS(
+      conn_->statsCallback,
+      onUDPSocketWriteError,
+      QuicTransportStatsCallback::errnoToSocketErrorType(err));
+  // As after a failed sendmsg, the packets count as sent and loss recovery
+  // resends them.
+  if (err == EAGAIN || err == EWOULDBLOCK) {
+    conn_->eagainOrEwouldblockCount++;
+    return;
+  }
+  if (err == ENOBUFS) {
+    conn_->enobufsCount++;
+    return;
+  }
+  [[maybe_unused]] auto self = sharedGuard();
+  auto message = fmt::format("Error on socket write {}, ", quic::errnoStr(err));
+  auto error = isNetworkUnreachable(err)
+      ? QuicError(LocalErrorCode::CONNECTION_ABANDONED, std::move(message))
+      : QuicError(TransportErrorCode::INTERNAL_ERROR, std::move(message));
+  exceptionCloseWhat_ = error.message;
+  closeImpl(std::move(error));
 }
 
 const std::shared_ptr<const fizz::Cert>

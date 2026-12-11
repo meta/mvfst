@@ -3111,6 +3111,13 @@ TEST_F(QuicServerTest, NetworkTestWithWrapperRecvmmsg) {
   runTest(std::vector<folly::EventBase*>());
 }
 
+// runTest with the worker sending its transports' batches together.
+TEST_F(QuicServerTest, NetworkTestWithSharedWriteBatch) {
+  transportSettings_.batchWritesAcrossConnections = true;
+  createAndConfigureServer();
+  runTest(std::vector<folly::EventBase*>());
+}
+
 TEST_F(QuicServerTest, OtherEvbs) {
   folly::ScopedEventBaseThread evbThread;
   auto evb = evbThread.getEventBase();
@@ -5436,7 +5443,8 @@ TEST(ConfigureForAcceptTest, AppliesBundleInOrder) {
           .connIdRejector = nullptr,
           .bufAccessor = &bufAccessor,
           .pacingTimer = pacingTimer,
-          .statsCallback = nullptr});
+          .statsCallback = nullptr,
+          .sharedWriteBatch = nullptr});
 
   // The default congestion-controller factory is installed by
   // configureForAccept when the application factory installed none.

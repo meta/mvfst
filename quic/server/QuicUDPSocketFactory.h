@@ -36,5 +36,12 @@ class QuicUDPSocketFactory {
       FollyAsyncUDPSocketAlias* listenerSock) {
     return listenerSock->createPeerOnSameFd();
   }
+
+  // Whether a packet sent through the worker's listener socket leaves the same
+  // way as through a socket from make(). Only then may the worker send several
+  // connections' packets together, as batchWritesAcrossConnections asks.
+  [[nodiscard]] virtual bool socketsWriteLikeListener() const {
+    return false;
+  }
 };
 } // namespace quic
