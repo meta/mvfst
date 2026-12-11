@@ -11,6 +11,7 @@ add_executable(
   tperf
   tperf.cpp
   TperfClient.cpp
+  TperfMoq.cpp
   TperfServer.cpp
   TperfTcp.cpp
 )

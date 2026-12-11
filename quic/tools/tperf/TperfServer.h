@@ -27,8 +27,18 @@
 #include <quic/server/QuicSharedUDPSocketFactory.h>
 #include <quic/server/ThreadedQuicServer.h>
 #include <quic/tools/tperf/TperfHugePageArena.h>
+#include <quic/tools/tperf/TperfMoq.h>
 
 namespace quic::tperf {
+
+// Counters for the tperf_server_summary line. The workers update them and the
+// main thread reads them when the server exits.
+struct TPerfServerSummaryStats {
+  std::atomic<uint64_t> connsAccepted{0};
+  std::atomic<uint64_t> objectsSent{0};
+  std::atomic<uint64_t> objectsDropped{0};
+  std::atomic<uint64_t> lateTicks{0};
+};
 
 // Per-server aggregate counters for the UDP MSG_ZEROCOPY inplace batch
 // writer. Shared via std::shared_ptr<TPerfWriteStats>, constructed once by
@@ -721,9 +731,18 @@ class TPerfServer {
       std::string qloggerPath,
       const std::string& pacingObserver,
       DoneCallback* doneCallback = nullptr,
-      StaticCwndConfig staticCwndConfig = StaticCwndConfig());
+      StaticCwndConfig staticCwndConfig = StaticCwndConfig(),
+      TPerfPacedConfig pacedConfig = TPerfPacedConfig());
 
   void start();
+
+  // The event base that start() runs. Signal handlers attach to it.
+  folly::EventBase& getEventBase() {
+    return eventBase_;
+  }
+
+  // The tperf_server_summary line. Safe to call while the workers run.
+  [[nodiscard]] std::string summaryLine() const;
 
  private:
   void maybeLogWriteStats();
@@ -749,6 +768,8 @@ class TPerfServer {
   uint64_t maxPacingRate_;
   TPerfUdpGsoZerocopyConfig udpGsoZerocopyConfig_;
   quic::BatchWriterFactoryOverride batchWriterFactoryOverride_;
+  TPerfPacedConfig pacedConfig_;
+  std::shared_ptr<TPerfServerSummaryStats> summaryStats_;
 };
 
 } // namespace quic::tperf

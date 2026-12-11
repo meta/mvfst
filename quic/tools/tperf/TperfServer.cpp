@@ -7,6 +7,7 @@
 
 #include <fizz/crypto/Utils.h>
 #include <fizz/record/Types.h>
+#include <folly/CppAttributes.h>
 #include <folly/io/IOBuf.h>
 #include <folly/io/async/AsyncUDPSocket.h>
 #include <folly/stats/Histogram.h>
@@ -19,14 +20,18 @@
 #include <quic/congestion_control/StaticCwndCongestionController.h>
 #include <quic/logging/FileQLogger.h>
 #include <quic/logging/oops_logger/GlogOopsLogger.h>
+#include <quic/priority/HTTPPriorityQueue.h>
 #include <quic/tools/tperf/PacingObserver.h>
 #include <quic/tools/tperf/TperfHugePageArena.h>
 #include <quic/tools/tperf/TperfServer.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -606,6 +611,15 @@ class UdpGsoZerocopyInplaceBatchWriter : public quic::BatchWriter {
   std::chrono::microseconds txTime_{std::chrono::microseconds(0)};
 };
 
+// The urgency of every data stream.
+constexpr uint8_t kDataStreamUrgency = 3;
+
+// The smallest write a saturate stream gets per turn when the connection's
+// credit is shared out: about one packet.
+constexpr uint64_t kMinShare = 1200;
+
+class PacedTicker;
+
 } // namespace
 
 class ServerStreamHandler : public quic::QuicSocket::ConnectionSetupCallback,
@@ -623,7 +637,11 @@ class ServerStreamHandler : public quic::QuicSocket::ConnectionSetupCallback,
       folly::AsyncUDPSocket& sock,
       uint32_t burstDeadlineMs,
       uint64_t maxPacingRate,
-      TPerfServer::DoneCallback* doneCallback)
+      TPerfServer::DoneCallback* doneCallback,
+      std::shared_ptr<TPerfServerSummaryStats> summaryStats,
+      PacedTicker* pacedTicker,
+      const folly::IOBuf* objectPayload,
+      uint32_t objectSize)
       : evb_(std::make_shared<FollyQuicEventBase>(evbIn)),
         udpSock_(FollyQuicAsyncUDPSocket(evb_, sock)),
         blockSize_(blockSize),
@@ -631,7 +649,11 @@ class ServerStreamHandler : public quic::QuicSocket::ConnectionSetupCallback,
         maxBytesPerStream_(maxBytesPerStream),
         burstDeadlineMs_(burstDeadlineMs),
         maxPacingRate_(maxPacingRate),
-        doneCallback_(doneCallback) {
+        doneCallback_(doneCallback),
+        summaryStats_(std::move(summaryStats)),
+        pacedTicker_(pacedTicker),
+        objectPayload_(objectPayload),
+        objectSize_(objectSize) {
     buf_ = folly::IOBuf::createCombined(blockSize_);
   }
 
@@ -657,6 +679,7 @@ class ServerStreamHandler : public quic::QuicSocket::ConnectionSetupCallback,
 
   void onConnectionEnd() noexcept override {
     MVLOG_INFO << "Socket closed";
+    leavePacedTicker();
     auto srtt = sock_->getTransportInfo().srtt.count();
     sock_.reset();
     if (burstDeadlineMs_ > 0) {
@@ -714,6 +737,7 @@ class ServerStreamHandler : public quic::QuicSocket::ConnectionSetupCallback,
   void onConnectionError(QuicError error) noexcept override {
     MVLOG_ERROR << "Conn errorCoded=" << toString(error.code)
                 << ", errorMsg=" << error.message;
+    leavePacedTicker();
   }
 
   void onTransportReady() noexcept override {
@@ -721,36 +745,102 @@ class ServerStreamHandler : public quic::QuicSocket::ConnectionSetupCallback,
       sock_->setMaxPacingRate(maxPacingRate_);
     }
     MVLOG_INFO << "Starting sends to client.";
+    summaryStats_->connsAccepted.fetch_add(1, std::memory_order_relaxed);
     if (burstDeadlineMs_ > 0) {
       doBurstSending();
     } else {
       for (uint32_t i = 0; i < numStreams_; i++) {
         createNewStream();
       }
+      if (pacedTicker_) {
+        joinPacedTicker();
+      } else {
+        scheduleConnWrite();
+      }
     }
   }
 
-  void createNewStream() noexcept {
+  // Paced mode: called on every tick of the object clock. Queues one object
+  // on every data stream, then writes what the streams can take.
+  void onTick(uint64_t sendTimeNs) {
+    if (!sock_) {
+      return;
+    }
+    for (auto& [id, stream] : dataStreams_) {
+      if (stream.queue.push(sendTimeNs)) {
+        summaryStats_->objectsDropped.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        ++queuedObjects_;
+      }
+    }
+    writeQueuedObjects();
+    if (queuedObjects_ > 0) {
+      scheduleConnWrite();
+    }
+  }
+
+  // Paced mode: whether an object of an earlier tick is not taken yet, because
+  // it is queued here or the transport holds part of it back.
+  [[nodiscard]] bool hasPendingObjects() {
+    if (queuedObjects_ > 0) {
+      return true;
+    }
+    if (heldBack_.empty() || !sock_) {
+      return false;
+    }
+    const auto conn = sock_->getConnectionFlowControl();
+    heldBack_.release(
+        conn.has_value() ? conn->sendWindowMaxOffset : 0,
+        [this](uint64_t streamId) -> std::optional<uint64_t> {
+          const auto stream = sock_->getStreamFlowControl(streamId);
+          return stream.has_value()
+              ? std::optional<uint64_t>(stream->sendWindowMaxOffset)
+              : std::nullopt;
+        });
+    return !heldBack_.empty();
+  }
+
+  std::optional<quic::StreamId> createNewStream() noexcept {
     if (!sock_) {
       MVVLOG(4) << __func__ << ": socket is closed.";
-      return;
+      return std::nullopt;
     }
     auto stream = sock_->createUnidirectionalStream();
     MVVLOG(5) << "New Stream with id = " << stream.value();
     MVCHECK(stream.has_value());
-    bytesPerStream_[stream.value()] = 0;
-    notifyDataForStream(stream.value());
+    // Every data stream has the same urgency and is incremental, so the
+    // transport shares the connection between them. mvfst gives a stream
+    // this priority by default as well.
+    auto priority = sock_->setStreamPriority(
+        *stream, HTTPPriorityQueue::Priority(kDataStreamUrgency, true));
+    if (priority.hasError()) {
+      MVLOG_ERROR << fmt::format(
+          "setStreamPriority({}) failed: {}", *stream, priority.error());
+    }
+    dataStreams_[*stream];
+    striper_.add(*stream);
+    return *stream;
   }
 
-  void notifyDataForStream(quic::StreamId id) {
-    evb_->runInEventBaseThread([&, id]() {
+  // Registers from the next loop iteration, so the transport writes what is
+  // already buffered before the next onConnectionWriteReady().
+  void scheduleConnWrite() {
+    if (connWriteScheduled_) {
+      return;
+    }
+    connWriteScheduled_ = true;
+    waitingForStreamCredit_ = false;
+    evb_->runInEventBaseThread([this]() {
       if (!sock_) {
-        MVVLOG(5) << "notifyDataForStream(" << id << "): socket is closed.";
+        MVVLOG(5) << "scheduleConnWrite: socket is closed.";
         return;
       }
-      auto res = sock_->notifyPendingWriteOnStream(id, this);
+      auto res = sock_->notifyPendingWriteOnConnection(this);
       if (res.hasError()) {
-        MVLOG_FATAL << quic::toString(res.error());
+        connWriteScheduled_ = false;
+        if (res.error() != LocalErrorCode::CONNECTION_CLOSED) {
+          MVLOG_FATAL << fmt::format("{}", res.error());
+        }
       }
     });
   }
@@ -767,24 +857,37 @@ class ServerStreamHandler : public quic::QuicSocket::ConnectionSetupCallback,
     // resetStream
   }
 
-  void onStreamWriteReady(quic::StreamId id, uint64_t maxToSend) noexcept
-      override {
-    bool eof = false;
-    uint64_t toSend = std::min<uint64_t>(maxToSend, blockSize_);
-    if (maxBytesPerStream_ > 0) {
-      toSend =
-          std::min<uint64_t>(toSend, maxBytesPerStream_ - bytesPerStream_[id]);
-      bytesPerStream_[id] += toSend;
-      if (bytesPerStream_[id] >= maxBytesPerStream_) {
-        eof = true;
-      }
+  void onConnectionWriteReady(uint64_t maxToSend) noexcept override {
+    connWriteScheduled_ = false;
+    if (!sock_) {
+      return;
     }
-    regularSend(id, toSend, eof);
-    if (!eof) {
-      notifyDataForStream(id);
+    const bool wrote =
+        pacedTicker_ ? writeQueuedObjects() : writeBlocks(maxToSend);
+    if (pacedTicker_ && queuedObjects_ == 0) {
+      return;
+    }
+    if (wrote) {
+      scheduleConnWrite();
     } else {
-      bytesPerStream_.erase(id);
-      createNewStream();
+      // The connection has credit but none of its streams has: wait for a
+      // stream's flow control to open instead of polling.
+      waitingForStreamCredit_ = true;
+    }
+  }
+
+  void onConnectionWriteError(QuicError error) noexcept override {
+    connWriteScheduled_ = false;
+    // One line per stream, as when each stream waited on its own callback.
+    for (const auto& [id, stream] : dataStreams_) {
+      MVLOG_ERROR << "write error with stream=" << id
+                  << " error=" << toString(error);
+    }
+  }
+
+  void onFlowControlUpdate(quic::StreamId /* id */) noexcept override {
+    if (waitingForStreamCredit_) {
+      scheduleConnWrite();
     }
   }
 
@@ -799,6 +902,124 @@ class ServerStreamHandler : public quic::QuicSocket::ConnectionSetupCallback,
   }
 
  private:
+  struct DataStream {
+    uint64_t bytesSent{0};
+    // Paced mode.
+    uint32_t nextSequence{0};
+    ObjectQueue queue;
+  };
+
+  void joinPacedTicker();
+  void leavePacedTicker();
+
+  // Paced mode: writes queued objects, one per stream per turn, while a stream
+  // with queued objects can take data. A stream with any credit takes a whole
+  // object and the transport holds back what flow control does not allow yet,
+  // so objects never split and a sliver of credit never leaves the writer
+  // waiting. Until the peer's limits cover such an object, heldBack_ keeps it
+  // pending for late_ticks. Returns whether anything was written.
+  bool writeQueuedObjects() {
+    return pumpQueuedObjects(
+               striper_,
+               [this](uint64_t streamId) {
+                 return sock_ && !dataStreams_.at(streamId).queue.empty() &&
+                     maxWritableOnStream(streamId) > 0;
+               },
+               [this](uint64_t streamId) { writeObject(streamId); }) > 0;
+  }
+
+  // Writes the oldest queued object of a stream: its header, then a clone of
+  // the payload every object shares.
+  void writeObject(quic::StreamId id) {
+    auto& stream = dataStreams_.at(id);
+    const bool heldBack = maxWritableOnStream(id) < objectSize_;
+    const uint64_t sendTimeNs = stream.queue.pop();
+    --queuedObjects_;
+    const auto header = encodeObjectHeader(
+        {.length = objectSize_,
+         .sequence = stream.nextSequence++,
+         .sendTimeNs = sendTimeNs});
+    auto object = folly::IOBuf::copyBuffer(header.data(), header.size());
+    object->appendToChain(objectPayload_->clone());
+    stream.bytesSent += objectSize_;
+    connBytesWritten_ += objectSize_;
+    if (heldBack) {
+      heldBack_.add(id, stream.bytesSent, connBytesWritten_);
+    }
+    // --bytes_per_stream ends a stream on an object boundary, once it has
+    // carried at least that many bytes.
+    const bool eof =
+        maxBytesPerStream_ > 0 && stream.bytesSent >= maxBytesPerStream_;
+    auto res = sock_->writeChain(id, std::move(object), eof, nullptr);
+    if (res.hasError()) {
+      MVLOG_FATAL << "Got error on write: " << quic::toString(res.error());
+    }
+    summaryStats_->objectsSent.fetch_add(1, std::memory_order_relaxed);
+    if (eof) {
+      // The stream that replaces it takes over its queued objects.
+      const ObjectQueue queued = stream.queue;
+      finishStream(id);
+      if (const auto next = createNewStream()) {
+        dataStreams_.at(*next).queue = queued;
+      } else {
+        queuedObjects_ -= queued.size();
+      }
+    }
+  }
+
+  // Saturate mode: one write for each stream that can take data, in turn,
+  // starting after the stream that wrote last. A write is a block, capped at
+  // an equal share of the connection's credit: one stream taking all of it
+  // would leave the others nothing buffered for the transport to interleave.
+  // Returns whether anything was written.
+  bool writeBlocks(uint64_t connWritable) {
+    const size_t turns = striper_.size();
+    const uint64_t share = std::max<uint64_t>(
+        connWritable / std::max<size_t>(turns, 1), kMinShare);
+    bool wrote = false;
+    for (size_t turn = 0; turn < turns && sock_; ++turn) {
+      uint64_t writable = 0;
+      const auto id = striper_.next([&](uint64_t streamId) {
+        writable = maxWritableOnStream(streamId);
+        return writable > 0;
+      });
+      if (!id) {
+        break;
+      }
+      writeBlock(*id, std::min(writable, share));
+      wrote = true;
+    }
+    return wrote;
+  }
+
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  void writeBlock(quic::StreamId id, uint64_t maxBytes) {
+    bool eof = false;
+    uint64_t toSend = std::min<uint64_t>(maxBytes, blockSize_);
+    if (maxBytesPerStream_ > 0) {
+      auto& stream = dataStreams_[id];
+      toSend =
+          std::min<uint64_t>(toSend, maxBytesPerStream_ - stream.bytesSent);
+      stream.bytesSent += toSend;
+      eof = stream.bytesSent >= maxBytesPerStream_;
+    }
+    regularSend(id, toSend, eof);
+    if (eof) {
+      finishStream(id);
+      createNewStream();
+    }
+  }
+
+  [[nodiscard]] uint64_t maxWritableOnStream(quic::StreamId id) const {
+    auto writable = sock_->getMaxWritableOnStream(id);
+    return writable.has_value() ? *writable : 0;
+  }
+
+  void finishStream(quic::StreamId id) {
+    striper_.remove(id);
+    dataStreams_.erase(id);
+  }
+
   void regularSend(quic::StreamId id, uint64_t toSend, bool eof) {
     auto sendBuffer = buf_->clone();
     sendBuffer->append(toSend);
@@ -902,7 +1123,12 @@ class ServerStreamHandler : public quic::QuicSocket::ConnectionSetupCallback,
   std::unique_ptr<folly::IOBuf> buf_;
   uint32_t numStreams_;
   uint64_t maxBytesPerStream_;
-  std::unordered_map<quic::StreamId, uint64_t> bytesPerStream_;
+  StreamStriper striper_;
+  std::unordered_map<quic::StreamId, DataStream> dataStreams_;
+  // A notifyPendingWriteOnConnection() is pending or about to be made.
+  bool connWriteScheduled_{false};
+  // Every stream lacked flow control credit on the last write attempt.
+  bool waitingForStreamCredit_{false};
   uint32_t burstDeadlineMs_;
   uint64_t maxPacingRate_;
 
@@ -930,7 +1156,108 @@ class ServerStreamHandler : public quic::QuicSocket::ConnectionSetupCallback,
       0, /* min */
       1000000 /* 1 sec max delay */};
   TPerfServer::DoneCallback* doneCallback_{nullptr};
+  std::shared_ptr<TPerfServerSummaryStats> summaryStats_;
+  // Paced mode only.
+  PacedTicker* pacedTicker_{nullptr};
+  const folly::IOBuf* objectPayload_{nullptr};
+  uint32_t objectSize_{0};
+  uint64_t queuedObjects_{0};
+  // Bytes of objects written to all of the connection's streams.
+  uint64_t connBytesWritten_{0};
+  HeldBackObjects heldBack_;
 };
+
+namespace {
+
+// The clock of paced mode. Every 1/--object_rate seconds it gives each
+// connection on its event base one object per data stream. There is one per
+// worker event base, so with the default single worker the tick is
+// server-wide.
+class PacedTicker : public quic::QuicTimerCallback {
+ public:
+  PacedTicker(
+      folly::EventBase* evb,
+      uint32_t objectRate,
+      std::shared_ptr<TPerfServerSummaryStats> summaryStats)
+      : evb_(std::make_shared<FollyQuicEventBase>(evb)),
+        objectRate_(objectRate),
+        summaryStats_(std::move(summaryStats)) {}
+
+  void add(ServerStreamHandler* handler) {
+    handlers_.push_back(handler);
+    if (handlers_.size() == 1) {
+      // The first connection starts the clock.
+      epochNs_ = monotonicNowNs();
+      nextTick_ = 0;
+      tick();
+    }
+  }
+
+  void remove(ServerStreamHandler* handler) {
+    std::erase(handlers_, handler);
+    if (handlers_.empty()) {
+      cancelTimerCallback();
+    }
+  }
+
+  void timeoutExpired() noexcept override {
+    tick();
+  }
+
+  void callbackCanceled() noexcept override {}
+
+ private:
+  void tick() {
+    // With objects queued per stream in order, an object of an earlier tick
+    // not taken yet means that one of the previous tick is not either.
+    if (std::ranges::any_of(handlers_, [](ServerStreamHandler* handler) {
+          return handler->hasPendingObjects();
+        })) {
+      summaryStats_->lateTicks.fetch_add(1, std::memory_order_relaxed);
+    }
+    // The objects of a tick carry the time it was due, so a tick that runs
+    // late, or a server that stalls, shows in the latency the client measures.
+    const uint64_t sendTimeNs =
+        pacedTickStartNs(epochNs_, nextTick_++, objectRate_);
+    // By index: a connection that fails while writing leaves the list.
+    // NOLINTNEXTLINE(modernize-loop-convert)
+    for (size_t i = 0; i < handlers_.size(); ++i) {
+      handlers_[i]->onTick(sendTimeNs);
+    }
+    if (handlers_.empty()) {
+      return;
+    }
+    // Ticks keep to the clock: a late tick shortens the wait for the next.
+    const uint64_t dueNs = pacedTickStartNs(epochNs_, nextTick_, objectRate_);
+    const uint64_t nowNs = monotonicNowNs();
+    const auto delay = dueNs > nowNs
+        ? std::chrono::ceil<std::chrono::microseconds>(std::chrono::nanoseconds(
+              static_cast<std::chrono::nanoseconds::rep>(dueNs - nowNs)))
+        : std::chrono::microseconds(0);
+    evb_->scheduleTimeoutHighRes(this, delay);
+  }
+
+  std::shared_ptr<FollyQuicEventBase> evb_;
+  uint32_t objectRate_;
+  std::shared_ptr<TPerfServerSummaryStats> summaryStats_;
+  std::vector<ServerStreamHandler*> handlers_;
+  // When the first connection started the clock, on monotonicNowNs().
+  uint64_t epochNs_{0};
+  // The number of the next tick.
+  uint64_t nextTick_{0};
+};
+
+} // namespace
+
+void ServerStreamHandler::joinPacedTicker() {
+  pacedTicker_->add(this);
+}
+
+void ServerStreamHandler::leavePacedTicker() {
+  if (pacedTicker_) {
+    pacedTicker_->remove(this);
+  }
+}
 
 // A factory that creates StaticCwnd congestion controllers with a preset
 // config for cwnd value and the rtt source for updating the pacing rate
@@ -993,7 +1320,9 @@ class TPerfServerTransportFactory : public quic::QuicServerTransportFactory {
       TPerfServer::DoneCallback* doneCallback,
       std::shared_ptr<const fizz::server::FizzServerContext> ctx,
       std::shared_ptr<quic::CongestionControllerFactory> ccFactory,
-      quic::BatchWriterFactoryOverride batchWriterFactoryOverride)
+      quic::BatchWriterFactoryOverride batchWriterFactoryOverride,
+      TPerfPacedConfig pacedConfig,
+      std::shared_ptr<TPerfServerSummaryStats> summaryStats)
       : blockSize_(blockSize),
         numStreams_(numStreams),
         maxBytesPerStream_(maxBytesPerStream),
@@ -1004,7 +1333,18 @@ class TPerfServerTransportFactory : public quic::QuicServerTransportFactory {
         doneCallback_(doneCallback),
         ctx_(std::move(ctx)),
         ccFactory_(std::move(ccFactory)),
-        batchWriterFactoryOverride_(std::move(batchWriterFactoryOverride)) {}
+        batchWriterFactoryOverride_(std::move(batchWriterFactoryOverride)),
+        pacedConfig_(pacedConfig),
+        summaryStats_(std::move(summaryStats)) {
+    if (pacedConfig_.objectRate > 0) {
+      // Every object of every connection carries a clone of this payload, as
+      // a relay forwards one object to many subscribers.
+      const size_t payloadBytes = pacedConfig_.objectSize - kObjectHeaderBytes;
+      objectPayload_ = folly::IOBuf::createCombined(payloadBytes);
+      std::memset(objectPayload_->writableTail(), 0, payloadBytes);
+      objectPayload_->append(payloadBytes);
+    }
+  }
 
   quic::QuicServerTransport::Ptr make(
       folly::EventBase* evb,
@@ -1020,7 +1360,11 @@ class TPerfServerTransportFactory : public quic::QuicServerTransportFactory {
         *sock,
         burstDeadlineMs_,
         maxPacingRate_,
-        doneCallback_);
+        doneCallback_,
+        summaryStats_,
+        pacedTicker(evb),
+        objectPayload_.get(),
+        pacedConfig_.objectSize);
     auto transport = quic::QuicServerTransport::make(
         evb, std::move(sock), serverHandler.get(), serverHandler.get(), ctx_);
     transport->setCongestionControllerFactory(ccFactory_);
@@ -1051,6 +1395,20 @@ class TPerfServerTransportFactory : public quic::QuicServerTransportFactory {
   }
 
  private:
+  // The ticker of a worker event base, or nullptr in saturate mode.
+  PacedTicker* FOLLY_NULLABLE pacedTicker(folly::EventBase* evb) {
+    if (pacedConfig_.objectRate == 0) {
+      return nullptr;
+    }
+    std::scoped_lock lock(pacedTickersMutex_);
+    auto& ticker = pacedTickers_[evb];
+    if (!ticker) {
+      ticker = std::make_unique<PacedTicker>(
+          evb, pacedConfig_.objectRate, summaryStats_);
+    }
+    return ticker.get();
+  }
+
   void setPacingObserver(
       std::shared_ptr<FileQLogger>& qlogger,
       quic::QuicServerTransport* transport,
@@ -1085,6 +1443,11 @@ class TPerfServerTransportFactory : public quic::QuicServerTransportFactory {
   std::shared_ptr<const fizz::server::FizzServerContext> ctx_;
   std::shared_ptr<quic::CongestionControllerFactory> ccFactory_;
   quic::BatchWriterFactoryOverride batchWriterFactoryOverride_;
+  TPerfPacedConfig pacedConfig_;
+  std::shared_ptr<TPerfServerSummaryStats> summaryStats_;
+  std::unique_ptr<folly::IOBuf> objectPayload_;
+  std::mutex pacedTickersMutex_;
+  std::map<folly::EventBase*, std::unique_ptr<PacedTicker>> pacedTickers_;
 };
 
 TPerfServer::TPerfServer(
@@ -1119,7 +1482,8 @@ TPerfServer::TPerfServer(
     std::string qloggerPath,
     const std::string& pacingObserver,
     DoneCallback* doneCallback,
-    StaticCwndConfig staticCwndConfig)
+    StaticCwndConfig staticCwndConfig,
+    TPerfPacedConfig pacedConfig)
     : host_(std::move(host)),
       port_(port),
       writeStats_(std::make_shared<TPerfWriteStats>()),
@@ -1140,7 +1504,9 @@ TPerfServer::TPerfServer(
       numServerWorkers_(numServerWorkers),
       burstDeadlineMs_(burstDeadlineMs),
       maxPacingRate_(maxPacingRate),
-      udpGsoZerocopyConfig_(udpGsoZerocopyConfig) {
+      udpGsoZerocopyConfig_(udpGsoZerocopyConfig),
+      pacedConfig_(pacedConfig),
+      summaryStats_(std::make_shared<TPerfServerSummaryStats>()) {
   fizz::Error err;
   FIZZ_THROW_ON_ERROR(fizz::CryptoUtils::init(err), err);
   eventBase_.setName("tperf_server");
@@ -1234,7 +1600,25 @@ TPerfServer::TPerfServer(
           doneCallback,
           serverCtx,
           ccFactory,
-          batchWriterFactoryOverride_));
+          batchWriterFactoryOverride_,
+          pacedConfig_,
+          summaryStats_));
+}
+
+std::string TPerfServer::summaryLine() const {
+  const bool paced = pacedConfig_.objectRate > 0;
+  auto line = fmt::format(
+      "tperf_server_summary stack=mvfst mode={} conns={}",
+      paced ? "paced" : "saturate",
+      summaryStats_->connsAccepted.load(std::memory_order_relaxed));
+  if (paced) {
+    line += fmt::format(
+        " objects_sent={} objects_dropped={} late_ticks={}",
+        summaryStats_->objectsSent.load(std::memory_order_relaxed),
+        summaryStats_->objectsDropped.load(std::memory_order_relaxed),
+        summaryStats_->lateTicks.load(std::memory_order_relaxed));
+  }
+  return line;
 }
 
 void TPerfServer::start() {

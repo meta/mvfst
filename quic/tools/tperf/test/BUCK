@@ -54,3 +54,38 @@ mvfst_cpp_test(
         "fbsource//xplat/quic/tools/tperf:tperf_server",
     ],
 )
+
+mvfst_cpp_test(
+    name = "TperfMoqTest",
+    srcs = [
+        "TperfMoqTest.cpp",
+    ],
+    deps = [
+        "fbsource//xplat/folly/portability:gtest",
+        "fbsource//xplat/quic/tools/tperf:tperf_moq",
+    ],
+)
+
+# Runs the tperf binary as a server and a client on loopback, and the client
+# against a scripted mvfst server.
+mvfst_cpp_test(
+    name = "TperfBinaryTest",
+    srcs = [
+        "TperfBinaryTest.cpp",
+    ],
+    env = {
+        "TPERF_BIN": "$(location fbsource//xplat/quic/tools/tperf:tperf)",
+    },
+    # folly::Subprocess and the process-control signals require POSIX.
+    target_compatible_with = select({
+        "DEFAULT": [],
+        "ovr_config//os:windows": ["ovr_config//:none"],
+    }),
+    deps = [
+        "fbsource//xplat/folly:subprocess",
+        "fbsource//xplat/folly/io:iobuf",
+        "fbsource//xplat/folly/portability:gtest",
+        "fbsource//xplat/quic/common/test:test_utils",
+        "fbsource//xplat/quic/server:server",
+    ],
+)

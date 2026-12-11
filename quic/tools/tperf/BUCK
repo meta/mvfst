@@ -27,6 +27,7 @@ mvfst_cpp_library(
         "fbsource//xplat/folly/stats:histogram",
         "fbsource//xplat/quic/client:client",
         "fbsource//xplat/quic/common/events:folly_eventbase",
+        ":tperf_moq",
     ],
 )
 
@@ -49,6 +50,20 @@ mvfst_cpp_library(
 )
 
 mvfst_cpp_library(
+    name = "tperf_moq",
+    srcs = [
+        "TperfMoq.cpp",
+    ],
+    headers = [
+        "TperfMoq.h",
+    ],
+    exported_deps = [
+        "fbsource//xplat/folly:function",
+        "fbsource//xplat/folly:range",
+    ],
+)
+
+mvfst_cpp_library(
     name = "tperf_server",
     srcs = [
         "TperfServer.cpp",
@@ -59,6 +74,7 @@ mvfst_cpp_library(
     deps = [
         "fbsource//xplat/fizz/crypto:utils",
         "fbsource//xplat/fizz/record:record",
+        "fbsource//xplat/folly:cpp_attributes",
         "fbsource//xplat/folly/io:iobuf",
         "fbsource//xplat/folly/stats:histogram",
         "fbsource//xplat/quic/common/test:test_utils",
@@ -66,6 +82,7 @@ mvfst_cpp_library(
         "fbsource//xplat/quic/congestion_control:server_congestion_controller_factory",
         "fbsource//xplat/quic/congestion_control:static_cwnd_congestion_controller",
         "fbsource//xplat/quic/logging/oops_logger:glog_oops_logger",
+        "fbsource//xplat/quic/priority:http_priority_queue",
         ":pacing_observer",
     ],
     exported_deps = [
@@ -77,6 +94,7 @@ mvfst_cpp_library(
         "fbsource//xplat/quic/server:accept_observer",
         "fbsource//xplat/quic/server:server",
         ":tperf_huge_page_arena",
+        ":tperf_moq",
     ],
 )
 
@@ -149,9 +167,11 @@ fb_xplat_cxx_library(
 _TPERF_DEPS = [
     ":tperf_client",
     ":tperf_knobs_patcher",
+    ":tperf_moq",
     ":tperf_server",
     ":tperf_tcp",
     "fbsource//xplat/folly/init:init",
+    "fbsource//xplat/folly/io/async:async_signal_handler",
     "fbsource//xplat/folly/portability:gflags",
     "fbsource//xplat/folly:string",
     "fbsource//xplat/quic/common:mvfst_logging",

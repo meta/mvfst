@@ -12,14 +12,26 @@
 #include <folly/stats/Histogram.h>
 #include <quic/client/QuicClientTransport.h>
 #include <quic/common/events/FollyQuicEventBase.h>
+#include <quic/tools/tperf/TperfMoq.h>
+
+#include <chrono>
+#include <memory>
+#include <optional>
+#include <vector>
 
 namespace quic::tperf {
 
-class TPerfClient : public quic::QuicSocket::ConnectionSetupCallback,
-                    public quic::QuicSocket::ConnectionCallback,
-                    public quic::QuicSocket::ReadCallback,
-                    public quic::QuicSocket::WriteCallback,
-                    public folly::HHWheelTimer::Callback {
+// What the client is told about the load. --num_streams, --object_rate and
+// --object_size are the server's values, which the harness gives to both.
+struct TPerfClientLoad {
+  uint32_t numConns{1};
+  // Reported as streams_per_conn.
+  uint32_t numStreams{1};
+  // With an object rate above 0 the client reads every stream as objects.
+  TPerfPacedConfig paced;
+};
+
+class TPerfClient : public folly::HHWheelTimer::Callback {
  public:
   TPerfClient(
       std::string host,
@@ -39,47 +51,44 @@ class TPerfClient : public quic::QuicSocket::ConnectionSetupCallback,
       uint32_t maxAckReceiveTimestampsToSend,
       bool useL4sEcn,
       bool readEcn,
-      uint32_t dscp);
-  ~TPerfClient() override = default;
+      uint32_t dscp,
+      TPerfClientLoad load = TPerfClientLoad());
+  ~TPerfClient() override;
 
   void timeoutExpired() noexcept override;
 
   void callbackCanceled() noexcept override {}
 
-  void readAvailable(quic::StreamId streamId) noexcept override;
-  void readError(
-      quic::StreamId /*streamId*/,
-      QuicError
-      /*error*/) noexcept override;
-  void onNewBidirectionalStream(quic::StreamId id) noexcept override;
-  void onNewUnidirectionalStream(quic::StreamId id) noexcept override;
-  void onTransportReady() noexcept override;
-  void onStopSending(
-      quic::StreamId id,
-      quic::ApplicationErrorCode /*error*/) noexcept override;
-  void onConnectionEnd() noexcept override;
-  void onConnectionSetupError(QuicError error) noexcept override;
-  void onConnectionError(QuicError error) noexcept override;
-  void onStreamWriteReady(quic::StreamId id, uint64_t maxToSend) noexcept
-      override;
-  void onStreamWriteError(quic::StreamId id, QuicError error) noexcept override;
-
   void start();
 
  private:
+  class Connection;
+
+  std::shared_ptr<quic::QuicClientTransport> makeTransport(
+      const quic::SocketAddress& addr);
+  void onStreamOpened();
+  void onConnectionDone();
+  void readObjects(PacedStreamReader& reader, const folly::IOBuf& data);
+  void recordFinishedStream(uint64_t bytes);
+  void printSummary();
+
   bool timerScheduled_{false};
+  bool summaryPrinted_{false};
   std::string host_;
   uint16_t port_;
-  std::shared_ptr<quic::QuicClientTransport> quicClient_;
+  TPerfClientLoad load_;
+  std::vector<std::unique_ptr<Connection>> conns_;
   folly::EventBase fEvb_;
   std::shared_ptr<FollyQuicEventBase> qEvb_;
-  uint64_t receivedBytes_{0};
-  uint64_t receivedStreams_{0};
-  std::map<quic::StreamId, uint64_t> bytesPerStream_;
   folly::Histogram<uint64_t> bytesPerStreamHistogram_{
       1024,
       0,
       1024 * 1024 * 1024};
+  // Paced mode: objects read to their last byte, and their latencies.
+  uint64_t objects_{0};
+  // Paced mode: bad objects of the streams that have ended.
+  uint64_t badObjects_{0};
+  std::vector<uint64_t> latencySamplesUs_;
   std::chrono::seconds duration_;
   uint64_t window_;
   bool autotuneWindow_{false};

@@ -9,8 +9,11 @@
 
 #include <folly/String.h>
 #include <folly/init/Init.h>
+#include <folly/io/async/AsyncSignalHandler.h>
 #include <folly/portability/GFlags.h>
 
+#include <csignal>
+#include <cstdio>
 #include <string_view>
 
 #ifdef __linux__
@@ -25,6 +28,7 @@
 
 #include <quic/tools/tperf/TperfClient.h>
 #include <quic/tools/tperf/TperfKnobsPatcher.h>
+#include <quic/tools/tperf/TperfMoq.h>
 #include <quic/tools/tperf/TperfServer.h>
 #include <quic/tools/tperf/TperfTcp.h>
 
@@ -67,12 +71,36 @@ DEFINE_uint32(
     max_cwnd_mss,
     quic::kLargeMaxCwndInMss,
     "Max cwnd in the unit of mss");
-DEFINE_uint32(num_streams, 1, "Number of streams to send on simultaneously");
+DEFINE_uint32(
+    num_streams,
+    1,
+    "Number of streams to send on simultaneously. The client reports it as "
+    "streams_per_conn, so give it the server's value.");
 DEFINE_uint64(
     bytes_per_stream,
     0,
     "Maximum number of bytes per stream. "
     "0 (the default) means the stream lives for the whole duration of the test.");
+DEFINE_uint32(
+    num_conns,
+    1,
+    "Client: number of connections to open to the server, each a normal tperf "
+    "connection read to completion.");
+DEFINE_uint32(
+    object_rate,
+    0,
+    "Objects per second written to every data stream (paced mode). 0 (the "
+    "default) writes as fast as possible (saturate mode). Give client and "
+    "server the same value: the client reads objects only when it is above 0. "
+    "Each object carries its send time from the server's CLOCK_MONOTONIC and "
+    "the client reports latency against its own, which is only valid when "
+    "client and server run on the same host.");
+DEFINE_uint32(
+    object_size,
+    quic::tperf::kDefaultObjectSize,
+    "Bytes per object in paced mode, including its 16-byte header. Give "
+    "client and server the same value: the client counts an object of another "
+    "size in bad_objects.");
 DEFINE_string(
     pacing_observer,
     "std::nullopt",
@@ -286,6 +314,28 @@ void maybePinToCpu(std::string_view mode) {
 #endif
 }
 
+// Prints the server's summary line when the harness stops the server, then
+// lets the signal end the process as it did before.
+class ServerSummaryOnSignal : public folly::AsyncSignalHandler {
+ public:
+  explicit ServerSummaryOnSignal(TPerfServer& server)
+      : folly::AsyncSignalHandler(&server.getEventBase()), server_(server) {
+    registerSignalHandler(SIGINT);
+    registerSignalHandler(SIGTERM);
+  }
+
+  void signalReceived(int signum) noexcept override {
+    fmt::print("{}\n", server_.summaryLine());
+    std::fflush(stdout);
+    unregisterSignalHandler(signum);
+    std::signal(signum, SIG_DFL);
+    std::raise(signum);
+  }
+
+ private:
+  TPerfServer& server_;
+};
+
 } // namespace
 
 } // namespace quic::tperf
@@ -337,7 +387,20 @@ int main(int argc, char* argv[]) {
     MVLOG_ERROR << ex.what();
     return 1;
   }
+  if (FLAGS_object_rate > 0 && FLAGS_object_size < kObjectHeaderBytes) {
+    MVLOG_ERROR << "object_size must be at least " << kObjectHeaderBytes
+                << " bytes, the size of the object header";
+    return 1;
+  }
   if (FLAGS_mode == "server") {
+    if (FLAGS_num_conns != 1) {
+      MVLOG_ERROR << "num_conns option is client only";
+      return 1;
+    }
+    if (FLAGS_object_rate > 0 && FLAGS_burst_deadline_ms > 0) {
+      MVLOG_ERROR << "object_rate and burst_deadline_ms cannot be combined";
+      return 1;
+    }
     if (transportMode == TperfTransportMode::Tcp) {
       TPerfTcpServer server(
           TPerfTcpServerConfig{
@@ -430,7 +493,12 @@ int main(int argc, char* argv[]) {
         FLAGS_pacing_observer,
         nullptr, // DoneCallback
         TPerfServer::StaticCwndConfig(
-            FLAGS_static_cwnd_bytes, FLAGS_pacer_interval_source));
+            FLAGS_static_cwnd_bytes, FLAGS_pacer_interval_source),
+        TPerfPacedConfig{
+            .objectRate = FLAGS_object_rate,
+            .objectSize = FLAGS_object_size,
+        });
+    ServerSummaryOnSignal summaryOnSignal(server);
     server.start();
   } else if (FLAGS_mode == "client") {
     if (transportMode == TperfTransportMode::Tcp) {
@@ -443,12 +511,12 @@ int main(int argc, char* argv[]) {
       client.start();
       return 0;
     }
-    if (FLAGS_num_streams != 1) {
-      MVLOG_ERROR << "num_streams option is server only";
-      return 1;
-    }
     if (FLAGS_bytes_per_stream != 0) {
       MVLOG_ERROR << "bytes_per_stream option is server only";
+      return 1;
+    }
+    if (FLAGS_num_conns == 0) {
+      MVLOG_ERROR << "num_conns must be at least 1";
       return 1;
     }
     TPerfClient client(
@@ -469,7 +537,16 @@ int main(int argc, char* argv[]) {
         FLAGS_max_ack_receive_timestamps_to_send,
         FLAGS_use_l4s_ecn,
         FLAGS_read_ecn,
-        FLAGS_dscp);
+        FLAGS_dscp,
+        TPerfClientLoad{
+            .numConns = FLAGS_num_conns,
+            .numStreams = FLAGS_num_streams,
+            .paced =
+                {
+                    .objectRate = FLAGS_object_rate,
+                    .objectSize = FLAGS_object_size,
+                },
+        });
     client.start();
   } else {
     MVLOG_ERROR << "Unknown mode " << FLAGS_mode;
