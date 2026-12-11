@@ -5738,6 +5738,20 @@ TEST_F(QuicTransportImplTestBase, GetConnectionStatsReportsBbrAndCubicStats) {
   }
 }
 
+TEST_F(QuicTransportImplTestBase, DatagramSizeLimitBoundaries) {
+  EXPECT_EQ(transport->getDatagramSizeLimit(), 0);
+
+  auto& conn = transport->getConnectionState();
+  conn.datagramState.maxWriteFrameSize = kMaxDatagramPacketOverhead - 1;
+  EXPECT_EQ(transport->getDatagramSizeLimit(), 0);
+
+  conn.datagramState.maxWriteFrameSize = kMaxDatagramPacketOverhead;
+  EXPECT_EQ(transport->getDatagramSizeLimit(), 0);
+
+  conn.datagramState.maxWriteFrameSize = kMaxDatagramPacketOverhead + 1;
+  EXPECT_EQ(transport->getDatagramSizeLimit(), 1);
+}
+
 TEST_F(QuicTransportImplTestBase, DatagramCallbackDatagramAvailable) {
   NiceMock<MockDatagramCallback> datagramCb;
   transport->enableDatagram();
