@@ -46,6 +46,7 @@ use crate::LossRecoveryRules;
 use crate::Release;
 use crate::SendOrder;
 use crate::Stop;
+use crate::ThrottleBucket;
 use crate::TransportConfig;
 use crate::TxLimits;
 use crate::TxOutcome;
@@ -55,8 +56,10 @@ use crate::cc::bbr3::State;
 use crate::cc::bbr3::tests::up_and_idle;
 use crate::cc::bbr3::tests::up_and_idle_at;
 use crate::config::TransportConfigBuilder;
+use crate::pacer::BurstProgram;
 use crate::pacer::Bursts;
 use crate::pacer::Pacer;
+use crate::pacer::PacingUnavailable;
 use crate::recovery::Space;
 use crate::testing::Loss;
 use crate::testing::Pair;
@@ -1346,6 +1349,451 @@ fn probe_datagrams_take_no_pacing_tokens() {
     // own, the credit's and one more, debited once each.
     assert_eq!(sizes(&runs), [2, burst, burst], "{outcome:?}");
     assert_eq!(outcome.stop, Stop::Pacing(pto + t));
+}
+
+/// Makes `wakes` attempts by the client, the first `from` after the pair's time and each later
+/// one at the previous one's pacing stop, and returns the bytes each sent and its stop as an
+/// offset from the pair's time. Each pair takes its epoch from the real clock, so only such
+/// offsets compare across pairs.
+fn paced_wakes(pair: &mut Pair, from: Duration, wakes: usize) -> Vec<(u32, Duration)> {
+    let start = pair.now;
+    let mut now = start + from;
+    (0..wakes)
+        .map(|_| {
+            let (outcome, _) = attempt_runs(pair, now);
+            let Stop::Pacing(next) = outcome.stop else {
+                panic!("not paced: {outcome:?}");
+            };
+            now = next;
+            (outcome.bytes, next - start)
+        })
+        .collect()
+}
+
+/// Returns the bytes per second of the wakes after the first: each sends a run that its stop
+/// ends.
+fn paced_rate(wakes: &[(u32, Duration)]) -> u128 {
+    let bytes: u128 = wakes[1..].iter().map(|&(bytes, _)| u128::from(bytes)).sum();
+    let span = wakes[wakes.len() - 1].1 - wakes[0].1;
+    bytes * 1_000_000_000 / span.as_nanos()
+}
+
+/// Returns the bytes and the spacing of the last of `wakes`.
+fn last_run(wakes: &[(u32, Duration)]) -> (u32, Duration) {
+    let [.., before, last] = wakes else {
+        panic!("fewer than two wakes");
+    };
+    (last.0, last.1 - before.1)
+}
+
+#[test]
+fn a_pacing_cap_below_the_controllers_rate_slows_the_releases_and_one_above_does_not() {
+    let mut pair = backlogged(|c| c, 150_000);
+    let conn = pair.client.conn();
+    let rate = conn.cc.pacing_rate(conn.recovery.rtt().smoothed()).get();
+    let uncapped = paced_wakes(&mut pair, Duration::ZERO, 6);
+    assert!(paced_rate(&uncapped).abs_diff(u128::from(rate)) * 100 <= u128::from(rate));
+    // Twice the controller's rate: exactly the uncapped releases.
+    let mut pair = backlogged(|c| c, 150_000);
+    let conn = pair.client.conn_mut();
+    assert_eq!(conn.set_pacing_cap(NonZeroU64::new(2 * rate)), Ok(()));
+    assert_eq!(paced_wakes(&mut pair, Duration::ZERO, 6), uncapped);
+    // A quarter of it: a quarter of the bytes per second.
+    let mut pair = backlogged(|c| c, 150_000);
+    let conn = pair.client.conn_mut();
+    assert_eq!(conn.set_pacing_cap(NonZeroU64::new(rate / 4)), Ok(()));
+    let capped = paced_wakes(&mut pair, Duration::ZERO, 6);
+    let quarter = u128::from(rate / 4);
+    assert!(
+        paced_rate(&capped).abs_diff(quarter) * 100 <= quarter,
+        "{} B/s with a cap of {quarter} B/s",
+        paced_rate(&capped)
+    );
+    // Without the cap the runs are the uncapped ones again, after the capped run's time.
+    let conn = pair.client.conn_mut();
+    assert_eq!(conn.set_pacing_cap(None), Ok(()));
+    let after = paced_wakes(&mut pair, capped[capped.len() - 1].1, 4);
+    assert_eq!(last_run(&after), last_run(&uncapped));
+}
+
+/// Returns `outcome` with its times moved `by` later.
+fn later(outcome: TxOutcome, by: Duration) -> TxOutcome {
+    let stop = match outcome.stop {
+        Stop::Pacing(at) => Stop::Pacing(at + by),
+        stop => stop,
+    };
+    TxOutcome {
+        stop,
+        pacing_at: outcome.pacing_at.map(|at| at + by),
+        ahead: outcome.ahead.map(|at| at + by),
+        ..outcome
+    }
+}
+
+#[test]
+fn a_connection_without_pacing_refuses_a_cap_and_a_program_and_does_not_change() {
+    let unpaced = |c: TransportConfigBuilder| c.pacing(false);
+    let mut pair = backlogged(unpaced, 100_000);
+    let conn = pair.client.conn_mut();
+    #[cfg(debug_assertions)]
+    let before = conn.digest();
+    let program = BurstProgram::new(1_000_000, 10_000, 1, 28, 100_000).unwrap();
+    let refused = Err(PacingUnavailable);
+    assert_eq!(conn.set_pacing_cap(NonZeroU64::new(10_000)), refused);
+    assert_eq!(conn.set_pacing_cap(None), refused);
+    assert_eq!(conn.set_burst_program(Some(program)), refused);
+    assert_eq!(conn.set_burst_program(None), refused);
+    #[cfg(debug_assertions)]
+    assert_eq!(conn.digest(), before);
+    // The next attempt is the one of a twin without the calls, at the same offset from the twin's
+    // own epoch; the outcome's times are compared moved by the difference of the epochs.
+    let now = pair.now;
+    let (outcome, runs) = attempt_runs(&mut pair, now);
+    let mut twin = backlogged(unpaced, 100_000);
+    let twin_now = twin.now;
+    let (twin_outcome, twin_runs) = attempt_runs(&mut twin, twin_now);
+    assert_eq!(later(outcome, twin_now - now), twin_outcome);
+    let datagrams = |runs: &[Vec<SentDatagram>]| -> Vec<_> {
+        runs.iter()
+            .flatten()
+            .map(|datagram| (datagram.meta, datagram.data.len()))
+            .collect()
+    };
+    assert_eq!(datagrams(&runs), datagrams(&twin_runs));
+}
+
+#[test]
+fn a_burst_program_charges_probe_datagrams_and_not_ack_only_ones() {
+    let mut pair = backlogged(|c| c, 100_000);
+    let conn = pair.client.conn_mut();
+    // A ceiling above any rate and a balance the test does not use up, refilled at 1 B/s.
+    let program = BurstProgram::new(u64::MAX, 1_000_000, 1, 28, 1).unwrap();
+    assert_eq!(conn.set_burst_program(Some(program)), Ok(()));
+    let balance = |pair: &Pair| pair.client.conn().pacer.balance().unwrap();
+    let now = pair.now;
+    attempt_runs(&mut pair, now);
+    // An ACK-only datagram leaves the balance as it was.
+    let before = balance(&pair);
+    from_server(&mut pair, now, &[&[Frame::Ping], &[Frame::Ping]]);
+    let (ack, _) = attempt_runs(&mut pair, now);
+    assert_eq!(ack.datagrams, 1, "{ack:?}");
+    assert_eq!(balance(&pair), before);
+    // The PTO's two probes, which carry data, are charged their bytes and the overhead.
+    let conn = pair.client.conn_mut();
+    let pto = conn.next_deadline().unwrap();
+    conn.on_deadline(pto, None);
+    assert_eq!(conn.recovery.probes_due(Space::Data), 2);
+    let (before, refilled) = balance(&pair);
+    let mut sink = VecSink::new(1500);
+    let probes = TxLimits {
+        max_segments: 2,
+        ..limits(pto)
+    };
+    let conn = pair.client.conn_mut();
+    let outcome = conn.poll_transmit(&probes, &mut sink, &mut InlineSealer, None);
+    assert_eq!(outcome.datagrams, 2, "{outcome:?}");
+    let charged: usize = sink.take().iter().map(|d| d.data.len() + 28).sum();
+    let (after, at) = balance(&pair);
+    let refill = (at.unwrap() - refilled.unwrap()).as_nanos() as i128;
+    assert_eq!(after, before + refill - charged as i128 * 1_000_000_000);
+}
+
+#[test]
+fn a_burst_program_charges_the_datagrams_bbr3_sends_before_it_paces() {
+    // BBR3 sends its initial window unpaced; the program charges it all the same.
+    let bbr3 = config(|c| c.congestion_control(CongestionControl::Bbr3).pacing(true));
+    let (_, mut pair) = handshake(setup(bbr3).pair());
+    pair.run(pair.now + RTT);
+    let conn = pair.client.conn_mut();
+    assert!(!conn.cc.pacing_ready());
+    let program = BurstProgram::new(u64::MAX, 1_000_000, 1, 28, 1).unwrap();
+    assert_eq!(conn.set_burst_program(Some(program)), Ok(()));
+    let id = conn.open_stream(Dir::Uni, ORDER).unwrap();
+    let mut data = Bytes::from(pattern(100_000));
+    conn.stream(id).unwrap().send(&mut data).unwrap();
+    let now = pair.now;
+    let (outcome, runs) = attempt_runs(&mut pair, now);
+    assert_eq!(outcome.stop, Stop::Cwnd, "{outcome:?}");
+    let charged: usize = runs.iter().flatten().map(|d| d.data.len() + 28).sum();
+    let (balance, _) = pair.client.conn().pacer.balance().unwrap();
+    assert_eq!(balance, (1_000_000 - charged as i128) * 1_000_000_000);
+}
+
+/// Returns `backlogged`'s pair, paced if `paced`, whose client has a throttle bucket of `rate`
+/// B/s and `burst` B holding `tokens` at the pair's time.
+fn throttled(paced: bool, rate: u64, tokens: u64, burst: u64) -> Pair {
+    let mut pair = backlogged(|c| c.pacing(paced), 150_000);
+    let at = pair.now;
+    let bucket = ThrottleBucket {
+        rate,
+        tokens,
+        at,
+        burst,
+    };
+    pair.client.conn_mut().set_throttle_bucket(Some(bucket));
+    pair
+}
+
+/// Makes attempts by the client at `now` until one stops for anything but a full batch, and
+/// returns the datagrams they sent and the last outcome.
+fn until_stopped(pair: &mut Pair, now: Instant) -> (u16, TxOutcome) {
+    let mut sent = 0;
+    loop {
+        let (outcome, _) = attempt_runs(pair, now);
+        sent += outcome.datagrams;
+        if outcome.stop != Stop::BatchFull {
+            return (sent, outcome);
+        }
+    }
+}
+
+#[test]
+fn a_throttle_bucket_lets_an_attempt_send_its_level_rounded_up_to_a_datagram() {
+    // 10,000 B at the start and 1,000,000 B/s: 15,000 B 5 ms later, 12.5 datagrams of 1,200 B.
+    let mut pair = throttled(false, 1_000_000, 10_000, 100_000);
+    let now = pair.now + Duration::from_millis(5);
+    let (outcome, _) = attempt_runs(&mut pair, now);
+    assert_eq!(
+        (outcome.datagrams, outcome.bytes),
+        (13, 15_600),
+        "{outcome:?}"
+    );
+    // The level is then -600 B, above 0 again 600 µs and a nanosecond later.
+    let refill = now + Duration::from_nanos(600_001);
+    assert_eq!(
+        (outcome.stop, outcome.pacing_at),
+        (Stop::Pacing(refill), Some(refill))
+    );
+    // In a paced run too: 3,000 B are two and a half datagrams, and at 1,000 B/s the 600 B
+    // short take 600 ms.
+    let mut pair = throttled(true, 1_000, 3_000, 100_000);
+    let now = pair.now;
+    let (outcome, _) = attempt_runs(&mut pair, now);
+    let refill = now + Duration::from_nanos(600_000_001);
+    assert_eq!(
+        (outcome.datagrams, outcome.stop),
+        (3, Stop::Pacing(refill)),
+        "{outcome:?}"
+    );
+    // With the level above the window's room, the window binds.
+    let mut pair = throttled(false, 1_000_000, 1_000_000, 1_000_000);
+    let now = pair.now;
+    let (sent, last) = until_stopped(&mut pair, now);
+    assert_eq!((sent, last.stop, last.pacing_at), (100, Stop::Cwnd, None));
+    // After a long idle the level is the burst, 6,000 B, five datagrams.
+    let mut pair = throttled(false, 1_000_000, 0, 6_000);
+    let now = pair.now + Duration::from_secs(1);
+    let (outcome, _) = attempt_runs(&mut pair, now);
+    assert_eq!(outcome.datagrams, 5, "{outcome:?}");
+}
+
+#[test]
+fn a_throttle_bucket_that_never_refills_refuses_data_without_a_wake() {
+    // At 0 B/s the level stays at -200 B after the first datagram, and the connection waits for
+    // new input.
+    let mut pair = throttled(false, 0, 1_000, 100_000);
+    let now = pair.now;
+    let (outcome, _) = attempt_runs(&mut pair, now);
+    assert_eq!(
+        (outcome.datagrams, outcome.stop, outcome.pacing_at),
+        (1, Stop::Idle, None),
+        "{outcome:?}"
+    );
+    // With a burst of 0 the level is never above 0, however long the bucket fills.
+    let mut pair = throttled(false, 1_000_000, 0, 0);
+    let now = pair.now + Duration::from_secs(1);
+    let (outcome, _) = attempt_runs(&mut pair, now);
+    assert_eq!(
+        (outcome.datagrams, outcome.stop, outcome.pacing_at),
+        (0, Stop::Idle, None),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_throttle_bucket_falls_by_each_sealed_datagram_and_ack_only_ones_still_go() {
+    let mut pair = throttled(false, 1_000, 2_000, 100_000);
+    let now = pair.now;
+    let level = |pair: &Pair| pair.client.conn().throttle_level().unwrap().0 / 1_000_000_000;
+    let one = TxLimits {
+        max_segments: 1,
+        ..limits(now)
+    };
+    // One datagram per attempt, with no time to refill: 2,000 B pay for two.
+    for expected in [800, -400] {
+        let conn = pair.client.conn_mut();
+        let outcome = conn.poll_transmit(&one, &mut VecSink::new(1500), &mut InlineSealer, None);
+        assert_eq!(outcome.bytes, 1200, "{outcome:?}");
+        assert_eq!(level(&pair), expected);
+    }
+    // At or below 0, data does not start, but an ACK-only datagram goes, and is subtracted too.
+    from_server(&mut pair, now, &[&[Frame::Ping], &[Frame::Ping]]);
+    let (ack, _) = attempt_runs(&mut pair, now);
+    assert_eq!(ack.datagrams, 1, "{ack:?}");
+    assert_eq!(level(&pair), -400 - i128::from(ack.bytes));
+    assert!(matches!(ack.stop, Stop::Pacing(_)), "{ack:?}");
+}
+
+#[test]
+fn a_throttle_bucket_refills_and_an_attempt_before_then_changes_nothing() {
+    let mut pair = throttled(false, 1_000_000, 1_000, 100_000);
+    let now = pair.now;
+    let (first, _) = attempt_runs(&mut pair, now);
+    assert_eq!(first.datagrams, 1, "{first:?}");
+    // 200 B short at 1,000,000 B/s.
+    let refill = now + Duration::from_nanos(200_001);
+    assert_eq!(first.pacing_at, Some(refill));
+    #[cfg(debug_assertions)]
+    let before = pair.client.conn().digest();
+    let (early, _) = attempt_runs(&mut pair, refill - Duration::from_nanos(1));
+    assert_eq!((early.datagrams, early.stop), (0, Stop::Pacing(refill)));
+    #[cfg(debug_assertions)]
+    assert_eq!(pair.client.conn().digest(), before);
+    let (due, _) = attempt_runs(&mut pair, refill);
+    assert_eq!(due.datagrams, 1, "{due:?}");
+}
+
+#[test]
+fn a_throttle_bucket_turned_off_stops_limiting() {
+    let mut pair = throttled(false, 1_000, 1_000, 100_000);
+    let now = pair.now;
+    let (first, _) = attempt_runs(&mut pair, now);
+    assert_eq!(first.datagrams, 1, "{first:?}");
+    assert!(first.pacing_at.is_some());
+    pair.client.conn_mut().set_throttle_bucket(None);
+    let (sent, last) = until_stopped(&mut pair, now);
+    assert_eq!((sent, last.stop, last.pacing_at), (99, Stop::Cwnd, None));
+}
+
+#[test]
+fn a_throttle_bucket_level_beyond_32_bits_of_bytes_lets_the_window_bind() {
+    // 4 GiB and 6,000 B: a level kept in 32 bits would wrap to 5 datagrams.
+    let level = (1 << 32) + 6_000;
+    let mut pair = throttled(false, 1_000_000, level, level);
+    let now = pair.now;
+    let (sent, last) = until_stopped(&mut pair, now);
+    assert_eq!((sent, last.stop, last.pacing_at), (100, Stop::Cwnd, None));
+}
+
+#[test]
+fn an_explained_attempt_names_an_empty_throttle_bucket_as_the_limit_and_else_the_pacer() {
+    // After one datagram the level is 200 B short, above 0 again at 1,000,000 B/s 200 µs and a
+    // nanosecond later.
+    let mut pair = throttled(false, 1_000_000, 1_000, 100_000);
+    let now = pair.now;
+    attempt_runs(&mut pair, now);
+    let refill = now + Duration::from_nanos(200_001);
+    let explain = pair.client.conn().explain_transmit(&limits(now));
+    assert_eq!(
+        (explain.stop, explain.pacing_at),
+        (Stop::Pacing(refill), Some(refill)),
+        "{explain:?}"
+    );
+    assert!(
+        explain.detail.contains("Blocked(Throttled(Some("),
+        "{explain:?}"
+    );
+    assert!(!explain.detail.contains("Pacing("), "{explain:?}");
+    // A bucket that never refills refuses data without a time.
+    let mut pair = throttled(false, 0, 1_000, 100_000);
+    let now = pair.now;
+    attempt_runs(&mut pair, now);
+    let explain = pair.client.conn().explain_transmit(&limits(now));
+    assert_eq!((explain.stop, explain.pacing_at), (Stop::Idle, None));
+    assert!(
+        explain.detail.contains("Blocked(Throttled(None))"),
+        "{explain:?}"
+    );
+    // Without a bucket, the pacer is the limit.
+    let mut pair = backlogged(|c| c, 150_000);
+    let now = pair.now;
+    let (first, _) = attempt_runs(&mut pair, now);
+    let explain = pair.client.conn().explain_transmit(&limits(now));
+    assert!(matches!(first.stop, Stop::Pacing(_)), "{first:?}");
+    assert_eq!(explain.stop, first.stop, "{explain:?}");
+    assert!(explain.detail.contains("Blocked(Pacing("), "{explain:?}");
+    assert!(!explain.detail.contains("Throttled"), "{explain:?}");
+}
+
+#[test]
+fn an_empty_throttle_bucket_holds_a_paced_connection_until_it_refills_before_the_pacers_release() {
+    let mut pair = backlogged(|c| c, 150_000);
+    let now = pair.now;
+    let (first, _) = attempt_runs(&mut pair, now);
+    let Stop::Pacing(release) = first.stop else {
+        panic!("not paced: {first:?}");
+    };
+    // At 1,000,000 B/s an empty bucket is above 0 a nanosecond later, before the pacer's
+    // release; until then it holds data ahead of the pacer.
+    let bucket = ThrottleBucket {
+        rate: 1_000_000,
+        tokens: 0,
+        at: now,
+        burst: 100_000,
+    };
+    pair.client.conn_mut().set_throttle_bucket(Some(bucket));
+    let refill = now + Duration::from_nanos(1);
+    assert!(refill < release, "{first:?}");
+    let (held, _) = attempt_runs(&mut pair, now);
+    assert_eq!(
+        (held.datagrams, held.stop, held.pacing_at),
+        (0, Stop::Pacing(refill), Some(refill)),
+        "{held:?}"
+    );
+    // Refilled, the pacer holds data until its release.
+    let (paced, _) = attempt_runs(&mut pair, refill);
+    assert_eq!(
+        (paced.datagrams, paced.stop, paced.pacing_at),
+        (0, Stop::Pacing(release), Some(release)),
+        "{paced:?}"
+    );
+    let (due, _) = attempt_runs(&mut pair, release);
+    assert!(due.datagrams > 0, "{due:?}");
+}
+
+#[test]
+fn a_throttle_bucket_bounds_bbr3s_bandwidth_and_leaves_cubics_state_as_it_was() {
+    // BBR3 on a 1,250,000 B/s link is in ProbeBW with about that bandwidth by 400 ms.
+    let bbr3 = config(|c| c.congestion_control(CongestionControl::Bbr3).pacing(true));
+    let mut config = setup(bbr3).pair();
+    config.to_server.rate = Some(1_250_000);
+    let (_, mut pair) = handshake(config);
+    pair.run(pair.now + RTT);
+    let mut bulk = Bulk::start(&mut pair, 16 << 20);
+    let until = pair.now + Duration::from_millis(400);
+    bulk.run(&mut pair, until);
+    let bw = |pair: &Pair| pair.client.conn().cc.bandwidth().unwrap();
+    assert!(bw(&pair) > 1_000_000, "{} B/s", bw(&pair));
+    // A bucket at 500,000 B/s bounds it from the next ACK on, and the pacing rate with it, at
+    // most UP's gain of 1.25 times the bound.
+    let bucket = ThrottleBucket {
+        rate: 500_000,
+        tokens: 1 << 20,
+        at: pair.now,
+        burst: 1 << 20,
+    };
+    pair.client.conn_mut().set_throttle_bucket(Some(bucket));
+    let until = pair.now + Duration::from_millis(30);
+    bulk.run(&mut pair, until);
+    assert!(bw(&pair) <= 500_000, "{} B/s", bw(&pair));
+    let conn = pair.client.conn();
+    let pacing = conn.cc.pacing_rate(conn.recovery.rtt().smoothed()).get();
+    assert!(pacing <= 625_000, "{pacing} B/s");
+    // Without the bucket, the next ACKs raise it again.
+    pair.client.conn_mut().set_throttle_bucket(None);
+    let until = pair.now + Duration::from_millis(30);
+    bulk.run(&mut pair, until);
+    assert!(bw(&pair) > 500_000, "{} B/s", bw(&pair));
+    // CUBIC's state does not change.
+    let mut pair = backlogged(|c| c.congestion_control(CongestionControl::Cubic), 0);
+    let bucket = ThrottleBucket {
+        at: pair.now,
+        ..bucket
+    };
+    let conn = pair.client.conn_mut();
+    let before = format!("{:?}", conn.cc);
+    conn.set_throttle_bucket(Some(bucket));
+    assert_eq!(format!("{:?}", conn.cc), before);
 }
 
 #[cfg(feature = "aws-lc-rs")]

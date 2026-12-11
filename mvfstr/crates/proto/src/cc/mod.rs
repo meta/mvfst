@@ -516,6 +516,15 @@ impl Cc {
         }
     }
 
+    /// Bounds BBR3's bandwidth estimate, BBR.bw, and the pacing rate it gives at `cap` bytes per
+    /// second from the next ACK on, or lifts the bound with `None`. The other controllers ignore
+    /// it.
+    pub fn set_bandwidth_cap(&mut self, cap: Option<u64>) {
+        if let Self::Bbr3(c) = self {
+            c.set_bw_cap(cap);
+        }
+    }
+
     /// Returns this controller as BBR3, for a test that built one.
     #[cfg(test)]
     pub(crate) fn bbr3(&self) -> &Bbr3 {

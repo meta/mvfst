@@ -48,6 +48,7 @@ use mvfstr_proto::Side;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
 use mvfstr_proto::TransportConfig;
+use mvfstr_proto::pacer::Pacer;
 use mvfstr_proto::streams::recv_buf::PAGE_SIZE;
 use mvfstr_proto::testing::Pair;
 use mvfstr_proto::testing::PairConfig;
@@ -148,7 +149,7 @@ const CHAIN_IDLE_CLIENT: usize = 13_837;
 /// a heap box of its own, the allocator's size class for that box, such as jemalloc's, would decide
 /// the real cost. The bound includes the 8 bytes of the hysteresis that holds a busy flow's grown
 /// sent-packet rings, the loss recovery's `drain_pn` and `busy_drain_ms`.
-const CONNECTION_INLINE: usize = 7_920;
+const CONNECTION_INLINE: usize = 7_952;
 
 /// Returns what ring adds to the heap of a connection on `side` when it is the only crypto
 /// backend: ring keeps its keys in Rust allocations, where aws-lc-rs keeps them in C.
@@ -508,7 +509,11 @@ fn the_allocator_counts_live_bytes_and_allocations_of_a_page() {
 #[test]
 fn the_inline_size_of_a_connection_is_at_most_its_bound() {
     let inline = size_of::<Connection>();
-    println!("census: a Connection takes {inline} bytes inline, bound {CONNECTION_INLINE}");
+    let pacer = size_of::<Pacer>();
+    println!(
+        "census: a Connection takes {inline} bytes inline, its Pacer {pacer} of them, bound \
+         {CONNECTION_INLINE}"
+    );
     assert!(
         inline <= CONNECTION_INLINE,
         "a Connection takes {inline} bytes inline, above the bound of {CONNECTION_INLINE}"
@@ -683,9 +688,9 @@ const BURST_CREDIT: u64 = 4 << 20;
 /// and the 256 entries that its emptied record and frame rings keep (14,336 bytes) in place of an
 /// idle server's smaller rings.
 const BURST_SERVER_CUBIC: usize = 20_674;
-/// The same with BBR3, plus its controller (904 bytes) and the 256 entries that its emptied send
+/// The same with BBR3, plus its controller (912 bytes) and the 256 entries that its emptied send
 /// snapshot ring and lost sample buffer keep (20,480 bytes).
-const BURST_SERVER_BBR3: usize = 42_058;
+const BURST_SERVER_BBR3: usize = 42_066;
 
 /// Runs (e) with `cc`, paced if it is BBR3, as BBR3 needs: on a pair connected as for (a), the
 /// server sends [`BURST`] bytes and the FIN on a unidirectional stream, the client reads them, and

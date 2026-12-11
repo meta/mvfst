@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -83,6 +84,7 @@ use crate::SlotId;
 use crate::SrcPortBlocklist;
 use crate::Stop;
 use crate::StreamReady;
+use crate::ThrottleBucket;
 use crate::Tick;
 use crate::TransportConfig;
 use crate::TxLimits;
@@ -94,6 +96,9 @@ use crate::cid::CidGenerator;
 use crate::cid::MvfstCid;
 use crate::cid::PeerCids;
 use crate::cid::parse_v2;
+use crate::pacer::BurstProgram;
+use crate::pacer::Bursts;
+use crate::pacer::Pacer;
 use crate::recovery::Space;
 use crate::recovery::test_epoch;
 use crate::sources::path::CHALLENGES;
@@ -2789,6 +2794,56 @@ fn a_validated_move_to_a_new_ip_restarts_the_configured_window_and_the_pacer() {
     // The idle server's last attempt before the move left the old window underused, which does
     // not carry over to the new one.
     assert_eq!(server.app_limited, 0);
+}
+
+#[test]
+fn a_validated_move_to_a_new_ip_keeps_the_pacing_cap_the_burst_program_and_the_bursts() {
+    let setup = Setup {
+        server_transport: TransportConfig::builder().pacing(true).build().unwrap(),
+        ..Setup::default()
+    };
+    let cap = NonZeroU64::new(20_000).unwrap();
+    let program = BurstProgram::new(30_000, 100_000, 1, 28, 10_000).unwrap();
+    let (_, _, pair) = migrate_after_congestion_in(&setup, stranger(), |server| {
+        assert_eq!(server.set_pacing_cap(Some(cap)), Ok(()));
+        assert_eq!(server.set_burst_program(Some(program)), Ok(()));
+        assert_eq!(server.set_pacing_bursts(7, 9), Ok(()));
+    });
+    let server = pair.server.conn();
+    let rate = server.cc.pacing_rate(server.recovery.rtt().smoothed());
+    assert!(rate > cap, "the new controller's {rate} B/s");
+    let bursts = Bursts {
+        granularity: server.config.pacing_granularity(),
+        min: 7,
+        max: 9,
+        credit: server.config.pacing_burst_credit(),
+    };
+    let capped = Pacer::new(server.mtu, bursts, cap);
+    let runs = |p: &Pacer| (p.burst(), p.run_time());
+    assert_eq!(runs(&server.pacer), runs(&capped));
+    assert!(server.pacer.balance().is_some());
+}
+
+#[test]
+fn a_bbr3_controller_rebuilt_on_a_move_to_a_new_ip_keeps_the_throttle_buckets_bound() {
+    let setup = Setup {
+        server_transport: TransportConfig::builder()
+            .congestion_control(CongestionControl::Bbr3)
+            .pacing(true)
+            .build()
+            .unwrap(),
+        ..Setup::default()
+    };
+    let (_, _, pair) = migrate_after_congestion_in(&setup, stranger(), |server| {
+        let bucket = ThrottleBucket {
+            rate: 50_000,
+            tokens: 0,
+            at: server.now,
+            burst: 100_000,
+        };
+        server.set_throttle_bucket(Some(bucket));
+    });
+    assert_eq!(pair.server.conn().cc.bbr3().bw_cap(), 50_000);
 }
 
 #[test]

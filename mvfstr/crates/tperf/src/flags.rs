@@ -14,6 +14,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use mvfstr_driver::RxProbe;
+use mvfstr_proto::BurstProgram;
+use mvfstr_proto::ConfigError;
 use mvfstr_proto::CongestionControl;
 use mvfstr_proto::LossRecoveryRules;
 use mvfstr_proto::recovery::RecoveryConfig;
@@ -195,6 +197,14 @@ pub struct Flags {
     pub(crate) tickets: bool,
     /// The instrumentation records the server's connections write.
     pub(crate) tap: Tap,
+    /// With `--pacing`, the cap in bytes per second the server sets on each connection's pacing
+    /// rate once it is established.
+    pub(crate) pacing_cap: Option<NonZeroU64>,
+    /// With `--pacing`, the burst program the server sets on each established connection.
+    pub(crate) burst_program: Option<BurstProgram>,
+    /// The rate in bytes per second and the burst in bytes of the throttle bucket the server sets
+    /// on each established connection, full.
+    pub(crate) signal_bucket: Option<(u64, u64)>,
 }
 
 /// The pacing tick mvfst tperf's `--pacing` sets, in µs.
@@ -254,6 +264,9 @@ impl Default for Flags {
             handshake_kind: None,
             tickets: false,
             tap: Tap::Off,
+            pacing_cap: None,
+            burst_program: None,
+            signal_bucket: None,
         }
     }
 }
@@ -297,10 +310,11 @@ impl Flags {
             }
         }
         // Only the server opens and ends streams, as in mvfst tperf, and only it takes
-        // `--tls_backend`, `--tickets`, a forward-only group, `--tap`, and a release hold, since the
-        // client never builds ahead. Only the client takes `--handshake_kind`, the handshakes it
-        // makes. The client takes `--num_streams`, `--object_rate` and `--object_size` too, with
-        // the server's values, to read what it receives and label its summary line.
+        // `--tls_backend`, `--tickets`, a forward-only group, `--tap`, a release hold, since the
+        // client never builds ahead, and the cap, program and bucket it sets on its connections.
+        // Only the client takes `--handshake_kind`, the handshakes it makes. The client takes
+        // `--num_streams`, `--object_rate` and `--object_size` too, with the server's values, to
+        // read what it receives and label its summary line.
         if flags.mode == Mode::Client {
             if flags.bytes_per_stream != 0 {
                 return Err(FlagError::ServerOnly("bytes_per_stream"));
@@ -326,6 +340,15 @@ impl Flags {
             if flags.tap != Tap::Off {
                 return Err(FlagError::ServerOnly("tap"));
             }
+            if flags.pacing_cap.is_some() {
+                return Err(FlagError::ServerOnly("pacing_cap"));
+            }
+            if flags.burst_program.is_some() {
+                return Err(FlagError::ServerOnly("burst_program"));
+            }
+            if flags.signal_bucket.is_some() {
+                return Err(FlagError::ServerOnly("signal_bucket"));
+            }
         } else if flags.num_conns != 1 {
             return Err(FlagError::ClientOnly("num_conns"));
         } else if flags.handshake_kind.is_some() {
@@ -348,6 +371,12 @@ impl Flags {
             }
             if flags.pacing_burst_credit.is_some() {
                 return Err(FlagError::NeedsPacing("pacing_burst_credit"));
+            }
+            if flags.pacing_cap.is_some() {
+                return Err(FlagError::NeedsPacing("pacing_cap"));
+            }
+            if flags.burst_program.is_some() {
+                return Err(FlagError::NeedsPacing("burst_program"));
             }
             // With a horizon an unpaced connection stamps its runs, due at once.
             if flags.txtime && horizon_us == 0 {
@@ -520,6 +549,22 @@ impl Flags {
                     _ => return Err(bad()),
                 }
             }
+            "pacing_cap" => self.pacing_cap = Some(value.parse().map_err(|_| bad())?),
+            "burst_program" => {
+                let program = burst_program(value).ok_or_else(bad)?;
+                self.burst_program = Some(program.map_err(|error| FlagError::BadBurstProgram {
+                    value: value.to_owned(),
+                    error: error.to_string(),
+                })?)
+            }
+            "signal_bucket" => {
+                self.signal_bucket = Some(
+                    value
+                        .split_once(',')
+                        .and_then(|(rate, burst)| Some((positive(rate)?, positive(burst)?)))
+                        .ok_or_else(bad)?,
+                )
+            }
             // glog's flags, which mvfst tperf needs to print its results.
             "minloglevel" | "v" => {}
             "logtostderr" => {
@@ -548,7 +593,7 @@ const BOOL_FLAGS: [&str; 12] = [
 ];
 
 /// The flags that take a value, which gflags also takes from the next argument.
-const VALUE_FLAGS: [&str; 35] = [
+const VALUE_FLAGS: [&str; 38] = [
     "mode",
     "host",
     "port",
@@ -582,9 +627,33 @@ const VALUE_FLAGS: [&str; 35] = [
     "handshakes",
     "handshake_kind",
     "tap",
+    "pacing_cap",
+    "burst_program",
+    "signal_bucket",
     "minloglevel",
     "v",
 ];
+
+/// Parses `<ceiling>,<burst_bytes>,<refill_rate>,<overhead>,<tail_rate>` and validates the
+/// program, or returns `None` if the value does not parse.
+fn burst_program(value: &str) -> Option<Result<BurstProgram, ConfigError>> {
+    let fields: Vec<u64> = value
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let [ceiling, burst_bytes, refill_rate, overhead, tail_rate] = fields[..] else {
+        return None;
+    };
+    let overhead = u16::try_from(overhead).ok()?;
+    Some(BurstProgram::new(
+        ceiling,
+        burst_bytes,
+        refill_rate,
+        overhead,
+        tail_rate,
+    ))
+}
 
 /// Parses a number other than zero.
 fn positive<T: FromStr + Default + PartialEq>(value: &str) -> Option<T> {
@@ -650,6 +719,13 @@ pub enum FlagError {
         /// The value given.
         value: String,
     },
+    /// `--burst_program` parses but the program's validation refuses it.
+    BadBurstProgram {
+        /// The value given.
+        value: String,
+        /// The validation's error.
+        error: String,
+    },
 }
 
 impl fmt::Display for FlagError {
@@ -699,6 +775,12 @@ impl fmt::Display for FlagError {
                 "--handshake_kind needs --handshakes: without it the client runs the throughput \
                  benchmark"
             ),
+            Self::BadBurstProgram { value, error } => {
+                write!(
+                    f,
+                    "illegal value '{value}' specified for flag 'burst_program': {error}"
+                )
+            }
             Self::ReleaseHoldNeedsTxtime => write!(
                 f,
                 "--release_hold_us needs --txtime: only a socket with kernel release holds runs"
@@ -776,6 +858,9 @@ mod tests {
             handshake_kind: None,
             tickets: false,
             tap: Tap::Off,
+            pacing_cap: None,
+            burst_program: None,
+            signal_bucket: None,
         };
         assert_eq!(flags, expected);
     }
@@ -911,6 +996,9 @@ mod tests {
                 handshake_kind: None,
                 tickets: false,
                 tap: Tap::Off,
+                pacing_cap: None,
+                burst_program: None,
+                signal_bucket: None,
             }
         );
         let server = parse(&[
@@ -1250,6 +1338,123 @@ mod tests {
                     value: value.to_owned(),
                 }),
                 "{arg}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_paced_server_takes_a_pacing_cap_a_burst_program_and_a_signal_bucket_in_both_forms() {
+        let program = BurstProgram::new(10_000_000, 1_000_000, 1_000, 28, 1_000_000).unwrap();
+        let expected = (
+            NonZeroU64::new(2_000_000),
+            Some(program),
+            Some((3_000_000, 100_000)),
+        );
+        let joined = parse(&[
+            "--pacing",
+            "--pacing_cap=2000000",
+            "--burst_program=10000000,1000000,1000,28,1000000",
+            "--signal_bucket=3000000,100000",
+        ])
+        .unwrap();
+        assert_eq!(
+            (
+                joined.pacing_cap,
+                joined.burst_program,
+                joined.signal_bucket
+            ),
+            expected
+        );
+        let split = parse(&[
+            "--pacing",
+            "--pacing_cap",
+            "2000000",
+            "--burst_program",
+            "10000000,1000000,1000,28,1000000",
+            "--signal_bucket",
+            "3000000,100000",
+        ])
+        .unwrap();
+        assert_eq!(
+            (split.pacing_cap, split.burst_program, split.signal_bucket),
+            expected
+        );
+        let unpaced = parse(&["--signal_bucket=3000000,100000"]).unwrap();
+        assert_eq!(
+            unpaced.signal_bucket,
+            Some((3_000_000, 100_000)),
+            "a bucket limits an unpaced connection too"
+        );
+    }
+
+    #[test]
+    fn the_cap_the_program_and_the_bucket_are_server_only_and_the_cap_and_program_need_pacing() {
+        for (arg, flag) in [
+            ("--pacing_cap=2000000", "pacing_cap"),
+            (
+                "--burst_program=10000000,1000000,1000,28,1000000",
+                "burst_program",
+            ),
+            ("--signal_bucket=3000000,100000", "signal_bucket"),
+        ] {
+            assert_eq!(
+                parse(&["--mode=client", "--pacing", arg]),
+                Err(FlagError::ServerOnly(flag)),
+                "{arg}"
+            );
+        }
+        for (arg, flag) in [
+            ("--pacing_cap=2000000", "pacing_cap"),
+            (
+                "--burst_program=10000000,1000000,1000,28,1000000",
+                "burst_program",
+            ),
+        ] {
+            assert_eq!(parse(&[arg]), Err(FlagError::NeedsPacing(flag)), "{arg}");
+        }
+    }
+
+    #[test]
+    fn a_cap_a_program_or_a_bucket_outside_its_range_is_refused() {
+        for arg in [
+            "--pacing_cap=0",
+            "--pacing_cap=fast",
+            "--burst_program=10000000,1000000,1000,28",
+            "--burst_program=10000000,1000000,1000,28,1000000,1",
+            "--burst_program=10000000,1000000,1000,65536,1000000",
+            "--signal_bucket=3000000",
+            "--signal_bucket=0,100000",
+            "--signal_bucket=3000000,0",
+        ] {
+            let (flag, value) = arg[2..].split_once('=').unwrap();
+            assert_eq!(
+                parse(&["--pacing", arg]),
+                Err(FlagError::BadValue {
+                    flag: flag.to_owned(),
+                    value: value.to_owned(),
+                }),
+                "{arg}"
+            );
+        }
+        // The program's own validation: a refill rate of 0 and a ceiling below the tail rate.
+        for (value, field) in [
+            ("10000000,1000000,0,28,1000000", "refill_rate"),
+            ("1000,1000000,1000,28,1000000", "ceiling"),
+        ] {
+            let error = parse(&["--pacing", &format!("--burst_program={value}")]).unwrap_err();
+            assert_eq!(
+                error,
+                FlagError::BadBurstProgram {
+                    value: value.to_owned(),
+                    error: format!("`{field}` is out of range"),
+                },
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "illegal value '{value}' specified for flag 'burst_program': `{field}` is out \
+                     of range"
+                )
             );
         }
     }

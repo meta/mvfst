@@ -51,7 +51,6 @@ use super::PeerParams;
 use super::RetryState;
 use super::State;
 use super::bump;
-use super::congestion_state;
 use super::key_update::KeyPhases;
 use super::key_update::ReadKey;
 use super::level_space;
@@ -373,13 +372,7 @@ impl<P: Prioritizer> Connection<P> {
         self.recovery =
             LossRecovery::new(recovery_config(&self.config), Side::Client, now, next_pn)
                 .expect("should accept the loss settings of a validated transport config");
-        (self.cc, self.pacer) = congestion_state(
-            &self.config,
-            self.mtu,
-            self.horizon,
-            &self.recovery,
-            &mut self.rng,
-        );
+        self.restart_congestion();
         let cx = self.tap_cx(now);
         self.app_limited = 0;
         if let Some(buf) = self.tap.app(tap) {

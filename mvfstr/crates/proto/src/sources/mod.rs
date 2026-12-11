@@ -529,7 +529,9 @@ impl<P: Prioritizer> Sources<P> {
     /// a walk while the stream still has what gave it its class.
     // The attempt calls this for the active sources of every packet it builds. `#[inline]` here
     // and on `fill_from` puts a copy of both into the attempt's codegen unit, so LLVM can inline
-    // them however rustc partitions the crate that instantiates the attempt.
+    // them however rustc partitions the crate that instantiates the attempt. The Control arm
+    // lends `admit` to its two sources, which costs the attempt less stack traffic than copies of
+    // the closure there do.
     #[inline]
     pub(crate) fn fill(
         &mut self,
@@ -553,7 +555,7 @@ impl<P: Prioritizer> Sources<P> {
                 fill_from(&mut ControlSource(&mut self.streams), w, cx, &admit);
                 fill_from(&mut self.cids, w, cx, &admit);
                 if self.new_token.is_pending() {
-                    fill_new_token(&mut self.new_token, w, cx, admit);
+                    fill_new_token(&mut self.new_token, w, cx, admit(Class::Control));
                 }
             }
             SourceId::Probe => fill_from(&mut self.probe, w, cx, admit),
@@ -942,17 +944,20 @@ fn fill_from<S: FrameSource>(
     }
 }
 
-/// Joins the pending NEW_TOKEN frame to the packet as [`fill_from`] does. It stays out of every
-/// packet's fill, since a server sends one per connection.
+/// Joins the pending NEW_TOKEN frame to the packet as [`fill_from`] does, if `admitted`, the
+/// verdict on its class, Control. It stays out of every packet's fill, since a server sends one
+/// per connection.
+// It takes the verdict rather than the closure: a closure passed to an out-of-line call is copied
+// to the stack ahead of every fill, though this call runs once per connection.
 #[cold]
 #[inline(never)]
 fn fill_new_token(
     source: &mut NewTokenSource,
     w: &mut PacketWriter<'_>,
     cx: &mut SendCx<'_>,
-    admit: impl Fn(Class) -> bool,
+    admitted: bool,
 ) {
-    fill_from(source, w, cx, admit);
+    fill_from(source, w, cx, |_| admitted);
 }
 
 #[cfg(test)]
@@ -2247,6 +2252,62 @@ mod tests {
                 "{space:?}"
             );
         }
+    }
+
+    /// Fills a 1-RTT packet from the Control source, admitting the classes `admit` accepts, and
+    /// returns the records of what it wrote and how many sources it polled.
+    fn fill_control(
+        sources: &mut Sources,
+        admit: impl Fn(Class) -> bool + Copy,
+    ) -> (Vec<SentFrame>, u64) {
+        let mut sent = Vec::new();
+        let mut buf = vec![0; 1_200];
+        let header = HeaderSpec::OneRtt {
+            dcid: ConnectionId::new(&[1; 8]).unwrap(),
+            spin: false,
+            key_phase: false,
+        };
+        let mut w = PacketWriter::new(&mut buf, header, 0, 4, TAG_LEN).unwrap();
+        let mut cx = SendCx {
+            now: test_epoch(),
+            release: test_epoch(),
+            space: Space::Data,
+            path: crate::PathId(0),
+            probes_due: 0,
+            ack_delay_exponent: 3,
+            packet: PacketCx::default(),
+            sent: &mut sent,
+        };
+        source_polls::reset();
+        sources.fill(SourceId::Control, &mut w, &mut cx, admit, None);
+        let polls = source_polls::read();
+        (sent, polls)
+    }
+
+    #[test]
+    fn a_pending_new_token_joins_only_a_packet_that_admits_control_frames() {
+        let record = SentFrame::Control {
+            kind: ControlKind::NewToken,
+            key: 0,
+            value: 0,
+        };
+        let refuse = |class: Class| class != Class::Control;
+        let mut idle = sources(server_streams(TransportParameters::default()));
+        let (_, idle_polls) = fill_control(&mut idle, refuse);
+        let mut sources = sources(server_streams(TransportParameters::default()));
+        sources.new_token.send(Box::new([7; 60]));
+        // Refused, the frame stays pending, and the NEW_TOKEN source is polled once all the same.
+        let (sent, polls) = fill_control(&mut sources, refuse);
+        assert!(!sent.contains(&record), "{sent:?}");
+        assert!(sources.new_token.is_pending());
+        assert_eq!(
+            polls,
+            idle_polls + 1,
+            "polled once more than without a token"
+        );
+        let (sent, _) = fill_control(&mut sources, |_| true);
+        assert!(sent.contains(&record), "{sent:?}");
+        assert!(!sources.new_token.is_pending());
     }
 
     #[test]

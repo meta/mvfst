@@ -507,6 +507,14 @@ impl LossRecovery {
         self.acked_intervals.capacity()
     }
 
+    /// Makes `probes` probe datagrams due in `space` at once, as the space's PTO would with
+    /// [`RecoveryConfig::pto_probes`] at `probes`, for a test that needs a probe sooner after a
+    /// send than a PTO period allows.
+    #[cfg(test)]
+    pub(crate) fn make_probes_due(&mut self, space: Space, probes: u8) {
+        self.probes_due[space.index()] = probes;
+    }
+
     /// Returns C.delivered: bytes of on-path in-flight packets acknowledged before being declared
     /// lost, over the connection's life; 0 while [`RecoveryConfig::rate_samples`] is off.
     pub fn delivered(&self) -> u64 {

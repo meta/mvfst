@@ -84,6 +84,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::net::IpAddr;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -162,10 +163,13 @@ use crate::cid::LocalCids;
 use crate::cid::MAX_LOCAL_CIDS;
 use crate::cid::PeerCids;
 use crate::cid::Replaced;
+use crate::config::ConfigError;
 use crate::datagram;
 use crate::endpoint::SrcPortState;
+use crate::pacer::BurstProgram;
 use crate::pacer::Bursts;
 use crate::pacer::Pacer;
+use crate::pacer::PacingUnavailable;
 use crate::recovery::LossRecovery;
 use crate::recovery::RecoveryConfig;
 use crate::recovery::Space;
@@ -201,6 +205,20 @@ const MAX_ACK_RANGES: usize = 32;
 const MAX_CRYPTO_BUFFER: u64 = 64 * 1024;
 /// The timer granularity of loss recovery (RFC 9002).
 const GRANULARITY: Duration = Duration::from_millis(1);
+
+/// A throttling signal's token bucket: its level is `tokens` bytes at `at`, rises at `rate` bytes
+/// per second up to `burst` bytes, and falls by each datagram sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThrottleBucket {
+    /// The bytes per second the level rises by.
+    pub rate: u64,
+    /// The level at `at`, in bytes.
+    pub tokens: u64,
+    /// When the level was `tokens`.
+    pub at: Instant,
+    /// The highest level, in bytes.
+    pub burst: u64,
+}
 
 /// A connection error: the CONNECTION_CLOSE sent for a protocol violation or TLS failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,6 +479,8 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     /// grow it: [`reason`](crate::tap::reason) bits, 0 when it did not.
     app_limited: u8,
     pacer: Pacer,
+    /// The throttling signal's token bucket, if one is set.
+    throttle: Option<Box<send::Throttle>>,
     /// H_conn, how far ahead of now paced runs are built, fixed at creation.
     horizon: Duration,
     path: PathCredit,
@@ -701,6 +721,7 @@ impl<P: Prioritizer> Connection<P> {
             cc,
             app_limited: 0,
             pacer,
+            throttle: None,
             horizon: setup.horizon,
             path: PathCredit::default(),
             alt: None,
@@ -1422,6 +1443,47 @@ impl<P: Prioritizer> Connection<P> {
         self.horizon
     }
 
+    /// Caps the pacing rate at `cap` bytes per second at once, or lifts the cap with `None`. A
+    /// connection configured without pacing refuses it with [`PacingUnavailable`].
+    pub fn set_pacing_cap(&mut self, cap: Option<NonZeroU64>) -> Result<(), PacingUnavailable> {
+        if !self.config.pacing() {
+            return Err(PacingUnavailable);
+        }
+        self.pacer.set_cap(cap);
+        Ok(())
+    }
+
+    /// Sets a burst program on the pacing rate, starting with a full balance, or clears it with
+    /// `None`. A connection configured without pacing refuses it with [`PacingUnavailable`].
+    pub fn set_burst_program(
+        &mut self,
+        program: Option<BurstProgram>,
+    ) -> Result<(), PacingUnavailable> {
+        if !self.config.pacing() {
+            return Err(PacingUnavailable);
+        }
+        self.pacer.set_program(program);
+        Ok(())
+    }
+
+    /// Sets the throttling signal's token bucket, which limits the bytes the connection may
+    /// write, or turns it off with `None`.
+    pub fn set_throttle_bucket(&mut self, bucket: Option<ThrottleBucket>) {
+        match (&mut self.throttle, bucket) {
+            (Some(state), Some(bucket)) => **state = send::Throttle::new(bucket),
+            (state, bucket) => {
+                *state = bucket.map(|bucket| Box::new(send::Throttle::new(bucket)));
+            }
+        }
+        self.cc.set_bandwidth_cap(bucket.map(|bucket| bucket.rate));
+    }
+
+    /// Sets the pacer's minimum and maximum bursts in datagrams, or refuses them with
+    /// [`ConfigError::OutOfRange`] as [`TransportConfig`] does, changing nothing.
+    pub fn set_pacing_bursts(&mut self, min: u16, max: u16) -> Result<(), ConfigError> {
+        self.pacer.set_bursts(min, max)
+    }
+
     /// Returns the newest RTT sample on the current path (RFC 9002), not adjusted for the peer's
     /// ACK delay; zero before the first sample.
     pub fn latest_rtt(&self) -> Duration {
@@ -1718,6 +1780,25 @@ impl<P: Prioritizer> Connection<P> {
         );
         self.dgram_dropped_seen = dropped;
         add(&mut self.counters.tap_overflows, self.tap.take_overflows());
+    }
+
+    /// Starts congestion control and pacing again from the config, as on a new path or after a
+    /// Retry, keeping what callers set on the old ones: the pacing cap, the burst program, the
+    /// burst sizes and the throttle bucket's bound on the controller. The caller then marks the
+    /// new window not application-limited, after it reads the state the instrumentation records.
+    fn restart_congestion(&mut self) {
+        let (cc, pacer) = congestion_state(
+            &self.config,
+            self.mtu,
+            self.horizon,
+            &self.recovery,
+            &mut self.rng,
+        );
+        self.cc = cc;
+        let old = std::mem::replace(&mut self.pacer, pacer);
+        self.pacer.keep_settings(old);
+        let cap = self.throttle.as_deref().map(send::Throttle::rate);
+        self.cc.set_bandwidth_cap(cap);
     }
 
     /// Paces at the congestion controller's rate for the current window and RTT. An unpaced

@@ -589,6 +589,44 @@ fn extra_acked_joins_max_inflight_once_the_pipe_is_full() {
 }
 
 #[test]
+fn a_bandwidth_cap_bounds_bw_from_the_next_ack_and_lifting_it_restores_max_bw() {
+    let mut sim = Sim::new();
+    sim.to_probe_bw();
+    assert_eq!(sim.cc.bandwidth(), Some(1_000_000));
+    sim.cc.set_bandwidth_cap(Some(400_000));
+    sim.ack(1);
+    assert_eq!(sim.cc.bandwidth(), Some(400_000));
+    // The pacing rate follows, at most UP's gain of 1.25 times the bound.
+    assert!(sim.rate() <= 500_000, "{} B/s", sim.rate());
+    sim.cc.set_bandwidth_cap(None);
+    sim.ack(1);
+    assert_eq!(sim.cc.bandwidth(), Some(1_000_000));
+}
+
+#[test]
+fn a_bandwidth_cap_lowers_startups_pacing_rate_from_the_next_ack_and_lifting_it_restores_it() {
+    // Startup never lowers its pacing rate on its own, but it does not keep a rate above 2.77
+    // times the cap.
+    let start = CcStart {
+        srtt: Some(10 * MS),
+        ..CcStart::default()
+    };
+    let mut sim = Sim::start(CcConfig::default(), start);
+    sim.bw = 2_000_000;
+    sim.round(1, 10 * MS);
+    assert_eq!(sim.rate(), 5_540_000);
+    sim.cc.set_bandwidth_cap(Some(400_000));
+    sim.round(1, 10 * MS);
+    assert_eq!(sim.bbr().state, State::Startup);
+    assert_eq!(sim.cc.bandwidth(), Some(400_000));
+    assert_eq!(sim.rate(), 1_108_000);
+    sim.cc.set_bandwidth_cap(None);
+    sim.round(1, 10 * MS);
+    assert_eq!(sim.bbr().state, State::Startup);
+    assert_eq!(sim.rate(), 5_540_000);
+}
+
+#[test]
 fn once_the_pipe_is_full_cwnd_follows_max_inflight_and_the_rate_is_gain_times_bw() {
     let mut sim = Sim::new();
     sim.to_probe_bw();

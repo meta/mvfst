@@ -210,7 +210,8 @@ pub enum Stop {
     /// The congestion window is full. Wake on an ACK, or the PTO in `next_deadline`.
     Cwnd,
     /// The pacer holds the next paced run until this time, its release less the build horizon,
-    /// when an attempt can build it. Wake then.
+    /// when an attempt can build it, or the throttle bucket holds data until this time, when its
+    /// level rises above 0 again. Wake then.
     Pacing(Instant),
     /// The path's anti-amplification credit is used up. Wake on ingress on that path.
     Amplification,
@@ -259,7 +260,8 @@ pub struct TxOutcome {
     /// Why the attempt stopped.
     pub stop: Stop,
     /// When an attempt can next build a pacing-blocked candidate, whatever the stop: its
-    /// release less the build horizon; always later than `now`.
+    /// release less the build horizon, or when the throttle bucket refills; always later than
+    /// `now`.
     pub pacing_at: Option<Instant>,
     /// The release of the attempt's first run released after `now`, if any. Runs are released
     /// at `now` without a build horizon, so it is then always `None`.

@@ -76,6 +76,7 @@ use mvfstr_proto::ServerConfig;
 use mvfstr_proto::SrcPortBlocklist;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
+use mvfstr_proto::ThrottleBucket;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::TxLimits;
 use mvfstr_proto::TxReport;
@@ -10389,6 +10390,132 @@ fn a_connection_served_while_it_waits_in_the_phase_queue_makes_one_attempt_for_b
         [0, 2, 1],
         "the slots attempted in the phase of {wake:?}"
     );
+}
+
+/// The bytes per second and the burst of [`Throttled`]'s bucket: a datagram every 1.2 ms or so,
+/// after five at once.
+const THROTTLE_RATE: u64 = 1_000_000;
+const THROTTLE_BURST: u64 = 6_000;
+
+/// A lab [`LabBulk`] session that sends without end on one stream, under a full throttle bucket
+/// set when its connection is established.
+struct Throttled {
+    inner: LabBulk,
+    net: Net,
+}
+
+impl QuicSession for Throttled {
+    fn on_event(&mut self, conn: &mut Conn<'_>, event: ConnEvent) {
+        if event == ConnEvent::Connected {
+            conn.set_throttle_bucket(Some(ThrottleBucket {
+                rate: THROTTLE_RATE,
+                tokens: THROTTLE_BURST,
+                at: self.net.now(),
+                burst: THROTTLE_BURST,
+            }));
+        }
+        self.inner.on_event(conn, event);
+    }
+
+    fn on_stream(&mut self, conn: &mut Conn<'_>, id: StreamId, ready: StreamReady) {
+        self.inner.on_stream(conn, id, ready);
+    }
+
+    fn poll_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        id: StreamId,
+        sink: &mut SendSink<'_>,
+    ) -> Poll<()> {
+        self.inner.poll_send(cx, id, sink)
+    }
+
+    fn poll_session(&mut self, cx: &mut Context<'_>, conn: &mut Conn<'_>) -> Poll<()> {
+        self.inner.poll_session(cx, conn)
+    }
+}
+
+/// The application of a server whose unpaced sessions are [`Throttled`].
+struct ThrottledApp {
+    net: Net,
+}
+
+impl QuicApplication for ThrottledApp {
+    type Session = Throttled;
+
+    fn accept(&mut self, _: &ConnInfo, options: &mut ConnOptions) -> Result<Throttled, Refusal> {
+        options.transport = Some(lab_transport(false));
+        let (inner, _) = LabBulk::new(&self.net, 1, None);
+        let net = self.net.clone();
+        Ok(Throttled { inner, net })
+    }
+}
+
+#[test]
+fn a_throttle_bucket_on_an_unpaced_connection_wakes_it_on_the_pacing_timer_when_it_refills() {
+    let lab = Lab::new();
+    let (client_config, server_config, endpoint) = lab_configs();
+    let sockets = MemOptions {
+        net: Some(lab.net.clone()),
+        ..MemOptions::default()
+    };
+    let socket = MemBackend::bind(SERVER, &sockets).expect("the lab binds");
+    let app = ThrottledApp {
+        net: lab.net.clone(),
+    };
+    let server = EndpointDriver::builder(Arc::clone(&endpoint), app)
+        .serve(socket, server_config)
+        .backend_options(sockets.clone())
+        .host_timers(Lab::timers())
+        .spawn(lab.ctx())
+        .expect("the server starts");
+    let client: EndpointHandle<LabApp, MemBackend> =
+        EndpointDriver::builder(endpoint, LabApp::client(&lab.net))
+            .backend_options(sockets)
+            .host_timers(Lab::timers())
+            .spawn(lab.ctx())
+            .expect("the client starts");
+    let (session, probe) = LabBulk::new(&lab.net, 0, Some(0));
+    let options = ConnOptions {
+        transport: Some(lab_transport(false)),
+    };
+    let name = ServerName::try_from("localhost").expect("a name");
+    client
+        .connect(SERVER, name, client_config, options, session)
+        .expect("the client connects");
+    lab.run_until(|| probe.received.get() > 0);
+    let (start, received) = (lab.net.now(), probe.received.get());
+    let wakes = server.tx_record().wakes.len();
+    lab.run_quiet(Duration::from_millis(20));
+    // The burst and 20 ms of refill, each attempt's last datagram taking the level below 0.
+    let got = probe.received.get() - received;
+    let most = THROTTLE_BURST + THROTTLE_RATE / 50 + 2 * 1500;
+    assert!(
+        (THROTTLE_RATE / 100..=most).contains(&got),
+        "{got} B in 20 ms"
+    );
+    // The connection does not pace, so only the bucket arms its pacing timer: each wake comes
+    // when the level is back above 0, a datagram's time after the one before, and an attempt of
+    // its connection follows before the next one is due.
+    let record = server.tx_record();
+    let taken = &record.wakes[wakes..];
+    assert!(taken.len() >= 10, "{} wakes since {start:?}", taken.len());
+    for pair in taken.windows(2) {
+        let gap = pair[1].due - pair[0].due;
+        assert!(
+            (Duration::from_micros(900)..=Duration::from_micros(1500)).contains(&gap),
+            "wakes {gap:?} apart: {pair:?}"
+        );
+        let wake = pair[0];
+        assert!(
+            wake.taken >= wake.due
+                && record.attempts.iter().any(|attempt| {
+                    attempt.key.index == wake.index
+                        && (wake.taken..pair[1].due).contains(&attempt.at)
+                }),
+            "no attempt followed {wake:?}"
+        );
+    }
 }
 
 /// Each stream's edges, with the stream's readable bytes and whether the peer finished it, read at

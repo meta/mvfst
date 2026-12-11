@@ -12,16 +12,16 @@
 //! datagrams for connection IDs it does not know yet without allocating. Census tests count what
 //! one side of a connected pair allocates on a steady path after a warm-up: bulk send with ACK
 //! processing, also with BBRv3 and pacing and on 64 incremental streams, bulk receive with consume,
-//! also under one percent loss, DATAGRAM receive, ACKs with receive timestamps, and a loss and
-//! retransmit cycle with spurious losses, plus a forged Initial through route and accept. Stream
-//! censuses count what a receive buffer allocates for in-order read cycles, published at each
-//! insert or once per batch, and for a short request, whose bytes the application either drops or
-//! holds, and what a send buffer allocates for in-order ACKs and for a first push after a reaped
-//! stream. Key censuses count what one level's key set and one key update built from raw traffic
-//! secrets allocate. The census of a path that is already clean asserts 0, the short-request and
-//! first-push censuses pin their count, and the other censuses assert their count as an upper
-//! bound. A global allocator counts every allocation on each test's thread, and the binary holds
-//! only these tests.
+//! also under one percent loss, a paced send through a burst program's switch under a pacing cap
+//! and a throttle bucket, DATAGRAM receive, ACKs with receive timestamps, and a loss and retransmit
+//! cycle with spurious losses, plus a forged Initial through route and accept. Stream censuses
+//! count what a receive buffer allocates for in-order read cycles, published at each insert or once
+//! per batch, and for a short request, whose bytes the application either drops or holds, and what
+//! a send buffer allocates for in-order ACKs and for a first push after a reaped stream. Key
+//! censuses count what one level's key set and one key update built from raw traffic secrets
+//! allocate. The census of a path that is already clean asserts 0, the short-request and first-push
+//! censuses pin their count, and the other censuses assert their count as an upper bound. A global
+//! allocator counts every allocation on each test's thread, and the binary holds only these tests.
 //!
 //! Bulk send is counted under the version 2 connection ID layout too, where route misses that
 //! drop allocate nothing.
@@ -30,6 +30,7 @@ use std::alloc::GlobalAlloc;
 use std::alloc::Layout;
 use std::alloc::System;
 use std::cell::Cell;
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +41,7 @@ use mvfstr_crypto::KeySet;
 use mvfstr_crypto::KeyUpdater;
 use mvfstr_crypto::TrafficSecret;
 use mvfstr_proto::AcceptError;
+use mvfstr_proto::BurstProgram;
 use mvfstr_proto::Bytes;
 use mvfstr_proto::CidLayout;
 use mvfstr_proto::ClientConfig;
@@ -72,6 +74,7 @@ use mvfstr_proto::SlotId;
 use mvfstr_proto::Stop;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::TapBuf;
+use mvfstr_proto::ThrottleBucket;
 use mvfstr_proto::TimestampRequest;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::TxClass;
@@ -1595,6 +1598,90 @@ fn census_an_advertised_ack_with_receive_timestamps_allocates_nothing() {
         "each ACK maps its timestamp"
     );
     assert_eq!(census.allocations, 0, "an ACK with receive timestamps");
+}
+
+/// The paced census's rates in bytes per second: its pacing cap and burst program ceiling, the
+/// program's refill and tail rates, and its throttle bucket's rate, which binds during the burst.
+const PACED_CAP: u64 = 3_000_000;
+const PACED_REFILL: u64 = 500_000;
+const PACED_TAIL: u64 = 750_000;
+const PACED_BUCKET: u64 = 2_000_000;
+/// The paced census's burst program's burst and its throttle bucket's burst, in bytes.
+const PACED_BURST: u64 = 150_000;
+const PACED_BUCKET_BURST: u64 = 30_000;
+
+#[test]
+fn census_a_capped_throttled_paced_send_through_a_burst_switch_allocates_nothing() {
+    let mut pair = connected(census_config_with(TransportConfig::builder().pacing(true)));
+    let mut bulk = Bulk::start(&mut pair);
+    let mut driver = Driver::new(Side::Server);
+    let sent = |pair: &Pair| pair.server.conn().stats().sent_packets;
+    let start = sent(&pair);
+    driver.run_until(&mut pair, &mut |side, conn| bulk.run(side, conn), |pair| {
+        sent(pair) >= start + 2000
+    });
+    // Setting the program and the bucket boxes them.
+    let bucket = |at| ThrottleBucket {
+        rate: PACED_BUCKET,
+        tokens: PACED_BUCKET_BURST,
+        at,
+        burst: PACED_BUCKET_BURST,
+    };
+    let now = pair.now;
+    let conn = pair.server.conn_mut();
+    let program = BurstProgram::new(PACED_CAP, PACED_BURST, PACED_REFILL, 28, PACED_TAIL)
+        .expect("a valid program");
+    conn.set_pacing_cap(NonZeroU64::new(PACED_CAP))
+        .expect("the server paces");
+    conn.set_burst_program(Some(program))
+        .expect("the server paces");
+    conn.set_throttle_bucket(Some(bucket(now)));
+    // A first burst and tail warm the stream's send buffer up to what the application queues at
+    // each rate.
+    let bytes = |pair: &Pair| pair.server.conn().stats().sent_bytes;
+    let base = bytes(&pair);
+    driver.run_until(&mut pair, &mut |side, conn| bulk.run(side, conn), |pair| {
+        bytes(pair) - base >= 3 * PACED_BURST
+    });
+    driver.census.on = true;
+    // Setting the program and the bucket again re-arms them in their boxes.
+    let now = pair.now;
+    let conn = pair.server.conn_mut();
+    driver.census.count(Side::Server, || {
+        conn.set_burst_program(Some(program))
+            .expect("the server paces");
+        conn.set_throttle_bucket(Some(bucket(now)));
+    });
+    // The burst is timed over its first half, and the tail from twice the burst's bytes, which
+    // the burst and its refill do not reach, for 200 ms.
+    let (begin, base) = (pair.now, bytes(&pair));
+    let (half, tail) = (Cell::new(None), Cell::new(None));
+    driver.run_until(&mut pair, &mut |side, conn| bulk.run(side, conn), |pair| {
+        let sent = bytes(pair) - base;
+        if half.get().is_none() && sent >= PACED_BURST / 2 {
+            half.set(Some((pair.now, sent)));
+        }
+        if tail.get().is_none() && sent >= 2 * PACED_BURST {
+            tail.set(Some((pair.now, sent)));
+        }
+        tail.get()
+            .is_some_and(|(at, _)| pair.now >= at + Duration::from_millis(200))
+    });
+    let rate = |(from, from_bytes): (Instant, u64), (to, to_bytes): (Instant, u64)| {
+        (to_bytes - from_bytes) as f64 / (to - from).as_secs_f64()
+    };
+    let (half, tail) = (half.get().expect("timed"), tail.get().expect("timed"));
+    let end = (pair.now, bytes(&pair) - base);
+    let (burst, tail) = (rate((begin, 0), half), rate(tail, end));
+    assert!(
+        burst > 2.0 * PACED_TAIL as f64
+            && (PACED_TAIL as f64 / 2.0..PACED_TAIL as f64 * 1.15).contains(&tail),
+        "the burst left at {burst:.0} B/s and the tail at {tail:.0} B/s"
+    );
+    assert_eq!(
+        driver.census.allocations, 0,
+        "a paced send through the switch, the program and the bucket set again"
+    );
 }
 
 /// The STREAM frames of a census read cycle.

@@ -62,6 +62,7 @@ use mvfstr_wire::packet_number_len;
 use super::Connection;
 use super::MIN_DATAGRAM;
 use super::State;
+use super::ThrottleBucket;
 use crate::ClockEpoch;
 use crate::PathId;
 use crate::Prioritizer;
@@ -75,6 +76,7 @@ use crate::TxMeta;
 use crate::TxOutcome;
 use crate::TxSeqRange;
 use crate::cc::SentEvent;
+use crate::pacer::BYTE;
 use crate::recovery::SentFlags;
 use crate::recovery::Space;
 use crate::sources::Candidate;
@@ -88,14 +90,86 @@ use crate::tap::TapBuf;
 use crate::tap::mask;
 use crate::tap::reason;
 use crate::transmit::admission::Blocked;
+use crate::transmit::admission::Bucket;
 use crate::transmit::admission::Class;
 use crate::transmit::admission::Gate;
+use crate::transmit::admission::Hold;
 use crate::transmit::admission::Start;
 use crate::transmit::admission::may_join;
 use crate::transmit::admission::may_start;
 
 /// The alternate path, which carries only Path frames.
 const ALT_PATH: PathId = PathId(1);
+
+/// A throttle bucket as the send path keeps it: its level may fall below 0 by what was sent
+/// after it last was above.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Throttle {
+    /// The bytes per second the level rises by.
+    rate: u64,
+    /// The highest level, in billionths of a byte.
+    burst: i128,
+    /// The level at `at`, in billionths of a byte.
+    level: i128,
+    at: Instant,
+}
+
+impl Throttle {
+    pub(super) fn new(bucket: ThrottleBucket) -> Self {
+        Self {
+            rate: bucket.rate,
+            burst: i128::from(bucket.burst) * BYTE,
+            level: i128::from(bucket.tokens) * BYTE,
+            at: bucket.at,
+        }
+    }
+
+    /// Returns the bytes per second the level rises by.
+    pub(super) fn rate(&self) -> u64 {
+        self.rate
+    }
+
+    /// Returns the level at `now`: refilled since it was last set, up to the burst.
+    fn level_at(&self, now: Instant) -> i128 {
+        let elapsed = now.saturating_duration_since(self.at).as_nanos();
+        let refill = u128::from(self.rate).saturating_mul(elapsed);
+        let refill = i128::try_from(refill).unwrap_or(i128::MAX);
+        self.level.saturating_add(refill).min(self.burst)
+    }
+
+    /// Returns the bytes that may be sent from a level of `level` while data may start: the level
+    /// rounded up to a byte, as data starts while the level is above 0.
+    fn allowance(level: i128) -> u64 {
+        if level <= 0 {
+            return 0;
+        }
+        u64::try_from((level + BYTE - 1) / BYTE).unwrap_or(u64::MAX)
+    }
+
+    /// Returns whether data may start at a level of `level` at `now`, and if not, when the level
+    /// rises above 0: never with a rate or a burst of 0.
+    fn gate(&self, now: Instant, level: i128) -> Bucket {
+        if level > 0 {
+            return Bucket::Open;
+        }
+        if self.rate == 0 || self.burst <= 0 {
+            return Bucket::Empty(None);
+        }
+        let short = u128::try_from(-level).unwrap_or(0);
+        let nanos = short / u128::from(self.rate) + 1;
+        let wait = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+        Bucket::Empty(now.checked_add(wait))
+    }
+
+    /// Holds data starts in `joins` while the level, `level` at `now`, is at or below 0: an empty
+    /// bucket holds them ahead of the pacer.
+    // Out of line, so that an attempt without a bucket keeps its limits in place and only this
+    // call rewrites them.
+    #[inline(never)]
+    fn hold_starts(&self, joins: &mut JoinLimits, now: Instant, level: i128) {
+        (joins.pacing, joins.hold) = self.gate(now, level).hold(joins.pacing, now);
+    }
+}
 
 /// When a datagram is built, and when its run leaves.
 #[derive(Clone, Copy, Debug)]
@@ -158,11 +232,16 @@ struct Run {
     room: u16,
     /// The bytes of its paced datagrams.
     paced_bytes: u64,
+    /// The bytes of its unpaced ack-eliciting datagrams, such as probes, which a burst program
+    /// charges without moving the pacer's clock, and how many there are.
+    charged_bytes: u64,
+    charged: u16,
 }
 
 impl Run {
-    /// Adds a datagram of `len` bytes, which takes pacing tokens if `paced`.
-    fn add(&mut self, len: u16, paced: bool) {
+    /// Adds a datagram of `len` bytes, which takes pacing tokens if `paced`, and else is charged
+    /// to a burst program if `charged`.
+    fn add(&mut self, len: u16, paced: bool, charged: bool) {
         if self.segments == 0 {
             self.segment_size = len;
         }
@@ -170,6 +249,9 @@ impl Run {
         // An unpaced datagram does not take tokens, in a paced run too.
         if paced {
             self.paced_bytes += u64::from(len);
+        } else if charged {
+            self.charged_bytes += u64::from(len);
+            self.charged += 1;
         }
     }
 
@@ -211,14 +293,17 @@ fn may_stay_empty(id: SourceId) -> bool {
 
 /// What limits the candidates of a datagram besides the admission table: the sources skipped in
 /// this attempt because their start did not fit, the sources found empty in application-data
-/// packets on the current path, whether the egress grant has room for the datagram, and the pacing
-/// gate.
+/// packets on the current path, whether the egress grant has room for the datagram, and the hold
+/// on data starts, by the throttle bucket or the pacer.
 #[derive(Clone, Copy, Debug)]
 struct JoinLimits {
     skipped: SourceSet,
     empty: SourceSet,
     grant: bool,
+    /// When data may start again, if it is held now, as [`Gate::pacing`] describes.
     pacing: Option<Instant>,
+    /// What holds data until `pacing`: the pacer, or the throttle bucket.
+    hold: Hold,
 }
 
 /// What building one datagram did.
@@ -231,11 +316,13 @@ enum Outcome {
     /// The datagram was sealed and committed; `paced` if the connection is configured to pace
     /// and the datagram carries a paced packet but not a probe; `streams_only` if it is one
     /// application-data packet on the current path that only the Ack, Control, Scheduled and Probe
-    /// sources wrote into.
+    /// sources wrote into; and `ack_eliciting` if it carries an
+    /// ack-eliciting packet.
     Sent {
         len: u16,
         paced: bool,
         streams_only: bool,
+        ack_eliciting: bool,
     },
 }
 
@@ -303,18 +390,29 @@ impl<P: Prioritizer> Connection<P> {
         let horizon = self.horizon_within(lim);
         // With a horizon, every run carries its release in the backend's clock.
         let stamps = lim.epoch.filter(|_| !horizon.is_zero());
+        // The bucket refills by the attempt's reading once; each sealed datagram then takes its
+        // length from the level. Data starts as long as the attempt's bytes stay under the
+        // allowance, and only past it does the level decide the hold.
+        let throttle = self
+            .throttle
+            .as_deref()
+            .map(|bucket| (*bucket, bucket.level_at(lim.now)));
+        let allowance = throttle
+            .as_ref()
+            .map_or(u64::MAX, |&(_, level)| Throttle::allowance(level));
         loop {
-            // A paced run holds the pacer's current burst: a send can change the rate (BBR3's
-            // restart from idle) after the run opened. Only a pacing attempt opens paced runs.
+            // A paced run holds the pacer's current run limit: a send can change the rate (BBR3's
+            // restart from idle) after the run opened, and a burst program's balance can run
+            // out. Only a pacing attempt opens paced runs.
             if pacing
                 && run
                     .as_ref()
-                    .is_some_and(|open| open.is_full(self.pacer.burst()))
+                    .is_some_and(|open| open.is_full(self.pacer.run_limit()))
             {
                 self.end_run(sink, &mut run, stamps, lim.now, &mut out);
             }
             let in_paced_run = pacing && run.as_ref().is_some_and(|open| open.paced);
-            let joins = JoinLimits {
+            let mut joins = JoinLimits {
                 skipped,
                 empty,
                 grant: u64::from(out.bytes) + u64::from(seg_max) <= u64::from(lim.max_bytes),
@@ -325,21 +423,27 @@ impl<P: Prioritizer> Connection<P> {
                 } else {
                     self.pacing_gate(lim.now, horizon)
                 },
+                hold: Hold::Pacing,
             };
+            if u64::from(out.bytes) >= allowance
+                && let Some((bucket, level)) = &throttle
+            {
+                bucket.hold_starts(&mut joins, lim.now, level - i128::from(out.bytes) * BYTE);
+            }
             let predict = pacing && !in_paced_run;
             let continued = continues
                 .take()
-                .and_then(|from| self.continue_scan(lim.now, from, joins, predict));
+                .and_then(|from| self.continue_scan(lim.now, from, &joins, predict));
             let scan = continued.unwrap_or_else(|| {
                 let alt = self
                     .alt
                     .is_some()
-                    .then(|| self.scan(lim.now, ALT_PATH, joins, predict, None))
+                    .then(|| self.scan(lim.now, ALT_PATH, &joins, predict, None))
                     .filter(|alt| alt.start.is_some());
-                alt.unwrap_or_else(|| self.scan(lim.now, PathId(0), joins, predict, None))
+                alt.unwrap_or_else(|| self.scan(lim.now, PathId(0), &joins, predict, None))
             });
             empty = scan.empty;
-            let joins = JoinLimits { empty, ..joins };
+            joins.empty = empty;
             let Some(start) = scan.start else {
                 (out.stop, out.pacing_at) = self.classify(&scan.blocked);
                 // The attempt's write check. Like mvfst's, it finds a due ACK or probe before it
@@ -376,8 +480,8 @@ impl<P: Prioritizer> Connection<P> {
             if run.is_none() {
                 let room = lim.max_segments - out.datagrams;
                 let release = if paced {
-                    // Only an empty attempt opens a paced run without room for a full burst.
-                    if room < self.pacer.burst() && out.datagrams > 0 {
+                    // Only an empty attempt opens a paced run without room for a full one.
+                    if room < self.pacer.run_limit() && out.datagrams > 0 {
                         out.stop = Stop::BatchFull;
                         break;
                     }
@@ -395,6 +499,8 @@ impl<P: Prioritizer> Connection<P> {
                     paced,
                     room,
                     paced_bytes: 0,
+                    charged_bytes: 0,
+                    charged: 0,
                 });
             }
             // The slot comes before any packet number is taken.
@@ -409,7 +515,7 @@ impl<P: Prioritizer> Connection<P> {
             match self.build::<PACES, Z>(
                 times,
                 start,
-                joins,
+                &joins,
                 slot,
                 buf,
                 sealer,
@@ -434,10 +540,13 @@ impl<P: Prioritizer> Connection<P> {
                     len,
                     paced,
                     streams_only,
+                    ack_eliciting,
                 } => {
                     sink.end_segment(len);
                     if let Some(open) = &mut run {
-                        open.add(len, paced && pacing);
+                        // A burst program charges every ack-eliciting datagram; only a connection
+                        // configured to pace has one.
+                        open.add(len, paced && pacing, PACES && ack_eliciting);
                     }
                     out.datagrams += 1;
                     out.bytes += u32::from(len);
@@ -462,6 +571,14 @@ impl<P: Prioritizer> Connection<P> {
             }
         }
         self.end_run(sink, &mut run, stamps, lim.now, &mut out);
+        // Only an attempt that sent stores the bucket, so an empty one leaves it as it was.
+        if out.datagrams > 0
+            && let Some((_, level)) = throttle
+            && let Some(bucket) = self.throttle.as_deref_mut()
+        {
+            bucket.level = level - i128::from(out.bytes) * BYTE;
+            bucket.at = bucket.at.max(lim.now);
+        }
         if out.datagrams == 0 && skipped.any() {
             out.stop = Stop::Inconsistent;
         }
@@ -503,13 +620,23 @@ impl<P: Prioritizer> Connection<P> {
             };
         }
         let mut detail = String::new();
+        let paced_hold = self.pacing_gate(lim.now, self.horizon_within(lim));
+        let (pacing, hold) =
+            self.throttle
+                .as_deref()
+                .map_or((paced_hold, Hold::Pacing), |bucket| {
+                    bucket
+                        .gate(lim.now, bucket.level_at(lim.now))
+                        .hold(paced_hold, lim.now)
+                });
         let joins = JoinLimits {
             skipped: SourceSet::default(),
             empty: SourceSet::default(),
             grant: u64::from(self.mtu.min(lim.max_datagram)) <= u64::from(lim.max_bytes),
-            pacing: self.pacing_gate(lim.now, self.horizon_within(lim)),
+            pacing,
+            hold,
         };
-        let scan = self.scan(lim.now, PathId(0), joins, false, Some(&mut detail));
+        let scan = self.scan(lim.now, PathId(0), &joins, false, Some(&mut detail));
         let (stop, pacing_at) = self.classify(&scan.blocked);
         if let Some(start) = scan.start {
             let _ = writeln!(
@@ -533,7 +660,7 @@ impl<P: Prioritizer> Connection<P> {
         &self,
         now: Instant,
         path: PathId,
-        joins: JoinLimits,
+        joins: &JoinLimits,
         find_paced: bool,
         mut detail: Option<&mut String>,
     ) -> Scan {
@@ -575,7 +702,7 @@ impl<P: Prioritizer> Connection<P> {
                     continue;
                 };
                 let gate = self.start_gate(&cx, dcid.len(), cand, joins);
-                let verdict = may_start(cand.class, &gate);
+                let verdict = joins.hold.name(may_start(cand.class, &gate));
                 if let Some(detail) = detail.as_deref_mut() {
                     let _ = writeln!(detail, "{space:?} {id:?} {cand:?}: {verdict:?}");
                 }
@@ -618,7 +745,7 @@ impl<P: Prioritizer> Connection<P> {
         &self,
         now: Instant,
         from: StartCand,
-        joins: JoinLimits,
+        joins: &JoinLimits,
         find_paced: bool,
     ) -> Option<Scan> {
         let mut scratch = Vec::new();
@@ -751,7 +878,7 @@ impl<P: Prioritizer> Connection<P> {
         cx: &SendCx<'_>,
         dcid_len: usize,
         cand: Candidate,
-        joins: JoinLimits,
+        joins: &JoinLimits,
     ) -> Gate {
         let gate = self.join_gate(cx.space, self.credit_of(cx.path), joins);
         let datagram_size = if full_size(self.side, cx.space, cand.class) {
@@ -770,7 +897,7 @@ impl<P: Prioritizer> Connection<P> {
 
     /// Returns the gate a joiner in `space` must pass in a datagram that may hold `room` bytes
     /// within `joins`; the caller sets the size the joiner would force.
-    fn join_gate(&self, space: Space, room: u64, joins: JoinLimits) -> Gate {
+    fn join_gate(&self, space: Space, room: u64, joins: &JoinLimits) -> Gate {
         Gate {
             keys: self.can_seal(space),
             credit: room,
@@ -878,7 +1005,7 @@ impl<P: Prioritizer> Connection<P> {
         &self,
         times: Times,
         start: StartCand,
-        joins: JoinLimits,
+        joins: &JoinLimits,
         room: u64,
     ) -> [Option<usize>; 3] {
         let mut plan = [None; 3];
@@ -948,7 +1075,7 @@ impl<P: Prioritizer> Connection<P> {
         &mut self,
         times: Times,
         start: StartCand,
-        joins: JoinLimits,
+        joins: &JoinLimits,
         slot: SlotId,
         buf: &mut [u8],
         sealer: &mut Z,
@@ -1218,6 +1345,7 @@ impl<P: Prioritizer> Connection<P> {
             len: u16::try_from(len).unwrap_or(u16::MAX),
             paced: PACES && carries_paced && !carries_probe,
             streams_only,
+            ack_eliciting,
         }
     }
 
@@ -1338,7 +1466,17 @@ impl<P: Prioritizer> Connection<P> {
         } else {
             out.due = true;
         }
-        self.pacer.on_run(run.release, run.paced_bytes);
+        if run.paced_bytes + run.charged_bytes == 0 {
+            self.pacer.on_release(run.release);
+        } else {
+            self.pacer.on_charged_run(
+                run.release,
+                run.paced_bytes,
+                u64::from(run.segment_size),
+                run.charged_bytes,
+                u64::from(run.charged),
+            );
+        }
         sink.end_run(TxMeta {
             path: run.path,
             dst: self.remote_of(run.path),
@@ -1418,7 +1556,7 @@ impl<P: Prioritizer> Connection<P> {
         &self,
         continued: &Scan,
         now: Instant,
-        joins: JoinLimits,
+        joins: &JoinLimits,
         find_paced: bool,
     ) {
         #[cfg(test)]
@@ -1446,10 +1584,18 @@ impl<P: Prioritizer> Connection<P> {
         );
     }
 
+    /// Returns the throttle bucket's level in billionths of a byte and when it was that, for a test.
+    #[cfg(test)]
+    pub(super) fn throttle_level(&self) -> Option<(i128, Instant)> {
+        self.throttle
+            .as_deref()
+            .map(|bucket| (bucket.level, bucket.at))
+    }
+
     /// Returns a hash of the state a later attempt reads, to check that an empty attempt does
     /// not change it.
     #[cfg(debug_assertions)]
-    fn digest(&self) -> u64 {
+    pub(super) fn digest(&self) -> u64 {
         use std::hash::DefaultHasher;
         use std::hash::Hash;
         use std::hash::Hasher;
@@ -1484,8 +1630,15 @@ impl<P: Prioritizer> Connection<P> {
             .hash(&mut h);
         self.sources.ping.is_pending().hash(&mut h);
         self.sources.streams.digest(&mut h);
-        // Only a commit stamps the pacer and reports a send to the controller.
-        let _ = write!(HashWriter(&mut h), "{:?} {:?}", self.pacer, self.cc);
+        // Only a commit stamps the pacer and reports a send to the controller, and only an
+        // attempt that sent stores the throttle bucket.
+        let _ = write!(
+            HashWriter(&mut h),
+            "{:?} {:?} {:?}",
+            self.pacer,
+            self.cc,
+            self.throttle
+        );
         (
             self.tx_seq,
             self.path.sent,
@@ -1741,9 +1894,10 @@ mod tests {
             empty: SourceSet::default(),
             grant: true,
             pacing: None,
+            hold: Hold::Pacing,
         };
         let start = conn
-            .scan(now, PathId(0), joins, false, None)
+            .scan(now, PathId(0), &joins, false, None)
             .start
             .expect("a candidate that starts a datagram");
         between(conn);
@@ -1752,7 +1906,7 @@ mod tests {
         let Outcome::Sent { len, .. } = conn.build::<false, _>(
             times,
             start,
-            joins,
+            &joins,
             SlotId(1),
             &mut buf,
             &mut InlineSealer,
@@ -2241,6 +2395,7 @@ mod tests {
             empty,
             grant: true,
             pacing: None,
+            hold: Hold::Pacing,
         }
     }
 
@@ -2251,7 +2406,7 @@ mod tests {
         let mut pair = holding_an_ack();
         let now = pair.now;
         let server = pair.server.conn_mut();
-        server.scan(now, PathId(0), skipping_ack(), false, None);
+        server.scan(now, PathId(0), &skipping_ack(), false, None);
     }
 
     #[cfg(debug_assertions)]
@@ -2266,7 +2421,7 @@ mod tests {
             ..skipping_ack()
         };
         let start = server
-            .scan(now, PathId(0), joins, false, None)
+            .scan(now, PathId(0), &joins, false, None)
             .start
             .expect("a candidate that starts a datagram");
         assert_eq!(start.source, SourceId::Scheduled);
@@ -2275,7 +2430,7 @@ mod tests {
         server.build::<false, _>(
             times,
             start,
-            skipping_ack(),
+            &skipping_ack(),
             SlotId(1),
             &mut buf,
             &mut InlineSealer,
@@ -2530,14 +2685,16 @@ mod tests {
             paced: true,
             room: 44,
             paced_bytes: 0,
+            charged_bytes: 0,
+            charged: 0,
         };
         // An ACK-only datagram, then paced ones, in a burst of 5.
-        run.add(1200, false);
+        run.add(1200, false, false);
         for _ in 0..3 {
-            run.add(1200, true);
+            run.add(1200, true, true);
         }
         assert!(!run.is_full(5));
-        run.add(1200, true);
+        run.add(1200, true, true);
         assert!(run.is_full(5));
         assert_eq!((run.segments, run.paced_bytes), (5, 4 * 1200));
         assert_eq!((run.segment_size, run.release), (1200, release));
@@ -2576,6 +2733,8 @@ mod tests {
             paced: false,
             room: 1,
             paced_bytes: 0,
+            charged_bytes: 0,
+            charged: 0,
         });
         let mut out = TxOutcome {
             datagrams: 1,
@@ -2901,8 +3060,9 @@ mod tests {
             empty: SourceSet::default(),
             grant: true,
             pacing: None,
+            hold: Hold::Pacing,
         };
-        let scan = server.scan(now, PathId(0), joins, false, None);
+        let scan = server.scan(now, PathId(0), &joins, false, None);
         let start = scan.start.expect("a candidate that starts a datagram");
         assert_eq!(start.cand.class, Class::NewStream);
         // A stale candidate: lost bytes, where the stream has only new bytes to send.
@@ -2916,6 +3076,6 @@ mod tests {
             }),
             ..scan
         };
-        server.assert_continued(&stale, now, joins, false);
+        server.assert_continued(&stale, now, &joins, false);
     }
 }

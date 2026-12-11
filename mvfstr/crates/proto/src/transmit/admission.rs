@@ -52,6 +52,57 @@ impl Class {
     }
 }
 
+/// Whether the throttle bucket lets data start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bucket {
+    /// No bucket is set, or its level is above 0.
+    Open,
+    /// The level is at or below 0, and rises above 0 at this time, if it ever does.
+    Empty(Option<Instant>),
+}
+
+impl Bucket {
+    /// Returns the hold on data starts, its time as [`Gate::pacing`] keeps it and what holds, when
+    /// the pacer holds them until `pacing`: an empty bucket comes before the pacer. A bucket that
+    /// never refills holds at `now`, a time that is not read.
+    pub(crate) fn hold(self, pacing: Option<Instant>, now: Instant) -> (Option<Instant>, Hold) {
+        match self {
+            Bucket::Open => (pacing, Hold::Pacing),
+            Bucket::Empty(Some(refill)) => (Some(refill), Hold::Throttled),
+            Bucket::Empty(None) => (Some(now), Hold::Drained),
+        }
+    }
+}
+
+/// What holds data starts until [`Gate::pacing`]'s time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// The pacer.
+    Pacing,
+    /// The throttle bucket, until it refills.
+    Throttled,
+    /// The throttle bucket, which never refills.
+    Drained,
+}
+
+impl Hold {
+    /// Returns `start` with its pacing refusal named after what holds data starts: [`may_start`]
+    /// names the pacer for every hold.
+    // The gate does not carry the hold, which would grow it and the closures that capture it on
+    // every packet's path; only the scan, which records refusals, names them.
+    pub(crate) fn name(self, start: Start) -> Start {
+        match (self, start) {
+            (Hold::Throttled, Start::Blocked(Block::Pacing(at))) => {
+                Start::Blocked(Block::Throttled(Some(at)))
+            }
+            (Hold::Drained, Start::Blocked(Block::Pacing(_))) => {
+                Start::Blocked(Block::Throttled(None))
+            }
+            _ => start,
+        }
+    }
+}
+
 /// The admission table's inputs: the state of a candidate's space, path and datagram.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Gate {
@@ -68,8 +119,11 @@ pub(crate) struct Gate {
     pub(crate) bytes_in_flight: u64,
     /// The congestion window.
     pub(crate) cwnd: u64,
-    /// When an attempt can build the next paced run, if the pacer holds it now: its release
-    /// less the build horizon.
+    /// When data may start again, if it is held now: while the throttle bucket is empty, when it
+    /// refills, as the window refuses data while full; else when an attempt can build the next
+    /// paced run, if the pacer holds it: its release less the build horizon. The attempt keeps
+    /// which as a [`Hold`] beside the gate; under [`Hold::Drained`] this is `now`, a placeholder
+    /// that is never read.
     pub(crate) pacing: Option<Instant>,
     /// Connection flow control credit for new stream bytes.
     pub(crate) conn_credit: u64,
@@ -86,7 +140,10 @@ pub(crate) enum Block {
     KeysPending,
     /// The congestion window is full.
     Cwnd,
-    /// The pacer holds the packet until this time, its release less the build horizon.
+    /// The throttle bucket is empty, until this time if it refills.
+    Throttled(Option<Instant>),
+    /// The pacer holds the packet until this time, its release less the build horizon; or the
+    /// throttle bucket does, as [`may_start`] reports it before [`Hold::name`] names it.
     Pacing(Instant),
     /// Connection credit for new stream bytes is used up.
     ConnFlowControl,
@@ -106,6 +163,9 @@ pub(crate) enum Start {
 }
 
 /// Decides whether a candidate may start a packet: the "may start" column of the admission table.
+// The attempt tests every candidate and frame here and in `may_join`. As on `Sources::fill`,
+// `#[inline]` puts a copy of both into the attempt's codegen unit, so LLVM can inline them there.
+#[inline]
 pub(crate) fn may_start(class: Class, gate: &Gate) -> Start {
     if class == Class::Piggyback || (class == Class::Probe && gate.probes_due == 0) {
         return Start::Never;
@@ -122,8 +182,8 @@ pub(crate) fn may_start(class: Class, gate: &Gate) -> Start {
             if gate.bytes_in_flight >= gate.cwnd {
                 return Start::Blocked(Block::Cwnd);
             }
-            if let Some(release) = gate.pacing {
-                return Start::Blocked(Block::Pacing(release));
+            if let Some(at) = gate.pacing {
+                return Start::Blocked(Block::Pacing(at));
             }
             if class == Class::NewStream && gate.conn_credit == 0 {
                 return Start::Blocked(Block::ConnFlowControl);
@@ -146,6 +206,7 @@ pub(crate) fn may_start(class: Class, gate: &Gate) -> Start {
 /// The amplification credit binds every class, since every byte sent before validation is
 /// charged to the path: a joiner that would make the datagram an ack-eliciting Initial needs the
 /// credit for the 1,200 bytes such a datagram takes at least.
+#[inline]
 pub(crate) fn may_join(class: Class, gate: &Gate, probe_packet: bool) -> bool {
     if !gate.keys || gate.credit < gate.datagram_size {
         return false;
@@ -181,7 +242,12 @@ impl Blocked {
             }
             Block::KeysPending => self.keys_pending = true,
             Block::Cwnd => self.cwnd = true,
-            Block::Pacing(at) => self.pacing = Some(self.pacing.map_or(at, |t| t.min(at))),
+            // A bucket that refills wakes the connection as the pacer does; one that never
+            // refills waits for new input.
+            Block::Pacing(at) | Block::Throttled(Some(at)) => {
+                self.pacing = Some(self.pacing.map_or(at, |t| t.min(at)));
+            }
+            Block::Throttled(None) => {}
             Block::ConnFlowControl => self.conn_flow_control = true,
             Block::Endpoint => self.endpoint = true,
         }
@@ -240,6 +306,12 @@ mod tests {
             conn_credit: 1 << 20,
             grant: true,
         }
+    }
+
+    /// Returns `gate` with `bucket` set beside its pacer, and what then holds data starts.
+    fn with_bucket(gate: Gate, bucket: Bucket) -> (Gate, Hold) {
+        let (pacing, hold) = bucket.hold(gate.pacing, test_epoch());
+        (Gate { pacing, ..gate }, hold)
     }
 
     #[test]
@@ -321,6 +393,82 @@ mod tests {
             };
             assert_eq!(may_start(class, &paced), Start::Blocked(Block::Pacing(at)));
         }
+    }
+
+    #[test]
+    fn an_empty_throttle_bucket_refuses_data_after_the_window_and_before_the_pacer() {
+        let refill = test_epoch() + Duration::from_millis(2);
+        let bucket = Bucket::Empty(Some(refill));
+        let (empty, hold) = with_bucket(
+            Gate {
+                probes_due: 1,
+                ..open()
+            },
+            bucket,
+        );
+        // The table names the pacer for any hold; what holds names the refusal.
+        let held = Start::Blocked(Block::Pacing(refill));
+        let throttled = Start::Blocked(Block::Throttled(Some(refill)));
+        for class in [
+            Class::Lost,
+            Class::Control,
+            Class::Datagram,
+            Class::NewStream,
+        ] {
+            assert_eq!(may_start(class, &empty), held, "{class:?}");
+            assert_eq!(hold.name(may_start(class, &empty)), throttled, "{class:?}");
+            assert!(!may_join(class, &empty, false), "{class:?}");
+            // A full window binds first, so the stop waits for an ACK.
+            let full = Gate {
+                bytes_in_flight: 12_000,
+                ..empty
+            };
+            let cwnd = Start::Blocked(Block::Cwnd);
+            assert_eq!(hold.name(may_start(class, &full)), cwnd, "{class:?}");
+            let (paced, hold) = with_bucket(
+                Gate {
+                    pacing: Some(test_epoch() + Duration::from_millis(1)),
+                    probes_due: 1,
+                    ..open()
+                },
+                bucket,
+            );
+            assert_eq!(hold.name(may_start(class, &paced)), throttled, "{class:?}");
+            // A bucket that never refills holds data without a time.
+            let (drained, hold) = with_bucket(paced, Bucket::Empty(None));
+            assert_eq!(
+                hold.name(may_start(class, &drained)),
+                Start::Blocked(Block::Throttled(None)),
+                "{class:?}"
+            );
+        }
+        // As the window does not refuse them, the bucket does not either.
+        for class in [Class::Probe, Class::Response, Class::AckOnly] {
+            assert_eq!(hold.name(may_start(class, &empty)), Start::Yes, "{class:?}");
+        }
+        // Without a bucket, the pacer's hold keeps its name.
+        let (paced, hold) = with_bucket(
+            Gate {
+                pacing: Some(refill),
+                ..open()
+            },
+            Bucket::Open,
+        );
+        assert_eq!(hold.name(may_start(Class::NewStream, &paced)), held);
+    }
+
+    #[test]
+    fn a_throttle_refusal_wakes_as_the_pacer_does_unless_the_bucket_never_refills() {
+        let mut blocked = Blocked::default();
+        blocked.note(Class::NewStream, Block::Throttled(None));
+        assert_eq!((blocked.stop(), blocked.pacing_at()), (None, None));
+        let (sooner, later) = (test_epoch(), test_epoch() + Duration::from_millis(1));
+        blocked.note(Class::NewStream, Block::Pacing(later));
+        blocked.note(Class::NewStream, Block::Throttled(Some(sooner)));
+        assert_eq!(
+            (blocked.stop(), blocked.pacing_at()),
+            (Some(Stop::Pacing(sooner)), Some(sooner))
+        );
     }
 
     #[test]

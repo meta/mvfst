@@ -31,7 +31,6 @@ use super::GRANULARITY;
 use super::MIN_DATAGRAM;
 use super::PathCredit;
 use super::bump;
-use super::congestion_state;
 use crate::CloseReason;
 use crate::ConnEvent;
 use crate::Initiator;
@@ -230,13 +229,7 @@ impl<P: Prioritizer> Connection<P> {
         if let Some(from) = self.migrated_from.take() {
             if from.ip() != self.remote.ip() {
                 self.recovery.reset_for_new_path();
-                (self.cc, self.pacer) = congestion_state(
-                    &self.config,
-                    self.mtu,
-                    self.horizon,
-                    &self.recovery,
-                    &mut self.rng,
-                );
+                self.restart_congestion();
                 let cx = self.tap_cx(now);
                 self.app_limited = 0;
                 if let Some(buf) = self.tap.app(tap) {

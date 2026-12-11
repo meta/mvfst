@@ -48,7 +48,9 @@ use crate::TxOutcome;
 use crate::cc::Cc;
 use crate::cc::CongestionSignal;
 use crate::cc::SentEvent;
+use crate::config::ConfigError;
 use crate::config::TransportConfigBuilder;
+use crate::pacer::BurstProgram;
 use crate::recovery::Space;
 use crate::testing::Pair;
 use crate::testing::PairConfig;
@@ -128,6 +130,15 @@ fn server_backlogged(
     f: impl FnOnce(TransportConfigBuilder) -> TransportConfigBuilder,
     len: usize,
 ) -> Pair {
+    server_backlogged_ahead(f, len, 2 * MS)
+}
+
+/// Returns [`server_backlogged`]'s pair with a build horizon of `horizon`.
+fn server_backlogged_ahead(
+    f: impl FnOnce(TransportConfigBuilder) -> TransportConfigBuilder,
+    len: usize,
+    horizon: Duration,
+) -> Pair {
     let server_transport = config(|c| {
         f(c.pacing(true)
             .pacing_granularity(200 * US)
@@ -143,7 +154,7 @@ fn server_backlogged(
         server_transport,
         ..Setup::default()
     };
-    let (_, mut pair) = handshake(paired(&setup, 2 * MS));
+    let (_, mut pair) = handshake(paired(&setup, horizon));
     pair.run(pair.now + RTT);
     let conn = pair.server.conn_mut();
     let mut data = Bytes::from(pattern(len));
@@ -231,6 +242,230 @@ fn each_attempt_builds_full_runs_due_within_the_horizon_with_their_own_releases(
     let (due, runs) = server_attempt(&mut pair, at);
     assert_eq!(releases(&pair, t0, &runs), [10 * t]);
     assert_eq!(due.stop, Stop::Pacing(t0 + 11 * t - 2 * MS));
+}
+
+#[test]
+fn a_pacing_cap_spaces_the_stamped_releases_at_the_capped_run_time() {
+    let mut pair = server_backlogged(|c| c, 400_000);
+    let conn = pair.server.conn_mut();
+    conn.pacer.set_rate(NonZeroU64::new(125_000_000).unwrap());
+    assert_eq!(conn.set_pacing_cap(NonZeroU64::new(31_250_000)), Ok(()));
+    // A quarter of the rate gives N = 5 and T = 232 µs instead of 18 and 209 µs.
+    let t = 232 * US;
+    assert_eq!((conn.pacer.burst(), conn.pacer.run_time()), (5, t));
+    // From idle, the credit's run and one more share a release, then each run leaves T after the
+    // one before, up to the batch.
+    let t0 = pair.now;
+    let (outcome, runs) = server_attempt(&mut pair, t0);
+    assert!(runs.iter().all(|run| run.len() == 5), "{outcome:?}");
+    let zero = Duration::ZERO;
+    assert_eq!(
+        releases(&pair, t0, &runs),
+        [zero, zero, t, 2 * t, 3 * t, 4 * t, 5 * t, 6 * t]
+    );
+}
+
+#[test]
+fn new_burst_sizes_size_the_next_run_and_out_of_range_ones_change_nothing() {
+    let mut pair = server_backlogged(|c| c, 400_000);
+    let conn = pair.server.conn_mut();
+    conn.pacer.set_rate(NonZeroU64::new(125_000_000).unwrap());
+    assert_eq!(conn.pacer.burst(), 18);
+    let before = format!("{:?}", conn.pacer);
+    let out_of_range = |field| Err(ConfigError::OutOfRange { field });
+    assert_eq!(
+        conn.set_pacing_bursts(0, 5),
+        out_of_range("pacing_min_burst")
+    );
+    assert_eq!(
+        conn.set_pacing_bursts(6, 5),
+        out_of_range("pacing_max_burst")
+    );
+    assert_eq!(format!("{:?}", conn.pacer), before);
+    assert_eq!(conn.set_pacing_bursts(25, 25), Ok(()));
+    // The run fills the 25 datagrams; the batch has no room for a second.
+    let now = pair.now;
+    let (outcome, runs) = server_attempt(&mut pair, now);
+    assert_eq!(runs.iter().map(Vec::len).collect::<Vec<_>>(), [25]);
+    assert_eq!(outcome.stop, Stop::BatchFull);
+}
+
+#[test]
+fn new_burst_sizes_leave_an_unpaced_connections_attempts_as_they_were() {
+    let unpaced = |c: TransportConfigBuilder| c.pacing(false);
+    let mut pair = server_backlogged(unpaced, 100_000);
+    assert_eq!(pair.server.conn_mut().set_pacing_bursts(25, 25), Ok(()));
+    let mut twin = server_backlogged(unpaced, 100_000);
+    let datagrams = |pair: &mut Pair| {
+        let now = pair.now;
+        let (outcome, runs) = server_attempt(pair, now);
+        let sent = runs.iter().flatten();
+        (
+            outcome,
+            sent.map(|d| (d.meta, d.data.len())).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(datagrams(&mut pair), datagrams(&mut twin));
+}
+
+fn run_sizes(runs: &[Vec<SentDatagram>]) -> Vec<usize> {
+    runs.iter().map(Vec::len).collect()
+}
+
+/// Returns a backlogged paced server at 125,000,000 B/s, N = 18 and T = 209 µs, with `program`.
+fn programmed(program: BurstProgram) -> Pair {
+    let mut pair = server_backlogged(|c| c, 400_000);
+    let conn = pair.server.conn_mut();
+    conn.pacer.set_rate(NonZeroU64::new(125_000_000).unwrap());
+    assert_eq!(conn.set_burst_program(Some(program)), Ok(()));
+    pair
+}
+
+#[test]
+fn a_burst_program_releases_its_bytes_at_the_ceiling_then_the_tail_switching_mid_attempt() {
+    // The ceiling at the controller's rate; a balance of 100 B less than one and a half runs,
+    // which a refill of 1 B/s leaves as it is; a tail at a quarter of the ceiling, with N = 5 and
+    // T = 232 µs.
+    let program = BurstProgram::new(125_000_000, 27 * 1452 - 100, 1, 0, 31_250_000).unwrap();
+    let mut pair = programmed(program);
+    let t0 = pair.now;
+    let (outcome, runs) = server_attempt(&mut pair, t0);
+    // A full run, then one that ends at the datagram the balance runs out on, then runs at the
+    // tail's T from the clock the 27 datagrams moved by one and a half runs, 313.5 µs.
+    assert_eq!(run_sizes(&runs), [18, 9, 5, 5, 5], "{outcome:?}");
+    assert_eq!(outcome.stop, Stop::BatchFull);
+    let (burst_end, tail) = (313_500 * NS, 232 * US);
+    let zero = Duration::ZERO;
+    assert_eq!(
+        releases(&pair, t0, &runs),
+        [zero, zero, burst_end - tail, burst_end, burst_end + tail]
+    );
+    let burst: usize = runs[..2].iter().flatten().map(|d| d.data.len()).sum();
+    assert_eq!(burst, 27 * 1452);
+    // Set again, the program starts a new burst.
+    let conn = pair.server.conn_mut();
+    assert_eq!(conn.set_burst_program(Some(program)), Ok(()));
+    let (_, runs) = server_attempt(&mut pair, t0);
+    assert_eq!(run_sizes(&runs), [18, 9, 5, 5, 5]);
+    // Cleared, it leaves the controller's rate, from the clock the tail left 2 ms ahead.
+    let conn = pair.server.conn_mut();
+    assert_eq!(conn.set_burst_program(None), Ok(()));
+    assert_eq!((conn.pacer.burst(), conn.pacer.run_time()), (18, 209 * US));
+    let (_, runs) = server_attempt(&mut pair, t0 + MS);
+    assert_eq!(run_sizes(&runs), [18, 18]);
+    let at = releases(&pair, t0, &runs);
+    assert_eq!(at[1] - at[0], 209 * US);
+}
+
+#[test]
+fn a_burst_programs_refill_lengthens_the_burst_and_its_overhead_shortens_it() {
+    // Each datagram costs 1,452 + 48 = 1,500 B of a 60,000 B balance that refills at
+    // 12,500,000 B/s. Runs of 18 move the clock by 209 µs, so the first two leave at 0 and the
+    // later ones at the clock less a run's credit; the balance after each run is:
+    //   two runs of 18 at 0:          60,000 - 36 × 1,500                 = 6,000 B;
+    //   4 at 209 µs (refill 2,612.5): 6,000 + 2,612.5 - 4 × 1,500         = 2,612.5 B;
+    //   2 at 255.445 µs (580.5625):   2,612.5 + 580.5625 - 2 × 1,500      = 193.0625 B;
+    //   1 at 278.668 µs (290.2875):   193.0625 + 290.2875 - 1,500         = -1,016.65 B.
+    // Each run holds the datagrams the balance covers at its start, so the burst ends on its
+    // 43rd datagram, as charging datagram by datagram gives. Without the refill it would end on
+    // the 40th, and without the overhead on the 42nd or later.
+    let program = BurstProgram::new(125_000_000, 60_000, 12_500_000, 48, 31_250_000).unwrap();
+    let mut pair = programmed(program);
+    let t0 = pair.now;
+    let (outcome, runs) = server_attempt(&mut pair, t0);
+    assert_eq!(run_sizes(&runs), [18, 18, 4, 2, 1], "{outcome:?}");
+    // The runs after it leave at the tail's T, the first one with the last datagram of the burst,
+    // which is later than the clock less the tail's credit.
+    let (_, runs) = server_attempt(&mut pair, t0);
+    assert!(runs.iter().all(|run| run.len() == 5), "{runs:?}");
+    let at = releases(&pair, t0, &runs);
+    assert_eq!(at[0], 278_668 * NS);
+    assert!(
+        at[1..].windows(2).all(|w| w[1] - w[0] == 232 * US),
+        "{at:?}"
+    );
+}
+
+/// The paced datagram whose charge runs out the golden vector's balance, for an overhead of 28
+/// bytes (IPv4) and 48 (IPv6).
+const GOLDEN_SWITCH: [(u16, usize); 2] = [(28, 155), (48, 153)];
+
+#[test]
+fn the_golden_vector_switches_on_its_paced_datagram_and_charges_its_probe() {
+    // PTM's QE program: a 180,000 B burst refilled at 250,000 B/s, then a 250,000 B/s tail,
+    // under a ceiling of 2,500,000 B/s. Datagrams of 1,252 B, one per run, leave 500.8 µs apart,
+    // the ceiling's spacing, so paced datagram k goes at (k - 1) × 500.8 µs and each gap refills
+    // 125.2 B. Each datagram costs 1,252 B plus the overhead, 1,280 B (IPv4) or 1,300 B (IPv6),
+    // and so does one 1,252 B probe sent right after paced datagram 100, at its time. The
+    // refill is never clipped, so after paced datagram k, for k of 100 or more:
+    //   IPv4: 180,000 - 1,280k - 1,280 + 125.2(k - 1) = 178,594.8 - 1,154.8k, which is 755.6 B
+    //         at k = 154 and -399.2 B at k = 155;
+    //   IPv6: 180,000 - 1,300k - 1,300 + 125.2(k - 1) = 178,574.8 - 1,174.8k, which is 5.2 B at
+    //         k = 152 and -1,169.6 B at k = 153.
+    // The balance runs out at 0.5 B or less, so the switch is on paced datagram 155 (IPv4) or
+    // 153 (IPv6), one earlier than without the probe.
+    for (overhead, switch) in GOLDEN_SWITCH {
+        let bursts = |c: TransportConfigBuilder| {
+            c.pacing_granularity(MS)
+                .pacing_min_burst(1)
+                .pacing_max_burst(1)
+                .datagram_size(DatagramSize::Fixed(1252))
+        };
+        let mut pair = server_backlogged_ahead(bursts, 400_000, 100 * MS);
+        let conn = pair.server.conn_mut();
+        conn.pacer.set_rate(NonZeroU64::new(125_000_000).unwrap());
+        let program = BurstProgram::new(2_500_000, 180_000, 250_000, overhead, 250_000).unwrap();
+        assert_eq!(conn.set_burst_program(Some(program)), Ok(()));
+        assert_eq!(conn.pacer.run_time(), 500_800 * NS);
+        let t0 = pair.now;
+        // One datagram per attempt, all built at t0 within the 100 ms horizon: the paced
+        // datagrams' releases, the paced datagram after which the tail's T applies, and what the
+        // probe took from the balance in billionths of a byte, with whether it left the next
+        // paced release where it was.
+        let mut paced = Vec::new();
+        let mut switched = None;
+        let mut probe = None;
+        while paced.len() < switch + 5 {
+            if paced.len() == 100 {
+                let conn = pair.server.conn_mut();
+                let (before, refilled) = conn.pacer.balance().unwrap();
+                let next = conn.pacer.next_release(t0);
+                conn.recovery.make_probes_due(Space::Data, 1);
+                let (_, runs) = server_attempt_into(&mut pair, t0, 1, &mut VecSink::new(1500));
+                let datagram = &runs[0][0];
+                assert_eq!(datagram.data.len(), 1252);
+                assert_eq!(pair.leaves(t0, datagram.meta.release), paced[99]);
+                let conn = pair.server.conn();
+                let (after, at) = conn.pacer.balance().unwrap();
+                let refill = 250_000 * (at.unwrap() - refilled.unwrap()).as_nanos() as i128;
+                probe = Some((before + refill - after, conn.pacer.next_release(t0) == next));
+            }
+            let (outcome, runs) = server_attempt_into(&mut pair, t0, 1, &mut VecSink::new(1500));
+            // Past the horizon, which an early switch reaches sooner.
+            if runs.is_empty() {
+                break;
+            }
+            assert_eq!(run_sizes(&runs), [1], "{outcome:?}");
+            paced.push(pair.leaves(t0, runs[0][0].meta.release));
+            if switched.is_none() && pair.server.conn().pacer.run_time() != 500_800 * NS {
+                switched = Some(paced.len());
+            }
+        }
+        let cost = i128::from(1252 + overhead) * 1_000_000_000;
+        assert_eq!(
+            (switched, probe),
+            (Some(switch), Some((cost, true))),
+            "overhead {overhead}"
+        );
+        // Datagrams up to the one after the switch leave at the ceiling's spacing; that one is
+        // the first paced at the tail rate, 5.008 ms before the next.
+        let gaps: Vec<Duration> = paced.windows(2).map(|w| w[1] - w[0]).collect();
+        let first_tail = 1 + gaps.iter().position(|&gap| gap != 500_800 * NS).unwrap();
+        assert_eq!(first_tail, switch + 1, "overhead {overhead}");
+        assert_eq!(gaps[first_tail - 1], 5_008 * US);
+        assert_eq!(paced[0], t0);
+        assert_eq!(paced[switch] - t0, switch as u32 * 500_800 * NS);
+    }
 }
 
 /// Returns a sink that refuses every slot.

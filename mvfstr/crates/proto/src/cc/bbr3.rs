@@ -248,6 +248,8 @@ pub struct Bbr3 {
     cycle_count: u64,
     /// BBR.bw in bytes per second.
     bw: u64,
+    /// The most BBR.bw may be, from a throttle bucket's rate; `u64::MAX` without one.
+    bw_cap: u64,
     next_round_delivered: u64,
     round_start: bool,
     round_count: u64,
@@ -336,6 +338,7 @@ impl Bbr3 {
             max_bw: MaxBwFilter::default(),
             cycle_count: 0,
             bw: 0,
+            bw_cap: u64::MAX,
             next_round_delivered: 0,
             round_start: false,
             round_count: 0,
@@ -1079,12 +1082,19 @@ impl Bbr3 {
         self.cwnd_gain = cwnd_gain;
     }
 
-    /// Sets bw, the draft's BoundBWForModel().
+    /// Sets bw, the draft's BoundBWForModel(), within the bandwidth cap.
     fn bound_bw_for_model(&mut self) {
         self.bw = self
             .max_bw
             .best()
-            .min(self.bw_shortterm.unwrap_or(u64::MAX));
+            .min(self.bw_shortterm.unwrap_or(u64::MAX))
+            .min(self.bw_cap);
+    }
+
+    /// Bounds bw at `cap` bytes per second from the next ACK on, and with it the pacing rate,
+    /// Startup's included, or lifts the bound with `None`.
+    pub(super) fn set_bw_cap(&mut self, cap: Option<u64>) {
+        self.bw_cap = cap.unwrap_or(u64::MAX);
     }
 
     /// Updates min_rtt, the draft's UpdateMinRTT().
@@ -1188,6 +1198,10 @@ impl Bbr3 {
         let rate = gain(self.bw, pacing_gain);
         if self.full_bw_reached || rate > self.pacing_rate {
             self.pacing_rate = rate;
+        } else {
+            // Startup keeps a higher rate when bw falls, but not above what the bandwidth cap
+            // allows.
+            self.pacing_rate = self.pacing_rate.min(gain(self.bw_cap, pacing_gain));
         }
     }
 
@@ -1205,6 +1219,12 @@ impl Bbr3 {
     /// it.
     pub(crate) fn bdp(&self) -> u64 {
         self.bdp_multiple(self.bw, 100)
+    }
+
+    /// Returns the bound on BBR.bw, `u64::MAX` without one, for a test.
+    #[cfg(test)]
+    pub(crate) fn bw_cap(&self) -> u64 {
+        self.bw_cap
     }
 
     /// Grows and bounds cwnd, the draft's SetCwnd().

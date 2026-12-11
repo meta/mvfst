@@ -23,6 +23,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU16;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -48,14 +49,17 @@ use mvfstr_driver::RxProbe;
 use mvfstr_driver::SendSink;
 use mvfstr_driver::StatsDelta;
 use mvfstr_io::Backend;
+use mvfstr_proto::BurstProgram;
 use mvfstr_proto::Bytes;
 use mvfstr_proto::ConnEvent;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::ConnStats;
 use mvfstr_proto::Dir;
+use mvfstr_proto::PacingUnavailable;
 use mvfstr_proto::SendOrder;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
+use mvfstr_proto::ThrottleBucket;
 #[cfg(test)]
 use mvfstr_proto::TlsConnId;
 use mvfstr_proto::TlsHost;
@@ -227,6 +231,11 @@ pub(crate) struct Settings {
     payload: Bytes,
     /// The records each connection writes, from `--tap`.
     pub(crate) tap: Tap,
+    /// What `--pacing_cap`, `--burst_program` and `--signal_bucket` set on each connection once
+    /// it is established.
+    pacing_cap: Option<NonZeroU64>,
+    burst_program: Option<BurstProgram>,
+    signal_bucket: Option<(u64, u64)>,
 }
 
 impl Settings {
@@ -267,12 +276,36 @@ impl Settings {
                 Bytes::new()
             },
             tap: flags.tap,
+            pacing_cap: flags.pacing_cap,
+            burst_program: flags.burst_program,
+            signal_bucket: flags.signal_bucket,
         }
     }
 
     /// Returns what the server's connections count, for its summary line.
     pub(crate) fn counters(&self) -> Arc<ServerCounters> {
         Arc::clone(&self.counters)
+    }
+
+    /// Sets the pacing cap, the burst program and the throttle bucket, full, that the flags give
+    /// on an established connection.
+    fn actuate(&self, conn: &mut Conn<'_>) -> Result<(), PacingUnavailable> {
+        if self.pacing_cap.is_some() {
+            conn.set_pacing_cap(self.pacing_cap)?;
+        }
+        if self.burst_program.is_some() {
+            conn.set_burst_program(self.burst_program)?;
+        }
+        if let Some((rate, burst)) = self.signal_bucket {
+            let at = conn.now();
+            conn.set_throttle_bucket(Some(ThrottleBucket {
+                rate,
+                tokens: burst,
+                at,
+                burst,
+            }));
+        }
+        Ok(())
     }
 }
 
@@ -398,6 +431,11 @@ impl<B: Backend> QuicSession for ServerSession<B> {
                 self.handle = Some(conn.handle());
                 if self.settings.tap != Tap::Off {
                     conn.set_tap_mask(self.settings.tap.mask());
+                }
+                // A run must not go on without a knob it was given.
+                if let Err(error) = self.settings.actuate(conn) {
+                    eprintln!("mvfstr-tperf: {error}");
+                    std::process::exit(1);
                 }
                 if self.settings.answer {
                     return;
@@ -1071,8 +1109,12 @@ mod tests {
     use mvfstr_proto::Side;
 
     use super::*;
+    use crate::flags::Mode;
     use crate::object::Found;
     use crate::object::ObjectReader;
+    use crate::report;
+    use crate::run::run_client;
+    use crate::run::start_server;
 
     #[test]
     fn the_work_budget_flag_gives_the_driver_a_slice_per_poll_unless_zero() {
@@ -1147,6 +1189,48 @@ mod tests {
                 after: None,
             })
         );
+    }
+
+    /// Runs a one-second loopback client against a server started with `server_args` and returns
+    /// the bytes the client received.
+    fn one_second_from(server_args: &[&str]) -> u64 {
+        let args = ["--host=127.0.0.1", "--port=0"].iter().chain(server_args);
+        let server =
+            start_server(&Flags::parse(args.map(|arg| (*arg).to_owned())).unwrap()).unwrap();
+        let client = Flags {
+            mode: Mode::Client,
+            host: "127.0.0.1".to_owned(),
+            port: server.addr().port(),
+            duration_secs: 1,
+            ..Flags::default()
+        };
+        let mut out = Vec::new();
+        run_client(&client, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        report::parse(&out)
+            .unwrap_or_else(|| panic!("no result lines in {out:?}"))
+            .bytes
+    }
+
+    #[test]
+    fn a_paced_server_given_a_pacing_cap_sends_no_faster_than_it() {
+        let bytes = one_second_from(&["--pacing", "--pacing_cap=1000000"]);
+        assert!((1..=1_250_000).contains(&bytes), "{bytes} B in 1 s");
+    }
+
+    #[test]
+    fn a_paced_server_given_a_burst_program_sends_its_burst_and_then_no_faster_than_its_tail() {
+        // Its 500,000 B burst at up to 4,000,000 B/s, headers and overhead included, and then
+        // 500,000 B/s, give about 900,000 B of stream data in the second, and its tail alone
+        // about 470,000 B.
+        let bytes = one_second_from(&["--pacing", "--burst_program=4000000,500000,1,28,500000"]);
+        assert!((650_000..=1_250_000).contains(&bytes), "{bytes} B in 1 s");
+    }
+
+    #[test]
+    fn a_server_given_a_signal_bucket_sends_no_more_than_its_burst_and_its_rate() {
+        let bytes = one_second_from(&["--signal_bucket=1000000,100000"]);
+        assert!((1..=1_375_000).contains(&bytes), "{bytes} B in 1 s");
     }
 
     #[test]

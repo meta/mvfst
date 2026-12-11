@@ -11,6 +11,11 @@
 //! restarts after idle and takes its rate, which sizes its runs, from the congestion controller.
 //! Its next release time is behind `Stop::Pacing(t)` and `TxOutcome::pacing_at`.
 //!
+//! A caller may cap that rate and set a two-phase burst program on it, as PTM's throttling
+//! modules do on mvfst. The pacer then runs at the least of the controller's rate, the cap and
+//! the program's rate for its phase: the ceiling while the program's token balance lasts, then
+//! the tail rate.
+//!
 //! Runs follow mvfst BBR3's pacing arithmetic: N datagrams every T, from the rate r, the datagram
 //! size D, the pacing granularity and the minimum and maximum bursts. Per path, with `v` the
 //! virtual departure clock, `c` the burst credit's time and `rate'` the pacer's rate, N * D / T,
@@ -31,9 +36,12 @@
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::fmt;
 use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
+
+use crate::config::ConfigError;
 
 /// How the pacer sizes runs and its credit: [`TransportConfig`](crate::TransportConfig)'s pacing
 /// granularity, minimum and maximum burst, and burst credit.
@@ -50,14 +58,147 @@ pub struct Bursts {
     pub credit: bool,
 }
 
+/// A two-phase program for the pacer's rate, as PTM's burst pacer sets it on mvfst: runs leave at
+/// up to `ceiling` while a token balance lasts, then at up to `tail_rate`. The balance starts at
+/// `burst_bytes`, refills at `refill_rate` bytes per second up to `burst_bytes`, and pays for each
+/// paced or probe datagram its length plus `overhead`, the bytes of the headers below QUIC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BurstProgram {
+    ceiling: NonZeroU64,
+    burst_bytes: u64,
+    refill_rate: u64,
+    overhead: u16,
+    tail_rate: NonZeroU64,
+}
+
+impl BurstProgram {
+    /// Returns the program with rates in bytes per second, or [`ConfigError::OutOfRange`] naming
+    /// the first field out of range: `burst_bytes`, `refill_rate` and `tail_rate` must be above 0
+    /// and `ceiling` at least `tail_rate`, as PTM's burst pacer requires.
+    pub fn new(
+        ceiling: u64,
+        burst_bytes: u64,
+        refill_rate: u64,
+        overhead: u16,
+        tail_rate: u64,
+    ) -> Result<Self, ConfigError> {
+        let out = |field| ConfigError::OutOfRange { field };
+        if burst_bytes == 0 {
+            return Err(out("burst_bytes"));
+        }
+        if refill_rate == 0 {
+            return Err(out("refill_rate"));
+        }
+        let tail_rate = NonZeroU64::new(tail_rate).ok_or(out("tail_rate"))?;
+        let ceiling = NonZeroU64::new(ceiling)
+            .filter(|&ceiling| ceiling >= tail_rate)
+            .ok_or(out("ceiling"))?;
+        Ok(Self {
+            ceiling,
+            burst_bytes,
+            refill_rate,
+            overhead,
+            tail_rate,
+        })
+    }
+}
+
+/// The error of a pacing setting on a connection configured without pacing, which has no pacing
+/// rate to apply it to; mvfst returns PACER_NOT_AVAILABLE then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacingUnavailable;
+
+impl fmt::Display for PacingUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the connection is not configured to pace")
+    }
+}
+
+impl std::error::Error for PacingUnavailable {}
+
+/// A byte in billionths of a byte, the unit of a program's balance and of a throttle bucket's
+/// level, so that a refill over whole nanoseconds is exact.
+pub(crate) const BYTE: i128 = 1_000_000_000;
+
+/// The balance at or below which a program switches to its tail: half a byte, as in PTM's burst
+/// pacer.
+const RUN_OUT: i128 = BYTE / 2;
+
+/// A burst program and its balance.
+#[derive(Clone, Debug)]
+struct Program {
+    params: BurstProgram,
+    /// The balance in billionths of a byte.
+    balance: i128,
+    /// The release the balance was last refilled to; `None` while it is full from the start.
+    refilled: Option<Instant>,
+    /// Whether the balance ran out, so that runs leave at up to the tail rate.
+    tail: bool,
+}
+
+impl Program {
+    fn new(params: BurstProgram) -> Self {
+        Self {
+            params,
+            balance: i128::from(params.burst_bytes) * BYTE,
+            refilled: None,
+            tail: false,
+        }
+    }
+
+    /// Returns the most the rate may be in the current phase.
+    fn rate(&self) -> NonZeroU64 {
+        if self.tail {
+            self.params.tail_rate
+        } else {
+            self.params.ceiling
+        }
+    }
+
+    /// Refills the balance up to `release`, then charges it `bytes` sent in `datagrams` datagrams,
+    /// and returns whether that ran it out.
+    fn charge(&mut self, release: Instant, bytes: u64, datagrams: u64) -> bool {
+        if let Some(refilled) = self.refilled {
+            let elapsed = release.saturating_duration_since(refilled).as_nanos();
+            let refill = u128::from(self.params.refill_rate).saturating_mul(elapsed);
+            let full = i128::from(self.params.burst_bytes) * BYTE;
+            let refill = i128::try_from(refill).unwrap_or(i128::MAX);
+            self.balance = self.balance.saturating_add(refill).min(full);
+        }
+        self.refilled = Some(self.refilled.map_or(release, |at| at.max(release)));
+        let overhead = u128::from(datagrams) * u128::from(self.params.overhead);
+        let cost = (u128::from(bytes) + overhead).saturating_mul(BYTE as u128);
+        self.balance = self
+            .balance
+            .saturating_sub(i128::try_from(cost).unwrap_or(i128::MAX));
+        let ran_out = !self.tail && self.balance <= RUN_OUT;
+        self.tail |= ran_out;
+        ran_out
+    }
+
+    /// Returns how many datagrams of `size` bytes the balance pays for before it runs out, the
+    /// last of them included.
+    fn covers(&self, size: u64) -> u64 {
+        let cost = (u128::from(size) + u128::from(self.params.overhead)) * BYTE as u128;
+        let left = u128::try_from(self.balance - RUN_OUT).unwrap_or(0);
+        u64::try_from(left.div_ceil(cost.max(1))).unwrap_or(u64::MAX)
+    }
+}
+
 /// The pacer of one path.
 #[derive(Clone, Debug)]
 pub struct Pacer {
     mss: u64,
     bursts: Bursts,
+    /// The controller's rate, from [`set_rate`](Self::set_rate).
+    cc_rate: NonZeroU64,
+    /// The rate runs leave at: the controller's, within the cap and the program's phase.
     rate: NonZeroU64,
     /// N, the datagrams of a full run.
     burst: u16,
+    /// The most datagrams the next paced run holds: N, or fewer when a program's balance pays
+    /// for fewer, at least 1.
+    limit: u16,
     /// T, the time between full runs.
     run_time: Duration,
     /// Whether the maximum burst lowered N, so that runs leave at the rate itself.
@@ -70,6 +211,10 @@ pub struct Pacer {
     last_release: Option<Instant>,
     /// The latest release of a run with paced bytes.
     last_paced: Option<Instant>,
+    /// The most the rate may be, from [`set_cap`](Self::set_cap).
+    cap: Option<NonZeroU64>,
+    /// The burst program, if one is set.
+    program: Option<Box<Program>>,
 }
 
 #[cfg(test)]
@@ -86,33 +231,103 @@ impl Pacer {
         let mut pacer = Self {
             mss: u64::from(max_datagram_size),
             bursts,
+            cc_rate: rate,
             rate,
             burst: bursts.min,
+            limit: bursts.min,
             run_time: Duration::ZERO,
             capped: false,
             credit: Duration::ZERO,
             clock: None,
             last_release: None,
             last_paced: None,
+            cap: None,
+            program: None,
         };
-        pacer.reschedule();
+        pacer.apply();
         pacer
     }
 
-    /// Sets the rate in bytes per second, usually the congestion controller's pacing rate.
+    /// Sets the controller's rate in bytes per second, usually the congestion controller's pacing
+    /// rate, which the pacer takes within the cap and the program's phase.
     pub fn set_rate(&mut self, rate: NonZeroU64) {
-        // Runs and the credit depend only on the rate, the datagram size and the bursts.
-        if rate == self.rate {
+        // Runs and the credit depend only on the rate, the datagram size and the bursts, and the
+        // rate only on the controller's, the cap and the program's phase.
+        if rate == self.cc_rate {
             return;
+        }
+        self.cc_rate = rate;
+        self.apply();
+    }
+
+    /// Takes the controller's rate within the cap and the program's phase, and sizes runs, the
+    /// burst credit and the run limit for it.
+    fn apply(&mut self) {
+        let mut rate = self.cap.map_or(self.cc_rate, |cap| self.cc_rate.min(cap));
+        if let Some(program) = &self.program {
+            rate = rate.min(program.rate());
         }
         self.rate = rate;
         self.reschedule();
+        self.limit_runs();
+    }
+
+    /// Limits the next paced run to the datagrams of a full segment that a program's balance pays
+    /// for, so that the burst ends within a datagram of where the balance runs out.
+    fn limit_runs(&mut self) {
+        self.limit = match &self.program {
+            Some(program) if !program.tail => {
+                let covered = program.covers(self.mss).max(1);
+                u16::try_from(covered).map_or(self.burst, |covered| self.burst.min(covered))
+            }
+            _ => self.burst,
+        };
+    }
+
+    /// Caps the rate at `cap` bytes per second, or lifts the cap with `None`.
+    pub fn set_cap(&mut self, cap: Option<NonZeroU64>) {
+        self.cap = cap;
+        self.apply();
+    }
+
+    /// Sets the burst program with a full balance, or clears it with `None`.
+    pub fn set_program(&mut self, program: Option<BurstProgram>) {
+        match (&mut self.program, program) {
+            (Some(state), Some(program)) => **state = Program::new(program),
+            (state, program) => *state = program.map(|program| Box::new(Program::new(program))),
+        }
+        self.apply();
+    }
+
+    /// Sets the minimum and maximum bursts, or refuses them with [`ConfigError::OutOfRange`] as
+    /// [`TransportConfig`](crate::TransportConfig) does, changing nothing.
+    pub fn set_bursts(&mut self, min: u16, max: u16) -> Result<(), ConfigError> {
+        if min == 0 {
+            return Err(ConfigError::OutOfRange {
+                field: "pacing_min_burst",
+            });
+        }
+        if max < min {
+            return Err(ConfigError::OutOfRange {
+                field: "pacing_max_burst",
+            });
+        }
+        (self.bursts.min, self.bursts.max) = (min, max);
+        self.apply();
+        Ok(())
+    }
+
+    /// Takes the cap, the burst program and the bursts that callers gave `old`, as when this
+    /// pacer replaces it on a new path.
+    pub(crate) fn keep_settings(&mut self, old: Pacer) {
+        (self.cap, self.program, self.bursts) = (old.cap, old.program, old.bursts);
+        self.apply();
     }
 
     /// Sets the path's maximum datagram size; runs and the burst credit follow it.
     pub fn set_max_datagram_size(&mut self, max_datagram_size: u16) {
         self.mss = u64::from(max_datagram_size);
-        self.reschedule();
+        self.apply();
     }
 
     /// Computes N, T and the burst credit from the rate, the datagram size and the bursts.
@@ -134,6 +349,21 @@ impl Pacer {
     /// Returns N, the datagrams of a full run.
     pub fn burst(&self) -> u16 {
         self.burst
+    }
+
+    /// Returns the most datagrams the next paced run may hold: N, or fewer when a burst program's
+    /// balance pays for fewer.
+    pub fn run_limit(&self) -> u16 {
+        self.limit
+    }
+
+    /// Returns a burst program's balance in billionths of a byte and the release it was last
+    /// refilled to, for a test.
+    #[cfg(test)]
+    pub(crate) fn balance(&self) -> Option<(i128, Option<Instant>)> {
+        self.program
+            .as_ref()
+            .map(|state| (state.balance, state.refilled))
     }
 
     /// Returns T, the time between full runs at the current rate.
@@ -167,11 +397,45 @@ impl Pacer {
     /// Records a run released at `release`: its `paced_bytes` move the clock once, and a run
     /// without paced bytes does not move it.
     pub fn on_run(&mut self, release: Instant, paced_bytes: u64) {
+        self.on_charged_run(release, paced_bytes, self.mss, 0, 0);
+    }
+
+    /// Records a run released at `release` whose datagrams of up to `segment_size` bytes carried
+    /// `paced_bytes` paced bytes, and `charged` more bytes in `charged_datagrams` unpaced
+    /// ack-eliciting datagrams, such as probes: the paced bytes move the clock once, and a burst
+    /// program's balance pays for both.
+    pub fn on_charged_run(
+        &mut self,
+        release: Instant,
+        paced_bytes: u64,
+        segment_size: u64,
+        charged: u64,
+        charged_datagrams: u64,
+    ) {
         if paced_bytes > 0 {
             let clock = self.clock.map_or(release, |clock| clock.max(release));
             self.clock = Some(clock + self.duration_of(paced_bytes));
             self.last_paced = Some(release);
         }
+        self.on_release(release);
+        if let Some(program) = &mut self.program
+            && paced_bytes + charged > 0
+        {
+            // Each segment of a run but its last has the run's segment size, so the paced bytes
+            // round up to the paced datagrams.
+            let datagrams = paced_bytes.div_ceil(segment_size.max(1)) + charged_datagrams;
+            if program.charge(release, paced_bytes + charged, datagrams) {
+                self.apply();
+            } else {
+                self.limit_runs();
+            }
+        }
+    }
+
+    /// Records a run released at `release` without paced bytes or bytes a burst program charges,
+    /// such as an ACK-only run: it moves neither the clock nor the balance, only the latest release.
+    #[inline]
+    pub(crate) fn on_release(&mut self, release: Instant) {
         self.last_release = Some(self.last_release.map_or(release, |last| last.max(release)));
     }
 
@@ -649,6 +913,71 @@ mod tests {
         // last release at 3 ms.
         p.set_rate(NonZeroU64::new(1200).unwrap());
         assert_eq!(p.on_paced(t0, 1200), t0 + 3 * MS);
+    }
+
+    /// Returns N and T at `rate` for datagrams of `mss` bytes and tperf's bursts.
+    fn runs_at(rate: NonZeroU64, mss: u64) -> (u16, Duration) {
+        let (burst, run_time, _) = schedule(rate.get(), mss, tperf());
+        (burst, run_time)
+    }
+
+    fn runs(p: &Pacer) -> (u16, Duration) {
+        (p.burst(), p.run_time())
+    }
+
+    #[test]
+    fn a_cap_below_the_controllers_rate_sizes_the_runs_and_one_above_does_not() {
+        let mut p = Pacer::new(1452, tperf(), mbit(1000));
+        p.set_cap(Some(mbit(100)));
+        assert_eq!(runs(&p), runs_at(mbit(100), 1452));
+        // Below the cap the controller's rate binds; above it the cap does.
+        p.set_rate(mbit(50));
+        assert_eq!(runs(&p), runs_at(mbit(50), 1452));
+        p.set_rate(mbit(1000));
+        assert_eq!(runs(&p), runs_at(mbit(100), 1452));
+        p.set_cap(Some(mbit(2000)));
+        assert_eq!(runs(&p), runs_at(mbit(1000), 1452));
+        p.set_cap(None);
+        assert_eq!(runs(&p), runs_at(mbit(1000), 1452));
+        // A full run at the cap moves the clock by the cap's T, 580 µs for five datagrams.
+        let t0 = crate::recovery::test_epoch();
+        p.set_cap(Some(mbit(100)));
+        assert_eq!(p.on_paced(t0, 5 * 1452), t0);
+        assert_eq!(p.clock, Some(t0 + 580 * US));
+        // A new datagram size keeps the controller's rate beside the cap.
+        p.set_max_datagram_size(1200);
+        assert_eq!(runs(&p), runs_at(mbit(100), 1200));
+        p.set_cap(None);
+        assert_eq!(runs(&p), runs_at(mbit(1000), 1200));
+    }
+
+    #[test]
+    fn a_burst_program_needs_a_burst_a_refill_and_a_tail_no_faster_than_its_ceiling() {
+        let out = |field| Err(ConfigError::OutOfRange { field });
+        assert_eq!(BurstProgram::new(100, 0, 1, 28, 100), out("burst_bytes"));
+        assert_eq!(BurstProgram::new(100, 1, 0, 28, 100), out("refill_rate"));
+        assert_eq!(BurstProgram::new(100, 1, 1, 28, 0), out("tail_rate"));
+        assert_eq!(BurstProgram::new(99, 1, 1, 28, 100), out("ceiling"));
+        assert!(BurstProgram::new(100, 1, 1, 0, 100).is_ok());
+    }
+
+    #[test]
+    fn a_burst_programs_balance_refills_up_to_its_burst_bytes_and_no_further() {
+        let t0 = crate::recovery::test_epoch();
+        let mut p = Pacer::new(1200, tperf(), mbit(1000));
+        // 12,000 B refilled at 1,000 B/s, each 1,200 B datagram charged 1,228 B.
+        let program = BurstProgram::new(u64::MAX, 12_000, 1_000, 28, 1_000).unwrap();
+        p.set_program(Some(program));
+        p.on_run(t0, 2 * 1200);
+        assert_eq!(p.balance(), Some(((12_000 - 2 * 1_228) * BYTE, Some(t0))));
+        // A minute idle refills 60,000 B, but the balance stops at 12,000 B, so the burst after
+        // it is 10 datagrams, 12,000 / 1,228 rounded up, the tenth switching to the tail.
+        let later = t0 + Duration::from_secs(60);
+        let burst = (1..=100).find(|_| {
+            p.on_run(later, 1200);
+            p.rate.get() == 1_000
+        });
+        assert_eq!(burst, Some(10));
     }
 
     #[test]
