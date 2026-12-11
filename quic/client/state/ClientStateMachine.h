@@ -161,6 +161,11 @@ processServerReceiveTimestampsParams(
     QuicClientConnectionState& conn,
     const ServerTransportParameters& serverParams);
 
+[[nodiscard]] quic::Expected<void, QuicError>
+processServerMaxDatagramFrameSizeParam(
+    QuicClientConnectionState& conn,
+    const ServerTransportParameters& serverParams);
+
 [[nodiscard]] quic::Expected<void, QuicError> processServerInitialParams(
     QuicClientConnectionState& conn,
     const ServerTransportParameters& serverParams,

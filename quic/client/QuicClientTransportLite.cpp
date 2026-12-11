@@ -1053,6 +1053,12 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
         if (!receiveTimestampsResult.has_value()) {
           return quic::make_unexpected(receiveTimestampsResult.error());
         }
+        // The PSK cache does not store the server's datagram limit.
+        auto datagramResult = processServerMaxDatagramFrameSizeParam(
+            *clientConn_, serverParams.value());
+        if (!datagramResult.has_value()) {
+          return quic::make_unexpected(datagramResult.error());
+        }
       }
       updateNegotiatedAckFeatures(*conn_);
 

@@ -249,6 +249,30 @@ quic::Expected<void, QuicError> processServerReceiveTimestampsParams(
   return {};
 }
 
+quic::Expected<void, QuicError> processServerMaxDatagramFrameSizeParam(
+    QuicClientConnectionState& conn,
+    const ServerTransportParameters& serverParams) {
+  auto maxDatagramFrameSizeResult = getIntegerParameter(
+      TransportParameterId::max_datagram_frame_size, serverParams.parameters);
+  if (maxDatagramFrameSizeResult.hasError()) {
+    return quic::make_unexpected(maxDatagramFrameSizeResult.error());
+  }
+  auto maxDatagramFrameSize = maxDatagramFrameSizeResult.value();
+  if (!maxDatagramFrameSize.has_value()) {
+    return {};
+  }
+  if (maxDatagramFrameSize.value() > 0 &&
+      maxDatagramFrameSize.value() <= kMaxDatagramPacketOverhead) {
+    return quic::make_unexpected(QuicError(
+        TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
+        "max_datagram_frame_size too small"));
+  }
+  conn.datagramState.maxWriteFrameSize =
+      static_cast<uint32_t>(std::min<uint64_t>(
+          maxDatagramFrameSize.value(), std::numeric_limits<uint32_t>::max()));
+  return {};
+}
+
 quic::Expected<void, QuicError> processServerInitialParams(
     QuicClientConnectionState& conn,
     const ServerTransportParameters& serverParams,
@@ -340,13 +364,6 @@ quic::Expected<void, QuicError> processServerInitialParams(
     return quic::make_unexpected(activeConnectionIdLimitResult.error());
   }
   auto activeConnectionIdLimit = activeConnectionIdLimitResult.value();
-
-  auto maxDatagramFrameSizeResult = getIntegerParameter(
-      TransportParameterId::max_datagram_frame_size, serverParams.parameters);
-  if (maxDatagramFrameSizeResult.hasError()) {
-    return quic::make_unexpected(maxDatagramFrameSizeResult.error());
-  }
-  auto maxDatagramFrameSize = maxDatagramFrameSizeResult.value();
 
   auto minAckDelayResult = getIntegerParameter(
       TransportParameterId::min_ack_delay, serverParams.parameters);
@@ -538,17 +555,10 @@ quic::Expected<void, QuicError> processServerInitialParams(
                   .advertisedInitialBidiRemoteStreamFlowControlWindow;
         handleStreamWindowUpdate(s, windowSize, packetNum);
       });
-  if (maxDatagramFrameSize.has_value()) {
-    if (maxDatagramFrameSize.value() > 0 &&
-        maxDatagramFrameSize.value() <= kMaxDatagramPacketOverhead) {
-      return quic::make_unexpected(QuicError(
-          TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
-          "max_datagram_frame_size too small"));
-    }
-    conn.datagramState.maxWriteFrameSize =
-        static_cast<uint32_t>(std::min<uint64_t>(
-            maxDatagramFrameSize.value(),
-            std::numeric_limits<uint32_t>::max()));
+  auto datagramResult =
+      processServerMaxDatagramFrameSizeParam(conn, serverParams);
+  if (datagramResult.hasError()) {
+    return quic::make_unexpected(datagramResult.error());
   }
 
   conn.peerAdvertisedKnobFrameSupport = knobFrameSupported.value_or(0) > 0;

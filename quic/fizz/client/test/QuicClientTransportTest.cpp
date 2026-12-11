@@ -7268,6 +7268,23 @@ TEST_F(
       conn.maybePeerReceiveTimestampsConfig->maxReceiveTimestampsPerAck, 5);
 }
 
+TEST_F(QuicZeroRttClientTest, ZeroRttAcceptedUsesServerDatagramFrameSize) {
+  EXPECT_CALL(*mockQuicPskCache_, getPsk(hostname_)).WillOnce([]() {
+    return QuicCachedPsk();
+  });
+  startClient();
+  EXPECT_EQ(client->getConn().datagramState.maxWriteFrameSize, 0);
+
+  addServerTransportParam(
+      TransportParameterId::max_datagram_frame_size, kMaxDatagramFrameSize);
+  mockClientHandshake->setZeroRttRejected(
+      false /*rejected*/, false /*canResendZeroRtt*/);
+  recvServerHello();
+
+  EXPECT_EQ(
+      client->getConn().datagramState.maxWriteFrameSize, kMaxDatagramFrameSize);
+}
+
 TEST_F(QuicZeroRttClientTest, TestEarlyRetransmit0Rtt) {
   EXPECT_CALL(*mockQuicPskCache_, getPsk(hostname_))
       .WillOnce(InvokeWithoutArgs([]() {
