@@ -63,12 +63,15 @@ function(quic_add_test)
     "-Wno-sign-compare"
   )
 
-  gtest_add_tests(TARGET ${QUIC_TEST_TARGET}
+  # Ask the built binary for its tests (--gtest_list_tests). gtest_add_tests
+  # scans the sources instead and misses a TEST/TEST_F/TEST_P whose
+  # arguments clang-format wraps onto more than one line, so those tests
+  # never ran in ctest.
+  gtest_discover_tests(${QUIC_TEST_TARGET}
     EXTRA_ARGS "${QUIC_TEST_EXTRA_ARGS}"
     WORKING_DIRECTORY ${QUIC_TEST_WORKING_DIRECTORY}
     TEST_PREFIX ${QUIC_TEST_PREFIX}
-    TEST_LIST QUIC_TEST_CASES
+    PROPERTIES TIMEOUT 120
+    DISCOVERY_TIMEOUT 60
   )
-
-  set_tests_properties(${QUIC_TEST_CASES} PROPERTIES TIMEOUT 120)
 endfunction()
