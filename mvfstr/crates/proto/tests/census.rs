@@ -121,26 +121,28 @@ fn pages() -> u64 {
     PAGES.with(Cell::get)
 }
 
+// A client's bounds include the 8 bytes in which a rustls 0.23.48 QUIC connection keeps the packet
+// number space of the handshake bytes that it reads.
 /// The most heap that an idle server holds after a handshake without session tickets.
 const IDLE_SERVER: usize = 2_882;
 /// The most heap that an idle client holds after a handshake without session tickets.
-const IDLE_CLIENT: usize = 6_332;
+const IDLE_CLIENT: usize = 6_340;
 /// The most heap that a server holds after one request and response.
 const REQUEST_SERVER: usize = 6_530;
 /// The most heap that a client holds after one request and response.
-const REQUEST_CLIENT: usize = 10_140;
+const REQUEST_CLIENT: usize = 10_148;
 /// The most heap that a server holds after an HTTP/3-shaped flight.
 const H3_SERVER: usize = 10_338;
 /// The most heap that a client holds after an HTTP/3-shaped flight.
-const H3_CLIENT: usize = 14_268;
+const H3_CLIENT: usize = 14_276;
 /// The most heap that an idle client holds after its session tickets arrive.
-const TICKETS_CLIENT: usize = 6_492;
+const TICKETS_CLIENT: usize = 6_500;
 /// The most heap that an idle server holds after a handshake with a production-size chain: no
 /// more than with a small certificate, since the server keeps nothing of its flight.
 const CHAIN_IDLE_SERVER: usize = IDLE_SERVER;
 /// The most heap that an idle client holds after a handshake with a production-size chain. The
 /// client keeps the server's certificates.
-const CHAIN_IDLE_CLIENT: usize = 13_829;
+const CHAIN_IDLE_CLIENT: usize = 13_837;
 /// The most bytes that a [`Connection`] takes inline, outside the heap that the scenarios count.
 /// The driver keeps each connection's entry inline in a slab of 64-slot chunks. If each entry were
 /// a heap box of its own, the allocator's size class for that box, such as jemalloc's, would decide

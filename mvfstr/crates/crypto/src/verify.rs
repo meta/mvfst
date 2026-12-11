@@ -140,6 +140,7 @@ mod tests {
         default_provider().signature_verification_algorithms
     }
 
+    #[warn(warnings)]
     fn ring() -> WebPkiSupportedAlgorithms {
         rustls::crypto::ring::default_provider().signature_verification_algorithms
     }

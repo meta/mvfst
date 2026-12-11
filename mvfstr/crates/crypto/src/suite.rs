@@ -431,6 +431,7 @@ mod tests {
 
     /// Passes the handshake bytes `from` writes to `to`, one encryption level per read as rustls
     /// requires; true if there were any.
+    #[warn(warnings)]
     fn deliver(from: &mut quic::Connection, to: &mut quic::Connection) -> bool {
         let mut delivered = false;
         loop {

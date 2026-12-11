@@ -152,6 +152,7 @@ impl Hosted {
     /// Feeds rustls the bytes and puts what it writes into `step`, with the secrets from `log`.
     fn read(&mut self, log: &SecretLog, data: &[bytes::Bytes], step: &mut TlsStep) {
         for chunk in data {
+            #[warn(warnings)]
             if let Err(error) = self.conn.read_hs(chunk) {
                 step.alert = Some(u8::from(self.alert_for(&error)));
                 return;

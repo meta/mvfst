@@ -24,7 +24,7 @@ bytes = "1.12.2"
 ferroxygen_runtime = { version = "0.1.0", git = "https://github.com/facebookincubator/roxygen.git", branch = "main" }
 mvfstr_io = { version = "0.1.0", path = "../io", default-features = false }
 mvfstr_proto = { version = "0.1.0", path = "../proto", default-features = false }
-rustls = { version = "0.23.46", features = ["std"], default-features = false }
+rustls = { version = "0.23.48", features = ["std"], default-features = false }
 
 [dev-dependencies]
 mvfstr_crypto = { version = "0.1.0", path = "../crypto", default-features = false }

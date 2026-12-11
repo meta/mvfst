@@ -44,6 +44,17 @@ pub enum Level {
     OneRtt,
 }
 
+impl Level {
+    /// The packet number space of the packets at this level.
+    fn space(self) -> quic::Space {
+        match self {
+            Self::Initial => quic::Space::Initial,
+            Self::Handshake => quic::Space::Handshake,
+            Self::OneRtt => quic::Space::ApplicationData,
+        }
+    }
+}
+
 /// New keys from TLS.
 #[derive(Debug)]
 pub enum KeyChange {
@@ -766,7 +777,7 @@ impl RustlsSession {
         let Some(conn) = self.conn_mut() else {
             return Ok(());
         };
-        let read = conn.read_hs(data);
+        let read = conn.read_hs_in_space(data, level.space());
         read.map_err(|error| self.failure(error))
     }
 
@@ -795,7 +806,7 @@ impl RustlsSession {
         let Some(conn) = self.conn_mut() else {
             return Ok(());
         };
-        let read = conn.read_hs(&hello);
+        let read = conn.read_hs_in_space(&hello, quic::Space::Initial);
         read.map_err(|error| self.failure(error))
     }
 

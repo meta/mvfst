@@ -406,8 +406,18 @@ fn quic_handshakes_with_a_ring_server_cover_every_certificate_and_suite() {
     let groups = [NamedGroup::X25519, NamedGroup::secp256r1];
     for kind in KeyType::ALL {
         for suite in RING_SUITES {
-            let server = crate::with_quic_suites(ring_with(suite, &groups));
-            let (client, verifier) = quic_handshake(server_config(server, kind));
+            // A rustls QUIC config must hold TLS_AES_128_GCM_SHA256, the suite of Initial
+            // packets (RFC 9001). The server keeps it after `suite` and chooses by its own order.
+            let mut server = ring_with(suite, &groups);
+            if suite.suite() != CipherSuite::TLS13_AES_128_GCM_SHA256 {
+                server
+                    .cipher_suites
+                    .push(rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256);
+            }
+            let server = crate::with_quic_suites(server);
+            let mut config = ServerConfig::clone(&server_config(server, kind));
+            config.ignore_client_order = true;
+            let (client, verifier) = quic_handshake(Arc::new(config));
             assert_eq!(
                 client.negotiated_cipher_suite().unwrap().suite(),
                 suite.suite()

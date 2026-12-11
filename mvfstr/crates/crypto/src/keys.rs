@@ -765,6 +765,7 @@ mod tests {
 
     /// Passes the handshake bytes `from` writes to `to`, one encryption level per read as rustls
     /// requires, and returns the 1-RTT key change of `from` if it made one.
+    #[warn(warnings)]
     fn deliver(
         from: &mut quic::Connection,
         to: &mut quic::Connection,
@@ -782,11 +783,16 @@ mod tests {
         }
     }
 
-    /// Runs an in-memory rustls QUIC handshake with one TLS 1.3 cipher suite and mvfstr's packet
-    /// protection.
+    /// Runs an in-memory rustls QUIC handshake that negotiates one TLS 1.3 cipher suite, with
+    /// mvfstr's packet protection.
     fn rustls_handshake(suite: CipherSuite) -> ClientOneRtt {
+        // A rustls QUIC config must hold TLS_AES_128_GCM_SHA256, the suite of Initial packets
+        // (RFC 9001), so the provider keeps it after `suite`. Both sides offer `suite` first.
         let mut provider = with_quic_suites(default_provider());
-        provider.cipher_suites.retain(|s| s.suite() == suite);
+        provider
+            .cipher_suites
+            .retain(|s| s.suite() == suite || s.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256);
+        provider.cipher_suites.sort_by_key(|s| s.suite() != suite);
         let provider = Arc::new(provider);
         let time: Arc<dyn TimeProvider> = Arc::new(FixedTime);
         let tls13 = &[&rustls::version::TLS13];

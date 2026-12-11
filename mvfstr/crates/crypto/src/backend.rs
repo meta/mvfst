@@ -50,6 +50,7 @@ use crate::native::provider;
 /// which [`with_quic_suites`](crate::with_quic_suites) replaces with suites carrying mvfstr's
 /// packet protection; the OpenSSL provider's suites already carry it.
 pub fn default_provider() -> rustls::crypto::CryptoProvider {
+    #[warn(warnings)]
     let mut provider = provider::default_provider();
     provider
         .cipher_suites
@@ -100,6 +101,7 @@ mod tests {
 
     #[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
     #[test]
+    #[warn(warnings)]
     fn aws_lc_rs_is_used_when_both_backends_are_built() {
         use std::any::TypeId;
 
@@ -144,6 +146,7 @@ mod tests {
 
     #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
     #[test]
+    #[warn(warnings)]
     fn ring_is_used_without_aws_lc_rs() {
         use std::any::TypeId;
 
@@ -161,6 +164,7 @@ mod tests {
 
     #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
     #[test]
+    #[warn(warnings)]
     fn default_provider_offers_aes_128_first() {
         assert_aes_128_first(
             &default_provider(),

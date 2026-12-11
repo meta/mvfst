@@ -332,6 +332,7 @@ fn a_server_refuses_a_client_hello_without_the_transport_parameters_of_its_versi
 }
 
 #[test]
+#[warn(warnings)]
 fn a_client_refuses_encrypted_extensions_with_the_transport_parameters_of_another_version() {
     // rustls servers of the other version, which accept the client's codepoint and answer with
     // their own. rustls clients refuse that as an extension they did not offer (RFC 8446).
@@ -582,12 +583,18 @@ fn sealed(key: &dyn PacketKey) -> Vec<u8> {
 
 #[test]
 fn key_updates_follow_the_rfc9001_quic_ku_derivation() {
-    // TLS_CHACHA20_POLY1305_SHA256, the suite of RFC 9001's ChaCha20-Poly1305 example.
+    // TLS_CHACHA20_POLY1305_SHA256, the suite of RFC 9001's ChaCha20-Poly1305 example. A rustls
+    // QUIC config must also hold TLS_AES_128_GCM_SHA256, the suite of Initial packets, so the
+    // client offers it after ChaCha20-Poly1305, and the server takes the client's order.
     let mut provider = mvfstr_crypto::default_provider();
     let chacha20 = rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256;
+    let aes_128 = rustls::CipherSuite::TLS13_AES_128_GCM_SHA256;
     provider
         .cipher_suites
-        .retain(|suite| suite.suite() == chacha20);
+        .retain(|suite| suite.suite() == chacha20 || suite.suite() == aes_128);
+    provider
+        .cipher_suites
+        .sort_by_key(|suite| suite.suite() != chacha20);
     let time = Arc::new(ManualTimeProvider::new(unix(NOW)));
     let verification = ServerVerification::AcceptAnyCertificate;
     let mut config = mvfstr_tls::client_config(provider, time, verification, &[b"h3"]).unwrap();
