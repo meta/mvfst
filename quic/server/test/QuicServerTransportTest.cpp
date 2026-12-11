@@ -3441,6 +3441,41 @@ TEST_F(QuicUnencryptedServerTransportTest, TestNoAckOnlyCryptoInitial) {
   }
 }
 
+TEST_F(QuicUnencryptedServerTransportTest, TestSkipAckOnlyCryptoInitial) {
+  // Bypass doHandshake() in the fake handshake by sending something other
+  // than "CHLO", so no ServerHello is written.
+  recvClientHello(true, QuicVersion::MVFST, "hello :)");
+
+  // The handshake is not waiting for more of the ClientHello, so the
+  // ServerHello will carry the ACK: no ACK-only Initial packet.
+  EXPECT_EQ(serverWrites.size(), 0);
+}
+
+TEST_F(QuicUnencryptedServerTransportTest, TestAckIncompleteChlo) {
+  // A ClientHello that spans two datagrams, of which only one has arrived.
+  fakeHandshake->waitingForClientHello_ = true;
+  recvClientHello(true, QuicVersion::MVFST, "hello :)");
+
+  // There is no ServerHello to carry the ACK, so the server acknowledges the
+  // Initial packet on its own. The client then has an RTT sample and can
+  // detect the loss of the other datagram without waiting for its PTO.
+  ASSERT_EQ(serverWrites.size(), 1);
+  AckStates ackStates;
+  auto clientCodec = makeClientEncryptedCodec(true);
+  auto packetQueue = bufToQueue(serverWrites.back()->clone());
+  auto result = clientCodec->parsePacket(packetQueue, ackStates);
+  auto& regularPacket = *result.regularPacket();
+  EXPECT_EQ(regularPacket.header.getProtectionType(), ProtectionType::Initial);
+  bool hasAckFrame = false;
+  bool hasCryptoFrame = false;
+  for (auto& frame : regularPacket.frames) {
+    hasAckFrame |= frame.asReadAckFrame() != nullptr;
+    hasCryptoFrame |= frame.asReadCryptoFrame() != nullptr;
+  }
+  EXPECT_TRUE(hasAckFrame);
+  EXPECT_FALSE(hasCryptoFrame);
+}
+
 TEST_F(QuicUnencryptedServerTransportTest, TestDuplicateCryptoInitialLogging) {
   auto transportSettings = server->getTransportSettings();
   server->setTransportSettings(transportSettings);

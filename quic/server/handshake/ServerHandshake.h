@@ -203,6 +203,13 @@ class ServerHandshake : public Handshake {
   bool isHandshakeDone();
 
   /**
+   * Returns whether the handshake needs more ClientHello data before it can
+   * respond: no complete ClientHello has been processed and no handshake
+   * action is in progress.
+   */
+  virtual bool isWaitingForClientHello() const;
+
+  /**
    * Returns the fizz server state.
    */
   const fizz::server::State& getState() const;

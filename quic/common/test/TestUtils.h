@@ -394,6 +394,14 @@ class FakeServerHandshake : public FizzServerHandshake {
       writeNewSessionTicket,
       (const AppToken&));
 
+  bool isWaitingForClientHello() const override {
+    return waitingForClientHello_;
+  }
+
+  // Makes isWaitingForClientHello() report an incomplete ClientHello, as the
+  // real handshake does until the whole ClientHello has arrived.
+  bool waitingForClientHello_{false};
+
   void onClientHello(bool chloWithCert = false) {
     // Do NOT invoke onCryptoEventAvailable callback
     // Fall through and let the ServerStateMachine to process the event

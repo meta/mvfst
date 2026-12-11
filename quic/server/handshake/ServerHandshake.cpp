@@ -239,6 +239,11 @@ const fizz::server::State& ServerHandshake::getState() const {
   return state_;
 }
 
+bool ServerHandshake::isWaitingForClientHello() const {
+  return !actionGuard_ && waitForData_ &&
+      state_.state() == fizz::server::StateEnum::ExpectingClientHello;
+}
+
 Optional<std::vector<uint8_t>> ServerHandshake::getExportedKeyingMaterial(
     const std::string& label,
     const Optional<ByteRange>& context,
