@@ -116,6 +116,7 @@ use crate::testing::TestRng;
 use crate::testing::VecSink;
 use crate::testing::fixtures::Setup;
 use crate::testing::fixtures::unix_now;
+use crate::testing::forge_one_rtt;
 
 /// Every handshake here completes well within this, losses included.
 pub(super) const LIMIT: Duration = Duration::from_secs(10);
@@ -1141,6 +1142,70 @@ fn the_idle_timeout_closes_both_sides_silently() {
         // The drained connection's routes are gone.
         assert_eq!(peer.endpoint.route_count(), 0);
     }
+}
+
+/// Sends the server a PING that the client could send next and runs until it arrives. Returns how
+/// many datagrams the server's side sent back, from its connection or its endpoint.
+fn answers_to_a_late_ping(pair: &mut Pair) -> usize {
+    // PADDING after the PING keeps the packet above the smallest that draws a stateless reset.
+    let mut frames = [0; 40];
+    frames[0] = 0x01;
+    let late = forge_one_rtt(pair.client.conn(), 0, &frames);
+    let before = pair.to_client.sent();
+    pair.to_server.send(pair.now, late);
+    let arrival = pair.to_server.next_arrival().expect("the PING in flight");
+    pair.run(arrival);
+    pair.to_client.sent() - before
+}
+
+#[test]
+fn a_late_packet_after_the_idle_timeout_draws_a_stateless_reset() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let idle = closed(CloseReason::Silent, Initiator::IdleTimeout);
+    let limit = pair.now + Duration::from_secs(31);
+    assert!(pair.run_until(limit, |pair| pair.server.has_event(&idle)));
+    let sent = pair.server.sent.len();
+    assert_eq!(answers_to_a_late_ping(&mut pair), 1);
+    assert_eq!(
+        pair.server.sent.len(),
+        sent,
+        "the endpoint answers, not the connection"
+    );
+}
+
+#[test]
+fn with_the_setting_the_idle_timeout_drains_for_three_ptos() {
+    let setup = Setup {
+        server_transport: TransportConfig::builder()
+            .drain_after_idle_timeout(true)
+            .build()
+            .unwrap(),
+        ..Setup::default()
+    };
+    let (_, mut pair) = handshake(setup.pair());
+    let idle = closed(CloseReason::Silent, Initiator::IdleTimeout);
+    let limit = pair.now + Duration::from_secs(31);
+    assert!(pair.run_until(limit, |pair| pair.server.has_event(&idle)));
+    let closed_at = pair.now;
+    let pto = pair.server.conn().pto_interval();
+    assert_eq!(pair.server.events.last(), Some(&idle));
+    pair.run(closed_at + pto);
+    assert!(pair.server.endpoint.route_count() > 0, "the routes stay");
+    assert_eq!(
+        answers_to_a_late_ping(&mut pair),
+        0,
+        "a draining connection sends nothing"
+    );
+    assert!(pair.run_until(closed_at + 4 * pto, |pair| {
+        pair.server.has_event(&ConnEvent::Drained)
+    }));
+    assert_eq!(pair.now, closed_at + 3 * pto);
+    assert_eq!(pair.server.endpoint.route_count(), 0);
+    assert_eq!(
+        answers_to_a_late_ping(&mut pair),
+        1,
+        "a stateless reset once drained"
+    );
 }
 
 #[test]

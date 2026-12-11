@@ -1069,11 +1069,16 @@ impl<P: Prioritizer> Connection<P> {
             State::Open => {}
         }
         if self.idle_deadline().is_some_and(|at| now >= at) {
-            self.push_event(ConnEvent::Closed {
-                reason: CloseReason::Silent,
-                initiator: Initiator::IdleTimeout,
-            });
-            self.drained();
+            // RFC 9000 discards an idle connection's state at once; mvfst drains it first.
+            if self.config.drain_after_idle_timeout() {
+                self.enter_draining(now, CloseReason::Silent, Initiator::IdleTimeout);
+            } else {
+                self.push_event(ConnEvent::Closed {
+                    reason: CloseReason::Silent,
+                    initiator: Initiator::IdleTimeout,
+                });
+                self.drained();
+            }
             return;
         }
         for ack in &mut self.sources.ack {

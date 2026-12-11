@@ -733,6 +733,7 @@ pub struct TransportConfig {
     streams_available_on_every_rise: bool,
     reset_after_end: bool,
     hold_at_write_keys: bool,
+    drain_after_idle_timeout: bool,
     receive_timestamps: ReceiveTimestamps,
 }
 
@@ -800,6 +801,7 @@ impl Default for TransportConfig {
             streams_available_on_every_rise: false,
             reset_after_end: false,
             hold_at_write_keys: false,
+            drain_after_idle_timeout: false,
             receive_timestamps: ReceiveTimestamps::default(),
         }
     }
@@ -1084,6 +1086,11 @@ impl TransportConfig {
     /// the application releases them.
     pub fn hold_at_write_keys(&self) -> bool {
         self.hold_at_write_keys
+    }
+
+    /// Returns whether a connection keeps a draining period of three PTOs after its idle timeout.
+    pub fn drain_after_idle_timeout(&self) -> bool {
+        self.drain_after_idle_timeout
     }
 
     /// Returns the ACK receive timestamps and extended ACK features a connection advertises.
@@ -1456,6 +1463,16 @@ impl TransportConfigBuilder {
     /// the transmit attempt after the install.
     pub fn hold_at_write_keys(mut self, hold: bool) -> Self {
         self.config.hold_at_write_keys = hold;
+        self
+    }
+
+    /// Sets whether a connection that reaches its idle timeout drains for three PTOs before it
+    /// reports [`ConnEvent::Drained`](crate::ConnEvent::Drained), as mvfst's does: it sends
+    /// nothing and keeps its routes, so a late packet from the peer is dropped. Default off: as
+    /// RFC 9000 says, the idle connection is silently closed and its state discarded at once, so a
+    /// late packet draws a stateless reset.
+    pub fn drain_after_idle_timeout(mut self, drain: bool) -> Self {
+        self.config.drain_after_idle_timeout = drain;
         self
     }
 
@@ -2121,6 +2138,7 @@ mod tests {
         assert!(!config.streams_available_on_every_rise());
         assert!(!config.reset_after_end());
         assert!(!config.hold_at_write_keys());
+        assert!(!config.drain_after_idle_timeout());
     }
 
     #[test]
@@ -2170,6 +2188,7 @@ mod tests {
             .streams_available_on_every_rise(true)
             .reset_after_end(true)
             .hold_at_write_keys(true)
+            .drain_after_idle_timeout(true)
             .build()
             .unwrap();
         assert_eq!(config.max_data(), 3 << 20);
@@ -2217,6 +2236,7 @@ mod tests {
         assert!(config.streams_available_on_every_rise());
         assert!(config.reset_after_end());
         assert!(config.hold_at_write_keys());
+        assert!(config.drain_after_idle_timeout());
     }
 
     #[test]
