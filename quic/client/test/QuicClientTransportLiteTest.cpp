@@ -16,6 +16,7 @@
 #include <quic/common/test/TestUtils.h>
 #include <quic/common/udpsocket/test/QuicAsyncUDPSocketMock.h>
 #include <quic/handshake/TransportParameters.h>
+#include <quic/state/test/MockQuicStats.h>
 
 #include <algorithm>
 #include <chrono>
@@ -116,6 +117,48 @@ class QuicClientTransportLiteTest : public Test {
   MockConnectionSetupCallback mockConnectionSetupCallback_;
   QuicAsyncUDPSocketMock* sockPtr_{nullptr};
 };
+
+TEST_F(QuicClientTransportLiteTest, ClearTransportStatsCallback) {
+  auto* conn = quicClient_->getConn();
+  auto& codec = *conn->readCodec;
+  codec.setOneRttReadCipher(test::createNoOpAead());
+  codec.setOneRttHeaderCipher(test::createNoOpHeaderCipher().value());
+
+  const auto& connId = conn->clientConnectionId.value();
+  auto data = folly::IOBuf::copyBuffer("key update packet payload");
+  auto parseKeyUpdate = [&](PacketNum packetNum, ProtectionType keyPhase) {
+    codec.setNextOneRttReadCipher(test::createNoOpAead());
+    auto packet = createStreamPacket(
+        connId,
+        connId,
+        packetNum,
+        1 /* streamId */,
+        *data,
+        0 /* cipherOverhead */,
+        0 /* largestAcked */,
+        std::nullopt,
+        true /* eof */,
+        keyPhase);
+    auto queue = bufToQueue(packetToBuf(packet));
+    return codec.parsePacket(queue, conn->ackStates, connId.size()).type();
+  };
+
+  // Keep the mock alive so a stale registration produces an unexpected call.
+  auto stats = std::make_shared<NiceMock<MockQuicStats>>();
+  quicClient_->setTransportStatsCallback(stats);
+  EXPECT_CALL(*stats, onKeyUpdateAttemptReceived()).Times(1);
+  ASSERT_EQ(
+      parseKeyUpdate(1, ProtectionType::KeyPhaseOne),
+      CodecResult::Type::REGULAR_PACKET);
+  ASSERT_TRUE(Mock::VerifyAndClearExpectations(stats.get()));
+
+  quicClient_->setTransportStatsCallback(nullptr);
+  EXPECT_EQ(conn->statsCallback, nullptr);
+  EXPECT_CALL(*stats, onKeyUpdateAttemptReceived()).Times(0);
+  EXPECT_EQ(
+      parseKeyUpdate(2, ProtectionType::KeyPhaseZero),
+      CodecResult::Type::REGULAR_PACKET);
+}
 
 TEST_F(QuicClientTransportLiteTest, DatagramsReachTheCallback) {
   quicClient_->getConn()->datagramState.readBuffer.emplace_back(
