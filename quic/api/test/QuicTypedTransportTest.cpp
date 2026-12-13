@@ -8940,59 +8940,72 @@ INSTANTIATE_TEST_SUITE_P(
     ConnectionEndTestCases::caseName);
 
 template <typename T>
-class QuicTypedTransportCloneAckAfterLossTest
-    : public QuicTypedTransportTest<T> {
+class QuicTypedTransportCloneTestBase : public QuicTypedTransportTest<T> {
  protected:
-  // The original packet is declared lost while its PTO clone is outstanding,
-  // the clone is then ACKed, and the retransmission that follows is ACKed
-  // too. ACK processing skips the clone's frames, so the bytes must be
-  // credited once, to the retransmission.
-  void verifyBytesCreditedOnce(const bool useUnifiedSendBuffer) {
-    constexpr auto kAckRtt = 27ms;
-    constexpr std::string_view kData = "hello";
+  static constexpr auto kAckRtt = 27ms;
+  static constexpr std::string_view kData = "hello";
 
+  struct AckedPacketSummary {
+    bool framesProcessed{false};
+    AckEvent::AckPacket::FirstArrival firstArrival{
+        AckEvent::AckPacket::FirstArrival::Unknown};
+    bool detailsPerStreamEmpty{true};
+    uint64_t streamBytesAcked{0};
+    uint64_t streamBytesAckedByRetrans{0};
+    std::vector<Interval<uint64_t>> carriedStreamIntervals;
+    std::vector<Interval<uint64_t>> newlyDeliveredStreamIntervals;
+  };
+
+  struct CloneFixture {
+    StreamId streamId{0};
+    PacketNum originalPacketNum{0};
+    PacketNum clonePacketNum{0};
+    TimePoint cloneSentTime;
+  };
+
+  // Returns the newest AppData packet in the interval that carries stream
+  // data, or nullptr.
+  const OutstandingPacketWrapper* findStreamPacket(
+      const typename QuicTypedTransportTestBase<
+          T>::NewOutstandingPacketInterval& interval) {
+    const OutstandingPacketWrapper* found = nullptr;
+    for (const auto& packet : this->getNonConstConn().outstandings.packets) {
+      const auto packetNum = packet.packet.header.getPacketSequenceNum();
+      if (packet.packet.header.getPacketNumberSpace() ==
+              PacketNumberSpace::AppData &&
+          packetNum >= interval.start && packetNum <= interval.end &&
+          hasStreamFrame(packet.packet.frames)) {
+        found = &packet;
+      }
+    }
+    return found;
+  }
+
+  // Starts the transport, writes `kData` on a new stream, and sends one PTO
+  // clone of that packet.
+  void sendOriginalAndPtoClone(
+      const bool useUnifiedSendBuffer,
+      CloneFixture& out) {
     this->startTransport();
     this->ackAllOutstandingPackets();
     auto& conn = this->getNonConstConn();
     conn.transportSettings.useUnifiedAppStreamSendBuffer = useUnifiedSendBuffer;
     // Packet number skipping would make write intervals non-contiguous.
     conn.transportSettings.skipOneInNPacketSequenceNumber = 0;
-    // Only packet-threshold loss detection, configured below, declares the
-    // original packet lost.
-    conn.lossState.reorderingThreshold = 100;
-    conn.transportSettings.timeReorderingThreshDividend = 1000000;
-    conn.transportSettings.timeReorderingThreshDivisor = 1;
 
     auto transport = this->getTransport();
-    const auto streamId = transport->createBidirectionalStream().value();
-    auto* stream = conn.streamManager->findStream(streamId);
+    out.streamId = transport->createBidirectionalStream().value();
+    auto* stream = conn.streamManager->findStream(out.streamId);
     ASSERT_NE(stream, nullptr);
     ASSERT_EQ(useUnifiedSendBuffer, stream->usesUnifiedSendBuffer());
 
     ASSERT_FALSE(
-        transport->writeChain(streamId, IOBuf::copyBuffer(kData), false)
+        transport->writeChain(out.streamId, IOBuf::copyBuffer(kData), false)
             .hasError());
     const auto original = this->loopForWrites();
     ASSERT_TRUE(original.has_value());
     ASSERT_EQ(original->start, original->end);
-    const auto originalPacketNum = original->start;
-
-    // Returns the newest AppData packet in the interval that carries stream
-    // data, or nullptr.
-    const auto findStreamPacket =
-        [&](const auto& interval) -> const OutstandingPacketWrapper* {
-      const OutstandingPacketWrapper* found = nullptr;
-      for (const auto& packet : conn.outstandings.packets) {
-        const auto packetNum = packet.packet.header.getPacketSequenceNum();
-        if (packet.packet.header.getPacketNumberSpace() ==
-                PacketNumberSpace::AppData &&
-            packetNum >= interval.start && packetNum <= interval.end &&
-            hasStreamFrame(packet.packet.frames)) {
-          found = &packet;
-        }
-      }
-      return found;
-    };
+    out.originalPacketNum = original->start;
 
     conn.pendingEvents.numProbePackets[PacketNumberSpace::AppData] = 1;
     this->getTestTransport()->writeLooper()->run(true);
@@ -9001,49 +9014,32 @@ class QuicTypedTransportCloneAckAfterLossTest
     const auto* clonePacket = findStreamPacket(*probes);
     ASSERT_NE(clonePacket, nullptr);
     ASSERT_TRUE(clonePacket->maybeClonedPacketIdentifier.has_value());
-    const auto clonePacketNum =
-        clonePacket->packet.header.getPacketSequenceNum();
-    const auto cloneSentTime = clonePacket->metadata.time;
+    out.clonePacketNum = clonePacket->packet.header.getPacketSequenceNum();
+    out.cloneSentTime = clonePacket->metadata.time;
+    ASSERT_GT(out.clonePacketNum, out.originalPacketNum);
+  }
 
-    // ACKing a later packet on another stream declares the original packet,
-    // but not its clone, lost by packet threshold.
-    const auto triggerStreamId = transport->createBidirectionalStream().value();
-    ASSERT_FALSE(
-        transport->writeChain(triggerStreamId, IOBuf::copyBuffer("a"), false)
-            .hasError());
-    const auto trigger = this->loopForWrites();
-    ASSERT_TRUE(trigger.has_value());
-    ASSERT_EQ(trigger->start, trigger->end);
-    ASSERT_GT(clonePacketNum, originalPacketNum);
-    // A packet is lost by reordering when the ACKed packet is more than
-    // `reorderingThreshold` packets after it.
-    conn.lossState.reorderingThreshold =
-        static_cast<uint32_t>(trigger->end - originalPacketNum - 1);
-
+  std::unique_ptr<NiceMock<MockLegacyObserver>> attachAckSummaryObserver(
+      const StreamId streamId,
+      std::map<PacketNum, AckedPacketSummary>& ackedPackets) {
+    auto transport = this->getTransport();
     LegacyObserver::EventSet eventSet;
     eventSet.enable(SocketObserverInterface::Events::acksProcessedEvents);
     auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
     EXPECT_CALL(*observer, observerAttach(transport));
     transport->addObserver(observer.get());
-
-    struct AckedPacketSummary {
-      bool framesProcessed{false};
-      AckEvent::AckPacket::FirstArrival firstArrival{
-          AckEvent::AckPacket::FirstArrival::Unknown};
-      uint64_t streamBytesAcked{0};
-      std::vector<Interval<uint64_t>> carriedStreamIntervals;
-    };
-
-    std::map<PacketNum, AckedPacketSummary> ackedPackets;
     EXPECT_CALL(*observer, acksProcessed(transport, _))
         .WillRepeatedly(Invoke(
-            [&](auto,
+            [streamId, &ackedPackets](
+                auto,
                 const SocketObserverInterface::AcksProcessedEvent& event) {
               for (const auto& ackEvent : event.getAckEvents()) {
                 for (const auto& ackedPacket : ackEvent.ackedPackets) {
                   auto& summary = ackedPackets[ackedPacket.packetNum];
                   summary.framesProcessed = ackedPacket.framesProcessed;
                   summary.firstArrival = ackedPacket.firstArrival;
+                  summary.detailsPerStreamEmpty =
+                      ackedPacket.detailsPerStream.empty();
                   const auto carried = ackedPacket.outstandingPacketMetadata
                                            .detailsPerStream.find(streamId);
                   if (carried !=
@@ -9056,65 +9052,113 @@ class QuicTypedTransportCloneAckAfterLossTest
                   const auto it = ackedPacket.detailsPerStream.find(streamId);
                   if (it != ackedPacket.detailsPerStream.end()) {
                     summary.streamBytesAcked += it->second.streamBytesAcked;
+                    summary.streamBytesAckedByRetrans +=
+                        it->second.streamBytesAckedByRetrans;
+                    summary.newlyDeliveredStreamIntervals.assign(
+                        it->second.newlyDeliveredStreamIntervals.begin(),
+                        it->second.newlyDeliveredStreamIntervals.end());
                   }
                 }
               }
             }));
+    return observer;
+  }
+};
+
+template <typename T>
+class QuicTypedTransportCloneAckAfterLossTest
+    : public QuicTypedTransportCloneTestBase<T> {
+ protected:
+  // The original packet is declared lost while its PTO clone is outstanding,
+  // the clone is then ACKed, and the retransmission that follows is ACKed
+  // too. ACK processing skips the clone's frames, so the bytes must be
+  // credited once, to the retransmission.
+  void verifyBytesCreditedOnce(const bool useUnifiedSendBuffer) {
+    typename QuicTypedTransportCloneTestBase<T>::CloneFixture fixture;
+    this->sendOriginalAndPtoClone(useUnifiedSendBuffer, fixture);
+    auto& conn = this->getNonConstConn();
+    // Only packet-threshold loss detection, configured below, declares the
+    // original packet lost.
+    conn.lossState.reorderingThreshold = 100;
+    conn.transportSettings.timeReorderingThreshDividend = 1000000;
+    conn.transportSettings.timeReorderingThreshDivisor = 1;
+
+    // ACKing a later packet on another stream declares the original packet,
+    // but not its clone, lost by packet threshold.
+    auto transport = this->getTransport();
+    const auto triggerStreamId = transport->createBidirectionalStream().value();
+    ASSERT_FALSE(
+        transport->writeChain(triggerStreamId, IOBuf::copyBuffer("a"), false)
+            .hasError());
+    const auto trigger = this->loopForWrites();
+    ASSERT_TRUE(trigger.has_value());
+    ASSERT_EQ(trigger->start, trigger->end);
+    // A packet is lost by reordering when the ACKed packet is more than
+    // `reorderingThreshold` packets after it.
+    conn.lossState.reorderingThreshold =
+        static_cast<uint32_t>(trigger->end - fixture.originalPacketNum - 1);
+
+    std::map<
+        PacketNum,
+        typename QuicTypedTransportCloneTestBase<T>::AckedPacketSummary>
+        ackedPackets;
+    auto observer =
+        this->attachAckSummaryObserver(fixture.streamId, ackedPackets);
 
     this->deliverPacketNoWrites(
         this->buildAckPacketForSentAppDataPackets(trigger),
-        trigger->sentTime + kAckRtt);
+        trigger->sentTime + this->kAckRtt);
     const auto originalPacketIt = std::find_if(
         conn.outstandings.packets.begin(),
         conn.outstandings.packets.end(),
         [&](const auto& packet) {
           return packet.packet.header.getPacketSequenceNum() ==
-              originalPacketNum;
+              fixture.originalPacketNum;
         });
     ASSERT_NE(originalPacketIt, conn.outstandings.packets.end());
     ASSERT_TRUE(originalPacketIt->declaredLost);
     conn.lossState.reorderingThreshold = 100;
 
     this->deliverPacketNoWrites(
-        this->buildAckPacketForSentAppDataPacket(clonePacketNum),
-        cloneSentTime + kAckRtt);
+        this->buildAckPacketForSentAppDataPacket(fixture.clonePacketNum),
+        fixture.cloneSentTime + this->kAckRtt);
 
     this->getTestTransport()->writeLooper()->run(true);
     const auto retransmissions = this->loopForWrites();
     ASSERT_TRUE(retransmissions.has_value());
-    const auto* retransmissionPacket = findStreamPacket(*retransmissions);
+    const auto* retransmissionPacket = this->findStreamPacket(*retransmissions);
     ASSERT_NE(retransmissionPacket, nullptr);
     ASSERT_FALSE(retransmissionPacket->maybeClonedPacketIdentifier.has_value());
     const auto retransmissionPacketNum =
         retransmissionPacket->packet.header.getPacketSequenceNum();
     this->deliverPacketNoWrites(
         this->buildAckPacketForSentAppDataPacket(retransmissionPacketNum),
-        retransmissionPacket->metadata.time + kAckRtt);
+        retransmissionPacket->metadata.time + this->kAckRtt);
 
     // The clone physically delivered the bytes first, but mvfst skipped its
     // frames and credits the bytes when the retransmission delivers them.
     using FirstArrival = AckEvent::AckPacket::FirstArrival;
-    ASSERT_TRUE(ackedPackets.contains(clonePacketNum));
-    const auto& clone = ackedPackets.at(clonePacketNum);
+    ASSERT_TRUE(ackedPackets.contains(fixture.clonePacketNum));
+    const auto& clone = ackedPackets.at(fixture.clonePacketNum);
     EXPECT_FALSE(clone.framesProcessed);
     EXPECT_EQ(FirstArrival::Yes, clone.firstArrival);
     EXPECT_EQ(0, clone.streamBytesAcked);
     EXPECT_THAT(
         clone.carriedStreamIntervals,
-        ElementsAre(Interval<uint64_t>(0, kData.size() - 1)));
+        ElementsAre(Interval<uint64_t>(0, this->kData.size() - 1)));
     ASSERT_TRUE(ackedPackets.contains(retransmissionPacketNum));
     EXPECT_TRUE(ackedPackets.at(retransmissionPacketNum).framesProcessed);
     EXPECT_EQ(
         FirstArrival::Yes,
         ackedPackets.at(retransmissionPacketNum).firstArrival);
     EXPECT_EQ(
-        kData.size(),
+        this->kData.size(),
         ackedPackets.at(retransmissionPacketNum).streamBytesAcked);
     uint64_t totalStreamBytesAcked = 0;
     for (const auto& [packetNum, summary] : ackedPackets) {
       totalStreamBytesAcked += summary.streamBytesAcked;
     }
-    EXPECT_EQ(kData.size(), totalStreamBytesAcked);
+    EXPECT_EQ(this->kData.size(), totalStreamBytesAcked);
     this->destroyTransport();
   }
 };
@@ -9130,6 +9174,91 @@ TYPED_TEST(QuicTypedTransportCloneAckAfterLossTest, LegacySendBuffer) {
 
 TYPED_TEST(QuicTypedTransportCloneAckAfterLossTest, UnifiedSendBuffer) {
   this->verifyBytesCreditedOnce(true /* useUnifiedSendBuffer */);
+}
+
+template <typename T>
+class QuicTypedTransportSameAckCloneFirstArrivalTest
+    : public QuicTypedTransportCloneTestBase<T> {
+ protected:
+  // Original packet and its PTO clone are acknowledged in the same
+  // ACK_RECEIVE_TIMESTAMPS frame with the original arriving earlier. Frame
+  // processing and stream-byte delivery credit must transfer to the original.
+  void verifyEarliestCloneProcessesFrames(const bool useUnifiedSendBuffer) {
+    typename QuicTypedTransportCloneTestBase<T>::CloneFixture fixture;
+    this->sendOriginalAndPtoClone(useUnifiedSendBuffer, fixture);
+    auto& conn = this->getNonConstConn();
+    const AckReceiveTimestampsConfig recvTimestampsConfig{
+        .maxReceiveTimestampsPerAck = 10, .receiveTimestampsExponent = 0};
+    conn.transportSettings.maybeAckReceiveTimestampsConfigSentToPeer =
+        recvTimestampsConfig;
+    conn.transportSettings.advertiseLegacyAckReceiveTimestamps = true;
+
+    std::map<
+        PacketNum,
+        typename QuicTypedTransportCloneTestBase<T>::AckedPacketSummary>
+        ackedPackets;
+    auto observer =
+        this->attachAckSummaryObserver(fixture.streamId, ackedPackets);
+
+    const auto peerConnStart = Clock::now();
+    AckBlocks acks;
+    acks.insert(fixture.originalPacketNum, fixture.originalPacketNum);
+    acks.insert(fixture.clonePacketNum, fixture.clonePacketNum);
+    auto ackPacketBuf = quic::test::packetToBuf(
+        AckPacketBuilder()
+            .setDstConn(&conn)
+            .setPacketNumberSpace(PacketNumberSpace::AppData)
+            .setAckPacketNumStore(&this->peerPacketNumStore)
+            .setAckBlocks(acks)
+            .setAckDelay(0us)
+            .setReceiveTimestamps(
+                AckReceiveTimestampSpec{
+                    .config = recvTimestampsConfig,
+                    .connTime = peerConnStart,
+                    .packetReceiveTimes =
+                        {{fixture.originalPacketNum, peerConnStart + 50ms},
+                         {fixture.clonePacketNum, peerConnStart + 120ms}}})
+            .build());
+    ackPacketBuf->coalesce();
+
+    this->deliverPacketNoWrites(
+        std::move(ackPacketBuf), fixture.cloneSentTime + this->kAckRtt);
+
+    using FirstArrival = AckEvent::AckPacket::FirstArrival;
+    ASSERT_TRUE(ackedPackets.contains(fixture.originalPacketNum));
+    const auto& orig = ackedPackets.at(fixture.originalPacketNum);
+    EXPECT_EQ(FirstArrival::Yes, orig.firstArrival);
+    EXPECT_TRUE(orig.framesProcessed);
+    EXPECT_FALSE(orig.detailsPerStreamEmpty);
+    EXPECT_EQ(this->kData.size(), orig.streamBytesAcked);
+    EXPECT_EQ(0, orig.streamBytesAckedByRetrans);
+    EXPECT_THAT(
+        orig.newlyDeliveredStreamIntervals,
+        ElementsAre(Interval<uint64_t>(0, this->kData.size() - 1)));
+
+    ASSERT_TRUE(ackedPackets.contains(fixture.clonePacketNum));
+    const auto& clone = ackedPackets.at(fixture.clonePacketNum);
+    EXPECT_EQ(FirstArrival::No, clone.firstArrival);
+    EXPECT_FALSE(clone.framesProcessed);
+    EXPECT_TRUE(clone.detailsPerStreamEmpty);
+    EXPECT_EQ(0, clone.streamBytesAcked);
+    EXPECT_TRUE(clone.newlyDeliveredStreamIntervals.empty());
+
+    this->destroyTransport();
+  }
+};
+
+TYPED_TEST_SUITE(
+    QuicTypedTransportSameAckCloneFirstArrivalTest,
+    ::TransportTypes,
+    ::TransportTypeNames);
+
+TYPED_TEST(QuicTypedTransportSameAckCloneFirstArrivalTest, LegacySendBuffer) {
+  this->verifyEarliestCloneProcessesFrames(false /* useUnifiedSendBuffer */);
+}
+
+TYPED_TEST(QuicTypedTransportSameAckCloneFirstArrivalTest, UnifiedSendBuffer) {
+  this->verifyEarliestCloneProcessesFrames(true /* useUnifiedSendBuffer */);
 }
 
 // How a stream buffers its bytes for resending, and how a probe timeout

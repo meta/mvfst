@@ -57,7 +57,10 @@ struct AckedCloneCopy {
  * Resolves which copy of each clone group arrived first when this ACK frame
  * acknowledges several copies of a group that no earlier ACK delivered. Receive
  * timestamps order the copies when the peer reported one for every copy;
- * otherwise their arrival order is unknown.
+ * otherwise their arrival order is unknown. When receive timestamps identify a
+ * unique first-arriving copy that is present in `contexts` and the clone group
+ * is being processed in this ACK, frame processing (`processAllFrames`) is
+ * transferred to that copy.
  */
 void resolveSameAckCloneArrivals(
     const SmallVec<AckedCloneCopy, 2>& ackedCloneCopies,
@@ -98,18 +101,30 @@ void resolveSameAckCloneArrivals(
             packetReceiveTimeStamps.at(member.packetNum) == *earliest;
       }
     }
+    Optional<size_t> uniqueFirstArrivalContext;
+    bool groupProcessesFrames = false;
     for (const auto& member : ackedCloneCopies) {
       if (member.cloneId != copy.cloneId || !member.contextIndex) {
         continue;
       }
-      auto& firstArrival = contexts[*member.contextIndex].firstArrival;
-      if (!allTimestamped) {
-        firstArrival = FirstArrival::Unknown;
-      } else if (packetReceiveTimeStamps.at(member.packetNum) != *earliest) {
-        firstArrival = FirstArrival::No;
+      auto& context = contexts[*member.contextIndex];
+      groupProcessesFrames |= context.processAllFrames;
+      if (allTimestamped &&
+          packetReceiveTimeStamps.at(member.packetNum) != *earliest) {
+        context.firstArrival = FirstArrival::No;
+      } else if (allTimestamped && numEarliest == 1) {
+        context.firstArrival = FirstArrival::Yes;
+        uniqueFirstArrivalContext = *member.contextIndex;
       } else {
-        firstArrival =
-            numEarliest == 1 ? FirstArrival::Yes : FirstArrival::Unknown;
+        context.firstArrival = FirstArrival::Unknown;
+      }
+    }
+    if (groupProcessesFrames && uniqueFirstArrivalContext) {
+      for (const auto& member : ackedCloneCopies) {
+        if (member.cloneId == copy.cloneId && member.contextIndex) {
+          contexts[*member.contextIndex].processAllFrames =
+              *member.contextIndex == *uniqueFirstArrivalContext;
+        }
       }
     }
   }
@@ -596,9 +611,9 @@ quic::Expected<AckEvent, QuicError> processAckFrame(
   markCloneGroupsDelivered(conn, ackedCloneCopies);
 
   // Invoke AckVisitor for WriteAckFrames all the time. Invoke it for other
-  // frame types only if the packet doesn't have an associated
-  // ClonedPacketIdentifier; or the ClonedPacketIdentifier is in
-  // conn.outstandings.clonedPacketIdentifiers
+  // frame types only when processAllFrames is set (the packet has no
+  // ClonedPacketIdentifier, or it is the copy chosen to process the clone
+  // group's frames).
   ack.ackedPackets.reserve(packetsWithHandlerContext.size());
   const AckEvent::AckPacket::DetailsPerStream noStreamDetails{};
   Optional<StreamId> previousWriteStreamId;

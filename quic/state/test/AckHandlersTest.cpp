@@ -8810,6 +8810,73 @@ class AckEventFirstArrivalTest : public AckEventUndeliveredStreamFrameTest {
         });
   }
 
+  // ACKs both copies with draft-02 receive timestamps, which can represent
+  // either arrival order between `originalPacketNum_` and `clonePacketNum_`.
+  AckEvent ackBothCopiesDraft02(
+      uint64_t originalTimestampUs,
+      uint64_t cloneTimestampUs) {
+    getConn()->transportSettings.maybeAckReceiveTimestampsConfigSentToPeer =
+        AckReceiveTimestampsConfig{
+            .maxReceiveTimestampsPerAck = 10, .receiveTimestampsExponent = 0};
+    return deliverAckForAppDataPackets(
+        {{originalPacketNum_, clonePacketNum_}},
+        Clock::now(),
+        0us,
+        [&](ReadAckFrame& ackFrame) {
+          ackFrame.frameType = FrameType::ACK_RECEIVE_TIMESTAMPS_DRAFT_02;
+          ackFrame.timestampsVersion = AckReceiveTimestampsVersion::DraftIetf02;
+          if (originalTimestampUs <= cloneTimestampUs) {
+            ackFrame.draft02RecvdPacketsTimestampRanges = {
+                {.deltaLargestAcknowledged = 0,
+                 .timestamp_delta_count = 2,
+                 .deltas = {
+                     cloneTimestampUs,
+                     cloneTimestampUs - originalTimestampUs}}};
+          } else {
+            ackFrame.draft02RecvdPacketsTimestampRanges = {
+                {.deltaLargestAcknowledged =
+                     clonePacketNum_ - originalPacketNum_,
+                 .timestamp_delta_count = 1,
+                 .deltas = {originalTimestampUs}},
+                {.deltaLargestAcknowledged = 0,
+                 .timestamp_delta_count = 1,
+                 .deltas = {originalTimestampUs - cloneTimestampUs}}};
+          }
+        });
+  }
+
+  [[nodiscard]] AckEvent::AckPacket::StreamDetails::StreamIntervals
+  expectedStreamIntervals() const {
+    AckEvent::AckPacket::StreamDetails::StreamIntervals expected;
+    expected.insert(frame_->offset, frame_->offset + frame_->len - 1);
+    return expected;
+  }
+
+  void sendEarlierAnchorPacket() {
+    auto anchor = buildEmptyPacket(PacketNumberSpace::AppData);
+    anchor.packet.frames.emplace_back(PingFrame());
+    sendAppDataPacket(anchor);
+  }
+
+  // Marks the original packet lost the way `processOutstandingsForLoss` does:
+  // decrements the outstanding counters and erases the clone group ID before
+  // setting `declaredLost`.
+  void declareOriginalLost() {
+    auto originalIt = std::ranges::find_if(
+        getConn()->outstandings.packets, [this](const auto& packet) {
+          return packet.packet.header.getPacketSequenceNum() ==
+              originalPacketNum_;
+        });
+    ASSERT_NE(originalIt, getConn()->outstandings.packets.end());
+    ASSERT_TRUE(originalIt->maybeClonedPacketIdentifier.has_value());
+    --getConn()->outstandings.clonedPacketCount[PacketNumberSpace::AppData];
+    getConn()->outstandings.clonedPacketIdentifiers.erase(
+        *originalIt->maybeClonedPacketIdentifier);
+    --getConn()->outstandings.packetCount[PacketNumberSpace::AppData];
+    ++getConn()->outstandings.declaredLostCount;
+    originalIt->declaredLost = true;
+  }
+
   const AckEvent::AckPacket& ackedPacket(
       const AckEvent& ack,
       PacketNum packetNum) {
@@ -8867,22 +8934,94 @@ TEST_P(AckEventFirstArrivalTest, SameAckWithoutTimestampsHasUnknownOrder) {
   sendOriginalAndClone();
 
   const auto ack = ackBothCopies(std::nullopt);
+  const auto& original = ackedPacket(ack, originalPacketNum_);
+  const auto& clone = ackedPacket(ack, clonePacketNum_);
+  EXPECT_EQ(FirstArrival::Unknown, original.firstArrival);
+  EXPECT_EQ(FirstArrival::Unknown, clone.firstArrival);
+  // Without receive timestamps, the highest-numbered copy keeps frame
+  // processing and credits the bytes once.
+  EXPECT_FALSE(original.framesProcessed);
+  EXPECT_TRUE(original.detailsPerStream.empty());
+  EXPECT_TRUE(clone.framesProcessed);
   EXPECT_EQ(
-      FirstArrival::Unknown, ackedPacket(ack, originalPacketNum_).firstArrival);
-  EXPECT_EQ(
-      FirstArrival::Unknown, ackedPacket(ack, clonePacketNum_).firstArrival);
-  // mvfst processes the frames of one copy, so the bytes are credited once.
+      expectedStreamIntervals(),
+      clone.detailsPerStream.at(stream_->id).newlyDeliveredStreamIntervals);
   EXPECT_EQ(frame_->len, creditedBytes(ack));
 }
 
 TEST_P(AckEventFirstArrivalTest, SameAckTimestampsOrderCopies) {
   sendOriginalAndClone();
 
-  // The original was received 300us before the clone.
-  const auto ack = ackBothCopies(std::array<uint64_t, 2>{1000, 300});
+  // Original arrived at 50 ms, PTO clone arrived at 120 ms.
+  const auto ack = ackBothCopies(std::array<uint64_t, 2>{120000, 70000});
+  const auto& original = ackedPacket(ack, originalPacketNum_);
+  const auto& clone = ackedPacket(ack, clonePacketNum_);
+  EXPECT_EQ(FirstArrival::Yes, original.firstArrival);
+  EXPECT_TRUE(original.framesProcessed);
+  ASSERT_NE(
+      original.detailsPerStream.find(stream_->id),
+      original.detailsPerStream.end());
+  const auto& originalStreamDetails = original.detailsPerStream.at(stream_->id);
   EXPECT_EQ(
-      FirstArrival::Yes, ackedPacket(ack, originalPacketNum_).firstArrival);
-  EXPECT_EQ(FirstArrival::No, ackedPacket(ack, clonePacketNum_).firstArrival);
+      expectedStreamIntervals(),
+      originalStreamDetails.newlyDeliveredStreamIntervals);
+  EXPECT_EQ(frame_->len, originalStreamDetails.streamBytesAcked);
+  EXPECT_EQ(0, originalStreamDetails.streamBytesAckedByRetrans);
+
+  EXPECT_EQ(FirstArrival::No, clone.firstArrival);
+  EXPECT_FALSE(clone.framesProcessed);
+  EXPECT_TRUE(clone.detailsPerStream.empty());
+  EXPECT_EQ(frame_->len, creditedBytes(ack));
+}
+
+TEST_P(AckEventFirstArrivalTest, SameAckDraft02TimestampsOrderCopies) {
+  sendOriginalAndClone();
+
+  // Original arrived at 50 ms, PTO clone arrived at 120 ms (draft-02 format).
+  const auto ack = ackBothCopiesDraft02(50000, 120000);
+  const auto& original = ackedPacket(ack, originalPacketNum_);
+  const auto& clone = ackedPacket(ack, clonePacketNum_);
+  EXPECT_EQ(FirstArrival::Yes, original.firstArrival);
+  EXPECT_TRUE(original.framesProcessed);
+  ASSERT_NE(
+      original.detailsPerStream.find(stream_->id),
+      original.detailsPerStream.end());
+  const auto& originalStreamDetails = original.detailsPerStream.at(stream_->id);
+  EXPECT_EQ(
+      expectedStreamIntervals(),
+      originalStreamDetails.newlyDeliveredStreamIntervals);
+  EXPECT_EQ(frame_->len, originalStreamDetails.streamBytesAcked);
+  EXPECT_EQ(0, originalStreamDetails.streamBytesAckedByRetrans);
+
+  EXPECT_EQ(FirstArrival::No, clone.firstArrival);
+  EXPECT_FALSE(clone.framesProcessed);
+  EXPECT_TRUE(clone.detailsPerStream.empty());
+  EXPECT_EQ(frame_->len, creditedBytes(ack));
+}
+
+TEST_P(
+    AckEventFirstArrivalTest,
+    SameAckReversedTimestampsKeepProcessingOnClone) {
+  sendOriginalAndClone();
+
+  // PTO clone arrived at 50 ms, original arrived at 120 ms.
+  const auto ack = ackBothCopiesDraft02(120000, 50000);
+  const auto& original = ackedPacket(ack, originalPacketNum_);
+  const auto& clone = ackedPacket(ack, clonePacketNum_);
+  EXPECT_EQ(FirstArrival::No, original.firstArrival);
+  EXPECT_FALSE(original.framesProcessed);
+  EXPECT_TRUE(original.detailsPerStream.empty());
+
+  EXPECT_EQ(FirstArrival::Yes, clone.firstArrival);
+  EXPECT_TRUE(clone.framesProcessed);
+  ASSERT_NE(
+      clone.detailsPerStream.find(stream_->id), clone.detailsPerStream.end());
+  const auto& cloneStreamDetails = clone.detailsPerStream.at(stream_->id);
+  EXPECT_EQ(
+      expectedStreamIntervals(),
+      cloneStreamDetails.newlyDeliveredStreamIntervals);
+  EXPECT_EQ(frame_->len, cloneStreamDetails.streamBytesAcked);
+  EXPECT_EQ(frame_->len, cloneStreamDetails.streamBytesAckedByRetrans);
   EXPECT_EQ(frame_->len, creditedBytes(ack));
 }
 
@@ -8890,10 +9029,63 @@ TEST_P(AckEventFirstArrivalTest, SameAckEqualTimestampsHaveUnknownOrder) {
   sendOriginalAndClone();
 
   const auto ack = ackBothCopies(std::array<uint64_t, 2>{1000, 0});
+  const auto& original = ackedPacket(ack, originalPacketNum_);
+  const auto& clone = ackedPacket(ack, clonePacketNum_);
+  EXPECT_EQ(FirstArrival::Unknown, original.firstArrival);
+  EXPECT_EQ(FirstArrival::Unknown, clone.firstArrival);
+  EXPECT_FALSE(original.framesProcessed);
+  EXPECT_TRUE(original.detailsPerStream.empty());
+  EXPECT_TRUE(clone.framesProcessed);
   EXPECT_EQ(
-      FirstArrival::Unknown, ackedPacket(ack, originalPacketNum_).firstArrival);
-  EXPECT_EQ(
-      FirstArrival::Unknown, ackedPacket(ack, clonePacketNum_).firstArrival);
+      expectedStreamIntervals(),
+      clone.detailsPerStream.at(stream_->id).newlyDeliveredStreamIntervals);
+  EXPECT_EQ(frame_->len, creditedBytes(ack));
+}
+
+TEST_P(
+    AckEventFirstArrivalTest,
+    SameAckDeclaredLostOriginalFirstDoesNotProcessClone) {
+  // Keep an earlier non-lost packet outstanding so receive-timestamp parsing
+  // retains the timestamp for the declared-lost original packet.
+  sendEarlierAnchorPacket();
+  sendOriginalAndClone();
+  declareOriginalLost();
+
+  // Original (declared lost, absent from handler contexts) arrived at 50 ms;
+  // clone arrived at 120 ms. Production loss already handled the clone group,
+  // so the clone keeps framesProcessed = false and reports FirstArrival::No.
+  const auto ack = ackBothCopies(std::array<uint64_t, 2>{120000, 70000});
+  ASSERT_EQ(1, ack.ackedPackets.size());
+  const auto& clone = ackedPacket(ack, clonePacketNum_);
+  EXPECT_EQ(FirstArrival::No, clone.firstArrival);
+  EXPECT_FALSE(clone.framesProcessed);
+  EXPECT_TRUE(clone.detailsPerStream.empty());
+  if (GetParam()) {
+    ASSERT_NE(
+        ack.spuriousLossDetailsPerStream.find(stream_->id),
+        ack.spuriousLossDetailsPerStream.end());
+    EXPECT_EQ(
+        expectedStreamIntervals(),
+        ack.spuriousLossDetailsPerStream.at(stream_->id)
+            .newlyDeliveredStreamIntervals);
+  }
+}
+
+TEST_P(
+    AckEventFirstArrivalTest,
+    SameAckDeclaredLostCloneFirstDoesNotProcessClone) {
+  sendEarlierAnchorPacket();
+  sendOriginalAndClone();
+  declareOriginalLost();
+
+  // Clone arrived first, but the clone group was already handled on loss, so
+  // frame processing must remain off.
+  const auto ack = ackBothCopiesDraft02(120000, 50000);
+  ASSERT_EQ(1, ack.ackedPackets.size());
+  const auto& clone = ackedPacket(ack, clonePacketNum_);
+  EXPECT_EQ(FirstArrival::Yes, clone.firstArrival);
+  EXPECT_FALSE(clone.framesProcessed);
+  EXPECT_TRUE(clone.detailsPerStream.empty());
 }
 
 class AckReceiveTimestampsStatsTest : public Test {

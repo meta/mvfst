@@ -57,6 +57,12 @@ AckPacketBuilder&& AckPacketBuilder::setShortHeaderProtectionType(
   return std::move(*this);
 }
 
+AckPacketBuilder&& AckPacketBuilder::setReceiveTimestamps(
+    AckReceiveTimestampSpec receiveTimestampsIn) {
+  maybeReceiveTimestamps = std::move(receiveTimestampsIn);
+  return std::move(*this);
+}
+
 RegularQuicPacketBuilder::Packet AckPacketBuilder::build() && {
   // This function sends ACK to dstConn
   auto srcConnId =
@@ -140,13 +146,38 @@ RegularQuicPacketBuilder::Packet AckPacketBuilder::build() && {
   DCHECK(builder.canBuildPacket());
   WriteAckFrameState ackState;
   ackState.acks = (CHECK(maybeAckBlocks.has_value()), maybeAckBlocks.value());
+  if (maybeReceiveTimestamps) {
+    for (const auto& [pktNum, recvTime] :
+         maybeReceiveTimestamps->packetReceiveTimes) {
+      ReceivedUdpPacket::Timings timings;
+      timings.receiveTimePoint = recvTime;
+      ackState.recvdPacketInfos.emplace_back(pktNum, timings);
+      if (!ackState.largestRecvdPacketInfo ||
+          pktNum > ackState.largestRecvdPacketInfo->pktNum) {
+        ackState.largestRecvdPacketInfo.emplace(pktNum, timings);
+      }
+      ackState.lastRecvdPacketInfo.emplace(pktNum, timings);
+    }
+  }
   WriteAckFrameMetaData ackData = {
       .ackState = ackState,
       .ackDelay = maybeAckDelay.value(),
       .ackDelayExponent = static_cast<uint8_t>(
           CHECK_NOTNULL(dstConn)->transportSettings.ackDelayExponent),
-      .connTime = TimePoint()};
-  CHECK(!writeAckFrame(ackData, builder).hasError());
+      .connTime = maybeReceiveTimestamps ? maybeReceiveTimestamps->connTime
+                                         : TimePoint()};
+  if (maybeReceiveTimestamps) {
+    auto writeRes = writeAckFrame(
+        ackData,
+        builder,
+        maybeReceiveTimestamps->frameType,
+        maybeReceiveTimestamps->config,
+        maybeReceiveTimestamps->config.maxReceiveTimestampsPerAck);
+    CHECK(!writeRes.hasError());
+    CHECK(writeRes.value().has_value());
+  } else {
+    CHECK(!writeAckFrame(ackData, builder).hasError());
+  }
   return std::move(builder).buildPacket();
 }
 

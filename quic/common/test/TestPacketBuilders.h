@@ -22,6 +22,13 @@ struct PacketNumStore {
   quic::PacketNum nextAppDataPacketNum{0};
 };
 
+struct AckReceiveTimestampSpec {
+  AckReceiveTimestampsConfig config;
+  TimePoint connTime;
+  std::vector<std::pair<PacketNum, TimePoint>> packetReceiveTimes;
+  FrameType frameType{FrameType::ACK_RECEIVE_TIMESTAMPS};
+};
+
 struct AckPacketBuilderFields {
   QuicConnectionStateBase* dstConn{nullptr};
   Optional<quic::PacketNumberSpace> maybePnSpace;
@@ -31,6 +38,7 @@ struct AckPacketBuilderFields {
   OptionalMicros maybeAckDelay;
   Optional<const Aead*> maybeAead; // not required
   ProtectionType shortHeaderProtectionType{ProtectionType::KeyPhaseZero};
+  Optional<AckReceiveTimestampSpec> maybeReceiveTimestamps;
   explicit AckPacketBuilderFields() = default;
 };
 
@@ -44,6 +52,7 @@ struct AckPacketBuilder : public AckPacketBuilderFields {
   Builder&& setAckDelay(std::chrono::microseconds ackDelayIn);
   Builder&& setAead(const Aead* aeadIn);
   Builder&& setShortHeaderProtectionType(ProtectionType protectionTypeIn);
+  Builder&& setReceiveTimestamps(AckReceiveTimestampSpec receiveTimestampsIn);
   RegularQuicPacketBuilder::Packet build() &&;
   quic::BufPtr buildBuf() &&;
   explicit AckPacketBuilder() = default;
