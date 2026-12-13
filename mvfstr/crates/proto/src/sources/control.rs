@@ -35,7 +35,8 @@ use crate::transmit::admission::Class;
 /// A frame due on one stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamControl {
-    /// RESET_STREAM with the send half's code and final size.
+    /// RESET_STREAM, or RESET_STREAM_AT in Reliable Reset, with the send half's code and final
+    /// size.
     ResetStream,
     /// STOP_SENDING with the application's code.
     StopSending,
@@ -173,20 +174,29 @@ fn frame<P: Prioritizer>(
             let id = stream.id();
             let key = id.into_inner();
             Some(match frame {
-                StreamControl::ResetStream => {
-                    let Some(SendState::ResetSent { code, final_size }) = stream.send_state()
-                    else {
-                        return None;
-                    };
-                    (
+                StreamControl::ResetStream => match stream.send_state()? {
+                    SendState::ResetSent { code, final_size } => (
                         Frame::ResetStream {
                             id,
                             error_code: code.0,
                             final_size: varint(final_size),
                         },
                         record(ControlKind::ResetStream, key, final_size),
-                    )
-                }
+                    ),
+                    SendState::ReliableReset { code, final_size } => {
+                        let reliable = stream.data().send.as_ref()?.buf.reliable_size()?;
+                        (
+                            Frame::ResetStreamAt {
+                                id,
+                                error_code: code.0,
+                                final_size: varint(final_size),
+                                reliable_size: varint(reliable),
+                            },
+                            record(ControlKind::ResetStreamAt, key, reliable),
+                        )
+                    }
+                    _ => return None,
+                },
                 StreamControl::StopSending => {
                     let code = stream.stop_code()?;
                     (

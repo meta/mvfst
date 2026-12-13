@@ -77,7 +77,8 @@ pub struct TransportParameters {
 /// `None` when absent. Decoding reads each value's leading variable-length integer and ignores any
 /// bytes after it, as mvfst's `getIntegerParameter` does; encoding writes each present one as one
 /// minimal integer, after the extra parameters, in the order of the fields, which is an mvfst
-/// server's.
+/// server's, and an mvfst server's order puts an extra reset_stream_at before
+/// extended_ack_features.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ReceiveTimestampParameters {
     /// ack_receive_timestamps_enabled (0xff0a001).
@@ -338,7 +339,8 @@ impl TransportParameters {
         for (id, value) in &self.extra {
             put_param(out, *id, value);
         }
-        self.receive_timestamps.encode(out);
+        self.receive_timestamps.encode_timestamps(out);
+        self.receive_timestamps.encode_features(out);
         Ok(())
     }
 
@@ -349,7 +351,8 @@ impl TransportParameters {
     /// max_ack_delay after ack_delay_exponent when it is not the default; stateless_reset_token,
     /// disable_active_migration, then preferred_address, which mvfst never sends;
     /// initial_source_connection_id and retry_source_connection_id; then the extra ones, then the
-    /// receive timestamp ones. Fails as [`encode`](Self::encode) does.
+    /// receive timestamp ones, with an extra reset_stream_at just before extended_ack_features,
+    /// where mvfst writes reliable_stream_reset. Fails as [`encode`](Self::encode) does.
     pub fn encode_in_mvfst_server_order(
         &self,
         out: &mut Vec<u8>,
@@ -408,10 +411,14 @@ impl TransportParameters {
         if let Some(cid) = &self.retry_source_connection_id {
             put_param(out, RETRY_SOURCE_CONNECTION_ID, cid);
         }
-        for (id, value) in &self.extra {
+        for (id, value) in self.extra.iter().filter(|(id, _)| *id != RESET_STREAM_AT) {
             put_param(out, *id, value);
         }
-        self.receive_timestamps.encode(out);
+        self.receive_timestamps.encode_timestamps(out);
+        for (id, value) in self.extra.iter().filter(|(id, _)| *id == RESET_STREAM_AT) {
+            put_param(out, *id, value);
+        }
+        self.receive_timestamps.encode_features(out);
         Ok(())
     }
 
@@ -430,19 +437,26 @@ impl TransportParameters {
 }
 
 impl ReceiveTimestampParameters {
-    fn encode(&self, out: &mut Vec<u8>) {
+    /// Writes the present parameters other than extended_ack_features.
+    fn encode_timestamps(&self, out: &mut Vec<u8>) {
         let values = [
             self.enabled,
             self.max_per_ack,
             self.exponent,
             self.draft02_max_per_ack,
             self.draft02_exponent,
-            self.extended_ack_features,
         ];
         for (id, value) in RECEIVE_TIMESTAMP_IDS.into_iter().zip(values) {
             if let Some(value) = value {
                 put_int_always(out, id, value);
             }
+        }
+    }
+
+    /// Writes extended_ack_features if present.
+    fn encode_features(&self, out: &mut Vec<u8>) {
+        if let Some(value) = self.extended_ack_features {
+            put_int_always(out, EXTENDED_ACK_FEATURES, value);
         }
     }
 }
@@ -597,6 +611,9 @@ const RECEIVE_TIMESTAMP_IDS: [VarInt; 6] = [
     DRAFT_02_RECEIVE_TIMESTAMPS_EXPONENT,
     EXTENDED_ACK_FEATURES,
 ];
+/// reset_stream_at, the reliable stream reset extension's parameter, which mvfst calls
+/// reliable_stream_reset.
+const RESET_STREAM_AT: VarInt = VarInt::from_u32(0x1d);
 
 /// The preferred_address transport parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

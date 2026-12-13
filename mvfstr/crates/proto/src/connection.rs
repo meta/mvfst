@@ -53,6 +53,8 @@ mod rate_tests;
 #[cfg(test)]
 mod receive_timestamp_tests;
 mod recv;
+#[cfg(test)]
+mod reset_at_tests;
 mod send;
 #[cfg(test)]
 mod share_tests;
@@ -1312,7 +1314,9 @@ impl<P: Prioritizer> Connection<P> {
     /// stream's last value is queued no later than its [`StreamReady::Closed`] edge and stays
     /// queued after the stream is reaped. Only a client connection whose transport config turns
     /// on [`stream_ack_progress`](crate::config::TransportConfigBuilder::stream_ack_progress)
-    /// queues growths; otherwise this returns `None`.
+    /// queues growths; otherwise this returns `None`. After
+    /// [`StreamMut::reset_at`](crate::StreamMut::reset_at) the prefix can pass the reliable size,
+    /// as bytes past it that were in flight are acknowledged.
     pub fn poll_stream_acked(&mut self) -> Option<(StreamId, u64)> {
         self.sources.streams.poll_acked()
     }
@@ -1529,6 +1533,16 @@ impl<P: Prioritizer> Connection<P> {
             .map_or(0, |peer| {
                 params::max_datagram_frame_size(&peer.decoded).unwrap_or(0)
             })
+    }
+
+    /// Returns whether the peer advertised reset_stream_at, so that
+    /// [`StreamMut::reset_at`](crate::StreamMut::reset_at) may send RESET_STREAM_AT; false before
+    /// its transport parameters arrive.
+    pub fn peer_reset_stream_at(&self) -> bool {
+        self.handshake
+            .peer_params
+            .as_ref()
+            .is_some_and(|peer| params::reset_stream_at(&peer.decoded))
     }
 
     /// Returns the longest datagram [`send_datagram`](Self::send_datagram) takes now, or 0 while
@@ -2793,9 +2807,10 @@ pub struct ConnCounters {
     /// passed to the connection (see [`tap`](crate::tap)): one per skipped write (a start or
     /// write-start record skipped with its group counts once).
     pub tap_overflows: u32,
-    /// RESET_STREAM frames this endpoint chose to send, by code: the application's resets, and
-    /// those that answer the peer's STOP_SENDING without waiting for the application
-    /// (`stream_reset_reason_*`, as mvfst counts its `resetStream` calls).
+    /// RESET_STREAM and RESET_STREAM_AT frames this endpoint chose to send, by the code each
+    /// carries: the application's resets, and those that answer the peer's STOP_SENDING without
+    /// waiting for the application (`stream_reset_reason_*`, as mvfst counts its `resetStream`
+    /// calls).
     pub local_resets: ResetCodes,
     /// Datagrams dropped unsent from a full send queue, or unsendable at their transmit
     /// attempt (`datagram_write_dropped`).

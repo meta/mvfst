@@ -107,6 +107,10 @@ impl StreamData for Data {
     fn figures(&self) -> Figures {
         self.figures
     }
+
+    fn has_unsent(&self) -> bool {
+        self.figures.staged > 0
+    }
 }
 
 /// Returns figures for `staged` bytes and `credit` bytes of stream credit beyond them.

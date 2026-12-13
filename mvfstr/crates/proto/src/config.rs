@@ -737,6 +737,7 @@ pub struct TransportConfig {
     drain_after_idle_timeout: bool,
     pad_ack_only_initials: bool,
     receive_timestamps: ReceiveTimestamps,
+    reset_stream_at: bool,
 }
 
 /// The largest transport parameter id RFC 9000 defines, retry_source_connection_id.
@@ -750,6 +751,9 @@ const MAX_DATAGRAM_FRAME_SIZE_PARAM: u64 = 0x20;
 const RECEIVE_TIMESTAMP_PARAMS: [u64; 8] = [
     0xff0a001, 0xff0a002, 0xff0a003, 0xff0a004, 0xff0a005, 0xff0a006, 0x4ac07, 0x4ac26,
 ];
+
+/// The id of reset_stream_at, the reliable stream reset extension's parameter.
+const RESET_STREAM_AT_PARAM: u64 = 0x1d;
 
 /// mvfst's default stream window, 65 KiB.
 const DEFAULT_STREAM_WINDOW: u64 = 65 * 1024;
@@ -806,6 +810,7 @@ impl Default for TransportConfig {
             drain_after_idle_timeout: false,
             pad_ack_only_initials: false,
             receive_timestamps: ReceiveTimestamps::default(),
+            reset_stream_at: false,
         }
     }
 }
@@ -1105,6 +1110,12 @@ impl TransportConfig {
     /// Returns the ACK receive timestamps and extended ACK features a connection advertises.
     pub fn receive_timestamps(&self) -> ReceiveTimestamps {
         self.receive_timestamps
+    }
+
+    /// Returns whether this endpoint advertises reset_stream_at, which lets the peer send
+    /// RESET_STREAM_AT.
+    pub fn reset_stream_at(&self) -> bool {
+        self.reset_stream_at
     }
 }
 
@@ -1505,6 +1516,15 @@ impl TransportConfigBuilder {
         self
     }
 
+    /// Sets whether this endpoint advertises reset_stream_at, the transport parameter of the
+    /// reliable stream reset extension, and so takes the peer's RESET_STREAM_AT frames. Sending
+    /// RESET_STREAM_AT needs the peer's parameter, not this one. Default off: RESET_STREAM_AT is
+    /// refused.
+    pub fn reset_stream_at(mut self, advertise: bool) -> Self {
+        self.config.reset_stream_at = advertise;
+        self
+    }
+
     /// Validates the settings.
     pub fn build(self) -> Result<Arc<TransportConfig>, ConfigError> {
         let c = &self.config;
@@ -1608,11 +1628,12 @@ impl TransportConfigBuilder {
             return Err(ConfigError::Bbr3WithoutPacing);
         }
         // The encoder fails on an id that RFC 9000 defines or that repeats, which decoders reject,
-        // and max_datagram_frame_size comes from its own setting.
+        // and max_datagram_frame_size and reset_stream_at come from their own settings.
         let extra_ids_ok = c.extra_params.iter().enumerate().all(|(i, (id, _))| {
             id.into_inner() > LAST_RFC9000_PARAM
                 && id.into_inner() != MAX_DATAGRAM_FRAME_SIZE_PARAM
                 && !RECEIVE_TIMESTAMP_PARAMS.contains(&id.into_inner())
+                && id.into_inner() != RESET_STREAM_AT_PARAM
                 && c.extra_params[..i].iter().all(|(e, _)| e != id)
         });
         check(extra_ids_ok, "extra_params")?;
@@ -1667,6 +1688,11 @@ pub enum ServerTls {
     /// the ticket. A host whose tickets record that value applies the rule. One whose tickets do
     /// not, such as a host on mvfst's app token, decides as mvfst does, and the server must then
     /// not lower max_datagram_frame_size while its tickets can still be resumed.
+    /// The reliable stream reset draft likewise lets a server accept 0-RTT only when those
+    /// transport parameters advertise reset_stream_at if the connection that issued the ticket did.
+    /// A host whose tickets record that applies the rule. One whose tickets do not, such as a host
+    /// on mvfst's app token, leaves the rule out, and the server must then keep advertising
+    /// reset_stream_at while its tickets can still be resumed.
     External,
 }
 
@@ -1733,18 +1759,22 @@ impl ServerConfig {
     }
 
     /// Returns where the handshakes of accepted connections run. On a server that accepts 0-RTT,
-    /// a connection that advertises max_datagram_frame_size runs on the main rustls config
-    /// without early data instead.
+    /// a connection that advertises max_datagram_frame_size or reset_stream_at runs on the main
+    /// rustls config without early data instead.
     pub fn tls(&self) -> &ServerTls {
         &self.tls
     }
 
     /// Returns where the handshake of a connection with `transport` runs: [`tls`](Self::tls),
     /// except that on a server that accepts 0-RTT, a connection that advertises
-    /// max_datagram_frame_size runs on the main rustls config without early data.
+    /// max_datagram_frame_size or reset_stream_at runs on the main rustls config without early
+    /// data, since the tickets do not carry either and a server that accepts 0-RTT keeps both, as
+    /// RFC 9221 and the reliable stream reset draft require.
     pub(crate) fn tls_for(&self, transport: &TransportConfig) -> &ServerTls {
         match &self.tls_without_early_data {
-            Some(tls) if transport.max_datagram_frame_size() > 0 => tls,
+            Some(tls) if transport.max_datagram_frame_size() > 0 || transport.reset_stream_at() => {
+                tls
+            }
             _ => &self.tls,
         }
     }
@@ -1834,9 +1864,11 @@ impl ServerConfigBuilder {
     /// most once per ticket, and only by the process that issued it. A connection that advertises
     /// max_datagram_frame_size does none of this, because RFC 9221 requires a server that accepts
     /// 0-RTT to advertise at least the value of the connection that issued the ticket, and the
-    /// tickets do not carry it. Early data is limited only by flow control. Default false; the
-    /// rustls config itself must not enable early data either way, and must keep its tickets in
-    /// its session store rather than issue stateless ones.
+    /// tickets do not carry it. The same goes for a connection that advertises reset_stream_at,
+    /// because the reliable stream reset draft forbids a server that accepts 0-RTT from disabling
+    /// the extension, which the tickets do not carry either. Early data is limited only by flow
+    /// control. Default false; the rustls config itself must not enable early data either way, and
+    /// must keep its tickets in its session store rather than issue stateless ones.
     pub fn accept_early_data(mut self, accept: bool) -> Self {
         self.accept_early_data = accept;
         self
@@ -2597,6 +2629,23 @@ mod tests {
             .build()
             .unwrap();
         assert!(config.stream_ack_progress());
+    }
+
+    #[test]
+    fn reset_stream_at_is_off_by_default_and_advertised_from_its_own_setting() {
+        assert!(!TransportConfig::default().reset_stream_at());
+        let config = TransportConfig::builder()
+            .reset_stream_at(true)
+            .build()
+            .unwrap();
+        assert!(config.reset_stream_at());
+        let reset_stream_at = (VarInt::from_u32(0x1d), Bytes::new());
+        assert_eq!(
+            TransportConfig::builder()
+                .extra_params(vec![reset_stream_at])
+                .build(),
+            Err(out_of_range("extra_params"))
+        );
     }
 
     #[test]

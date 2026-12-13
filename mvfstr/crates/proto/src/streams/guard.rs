@@ -99,6 +99,10 @@ pub(crate) trait StreamData {
     /// Returns what the staging budget's split reads of the stream: its room, its stream credit
     /// beyond its staged bytes, and its staged bytes.
     fn figures(&self) -> Figures;
+
+    /// Returns whether staged bytes were never sent. A RESET_STREAM_AT waits for them, since its
+    /// final size counts them toward the peer's flow control.
+    fn has_unsent(&self) -> bool;
 }
 
 /// A readiness edge the connection marks after updating the data parts.
@@ -168,7 +172,8 @@ impl Owed {
     pub(crate) const MAX_STREAM_DATA: Owed = Owed(1);
     /// A STOP_SENDING with the application's code.
     pub(crate) const STOP_SENDING: Owed = Owed(1 << 1);
-    /// A RESET_STREAM with the send half's code and final size.
+    /// A RESET_STREAM, or a RESET_STREAM_AT in Reliable Reset, with the send half's code and
+    /// final size.
     pub(crate) const RESET_STREAM: Owed = Owed(1 << 2);
     /// A STREAM_DATA_BLOCKED at the current send limit.
     pub(crate) const STREAM_DATA_BLOCKED: Owed = Owed(1 << 3);
@@ -306,12 +311,21 @@ impl List {
     }
 }
 
-impl<D> Stream<D> {
-    /// Returns the owed control frames that the half states still permit.
+impl<D: StreamData> Stream<D> {
+    /// Returns the owed control frames that the half states, and for RESET_STREAM_AT the data
+    /// parts, still permit.
     fn due(&self) -> Owed {
+        if self.owed.0 == 0 {
+            return self.owed;
+        }
         let (send, recv) = (self.halves.send, self.halves.recv);
         let mut permitted = 0;
-        if matches!(send, Some(SendState::ResetSent { .. })) {
+        let reset = match send {
+            Some(SendState::ResetSent { .. }) => true,
+            Some(SendState::ReliableReset { .. }) => !self.data.has_unsent(),
+            _ => false,
+        };
+        if reset {
             permitted |= Owed::RESET_STREAM.0;
         }
         if send.is_some_and(|s| s.may_send_data_blocked()) {
@@ -331,9 +345,7 @@ impl<D> Stream<D> {
     fn ready(&self) -> bool {
         self.edges.0 != 0 || (self.halves.is_closed() && !self.closed_delivered)
     }
-}
 
-impl<D: StreamData> Stream<D> {
     fn membership(&self) -> Membership {
         let mut lists = 0;
         if self.ready() {
@@ -1178,6 +1190,27 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
         Ok(transition)
     }
 
+    /// Resets the send half with RESET_STREAM_AT carrying `code` and `final_size`, and marks the
+    /// frame due. Pending writable and credit edges are dropped, as the half does not take bytes
+    /// and the reset cancels the armed credit value. A pending progress edge stays if
+    /// `keep_progress`, when its offset is up to the reliable size, since those bytes are still
+    /// delivered; one past it is cancelled. A pending sent edge stays, as its bytes were sent.
+    pub(crate) fn reset_at(
+        &mut self,
+        code: AppCode,
+        final_size: u64,
+        keep_progress: bool,
+    ) -> Result<Transition, InvalidTransition> {
+        let stream = self.stream_mut();
+        let transition = send_half(&mut stream.halves, "reset_at")?.reset_at(code, final_size)?;
+        stream.owed.0 |= Owed::RESET_STREAM.0;
+        stream.edges.0 &= !(Edges::WRITABLE | Edges::CREDIT);
+        if !keep_progress {
+            stream.edges.0 &= !Edges::PROGRESS;
+        }
+        Ok(transition)
+    }
+
     /// Records that the application staged the FIN, and drops a pending writable edge: the half
     /// does not take more bytes.
     pub(crate) fn on_fin_staged(&mut self) {
@@ -1271,7 +1304,8 @@ impl<D: StreamData, P: Prioritizer> StreamGuard<'_, D, P> {
     /// the offset tracked for sending sent, or the send limit raised above the armed value. Data
     /// edges after the receive half was reset or read to the end, and writable edges after the
     /// send half ended, are dropped; a reset cancels both tracked offsets and the armed value, so
-    /// no progress, sent or credit edge is marked after it.
+    /// no progress, sent or credit edge is marked after it. RESET_STREAM_AT cancels the armed
+    /// value and only the offsets past its reliable size.
     pub(crate) fn mark(&mut self, edge: Edge) {
         let stream = self.stream_mut();
         let delivering = matches!(
@@ -1469,7 +1503,10 @@ impl<'a, D> StreamRef<'a, D> {
     }
 
     /// Returns the owed control frames its state still permits: what the control source sends.
-    pub(crate) fn due(&self) -> Owed {
+    pub(crate) fn due(&self) -> Owed
+    where
+        D: StreamData,
+    {
         self.stream.due()
     }
 
@@ -1481,6 +1518,12 @@ impl<'a, D> StreamRef<'a, D> {
     /// Returns the code of the peer's STOP_SENDING, once one arrived.
     pub(crate) fn peer_stop(&self) -> Option<AppCode> {
         self.stream.peer_stop
+    }
+
+    /// Returns the code of the peer's RESET_STREAM that arrived after every byte was read, set by
+    /// [`StreamGuard::on_reset_after_end`].
+    pub(crate) fn read_reset(&self) -> Option<AppCode> {
+        self.stream.read_reset.map(|(code, _)| code)
     }
 
     /// Returns the data parts.
@@ -1750,6 +1793,10 @@ mod tests {
 
         fn figures(&self) -> Figures {
             Figures::default()
+        }
+
+        fn has_unsent(&self) -> bool {
+            false
         }
     }
 
@@ -2691,6 +2738,10 @@ mod tests {
                 credit: self.room,
                 staged: self.staged,
             }
+        }
+
+        fn has_unsent(&self) -> bool {
+            self.staged > 0
         }
     }
 
@@ -3697,7 +3748,7 @@ mod tests {
     fn a_connections_stream_entry_keeps_its_size() {
         assert_eq!(
             size_of::<Entry<crate::streams::conn::StreamParts>>(),
-            736,
+            784,
             "bytes of a stream's entry in a connection's stream table"
         );
     }

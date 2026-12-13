@@ -50,6 +50,9 @@ mvfstr is under active development, and its APIs will change before 1.0.
   RFC 9218.
 - The QUIC DATAGRAM extension (RFC 9221), off unless max_datagram_frame_size
   is configured.
+- The reliable stream reset extension (RESET_STREAM_AT, from
+  draft-ietf-quic-reliable-stream-reset), off unless reset_stream_at is
+  configured.
 - Passive migration: once the handshake is confirmed, a server follows a
   client that moves to a new address, for example after a NAT rebinding, and
   validates the new path.
@@ -59,7 +62,7 @@ mvfstr is under active development, and its APIs will change before 1.0.
 
 - A rustls server accepts 0-RTT only on session tickets that its config keeps
   in its session store, not on stateless tickets, and not on a connection that
-  advertises max_datagram_frame_size.
+  advertises max_datagram_frame_size or reset_stream_at.
 - A client does not keep the tokens that a server sends in NEW_TOKEN frames.
 - Path MTU discovery is not supported. A connection sends datagrams of a
   configured size, 1,200 bytes by default, or, if configured to, the peer's

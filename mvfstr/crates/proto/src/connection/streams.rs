@@ -70,10 +70,28 @@ impl<P: Prioritizer> Connection<P> {
         self.sources.streams.finish(id)
     }
 
-    /// Abandons stream `id`'s send half with RESET_STREAM carrying `code`.
+    /// Abandons stream `id`'s send half with RESET_STREAM carrying `code`, counted under the
+    /// code the frame carries.
     pub(crate) fn stream_reset(&mut self, id: StreamId, code: AppCode) -> Result<(), SendError> {
-        self.sources.streams.reset(id, code)?;
-        self.counters.local_resets.add(code);
+        let sent = self.sources.streams.reset(id, code)?;
+        self.counters.local_resets.add(sent);
+        Ok(())
+    }
+
+    /// Resets stream `id`'s send half with RESET_STREAM_AT carrying `code` and `reliable_size`,
+    /// counted as [`stream_reset`](Self::stream_reset) counts.
+    pub(crate) fn stream_reset_at(
+        &mut self,
+        id: StreamId,
+        code: AppCode,
+        reliable_size: u64,
+    ) -> Result<(), SendError> {
+        let supported = self.peer_reset_stream_at();
+        let sent = self
+            .sources
+            .streams
+            .reset_at(id, code, reliable_size, supported)?;
+        self.counters.local_resets.add(sent);
         Ok(())
     }
 

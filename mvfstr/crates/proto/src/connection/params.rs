@@ -31,6 +31,9 @@ use crate::config::TransportConfig;
 /// RFC 9000 does not define.
 const MAX_DATAGRAM_FRAME_SIZE: VarInt = VarInt::from_u32(0x20);
 
+/// reset_stream_at, the reliable stream reset extension's parameter, which decoding keeps too.
+const RESET_STREAM_AT: VarInt = VarInt::from_u32(0x1d);
+
 /// Returns max_ack_delay as advertised for an ACK timer of `delay` on a connection with build
 /// horizon `horizon`: whole milliseconds rounded up, so the ACK timer never runs past it. With a
 /// horizon, an ACK leaves up to the horizon after it is built, and the advertised value adds
@@ -87,6 +90,9 @@ pub(crate) fn local_params(
             MAX_DATAGRAM_FRAME_SIZE,
             Bytes::copy_from_slice(&value[..len]),
         ));
+    }
+    if config.reset_stream_at() {
+        extra.push((RESET_STREAM_AT, Bytes::new()));
     }
     TransportParameters {
         original_destination_connection_id: ids.original_dcid,
@@ -159,7 +165,7 @@ const MAX_DRAFT_02_EXPONENT: u64 = 20;
 
 /// Decodes and checks the peer's parameters.
 pub(crate) fn peer_params(raw: &[u8], ids: PeerIds) -> Result<TransportParameters, ConnError> {
-    let params = TransportParameters::decode(raw, &[MAX_DATAGRAM_FRAME_SIZE])
+    let params = TransportParameters::decode(raw, &[MAX_DATAGRAM_FRAME_SIZE, RESET_STREAM_AT])
         .map_err(|e| invalid(e.code(), "malformed transport parameters"))?;
     let error = |reason| invalid(TransportErrorCode::TRANSPORT_PARAMETER_ERROR, reason);
     match ids.side {
@@ -208,6 +214,10 @@ pub(crate) fn peer_params(raw: &[u8], ids: PeerIds) -> Result<TransportParameter
             .is_some_and(|exponent| exponent.into_inner() > MAX_DRAFT_02_EXPONENT)
     {
         return Err(error("draft-02 receive_timestamps_exponent above 20"));
+    }
+    let reset_stream_at_value = params.extra.iter().find(|(id, _)| *id == RESET_STREAM_AT);
+    if reset_stream_at_value.is_some_and(|(_, value)| !value.is_empty()) {
+        return Err(error("reset_stream_at with a value"));
     }
     Ok(params)
 }
@@ -262,6 +272,11 @@ pub(crate) fn early_limits_shrank(early: &TransportParameters, new: &TransportPa
         .iter()
         .zip(limits(early))
         .any(|(new, early)| *new < early)
+}
+
+/// Returns whether `params` advertise reset_stream_at, so that RESET_STREAM_AT may be sent.
+pub(crate) fn reset_stream_at(params: &TransportParameters) -> bool {
+    params.extra.iter().any(|(id, _)| *id == RESET_STREAM_AT)
 }
 
 /// Checks that a connection ID parameter matches `expected` and, on version 1 and its aliases, is
@@ -500,6 +515,27 @@ mod tests {
     }
 
     #[test]
+    fn reset_stream_at_is_advertised_only_when_set() {
+        let ids = LocalIds {
+            initial_scid: cid(2),
+            original_dcid: Some(cid(1)),
+            reset_token: Some(ResetToken([5; 16])),
+            retry_scid: None,
+        };
+        let params = local_params(&TransportConfig::default(), Duration::ZERO, ids);
+        let peer = peer_params(&encode(&params), client_ids(Version::V1)).unwrap();
+        assert!(!reset_stream_at(&peer));
+        let config = TransportConfig::builder()
+            .reset_stream_at(true)
+            .build()
+            .unwrap();
+        let params = local_params(&config, Duration::ZERO, ids);
+        assert_eq!(params.extra, vec![(RESET_STREAM_AT, Bytes::new())]);
+        let peer = peer_params(&encode(&params), client_ids(Version::V1)).unwrap();
+        assert!(reset_stream_at(&peer));
+    }
+
+    #[test]
     fn a_configs_extra_params_follow_the_rfc_ones_and_must_not_be_rfc_ids_or_repeat() {
         let undefined = (VarInt::from_u32(0x3a65dc), Bytes::from_static(&[0]));
         let quic_experiment = (VarInt::from_u32(0x3a65db), Bytes::from_static(&[7]));
@@ -691,6 +727,60 @@ mod tests {
             .unwrap();
         let raw = encode(&local_params(&config, Duration::ZERO, ids));
         assert!(raw.ends_with(&[&enabled_1[..], &legacy, &draft_02, &features].concat()));
+    }
+
+    #[test]
+    fn a_servers_reset_stream_at_precedes_extended_ack_features_as_mvfst_writes_it() {
+        let ids = LocalIds {
+            initial_scid: cid(2),
+            original_dcid: None,
+            reset_token: None,
+            retry_scid: None,
+        };
+        let raw = |layout, timestamps| {
+            let config = TransportConfig::builder()
+                .params_layout(layout)
+                .max_datagram_frame_size(65535)
+                .receive_timestamps(timestamps)
+                .reset_stream_at(true)
+                .build()
+                .unwrap();
+            let params = local_params(&config, Duration::ZERO, ids);
+            encode_server_params(&config, Version::MVFST, params)
+        };
+        let datagram = [0x20, 0x04, 0x80, 0x00, 0xff, 0xff];
+        let enabled_1 = [0x8f, 0xf0, 0xa0, 0x01, 1, 1];
+        let legacy = [0x8f, 0xf0, 0xa0, 0x02, 1, 30, 0x8f, 0xf0, 0xa0, 0x03, 1, 0];
+        let draft_02 = [0x80, 0x04, 0xac, 0x07, 1, 30, 0x80, 0x04, 0xac, 0x26, 1, 0];
+        let reset_stream_at = [0x1d, 0];
+        let features = [0x8f, 0xf0, 0xa0, 0x04, 1, 3];
+        // mvfst writes reliable_stream_reset after its receive timestamp parameters and before
+        // extended_ack_features.
+        let mvfst = raw(ParamsLayout::MvfstServer, every_receive_timestamp());
+        let want = [
+            &datagram[..],
+            &enabled_1,
+            &legacy,
+            &draft_02,
+            &reset_stream_at,
+            &features,
+        ]
+        .concat();
+        assert!(mvfst.ends_with(&want), "{mvfst:02x?}");
+        let mvfst = raw(ParamsLayout::MvfstServer, ReceiveTimestamps::default());
+        assert!(mvfst.ends_with(&[&datagram[..], &reset_stream_at].concat()));
+        // The RFC layout keeps it with the extra parameters.
+        let rfc = raw(ParamsLayout::Rfc, every_receive_timestamp());
+        let want = [
+            &datagram[..],
+            &reset_stream_at,
+            &enabled_1,
+            &legacy,
+            &draft_02,
+            &features,
+        ]
+        .concat();
+        assert!(rfc.ends_with(&want), "{rfc:02x?}");
     }
 
     #[test]
@@ -1013,6 +1103,16 @@ mod tests {
         assert!(!lower(|p| p.max_idle_timeout = VarInt::from_u32(1_000)));
         assert!(!lower(|p| p.max_udp_payload_size = VarInt::from_u32(1_200)));
         assert!(!lower(|p| p.initial_max_data = VarInt::from_u32(1 << 30)));
+    }
+
+    #[test]
+    fn a_reset_stream_at_with_a_value_is_a_transport_parameter_error() {
+        let mut params = server_params();
+        params.extra = vec![(RESET_STREAM_AT, Bytes::from_static(&[0]))];
+        let error = peer_params(&encode(&params), client_ids(Version::V1)).unwrap_err();
+        assert_eq!(error.code, TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+        params.extra = vec![(RESET_STREAM_AT, Bytes::new())];
+        assert!(peer_params(&encode(&params), client_ids(Version::V1)).is_ok());
     }
 
     #[test]

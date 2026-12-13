@@ -173,7 +173,7 @@ pub enum Initiator {
 /// `Opened`, `Readable` or `Finished` edge can stand for all three, and the session reads the
 /// stream's state to tell them apart.
 ///
-/// Readiness does not report stream deadlines, and RESET_STREAM_AT is not supported.
+/// Readiness does not report stream deadlines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamReady {
     /// The peer opened the stream.
@@ -204,7 +204,8 @@ pub enum StreamReady {
         /// The peer's application error code.
         code: AppCode,
     },
-    /// The peer sent RESET_STREAM.
+    /// The peer sent RESET_STREAM, or RESET_STREAM_AT and the application consumed every byte
+    /// below its reliable size (or stopped reading).
     Reset {
         /// The peer's application error code.
         code: AppCode,

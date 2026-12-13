@@ -149,6 +149,7 @@ pub(crate) const fn frame_owner(kind: FrameKind) -> Owner {
         FrameKind::Crypto | FrameKind::HandshakeDone => Owner::Source(SourceId::Crypto),
         FrameKind::PathChallenge | FrameKind::PathResponse => Owner::Source(SourceId::Path),
         FrameKind::ResetStream
+        | FrameKind::ResetStreamAt
         | FrameKind::StopSending
         | FrameKind::NewToken
         | FrameKind::MaxData
@@ -186,6 +187,7 @@ pub(crate) const fn sent_owner(frame: &SentFrame) -> SourceId {
             | ControlKind::RetireConnectionId
             | ControlKind::NewToken
             | ControlKind::ResetStream
+            | ControlKind::ResetStreamAt
             | ControlKind::StopSending => SourceId::Control,
         },
     }
@@ -1566,8 +1568,8 @@ mod tests {
         Sources::new(32, streams, cids)
     }
 
-    /// Returns [`Sources::requeue`]'s result for a 1-RTT packet in flight that carried `frames`.
-    fn requeue(sources: &mut Sources, frames: &[SentFrame]) -> bool {
+    /// Returns the records of one 1-RTT packet in flight, packet number 0, that carried `frames`.
+    fn in_flight(frames: &[SentFrame]) -> SentPackets {
         let mut sent = SentPackets::new(test_epoch(), 0);
         for frame in frames {
             sent.push_frame(*frame);
@@ -1575,7 +1577,70 @@ mod tests {
         let flags = SentFlags::ACK_ELICITING | SentFlags::IN_FLIGHT;
         sent.on_sent(0, test_epoch(), 1_200, flags, 0)
             .expect("the first packet number");
+        sent
+    }
+
+    /// Returns [`Sources::requeue`]'s result for a 1-RTT packet in flight that carried `frames`.
+    fn requeue(sources: &mut Sources, frames: &[SentFrame]) -> bool {
+        let sent = in_flight(frames);
         sources.requeue(sent.get(0).expect("the packet just recorded"))
+    }
+
+    /// Hands `sources` the acknowledgment of a 1-RTT packet that carried `frames`, after the
+    /// packet was declared lost.
+    fn ack_after_loss(sources: &mut Sources, frames: &[SentFrame]) {
+        let sent = in_flight(frames);
+        let packet = sent.get(0).expect("the packet just recorded");
+        sources.on_packet_event(
+            Some(Space::Data),
+            PacketEvent::AckedAfterLoss(packet),
+            LossCause::Detected,
+            None::<&mut AckedRun>,
+        );
+    }
+
+    #[test]
+    fn a_late_ack_of_a_lost_reset_stream_at_keeps_its_copy_from_going_while_current() {
+        let mut s = server_streams(TransportParameters {
+            initial_max_data: VarInt::from_u32(1 << 20),
+            initial_max_stream_data_uni: VarInt::from_u32(1 << 20),
+            initial_max_streams_uni: VarInt::from_u32(2),
+            ..TransportParameters::default()
+        });
+        let reliable = s.open(Dir::Uni, ORDER).unwrap();
+        let downgraded = s.open(Dir::Uni, ORDER).unwrap();
+        for id in [reliable, downgraded] {
+            assert_eq!(s.send(id, &mut Bytes::from(vec![7; 300]), 1 << 20), Ok(300));
+        }
+        write_all(&mut ScheduledSource(&mut s, None));
+        let code = AppCode::from_u32(9);
+        for id in [reliable, downgraded] {
+            s.reset_at(id, code, 100, true).unwrap();
+        }
+        let reset_at = |id: StreamId| SentFrame::Control {
+            kind: ControlKind::ResetStreamAt,
+            key: id.into_inner(),
+            value: 100,
+        };
+        let sent = write_all(&mut ControlSource(&mut s));
+        assert_eq!(sent, [reset_at(reliable), reset_at(downgraded)]);
+        // A reset replaces one stream's RESET_STREAM_AT with a RESET_STREAM.
+        s.reset(downgraded, code).unwrap();
+        let mut sources = sources(s);
+        // The packet is declared lost, which makes the other frame due again, and then acknowledged
+        // after all, while the bytes below the reliable size are not.
+        assert!(requeue(&mut sources, &sent));
+        ack_after_loss(&mut sources, &sent);
+        let reset = SentFrame::Control {
+            kind: ControlKind::ResetStream,
+            key: downgraded.into_inner(),
+            value: 300,
+        };
+        assert_eq!(
+            write_all(&mut ControlSource(&mut sources.streams)),
+            [reset],
+            "the peer has the RESET_STREAM_AT, but not the RESET_STREAM"
+        );
     }
 
     #[test]

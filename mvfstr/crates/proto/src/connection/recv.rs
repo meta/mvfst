@@ -1003,6 +1003,36 @@ impl<P: Prioritizer> Connection<P> {
                 Frame::PathChallenge(data) => received.challenge = Some(data),
                 Frame::PathResponse(data) => self.on_path_response(now, data, tap.as_deref_mut()),
                 Frame::StreamsBlocked { .. } => {}
+                Frame::ResetStreamAt {
+                    id,
+                    error_code,
+                    final_size,
+                    reliable_size,
+                } => {
+                    // An endpoint takes RESET_STREAM_AT only once it advertised reset_stream_at.
+                    if !self.config.reset_stream_at() {
+                        return Err(ConnError {
+                            code: TransportErrorCode::PROTOCOL_VIOLATION,
+                            frame_type: Some(frame_type(kind)),
+                            reason: "RESET_STREAM_AT without reset_stream_at",
+                        });
+                    }
+                    let srtt = self.recovery.rtt().smoothed();
+                    self.sources
+                        .streams
+                        .on_reset_stream_at(
+                            id,
+                            crate::AppCode(error_code),
+                            final_size.into_inner(),
+                            reliable_size.into_inner(),
+                            now,
+                            srtt,
+                        )
+                        .map_err(|e| ConnError {
+                            frame_type: Some(frame_type(kind)),
+                            ..e
+                        })?;
+                }
                 Frame::Datagram { data, with_length } => {
                     // RFC 9221: a DATAGRAM frame must fit the max_datagram_frame_size advertised,
                     // and an endpoint that did not advertise one refuses every DATAGRAM frame.
@@ -1783,8 +1813,8 @@ impl<P: Prioritizer> Connection<P> {
                 ..e
             })?;
         // mvfst counts the reset its application sends in answer.
-        if reset {
-            self.counters.local_resets.add(code);
+        if let Some(sent) = reset {
+            self.counters.local_resets.add(sent);
         }
         Ok(())
     }
@@ -1905,6 +1935,7 @@ pub(super) fn frame_type(kind: FrameKind) -> VarInt {
         FrameKind::ConnectionClose => 0x1c,
         FrameKind::ApplicationClose => 0x1d,
         FrameKind::HandshakeDone => 0x1e,
+        FrameKind::ResetStreamAt => 0x24,
         FrameKind::Datagram => 0x30,
     })
 }

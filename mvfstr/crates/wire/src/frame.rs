@@ -15,8 +15,9 @@
 //! contents that [`Frames`] would reject; [`PacketWriter`](crate::PacketWriter) writes frames
 //! into a packet, with an ACK encoder that fits as many ranges as the packet holds.
 //!
-//! DATAGRAM frames (RFC 9221, types 0x30 and 0x31) decode and encode here too; whether a
-//! connection takes them is its max_datagram_frame_size transport parameter's business.
+//! DATAGRAM frames (RFC 9221, types 0x30 and 0x31) and RESET_STREAM_AT (type 0x24, the QUIC
+//! reliable stream reset extension) decode and encode here too; whether a connection takes them is
+//! the business of its max_datagram_frame_size and reset_stream_at transport parameters.
 //!
 //! mvfst's ACK forms that carry receive timestamps or extended ACK features (types 0xB0, 0xB1,
 //! 0x03178307 and 0x03178308) decode as [`Frame::Ack`] too, with their [`AckForm`]; whether a
@@ -92,13 +93,15 @@ pub enum FrameKind {
     ApplicationClose,
     /// HANDSHAKE_DONE (0x1e).
     HandshakeDone,
+    /// RESET_STREAM_AT (0x24), the reliable stream reset extension.
+    ResetStreamAt,
     /// DATAGRAM (0x30) and DATAGRAM with a Length field (0x31), RFC 9221.
     Datagram,
 }
 
 impl FrameKind {
     /// Every frame kind, in frame type order.
-    pub const ALL: [FrameKind; 22] = [
+    pub const ALL: [FrameKind; 23] = [
         FrameKind::Padding,
         FrameKind::Ping,
         FrameKind::Ack,
@@ -120,6 +123,7 @@ impl FrameKind {
         FrameKind::ConnectionClose,
         FrameKind::ApplicationClose,
         FrameKind::HandshakeDone,
+        FrameKind::ResetStreamAt,
         FrameKind::Datagram,
     ];
 
@@ -292,6 +296,19 @@ pub enum Frame<'a> {
     },
     /// HANDSHAKE_DONE.
     HandshakeDone,
+    /// RESET_STREAM_AT: a RESET_STREAM that still delivers the stream's first `reliable_size`
+    /// bytes.
+    ResetStreamAt {
+        /// The stream.
+        id: StreamId,
+        /// The application protocol error code.
+        error_code: VarInt,
+        /// The final size of the stream.
+        final_size: VarInt,
+        /// The number of bytes from the start of the stream that are delivered, at most
+        /// `final_size`.
+        reliable_size: VarInt,
+    },
     /// DATAGRAM (RFC 9221).
     Datagram {
         /// The application data.
@@ -331,6 +348,12 @@ impl Frame<'_> {
                 error_code,
                 final_size,
             } => id_len(id) + vlen(*error_code) + vlen(*final_size),
+            Frame::ResetStreamAt {
+                id,
+                error_code,
+                final_size,
+                reliable_size,
+            } => id_len(id) + vlen(*error_code) + vlen(*final_size) + vlen(*reliable_size),
             Frame::StopSending { id, error_code } => id_len(id) + vlen(*error_code),
             Frame::Crypto { offset, data } => vlen(*offset) + bytes_len(data),
             Frame::NewToken { token } => bytes_len(token),
@@ -520,6 +543,18 @@ impl Frame<'_> {
                 put_bytes(&mut w, reason);
             }
             Frame::HandshakeDone => w.put_varint(type_varint(HANDSHAKE_DONE)),
+            Frame::ResetStreamAt {
+                id,
+                error_code,
+                final_size,
+                reliable_size,
+            } => {
+                w.put_varint(type_varint(RESET_STREAM_AT));
+                w.put_varint(VarInt::from(*id));
+                w.put_varint(*error_code);
+                w.put_varint(*final_size);
+                w.put_varint(*reliable_size);
+            }
             Frame::Datagram { data, with_length } => {
                 if *with_length {
                     w.put_varint(type_varint(DATAGRAM_LEN));
@@ -534,7 +569,7 @@ impl Frame<'_> {
         Ok(len)
     }
 
-    /// Checks the RFC 9000 field rules that [`Frames`] enforces on decode.
+    /// Checks the field rules that [`Frames`] enforces on decode.
     fn check(&self) -> Result<(), InvalidFrame> {
         match self {
             Frame::NewToken { token: [] } => Err(InvalidFrame::EmptyToken),
@@ -556,6 +591,11 @@ impl Frame<'_> {
             Frame::NewConnectionId { cid, .. } if cid.is_empty() => {
                 Err(InvalidFrame::EmptyConnectionId)
             }
+            Frame::ResetStreamAt {
+                final_size,
+                reliable_size,
+                ..
+            } if reliable_size > final_size => Err(InvalidFrame::ReliableSizeAboveFinalSize),
             _ => Ok(()),
         }
     }
@@ -584,6 +624,7 @@ impl Frame<'_> {
             Frame::ConnectionClose { .. } => FrameKind::ConnectionClose,
             Frame::ApplicationClose { .. } => FrameKind::ApplicationClose,
             Frame::HandshakeDone => FrameKind::HandshakeDone,
+            Frame::ResetStreamAt { .. } => FrameKind::ResetStreamAt,
             Frame::Datagram { .. } => FrameKind::Datagram,
         }
     }
@@ -895,7 +936,7 @@ impl std::error::Error for FrameError {}
 pub enum FrameEncodeError {
     /// The output buffer is too short for the frame.
     BufferTooShort,
-    /// The frame's contents break a field rule of RFC 9000.
+    /// The frame's contents break a field rule of RFC 9000 or of the frame's extension.
     Invalid(InvalidFrame),
 }
 
@@ -910,8 +951,8 @@ impl fmt::Display for FrameEncodeError {
 
 impl std::error::Error for FrameEncodeError {}
 
-/// Frame contents that RFC 9000 forbids. [`Frames`] rejects each of these with
-/// FRAME_ENCODING_ERROR, so a packet must not carry them.
+/// Frame contents that RFC 9000 or the frame's extension forbids. [`Frames`] rejects each of these
+/// with FRAME_ENCODING_ERROR, so a packet must not carry them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvalidFrame {
     /// STREAM or CRYPTO data that ends beyond offset 2^62 - 1.
@@ -924,6 +965,8 @@ pub enum InvalidFrame {
     RetirePriorToAboveSequence,
     /// A NEW_CONNECTION_ID frame with an empty connection ID.
     EmptyConnectionId,
+    /// A RESET_STREAM_AT frame whose Reliable Size exceeds its Final Size.
+    ReliableSizeAboveFinalSize,
 }
 
 impl fmt::Display for InvalidFrame {
@@ -934,6 +977,7 @@ impl fmt::Display for InvalidFrame {
             Self::StreamCountAboveLimit => "stream count above 2^60",
             Self::RetirePriorToAboveSequence => "retire prior to exceeds sequence number",
             Self::EmptyConnectionId => "empty connection ID",
+            Self::ReliableSizeAboveFinalSize => "reliable size exceeds final size",
         })
     }
 }
@@ -1024,6 +1068,21 @@ fn decode<'a>(r: &mut Reader<'a>) -> Result<Frame<'a>, FrameError> {
             error_code: f.varint()?,
             final_size: f.varint()?,
         },
+        RESET_STREAM_AT => {
+            let id = f.stream_id()?;
+            let error_code = f.varint()?;
+            let final_size = f.varint()?;
+            let reliable_size = f.varint()?;
+            if reliable_size > final_size {
+                return Err(FrameError::encoding(ty, "reliable size exceeds final size"));
+            }
+            Frame::ResetStreamAt {
+                id,
+                error_code,
+                final_size,
+                reliable_size,
+            }
+        }
         STOP_SENDING => Frame::StopSending {
             id: f.stream_id()?,
             error_code: f.varint()?,
@@ -1198,6 +1257,8 @@ const PATH_RESPONSE: u64 = 0x1b;
 const CONNECTION_CLOSE: u64 = 0x1c;
 const APPLICATION_CLOSE: u64 = 0x1d;
 const HANDSHAKE_DONE: u64 = 0x1e;
+/// RESET_STREAM_AT, the reliable stream reset extension.
+const RESET_STREAM_AT: u64 = 0x24;
 /// DATAGRAM (RFC 9221), without and with a Length field.
 const DATAGRAM: u64 = 0x30;
 pub(crate) const DATAGRAM_LEN: u64 = 0x31;

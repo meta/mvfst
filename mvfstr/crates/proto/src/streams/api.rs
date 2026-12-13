@@ -78,8 +78,31 @@ impl<P: Prioritizer> StreamMut<'_, P> {
         self.conn.stream_reset(self.id, code)
     }
 
+    /// Resets the send half with RESET_STREAM_AT carrying `code`, which still delivers the
+    /// stream's first `reliable_size` bytes: they are sent, and retransmitted, until acknowledged,
+    /// while the staged bytes past them and the FIN are dropped. The frame follows the last of
+    /// them, and the half ends once the frame and those bytes are acknowledged. The peer gets
+    /// [`StreamReady::Reset`](crate::StreamReady::Reset) once it has consumed them.
+    ///
+    /// A `reliable_size` of zero is a [`reset`](Self::reset). Otherwise the peer must have
+    /// advertised reset_stream_at ([`SendError::Unsupported`]), and `reliable_size` must not pass
+    /// the bytes staged ([`SendError::BeyondStaged`]). A later `reset`, or the peer's
+    /// STOP_SENDING, drops the reliable bytes too with RESET_STREAM, which keeps this reset's
+    /// code. After a STOP_SENDING whose RESET_STREAM is held, it sends that RESET_STREAM with
+    /// `code`, as `reset` does. An offset tracked past `reliable_size` is cancelled, as
+    /// [`track`](Self::track) and [`track_sent`](Self::track_sent) describe, and the value armed
+    /// by [`notify_credit_above`](Self::notify_credit_above) is dropped.
+    ///
+    /// Session tickets do not carry reset_stream_at, so a client that sends 0-RTT gets
+    /// [`SendError::Unsupported`] until the server's transport parameters arrive in the
+    /// handshake.
+    pub fn reset_at(&mut self, code: AppCode, reliable_size: u64) -> Result<(), SendError> {
+        self.conn.stream_reset_at(self.id, code, reliable_size)
+    }
+
     /// Returns the offset below which the peer has acknowledged every byte of the stream, or zero
-    /// without a send half. Once the send half is reset, it is the final size.
+    /// without a send half. Once the send half is reset with [`reset`](Self::reset), it is the
+    /// final size.
     pub fn acked_end(&self) -> u64 {
         self.conn
             .stream_send_buf(self.id)
@@ -106,8 +129,9 @@ impl<P: Prioritizer> StreamMut<'_, P> {
 
     /// Returns [`sent_end`](Self::sent_end) plus one once the FIN was sent, the FIN counting as
     /// the byte at the final size as it does for [`track_sent`](Self::track_sent); zero without a
-    /// send half. A reset after the FIN was sent, such as the peer's STOP_SENDING read after the
-    /// FIN left, keeps counting it.
+    /// send half. A reset after the FIN was sent, by [`reset`](Self::reset),
+    /// [`reset_at`](Self::reset_at) or the peer's STOP_SENDING read after the FIN left, keeps
+    /// counting it.
     pub fn sent_end_with_fin(&self) -> u64 {
         self.conn
             .stream_send_buf(self.id)
@@ -122,7 +146,9 @@ impl<P: Prioritizer> StreamMut<'_, P> {
     /// most one edge. A reset of the send half, by [`reset`](Self::reset) or the peer's
     /// STOP_SENDING, cancels the offset and drops an undelivered edge. After a reset, it fails
     /// with [`SendError::Stopped`] if the peer sent STOP_SENDING, or else with
-    /// [`SendError::Ended`].
+    /// [`SendError::Ended`]. After [`reset_at`](Self::reset_at), an offset up to its reliable size
+    /// is still reached once those bytes are acknowledged, while one past it is cancelled, with
+    /// an undelivered edge for it, and tracking one fails with [`SendError::Ended`].
     pub fn track(&mut self, offset: u64) -> Result<(), SendError> {
         self.conn.stream_track(self.id, offset)
     }
@@ -139,23 +165,27 @@ impl<P: Prioritizer> StreamMut<'_, P> {
     /// peer raises [`credit_limit`](Self::credit_limit) above `limit`, as [`track`](Self::track)
     /// does for acknowledged bytes: a limit above `limit` already gives the edge at once, each
     /// call replaces the value armed before and drops an undelivered edge for it, and each arm
-    /// gives at most one edge. A reset of the send half by [`reset`](Self::reset), and the
-    /// peer's STOP_SENDING whether or not it resets the half, disarm it and drop an undelivered
-    /// edge. It then fails with [`SendError::Stopped`] if the peer sent STOP_SENDING, or else
-    /// with [`SendError::Ended`] once the half is reset.
+    /// gives at most one edge. A reset of the send half by [`reset`](Self::reset) or
+    /// [`reset_at`](Self::reset_at), and the peer's STOP_SENDING whether or not it resets the
+    /// half, disarm it and drop an undelivered edge. It then fails with [`SendError::Stopped`] if
+    /// the peer sent STOP_SENDING, or else with [`SendError::Ended`] once the half is reset.
     pub fn notify_credit_above(&mut self, limit: u64) -> Result<(), SendError> {
         self.conn.stream_notify_credit_above(self.id, limit)
     }
 
-    /// Asks for a [`StreamReady::Sent`](crate::StreamReady::Sent) edge once every byte below
-    /// `offset` has been sent. The FIN counts as the byte at the final size, so the final size
-    /// plus one waits for the FIN to be sent. An offset already reached gives the edge at once.
-    /// Each call replaces the offset tracked before, drops an undelivered edge for it, and gives
-    /// at most one edge. A reset by [`reset`](Self::reset) cancels the offset and drops an
-    /// undelivered edge; the peer's STOP_SENDING cancels an offset not yet reached and keeps an
-    /// edge already marked, and so does a later reset that releases the RESET_STREAM held for that
-    /// STOP_SENDING ([`hold_stop_sending_reset`](crate::TransportConfig::hold_stop_sending_reset)).
-    /// After either, tracking fails as [`track`](Self::track) does.
+    /// Tracks `offset`, so that a [`StreamReady::Sent`](crate::StreamReady::Sent) edge is marked
+    /// once every byte below it has been sent. The FIN counts as the byte at the final size, so
+    /// the final size plus one waits for the FIN to be sent. An offset already reached gives the
+    /// edge at once. Each call replaces the offset tracked before, drops an undelivered edge for
+    /// it, and gives at most one edge. A reset by [`reset`](Self::reset) cancels the offset and
+    /// drops an undelivered edge; the peer's STOP_SENDING cancels an offset not yet reached and
+    /// keeps an edge already marked, and so does a later reset that releases the RESET_STREAM held
+    /// for that STOP_SENDING
+    /// ([`hold_stop_sending_reset`](crate::TransportConfig::hold_stop_sending_reset)). After
+    /// either, tracking fails as [`track`](Self::track) does. After [`reset_at`](Self::reset_at),
+    /// an offset up to its reliable size still gives the edge once those bytes are sent, while
+    /// one past it that was not reached is cancelled and tracking one fails with
+    /// [`SendError::Ended`]; an edge already marked stays, whatever its offset.
     pub fn track_sent(&mut self, offset: u64) -> Result<(), SendError> {
         self.conn.stream_track_sent(self.id, offset)
     }
@@ -328,6 +358,11 @@ pub enum SendError {
     },
     /// The data exceeds the stream's allowance ([`StreamMut::send_capacity`]).
     OverAllowance,
+    /// The peer did not advertise reset_stream_at, so [`StreamMut::reset_at`] cannot keep any
+    /// bytes reliable.
+    Unsupported,
+    /// The reliable size given to [`StreamMut::reset_at`] passes the bytes staged.
+    BeyondStaged,
 }
 
 impl fmt::Display for SendError {
@@ -337,6 +372,8 @@ impl fmt::Display for SendError {
             Self::Ended => f.write_str("the send half already ended"),
             Self::Stopped { code } => write!(f, "the peer sent STOP_SENDING with code {code}"),
             Self::OverAllowance => f.write_str("the data exceeds the stream's allowance"),
+            Self::Unsupported => f.write_str("the peer does not take RESET_STREAM_AT"),
+            Self::BeyondStaged => f.write_str("the reliable size passes the bytes staged"),
         }
     }
 }

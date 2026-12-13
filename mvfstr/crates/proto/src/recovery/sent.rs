@@ -147,6 +147,8 @@ pub enum ControlKind {
     NewToken,
     /// RESET_STREAM; `key` is the stream.
     ResetStream,
+    /// RESET_STREAM_AT; `key` is the stream, `value` the reliable size.
+    ResetStreamAt,
     /// STOP_SENDING; `key` is the stream.
     StopSending,
     /// PATH_CHALLENGE; `key` is the path, `value` the data.

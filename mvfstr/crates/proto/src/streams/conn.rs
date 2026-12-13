@@ -171,6 +171,53 @@ pub(crate) struct RecvPart {
     pub(crate) flow: StreamRecvFlow,
     /// Whether the peer acknowledged our STOP_SENDING.
     stop_delivered: bool,
+    /// The code of the peer's RESET_STREAM_AT while the application reads the bytes below its
+    /// reliable size.
+    reset_at: Option<AppCode>,
+}
+
+impl RecvPart {
+    /// Returns the code of the peer's earlier reset of a receive half in `state`, which a later
+    /// RESET_STREAM or RESET_STREAM_AT must keep: the code of the reset the half ended with, of
+    /// one that arrived after every byte was read (`read_reset`), or of a pending
+    /// RESET_STREAM_AT.
+    fn reset_code(&self, state: Option<RecvState>, read_reset: Option<AppCode>) -> Option<AppCode> {
+        match state {
+            Some(RecvState::ResetRecvd { code, .. } | RecvState::ResetRead { code, .. }) => {
+                Some(code)
+            }
+            _ => read_reset.or(self.reset_at),
+        }
+    }
+}
+
+/// Ends `stream`'s pending RESET_STREAM_AT once the application has consumed the bytes below its
+/// reliable size or stopped reading: drops the rest of the stream and all later ingress as a
+/// RESET_STREAM does, releases the unread bytes to the connection window `conn`, and marks the
+/// reset edge. `ranges` counts the connection's out-of-order ranges. Returns whether a MAX_DATA is
+/// due, or `None` without a pending RESET_STREAM_AT.
+fn end_reset_at<P: Prioritizer>(
+    stream: &mut StreamGuard<'_, StreamParts, P>,
+    pool: &PagePool,
+    conn: &mut RecvWindow,
+    ranges: &mut usize,
+    now: Instant,
+    srtt: Duration,
+) -> Option<CreditDue> {
+    let recv = stream.data_mut().recv.as_mut()?;
+    let code = recv.reset_at.take()?;
+    let final_size = recv.buf.final_size()?;
+    let held = recv.buf.ranges();
+    let reset = recv.buf.on_reset(final_size, pool);
+    debug_assert!(reset.is_ok(), "the final size was checked on arrival");
+    // The final size was counted on arrival, so the limit is not checked again.
+    let due = recv
+        .flow
+        .on_reset(conn, final_size, now, srtt)
+        .unwrap_or(CreditDue::NotDue);
+    *ranges -= held;
+    stream.on_reset_received(code, final_size);
+    Some(due)
 }
 
 /// A stream's data parts; a half the stream does not have here is `None`.
@@ -180,10 +227,12 @@ pub(crate) struct StreamParts {
     pub(crate) recv: Option<RecvPart>,
 }
 
-/// Returns the send buffer of `stream` for an offset to track in it: refused without a send half,
-/// and once the half was reset, by the application or by the peer's STOP_SENDING.
+/// Returns the send buffer of `stream` for `offset` to track in it: refused without a send half,
+/// once the half was reset, by the application or by the peer's STOP_SENDING, and after
+/// RESET_STREAM_AT for an offset past its reliable size.
 fn tracked_buf<'a, P: Prioritizer>(
     stream: &'a mut StreamGuard<'_, StreamParts, P>,
+    offset: u64,
 ) -> Result<&'a mut SendBuffer, SendError> {
     let view = stream.view();
     let reset = matches!(
@@ -198,6 +247,15 @@ fn tracked_buf<'a, P: Prioritizer>(
         .ok_or(SendError::NoSendHalf)?;
     if reset {
         return Err(peer_stop.map_or(SendError::Ended, |code| SendError::Stopped { code }));
+    }
+    // After RESET_STREAM_AT, the bytes past its reliable size are not delivered, and those not
+    // sent yet do not go.
+    if send
+        .buf
+        .reliable_size()
+        .is_some_and(|reliable| offset > reliable)
+    {
+        return Err(SendError::Ended);
     }
     Ok(&mut send.buf)
 }
@@ -222,6 +280,10 @@ impl StreamData for StreamParts {
         self.send
             .as_ref()
             .map_or_else(Figures::default, SendPart::figures)
+    }
+
+    fn has_unsent(&self) -> bool {
+        self.send.as_ref().is_some_and(|send| send.buf.staged() > 0)
     }
 }
 
@@ -318,6 +380,7 @@ impl PartsConfig {
                 buf: RecvBuffer::new(),
                 flow: StreamRecvFlow::new(window, self.autotune),
                 stop_delivered: false,
+                reset_at: None,
             }),
         }
     }
@@ -1021,18 +1084,21 @@ impl<P: Prioritizer> StreamState<P> {
 
     /// Abandons stream `id`'s send half with RESET_STREAM carrying `code` and the bytes sent so
     /// far as the final size; staged and lost bytes are dropped. A send half the peer's
-    /// STOP_SENDING reset while its RESET_STREAM is held owes the frame now, with `code`.
-    pub(crate) fn reset(&mut self, id: StreamId, code: AppCode) -> Result<(), SendError> {
+    /// STOP_SENDING reset while its RESET_STREAM is held sends that frame now, with `code`.
+    /// Returns the code the frame carries, which after RESET_STREAM_AT is that frame's.
+    pub(crate) fn reset(&mut self, id: StreamId, code: AppCode) -> Result<AppCode, SendError> {
         let Some(mut stream) = self.streams.stream(id) else {
             return Err(SendError::Ended);
         };
         if stream.release_reset(code) {
-            return Ok(());
+            return Ok(code);
         }
-        let resettable = stream
-            .view()
-            .send_state()
-            .is_some_and(|s| s.may_send_stream());
+        let state = stream.view().send_state();
+        let resettable = state.is_some_and(|s| s.may_send_stream());
+        let sent = match state {
+            Some(SendState::ReliableReset { code: first, .. }) => first,
+            _ => code,
+        };
         let Some(send) = stream.data_mut().send.as_mut() else {
             return Err(SendError::NoSendHalf);
         };
@@ -1048,7 +1114,64 @@ impl<P: Prioritizer> StreamState<P> {
         drop(stream);
         self.drop_staged(unsent);
         self.push_blocked -= u32::from(was_blocked);
-        Ok(())
+        Ok(sent)
+    }
+
+    /// Resets stream `id`'s send half with RESET_STREAM_AT carrying `code`: the bytes below
+    /// `reliable`, which must be staged, still go, and are retransmitted, until acknowledged, while
+    /// the staged and lost bytes past them are dropped. `supported` is whether the peer advertised
+    /// reset_stream_at. With a reliable size of zero it is a [`reset`](Self::reset), which every
+    /// peer takes. Like `reset`, it releases a RESET_STREAM that a STOP_SENDING holds, with
+    /// `code`, and returns the code the frame carries. The armed credit value is dropped.
+    pub(crate) fn reset_at(
+        &mut self,
+        id: StreamId,
+        code: AppCode,
+        reliable: u64,
+        supported: bool,
+    ) -> Result<AppCode, SendError> {
+        if reliable == 0 {
+            return self.reset(id, code);
+        }
+        let Some(mut stream) = self.streams.stream(id) else {
+            return Err(SendError::Ended);
+        };
+        // The peer's STOP_SENDING already dropped every byte, so its held RESET_STREAM goes.
+        if stream.release_reset(code) {
+            return Ok(code);
+        }
+        let resettable = matches!(
+            stream.view().send_state(),
+            Some(SendState::Ready | SendState::Send | SendState::DataSent)
+        );
+        let Some(send) = stream.data_mut().send.as_mut() else {
+            return Err(SendError::NoSendHalf);
+        };
+        if !resettable {
+            return Err(SendError::Ended);
+        }
+        if !supported {
+            return Err(SendError::Unsupported);
+        }
+        if reliable > send.buf.staged_end() {
+            return Err(SendError::BeyondStaged);
+        }
+        let staged = send.buf.staged();
+        // A progress edge not yet taken for an offset past the reliable size is cancelled.
+        let keep_progress = send.buf.reached() <= reliable;
+        let final_size = send.buf.reset_at(reliable);
+        let unsent = staged - send.buf.staged();
+        let was_blocked = std::mem::take(&mut send.push_blocked);
+        send.credit_armed = NO_LIMIT;
+        let reset = stream.reset_at(code, final_size, keep_progress);
+        debug_assert!(
+            reset.is_ok(),
+            "a send half that may send new data may reset"
+        );
+        drop(stream);
+        self.drop_staged(unsent);
+        self.push_blocked -= u32::from(was_blocked);
+        Ok(code)
     }
 
     /// Records that `unsent` staged bytes were dropped without being sent, by a reset or the
@@ -1071,7 +1194,7 @@ impl<P: Prioritizer> StreamState<P> {
     /// Requests that the peer stop sending on stream `id` with `code`, and drops its ingress: the
     /// unread bytes return to the connection window. The receive half ends once every byte up to
     /// the final size or the peer's RESET_STREAM arrives, and until then STOP_SENDING is owed, as
-    /// RFC 9000 describes.
+    /// RFC 9000 describes. A pending RESET_STREAM_AT ends it at once, with its reset.
     pub(crate) fn stop_sending(
         &mut self,
         id: StreamId,
@@ -1100,16 +1223,25 @@ impl<P: Prioritizer> StreamState<P> {
             recv.buf.stop(&self.pool);
             recv.flow.stop(&mut self.conn_recv, now, srtt);
         }
+        // The bytes below a pending RESET_STREAM_AT's reliable size are not read either.
+        end_reset_at(
+            &mut stream,
+            &self.pool,
+            &mut self.conn_recv,
+            &mut self.ranges,
+            now,
+            srtt,
+        );
         Ok(())
     }
 
     /// Tracks `offset` on stream `id`, for a `Progress` edge once every byte below it is
-    /// acknowledged.
+    /// acknowledged. After RESET_STREAM_AT only an offset up to its reliable size can be reached.
     pub(crate) fn track(&mut self, id: StreamId, offset: u64) -> Result<(), SendError> {
         let Some(mut stream) = self.streams.stream(id) else {
             return Err(SendError::Ended);
         };
-        let reached = tracked_buf(&mut stream)?.track(offset);
+        let reached = tracked_buf(&mut stream, offset)?.track(offset);
         stream.on_track();
         if reached {
             stream.mark(Edge::Progress);
@@ -1118,7 +1250,7 @@ impl<P: Prioritizer> StreamState<P> {
     }
 
     /// Arms stream `id` for a `CreditRaised` edge once its send credit limit is above `limit`,
-    /// at once if it is already.
+    /// at once if it is already. Refused once the send half was reset, RESET_STREAM_AT included.
     pub(crate) fn notify_credit_above(
         &mut self,
         id: StreamId,
@@ -1130,7 +1262,11 @@ impl<P: Prioritizer> StreamState<P> {
         let view = stream.view();
         let reset = matches!(
             view.send_state(),
-            Some(SendState::ResetSent { .. } | SendState::ResetRecvd { .. })
+            Some(
+                SendState::ResetSent { .. }
+                    | SendState::ResetRecvd { .. }
+                    | SendState::ReliableReset { .. }
+            )
         );
         let peer_stop = view.peer_stop();
         let Some(send) = stream.data_mut().send.as_mut() else {
@@ -1159,12 +1295,13 @@ impl<P: Prioritizer> StreamState<P> {
             .map_or(0, |send| send.credit.limit())
     }
 
-    /// Asks for a `Sent` edge on stream `id` once every byte below `offset` is sent.
+    /// Tracks `offset` on stream `id`, for a `Sent` edge once every byte below it is sent. After
+    /// RESET_STREAM_AT only an offset up to its reliable size can be reached.
     pub(crate) fn track_sent(&mut self, id: StreamId, offset: u64) -> Result<(), SendError> {
         let Some(mut stream) = self.streams.stream(id) else {
             return Err(SendError::Ended);
         };
-        let reached = tracked_buf(&mut stream)?.track_sent(offset);
+        let reached = tracked_buf(&mut stream, offset)?.track_sent(offset);
         stream.on_track_sent();
         if reached {
             stream.mark(Edge::Sent);
@@ -1252,10 +1389,25 @@ impl<P: Prioritizer> StreamState<P> {
         recv.buf
             .consume(n, &self.pool)
             .map_err(|_| StreamError::BeyondReadable)?;
-        let due = recv
+        let mut due = recv
             .flow
             .on_consumed(&mut self.conn_recv, n as u64, now, srtt);
         let (wants_update, finished) = (recv.flow.wants_update(), recv.buf.is_finished());
+        if recv.buf.reliable_consumed()
+            && let Some(released) = end_reset_at(
+                &mut stream,
+                &self.pool,
+                &mut self.conn_recv,
+                &mut self.ranges,
+                now,
+                srtt,
+            )
+        {
+            if released == CreditDue::Due {
+                due = CreditDue::Due;
+            }
+            return Ok(due);
+        }
         if wants_update {
             stream.owe(Owed::MAX_STREAM_DATA);
         }
@@ -1443,9 +1595,9 @@ impl<P: Prioritizer> StreamState<P> {
 
     /// Takes a RESET_STREAM for stream `id` with the peer's `code` and `final_size`. Unless the
     /// receive half already ended, delivery stops and the unread bytes return to the connection
-    /// window; either way the final size must agree with what arrived. With
-    /// [`TransportConfig::reset_after_end`] a reset after every byte arrived also stops delivery,
-    /// and one after every byte was read still gives the reset edge, once.
+    /// window; either way the final size must agree with what arrived, and the code with an
+    /// earlier reset. With [`TransportConfig::reset_after_end`] a reset after every byte arrived
+    /// also stops delivery, and one after every byte was read still gives the reset edge, once.
     pub(crate) fn on_reset_stream(
         &mut self,
         id: StreamId,
@@ -1464,12 +1616,25 @@ impl<P: Prioritizer> StreamState<P> {
         else {
             return self.check_reaped(id, final_size, true);
         };
-        let state = stream.view().recv_state();
+        let view = stream.view();
+        let (state, read_reset) = (view.recv_state(), view.read_reset());
         let receiving = matches!(state, Some(RecvState::Recv | RecvState::SizeKnown));
         let after_end = self.reset_after_end;
         let Some(recv) = stream.data_mut().recv.as_mut() else {
             return Ok(());
         };
+        // A RESET_STREAM lowers a RESET_STREAM_AT's reliable size to zero. The reliable stream
+        // reset draft forbids a later reset from changing the code of an earlier one.
+        if recv
+            .reset_code(state, read_reset)
+            .is_some_and(|earlier| earlier != code)
+        {
+            return Err(ConnError::new(
+                TransportErrorCode::STREAM_STATE_ERROR,
+                "RESET_STREAM changes the error code",
+            ));
+        }
+        recv.reset_at = None;
         let final_size_error = || {
             ConnError::new(
                 TransportErrorCode::FINAL_SIZE_ERROR,
@@ -1499,16 +1664,93 @@ impl<P: Prioritizer> StreamState<P> {
         Ok(())
     }
 
+    /// Takes a RESET_STREAM_AT for stream `id` with the peer's `code`, `final_size` and
+    /// `reliable` size. Unless the receive half already ended, the bytes below the smallest
+    /// reliable size received are still delivered, and the reset follows once the application has
+    /// consumed them; either way the final size must agree with what arrived, and the code with an
+    /// earlier reset.
+    pub(crate) fn on_reset_stream_at(
+        &mut self,
+        id: StreamId,
+        code: AppCode,
+        final_size: u64,
+        reliable: u64,
+        now: Instant,
+        srtt: Duration,
+    ) -> Result<(), ConnError> {
+        let config = self.config;
+        let Some(mut stream) = self
+            .streams
+            .peer_frame(id, Half::Recv, |id| {
+                (config.peer_order(), config.parts(id.initiator(), id.dir()))
+            })
+            .map_err(|code| ConnError::new(code, "RESET_STREAM_AT for a stream not open here"))?
+        else {
+            return self.check_reaped(id, final_size, true);
+        };
+        let view = stream.view();
+        let (state, read_reset) = (view.recv_state(), view.read_reset());
+        let receiving = matches!(state, Some(RecvState::Recv | RecvState::SizeKnown));
+        let stopped = view.stop_code().is_some();
+        let Some(recv) = stream.data_mut().recv.as_mut() else {
+            return Ok(());
+        };
+        if recv
+            .reset_code(state, read_reset)
+            .is_some_and(|earlier| earlier != code)
+        {
+            return Err(ConnError::new(
+                TransportErrorCode::STREAM_STATE_ERROR,
+                "RESET_STREAM_AT changes the error code",
+            ));
+        }
+        let final_size_error = || {
+            ConnError::new(
+                TransportErrorCode::FINAL_SIZE_ERROR,
+                "RESET_STREAM_AT against the final size",
+            )
+        };
+        if !receiving {
+            return match recv.buf.final_size() {
+                Some(size) if size == final_size => Ok(()),
+                _ => Err(final_size_error()),
+            };
+        }
+        recv.buf
+            .on_reset_at(final_size, reliable)
+            .map_err(|_| final_size_error())?;
+        recv.flow
+            .on_data(&mut self.conn_recv, final_size, true, now, srtt)
+            .map_err(|e| ConnError::new(e.code(), "RESET_STREAM_AT past the flow control limit"))?;
+        recv.reset_at = Some(code);
+        // A reader that stopped does not read the reliable bytes.
+        if stopped || recv.buf.reliable_consumed() {
+            end_reset_at(
+                &mut stream,
+                &self.pool,
+                &mut self.conn_recv,
+                &mut self.ranges,
+                now,
+                srtt,
+            );
+            return Ok(());
+        }
+        stream.on_fin();
+        Ok(())
+    }
+
     /// Takes a STOP_SENDING for stream `id` with the peer's `code`: the send half resets with the
     /// peer's code at once, queueing RESET_STREAM whatever the application does, as RFC 9000
     /// requires until the FIN is sent, the armed credit value is dropped, and the application
     /// gets `Stopped`. With [`TransportConfig::hold_stop_sending_reset`] the frame waits for the
-    /// application's reset. Returns whether it queued a RESET_STREAM.
+    /// application's reset, unless the application already reset the stream with RESET_STREAM_AT,
+    /// whose code the RESET_STREAM keeps. Returns the code of the RESET_STREAM it queued, if it
+    /// queued one.
     pub(crate) fn on_stop_sending(
         &mut self,
         id: StreamId,
         code: AppCode,
-    ) -> Result<bool, ConnError> {
+    ) -> Result<Option<AppCode>, ConnError> {
         let config = self.config;
         let Some(mut stream) = self
             .streams
@@ -1517,12 +1759,14 @@ impl<P: Prioritizer> StreamState<P> {
             })
             .map_err(|code| ConnError::new(code, "STOP_SENDING for a stream not open here"))?
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        let resets = stream
-            .view()
-            .send_state()
-            .is_some_and(|s| s.may_send_stream());
+        let send_state = stream.view().send_state();
+        let resets = send_state.is_some_and(|s| s.may_send_stream());
+        let first = match send_state {
+            Some(SendState::ReliableReset { code, .. }) => Some(code),
+            _ => None,
+        };
         let Some(final_size) = stream
             .view()
             .data()
@@ -1530,20 +1774,21 @@ impl<P: Prioritizer> StreamState<P> {
             .as_ref()
             .map(|send| send.buf.sent_end())
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if stream.on_stop_sending(code, final_size) != Transition::Moved {
-            return Ok(false);
+            return Ok(None);
         }
-        if resets && self.hold_stop_sending_reset {
+        let held = resets && self.hold_stop_sending_reset && first.is_none();
+        if held {
             stream.hold_reset();
         }
         let Some(send) = stream.data_mut().send.as_mut() else {
-            return Ok(false);
+            return Ok(None);
         };
         send.credit_armed = NO_LIMIT;
         if !resets {
-            return Ok(false);
+            return Ok(None);
         }
         let unsent = send.buf.staged();
         send.buf.reset();
@@ -1551,7 +1796,7 @@ impl<P: Prioritizer> StreamState<P> {
         drop(stream);
         self.drop_staged(unsent);
         self.push_blocked -= u32::from(was_blocked);
-        Ok(!self.hold_stop_sending_reset)
+        Ok((!held).then_some(first.unwrap_or(code)))
     }
 
     /// Takes the peer's MAX_DATA; the streams waiting for connection credit never left the
@@ -1730,6 +1975,20 @@ impl<P: Prioritizer> StreamState<P> {
                     let _ = stream.on_reset_acked();
                 }
             }
+            ControlKind::ResetStreamAt => {
+                if let Ok(id) = StreamId::try_from(key)
+                    && let Some(mut stream) = self.streams.stream(id)
+                    && let Some(send) = stream.data_mut().send.as_mut()
+                    && send.buf.on_reset_at_acked(value)
+                {
+                    let all_acked = send.buf.is_acked();
+                    // The peer has the frame, so a copy due again after a loss does not go.
+                    stream.on_control_sent(Owed::RESET_STREAM);
+                    if all_acked {
+                        let _ = stream.on_all_acked();
+                    }
+                }
+            }
             ControlKind::StreamDataBlocked => {
                 if let Ok(id) = StreamId::try_from(key)
                     && let Some(mut stream) = self.streams.stream(id)
@@ -1781,15 +2040,16 @@ impl<P: Prioritizer> StreamState<P> {
             ControlKind::MaxStreamData
             | ControlKind::StreamDataBlocked
             | ControlKind::ResetStream
+            | ControlKind::ResetStreamAt
             | ControlKind::StopSending => self.on_stream_control_lost(kind, key, value),
             _ => false,
         }
     }
 
     /// Records that a stream's control frame was lost. RESET_STREAM and STOP_SENDING are owed
-    /// again and go out while the half states permit them; MAX_STREAM_DATA and STREAM_DATA_BLOCKED
-    /// only while their limit is current. A frame is not owed again once the peer acknowledged
-    /// another copy.
+    /// again and go out while the half states permit them; RESET_STREAM_AT while its reliable size
+    /// is current; MAX_STREAM_DATA and STREAM_DATA_BLOCKED only while their limit is current. A
+    /// frame is not owed again once the peer acknowledged another copy.
     fn on_stream_control_lost(&mut self, kind: ControlKind, key: u64, value: u64) -> bool {
         let Ok(id) = StreamId::try_from(key) else {
             return false;
@@ -1810,6 +2070,11 @@ impl<P: Prioritizer> StreamState<P> {
                 .filter(|send| send.credit.is_blocked_at(value) && send.blocked_delivered != value)
                 .map(|_| Owed::STREAM_DATA_BLOCKED),
             ControlKind::ResetStream => Some(Owed::RESET_STREAM),
+            ControlKind::ResetStreamAt => parts
+                .send
+                .as_ref()
+                .filter(|send| send.buf.resends_reset_at(value))
+                .map(|_| Owed::RESET_STREAM),
             ControlKind::StopSending => parts
                 .recv
                 .as_ref()
@@ -1962,11 +2227,14 @@ mod tests {
         };
         // Each path names `target`, after a STREAM frame for `opener`, if any, opened the streams
         // below it implicitly.
-        let paths: [(&str, Option<StreamId>, StreamId, Path<'_>); 7] = [
+        let paths: [(&str, Option<StreamId>, StreamId, Path<'_>); 8] = [
             ("STREAM", None, bidi(0), stream),
             ("STREAM on a unidirectional stream", None, uni, stream),
             ("RESET_STREAM", None, bidi(0), &|s, id| {
                 s.on_reset_stream(id, code, 0, now, srtt).unwrap();
+            }),
+            ("RESET_STREAM_AT", None, bidi(0), &|s, id| {
+                s.on_reset_stream_at(id, code, 10, 5, now, srtt).unwrap();
             }),
             ("STOP_SENDING", None, bidi(0), &|s, id| {
                 s.on_stop_sending(id, code).unwrap();

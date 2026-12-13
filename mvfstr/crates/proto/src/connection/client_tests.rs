@@ -59,6 +59,7 @@ use super::tests::limits;
 use super::tests::open_own_one_rtt;
 use super::tests::server_addr;
 use super::tests::start;
+use crate::AppCode;
 use crate::ClientTls;
 use crate::CloseReason;
 use crate::ConnEvent;
@@ -71,6 +72,7 @@ use crate::LossRecoveryRules;
 use crate::OpenError;
 use crate::PacketDrop;
 use crate::PathId;
+use crate::SendError;
 use crate::ServerConfig;
 use crate::ServerTls;
 use crate::StreamReady;
@@ -2048,4 +2050,61 @@ fn a_lost_handshake_finished_behind_0rtt_data_leaves_after_a_handshake_ack() {
             .has_event(&ConnEvent::EarlyData { accepted: true })
     );
     assert_eq!(read_all(pair.server.conn_mut(), id), (8_000, true));
+}
+
+/// Returns a transport config that advertises reset_stream_at.
+fn reliable_resets() -> Arc<TransportConfig> {
+    transport(|c| c.reset_stream_at(true))
+}
+
+#[test]
+fn a_connection_that_advertises_reset_stream_at_does_not_accept_0rtt() {
+    let config = resumable(&early_setup());
+    let (epoch, mut pair) = start(with_server(&config, reliable_resets(), true));
+    assert!(pair.handshake(epoch + LIMIT));
+    assert!(
+        early_events_in_order(&pair.client.events, false),
+        "{:?}",
+        pair.client.events
+    );
+    assert!(pair.client.conn().peer_reset_stream_at());
+}
+
+#[test]
+fn a_ticket_from_a_connection_that_advertises_reset_stream_at_does_not_allow_0rtt() {
+    // The reliable stream reset draft forbids a server that accepts 0-RTT from disabling the
+    // extension on the resumed connection, and this server does not advertise it.
+    let config = resumable(&early_setup().transport(reliable_resets()));
+    let without = with_server(&config, Arc::new(TransportConfig::default()), true);
+    let (epoch, mut pair) = start(without);
+    assert!(pair.handshake(epoch + LIMIT));
+    assert!(!pair.client.has_event(&ConnEvent::EarlyDataWritable));
+    assert!(
+        !pair
+            .client
+            .events
+            .iter()
+            .any(|event| matches!(event, ConnEvent::EarlyData { .. }))
+    );
+    let client = pair.client.conn_mut();
+    assert_eq!(client.tls_info().map(|info| info.resumed), Some(true));
+    assert!(!client.peer_reset_stream_at());
+}
+
+#[test]
+fn a_0rtt_client_resets_reliably_only_once_the_servers_parameters_arrive() {
+    let config = resumable(&early_setup());
+    let (epoch, mut pair) = start(with_server(&config, reliable_resets(), true));
+    let client = pair.client.conn_mut();
+    assert_eq!(client.poll_event(), Some(ConnEvent::EarlyDataWritable));
+    assert!(!client.peer_reset_stream_at());
+    let id = client.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut stream = client.stream(id).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from(vec![0x5a; 100])), Ok(100));
+    assert_eq!(
+        stream.reset_at(AppCode::from_u32(9), 1),
+        Err(SendError::Unsupported)
+    );
+    assert!(pair.handshake(epoch + LIMIT));
+    assert!(pair.client.conn().peer_reset_stream_at());
 }

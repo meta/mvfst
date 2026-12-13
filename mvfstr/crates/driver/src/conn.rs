@@ -261,6 +261,8 @@ impl From<SendError> for SinkError {
         match error {
             SendError::OverAllowance => Self::OverAllowance,
             SendError::NoSendHalf | SendError::Ended | SendError::Stopped { .. } => Self::Closed,
+            // Only a reliable reset refuses these ways, and a sink does not reset.
+            SendError::Unsupported | SendError::BeyondStaged => Self::Closed,
         }
     }
 }

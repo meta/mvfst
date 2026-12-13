@@ -50,6 +50,7 @@ use crate::DropReason;
 use crate::PacketDrop;
 use crate::ReceiveTimestamps;
 use crate::RecvSummary;
+use crate::SendError;
 use crate::StreamSendCounts;
 use crate::TransportConfig;
 use crate::TxReport;
@@ -1541,6 +1542,86 @@ fn a_held_reset_counts_once_under_the_application_s_code() {
         client.stream(id).unwrap().reset(AppCode::from_u32(9)),
         Ok(())
     );
+    assert_eq!(local_resets(&client.take_counters()), [(9, 1)]);
+}
+
+/// Returns a pair past the handshake whose two sides advertise reset_stream_at and whose client
+/// holds the RESET_STREAM that answers a STOP_SENDING if `hold`
+/// ([`hold_stop_sending_reset`](crate::TransportConfig::hold_stop_sending_reset)), with the
+/// client's counters taken.
+fn reliable_resets(hold: bool) -> Pair {
+    let setup = Setup {
+        client_transport: config(|c| c.reset_stream_at(true).hold_stop_sending_reset(hold)),
+        server_transport: config(|c| c.reset_stream_at(true)),
+        ..Setup::default()
+    };
+    let (_, mut pair) = handshake(setup.pair());
+    pair.client.conn_mut().take_counters();
+    pair
+}
+
+/// Opens a unidirectional stream on `conn` with 3,000 bytes staged.
+fn staged_stream(conn: &mut Connection) -> StreamId {
+    let id = conn.open_stream(Dir::Uni, ORDER).unwrap();
+    let mut stream = conn.stream(id).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from(pattern(3_000))), Ok(3_000));
+    id
+}
+
+#[test]
+fn a_reliable_reset_counts_under_its_code_once() {
+    let mut pair = reliable_resets(false);
+    let client = pair.client.conn_mut();
+    let id = staged_stream(client);
+    let mut stream = client.stream(id).unwrap();
+    assert_eq!(stream.reset_at(AppCode::from_u32(9), 1_000), Ok(()));
+    assert_eq!(
+        stream.reset_at(AppCode::from_u32(9), 1_000),
+        Err(SendError::Ended),
+        "a reset send half does not reset again"
+    );
+    assert_eq!(local_resets(&client.take_counters()), [(9, 1)]);
+}
+
+#[test]
+fn a_reset_after_reset_at_counts_under_the_first_code() {
+    let mut pair = reliable_resets(false);
+    let client = pair.client.conn_mut();
+    let id = staged_stream(client);
+    let mut stream = client.stream(id).unwrap();
+    assert_eq!(stream.reset_at(AppCode::from_u32(9), 1_000), Ok(()));
+    assert_eq!(stream.reset(AppCode::from_u32(5)), Ok(()));
+    assert_eq!(local_resets(&client.take_counters()), [(9, 2)]);
+}
+
+#[test]
+fn a_stop_sending_after_reset_at_counts_its_reset_stream_under_the_first_code() {
+    let mut pair = reliable_resets(true);
+    let (mut client, mut server) = (App::default(), App::default());
+    let id = pair.client.conn_mut().open_stream(Dir::Bi, ORDER).unwrap();
+    client.write(id, pattern(3_000), false);
+    let until = pair.now + RTT;
+    run_apps(&mut pair, until, &mut client, &mut server);
+    pair.client.conn_mut().take_counters();
+    let mut stream = pair.client.conn_mut().stream(id).unwrap();
+    assert_eq!(stream.reset_at(AppCode::from_u32(9), 1_000), Ok(()));
+    let mut stream = pair.server.conn_mut().stream(id).unwrap();
+    assert_eq!(stream.stop_sending(AppCode::from_u32(5)), Ok(()));
+    let until = pair.now + 4 * RTT;
+    run_apps(&mut pair, until, &mut client, &mut server);
+    assert_eq!(
+        local_resets(&pair.client.conn_mut().take_counters()),
+        [(9, 2)]
+    );
+}
+
+#[test]
+fn a_reliable_reset_with_no_reliable_bytes_counts_once() {
+    let mut pair = reliable_resets(false);
+    let client = pair.client.conn_mut();
+    let id = staged_stream(client);
+    let mut stream = client.stream(id).unwrap();
+    assert_eq!(stream.reset_at(AppCode::from_u32(9), 0), Ok(()));
     assert_eq!(local_resets(&client.take_counters()), [(9, 1)]);
 }
 

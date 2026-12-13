@@ -541,6 +541,47 @@ fn encoding_writes_the_receive_timestamp_parameters_after_the_extra_ones_in_mvfs
 }
 
 #[test]
+fn mvfsts_server_order_writes_reset_stream_at_just_before_extended_ack_features() {
+    let mut params = mvfst_server_defaults();
+    params.original_destination_connection_id = None;
+    params.stateless_reset_token = None;
+    params.disable_active_migration = false;
+    params.initial_source_connection_id = None;
+    params.extra = vec![
+        (v(0x20), Bytes::from_static(&[0x44, 0x00])),
+        (v(0x1d), Bytes::new()),
+    ];
+    params.receive_timestamps = receive_timestamps();
+    let mut out = Vec::new();
+    params.encode_in_mvfst_server_order(&mut out).unwrap();
+    // mvfst writes reliable_stream_reset (0x1d) after the draft-02 parameters.
+    assert_eq!(
+        out,
+        hex(
+            "05 04 80010400  06 04 80010400  07 04 80010400  04 04 80100000  08 02 4800
+             09 02 4800  01 04 8000ea60  0a 01 03  03 02 45dc  0e 01 02
+             20 02 4400
+             8ff0a001 01 01  8ff0a002 01 1e  8ff0a003 01 00  8004ac07 01 1e  8004ac26 01 00
+             1d 00  8ff0a004 01 03"
+        )
+    );
+    assert_eq!(
+        TransportParameters::decode(&out, &[v(0x20), v(0x1d)]),
+        Ok(params.clone())
+    );
+    // Without receive timestamp parameters it is the last one.
+    params.receive_timestamps = ReceiveTimestampParameters::default();
+    let mut out = Vec::new();
+    params.encode_in_mvfst_server_order(&mut out).unwrap();
+    assert!(out.ends_with(&hex("20 02 4400  1d 00")));
+    // The id order keeps it with the extra parameters.
+    params.receive_timestamps = receive_timestamps();
+    let mut out = Vec::new();
+    params.encode(&mut out).unwrap();
+    assert!(out.ends_with(&hex(&format!("20 02 4400  1d 00  {RECEIVE_TIMESTAMPS}"))));
+}
+
+#[test]
 fn encoding_refuses_extra_parameters_with_the_receive_timestamp_ids() {
     for id in [0xff0a001, 0xff0a002, 0xff0a003, 0x4ac07, 0x4ac26, 0xff0a004] {
         let params = TransportParameters {

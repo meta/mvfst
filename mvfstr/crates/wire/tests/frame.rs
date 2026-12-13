@@ -848,6 +848,31 @@ fn decodes_reset_stream_and_stop_sending() {
 }
 
 #[test]
+fn decodes_reset_stream_at() {
+    let payload = [0x24, 0x01, 0x41, 0x00, 0x80, 0x01, 0x00, 0x00, 0x44, 0x00];
+    assert_eq!(
+        decode_all(&payload).unwrap(),
+        [Frame::ResetStreamAt {
+            id: StreamId::from_varint(v(1)),
+            error_code: v(0x100),
+            final_size: v(0x10000),
+            reliable_size: v(0x400),
+        }]
+    );
+}
+
+#[test]
+fn a_reliable_size_above_the_final_size_is_a_frame_encoding_error() {
+    let err = decode_all(&[0x24, 0x01, 0x00, 0x05, 0x06]).unwrap_err();
+    assert_eq!(err.code(), TransportErrorCode::FRAME_ENCODING_ERROR);
+    assert_eq!(err.frame_type(), v(0x24));
+    assert_eq!(
+        decode_all(&[0x24, 0x01, 0x00, 0x05, 0x05]).map(|f| f.len()),
+        Ok(1)
+    );
+}
+
+#[test]
 fn decodes_limit_and_blocked_frames() {
     let payload = [
         0x10, 0x44, 0x00, // MAX_DATA 1024
@@ -996,13 +1021,8 @@ fn decodes_new_token_and_rejects_an_empty_one() {
 
 #[test]
 fn unknown_frame_types_are_frame_encoding_errors() {
-    // RESET_STREAM_AT (0x24) and ACK_FREQUENCY (0xaf) are extensions mvfstr does not
-    // negotiate; 0x1f is unassigned.
-    for (payload, ty) in [
-        (&[0x1f][..], 0x1f),
-        (&[0x24, 0, 0, 0, 0], 0x24),
-        (&[0x40, 0xaf], 0xaf),
-    ] {
+    // ACK_FREQUENCY (0xaf) is an extension mvfstr does not negotiate; 0x1f is unassigned.
+    for (payload, ty) in [(&[0x1f][..], 0x1f), (&[0x40, 0xaf], 0xaf)] {
         let err = decode_all(payload).unwrap_err();
         assert_eq!(err.code(), TransportErrorCode::FRAME_ENCODING_ERROR);
         assert_eq!(err.frame_type(), v(ty));
@@ -1074,6 +1094,7 @@ fn frames_with_fields() -> Vec<Vec<u8>> {
         vec![0x1b, 1, 2, 3, 4, 5, 6, 7, 8],
         vec![0x1c, 0x07, 0x06, 0x02, b'n', b'o'],
         vec![0x1d, 0x07, 0x02, b'n', b'o'],
+        vec![0x24, 0x01, 0x41, 0x00, 0x05, 0x03],
         vec![0x31, 0x02, 0xaa, 0xbb],
     ]
 }
@@ -1112,7 +1133,7 @@ fn iteration_ends_at_the_first_error() {
 }
 
 /// RFC 9000 Table 3, "Pkts" and "Spec" columns, per kind.
-const TABLE_3: [(FrameKind, &str, &str); 22] = [
+const TABLE_3: [(FrameKind, &str, &str); 23] = [
     (FrameKind::Padding, "IH01", "NP"),
     (FrameKind::Ping, "IH01", ""),
     (FrameKind::Ack, "IH_1", "NC"),
@@ -1135,6 +1156,8 @@ const TABLE_3: [(FrameKind, &str, &str); 22] = [
     (FrameKind::ConnectionClose, "IH01", "N"),
     (FrameKind::ApplicationClose, "__01", "N"),
     (FrameKind::HandshakeDone, "___1", ""),
+    // RESET_STREAM_AT goes where RESET_STREAM may and is ack-eliciting.
+    (FrameKind::ResetStreamAt, "__01", ""),
     // RFC 9221: DATAGRAM goes in 0-RTT and 1-RTT packets and is ack-eliciting.
     (FrameKind::Datagram, "__01", ""),
 ];
@@ -1253,6 +1276,12 @@ fn one_of_each<'a>(ack_payload: &'a [u8]) -> Vec<Frame<'a>> {
             reason: b"",
         },
         Frame::HandshakeDone,
+        Frame::ResetStreamAt {
+            id: StreamId::from_varint(v(0x3fff)),
+            error_code: v(0x4000),
+            final_size: v(1 << 30),
+            reliable_size: v(1 << 14),
+        },
         Frame::Datagram {
             data: &[0xd0; 70],
             with_length: true,
@@ -1403,6 +1432,18 @@ fn encode_refuses_an_empty_connection_id() {
         reset_token: ResetToken([0xee; 16]),
     };
     assert_refused(frame, InvalidFrame::EmptyConnectionId);
+}
+
+#[test]
+fn encode_refuses_a_reliable_size_above_the_final_size() {
+    let frame = |final_size, reliable_size| Frame::ResetStreamAt {
+        id: StreamId::from_varint(v(4)),
+        error_code: v(1),
+        final_size: v(final_size),
+        reliable_size: v(reliable_size),
+    };
+    assert_refused(frame(5, 6), InvalidFrame::ReliableSizeAboveFinalSize);
+    assert!(frame(5, 5).encode(&mut [0; 16]).is_ok());
 }
 
 /// A small deterministic generator, so malformed-input tests are reproducible.

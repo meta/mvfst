@@ -200,6 +200,9 @@ pub struct RecvBuffer {
     /// The in-order bytes written to pages after the readable queue's end, which the next flush
     /// publishes. They end at the written end; the readable queue ends at the published end.
     unpublished: u32,
+    /// The smallest reliable size of the peer's RESET_STREAM_AT frames, while the application has
+    /// not consumed the bytes below it: the stream does not complete, and the reset follows them.
+    reliable: Option<u64>,
     /// The inserts that wrote in-order bytes without touching `pending`.
     #[cfg(test)]
     direct_inserts: usize,
@@ -291,6 +294,7 @@ impl RecvBuffer {
             tracking: false,
             oversized: false,
             unpublished: 0,
+            reliable: None,
             #[cfg(test)]
             direct_inserts: 0,
             #[cfg(test)]
@@ -468,11 +472,38 @@ impl RecvBuffer {
     /// Takes the final size of a RESET_STREAM and drops every held byte and all later ingress.
     /// Retransmitted RESET_STREAM frames are fine.
     pub fn on_reset(&mut self, final_size: u64, pool: &PagePool) -> Result<(), RecvError> {
+        self.check_final_size(final_size)?;
+        self.final_size = Some(final_size);
+        self.reliable = None;
+        self.discard(pool);
+        Ok(())
+    }
+
+    /// Takes the final size and the reliable size of a RESET_STREAM_AT. The bytes below the
+    /// smallest reliable size taken so far are still delivered; until the application has consumed
+    /// them the stream does not complete, and once it has, [`reliable_consumed`] holds and the
+    /// connection resets the buffer with [`on_reset`](Self::on_reset).
+    ///
+    /// [`reliable_consumed`]: Self::reliable_consumed
+    pub fn on_reset_at(&mut self, final_size: u64, reliable: u64) -> Result<(), RecvError> {
+        self.check_final_size(final_size)?;
+        self.final_size = Some(final_size);
+        self.reliable = Some(self.reliable.map_or(reliable, |known| known.min(reliable)));
+        Ok(())
+    }
+
+    /// Returns whether a RESET_STREAM_AT is pending and the application has consumed every byte
+    /// below its reliable size.
+    pub fn reliable_consumed(&self) -> bool {
+        self.reliable
+            .is_some_and(|reliable| self.read_offset >= reliable)
+    }
+
+    /// Checks a reset's final size against the bytes received and a final size already known.
+    fn check_final_size(&self, final_size: u64) -> Result<(), RecvError> {
         if final_size < self.highest || self.final_size.is_some_and(|size| size != final_size) {
             return Err(RecvError::FinalSize);
         }
-        self.final_size = Some(final_size);
-        self.discard(pool);
         Ok(())
     }
 
@@ -517,9 +548,12 @@ impl RecvBuffer {
         self.final_size
     }
 
-    /// Returns whether every byte up to the final size has arrived (Data Recvd), also after `stop`.
+    /// Returns whether every byte up to the final size has arrived (Data Recvd), also after `stop`,
+    /// unless a RESET_STREAM_AT is pending.
     pub fn is_complete(&self) -> bool {
-        (!self.discarding || self.tracking) && self.final_size == Some(self.written_end())
+        (!self.discarding || self.tracking)
+            && self.reliable.is_none()
+            && self.final_size == Some(self.written_end())
     }
 
     /// Returns whether every byte up to the final size has been consumed (Data Read).
@@ -977,6 +1011,47 @@ mod tests {
             Err(RecvError::FinalSize),
             "the final size still binds"
         );
+    }
+
+    #[test]
+    fn a_reset_stream_at_holds_completion_until_the_smallest_reliable_size_is_consumed() {
+        let pool = PagePool::new();
+        let mut buf = RecvBuffer::new();
+        buf.insert(0, &[0; 12], false, &pool).unwrap();
+        assert_eq!(
+            buf.on_reset_at(11, 5),
+            Err(RecvError::FinalSize),
+            "below the bytes received"
+        );
+        assert_eq!(buf.on_reset_at(20, 15), Ok(()));
+        assert_eq!(
+            buf.on_reset_at(21, 15),
+            Err(RecvError::FinalSize),
+            "another final size"
+        );
+        assert_eq!(buf.on_reset_at(20, 18), Ok(()), "a larger reliable size");
+        let got = buf.insert(12, &[0; 8], false, &pool).unwrap();
+        assert!(
+            !got.complete,
+            "every byte arrived, but the reset is pending"
+        );
+        assert!(!buf.is_complete());
+        buf.consume(14, &pool).unwrap();
+        assert!(
+            !buf.reliable_consumed(),
+            "the larger reliable size is ignored"
+        );
+        buf.consume(1, &pool).unwrap();
+        assert!(buf.reliable_consumed());
+
+        // A smaller reliable size lowers it.
+        let mut buf = RecvBuffer::new();
+        buf.insert(0, &[0; 20], false, &pool).unwrap();
+        buf.on_reset_at(20, 15).unwrap();
+        buf.consume(8, &pool).unwrap();
+        assert!(!buf.reliable_consumed());
+        buf.on_reset_at(20, 5).unwrap();
+        assert!(buf.reliable_consumed());
     }
 
     #[test]

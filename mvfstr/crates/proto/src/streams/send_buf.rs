@@ -206,7 +206,7 @@ pub struct SendBuffer {
     entries: Entries,
     /// The stream offset of the first retained entry.
     base: u64,
-    /// The offset after the last staged byte.
+    /// The offset after the last staged byte; after [`reset_at`](Self::reset_at), the final size.
     end: u64,
     /// The offset after the highest byte ever sent; `sent..end` is staged.
     sent: u64,
@@ -239,9 +239,12 @@ pub struct SendBuffer {
     /// The offset [`take_sent`](Self::take_sent) waits for, set by
     /// [`track_sent`](Self::track_sent); 0 when none is.
     tracked_sent: u64,
-    /// Whether [`reset`](Self::reset) came after the FIN was sent, which
-    /// [`sent_end_with_fin`](Self::sent_end_with_fin) still counts.
+    /// Whether [`reset`](Self::reset) or [`reset_at`](Self::reset_at) came after the FIN was sent,
+    /// which [`sent_end_with_fin`](Self::sent_end_with_fin) still counts.
     reset_after_fin: bool,
+    /// The offset whose progress [`take_progress`](Self::take_progress) reported, kept until the
+    /// next [`track`](Self::track) because its edge may not be taken yet; 0 when none.
+    reached: u64,
 }
 
 /// Where the FIN is; the final size is `end` once the FIN is staged.
@@ -260,6 +263,14 @@ enum FinState {
     Acked,
     /// The stream was reset, and the buffer does not send anything more.
     Reset,
+    /// The stream was reset with RESET_STREAM_AT: the bytes below `reliable` still go, and are
+    /// retransmitted, until acknowledged; the bytes past them and the FIN never do.
+    ResetAt {
+        /// The reliable size.
+        reliable: u64,
+        /// Whether a RESET_STREAM_AT carrying `reliable` was acknowledged.
+        frame_acked: bool,
+    },
 }
 
 impl SendBuffer {
@@ -327,13 +338,18 @@ impl SendBuffer {
     }
 
     /// Records that the frame `(offset, len, fin)` was declared lost. Returns whether any of its
-    /// bytes, or its FIN, became lost: those acknowledged or lost already do not.
+    /// bytes, or its FIN, became lost: those acknowledged or lost already do not, nor after
+    /// [`reset_at`](Self::reset_at) those past the reliable size.
     pub fn on_lost(&mut self, offset: u64, len: usize, fin: bool) -> bool {
         let fin_lost = fin && self.fin == FinState::Sent;
         if fin_lost {
             self.fin = FinState::Lost;
         }
-        let range = offset.max(self.acked)..offset + len as u64;
+        let mut end = offset + len as u64;
+        if let FinState::ResetAt { reliable, .. } = self.fin {
+            end = end.min(reliable);
+        }
+        let range = offset.max(self.acked)..end;
         if range.is_empty() {
             return fin_lost;
         }
@@ -347,16 +363,18 @@ impl SendBuffer {
     }
 
     /// Records the acknowledged run `(offset, len, fin)` of sent frames; returns the bytes freed.
+    /// After [`reset_at`](Self::reset_at) the FIN's acknowledgement does not end the stream: it
+    /// ends with the RESET_STREAM_AT.
     pub fn on_ack(&mut self, offset: u64, len: usize, fin: bool) -> usize {
         #[cfg(test)]
         {
             self.acks += 1;
         }
-        if self.fin == FinState::Reset {
-            return 0;
-        }
-        if fin {
-            self.fin = FinState::Acked;
+        match self.fin {
+            FinState::Reset => return 0,
+            FinState::ResetAt { .. } => {}
+            _ if fin => self.fin = FinState::Acked,
+            _ => {}
         }
         let end = offset + len as u64;
         self.lost.remove(offset..end);
@@ -376,6 +394,11 @@ impl SendBuffer {
             self.acked = self.acked.max(r.end);
             self.acked_above.pop_first();
         }
+        self.free_acked()
+    }
+
+    /// Frees the entries whose every byte is acknowledged and returns the bytes freed.
+    fn free_acked(&mut self) -> usize {
         let before = self.base;
         while let Some(e) = self.entries.front() {
             let entry_end = e.offset + e.data.len() as u64;
@@ -432,6 +455,7 @@ impl SendBuffer {
         self.tracked = 0;
         self.tracked_sent = 0;
         self.reset_after_fin = self.fin_sent();
+        self.reached = 0;
         self.base = self.sent;
         self.end = self.sent;
         self.acked = self.sent;
@@ -439,9 +463,78 @@ impl SendBuffer {
         self.sent
     }
 
-    /// Returns whether every byte and the FIN are acknowledged: RFC 9000's Data Recvd state.
+    /// Resets the stream for RESET_STREAM_AT: the bytes below `reliable`, which must be staged,
+    /// still go, and are retransmitted, until acknowledged, while the staged and lost bytes past
+    /// them, a FIN not sent yet and an offset tracked past them are dropped. A FIN that was sent
+    /// still counts. Returns the final size: the offset after the highest byte sent or still to
+    /// be sent.
+    pub fn reset_at(&mut self, reliable: u64) -> u64 {
+        debug_assert!(reliable <= self.end, "only staged bytes are reliable");
+        while self.entries.back().is_some_and(|e| e.offset >= reliable) {
+            self.entries.pop_back();
+        }
+        if let Some(e) = self.entries.back_mut() {
+            e.data.truncate((reliable - e.offset) as usize);
+        }
+        self.lost.remove(reliable..u64::MAX);
+        if self.tracked > reliable {
+            self.tracked = 0;
+        }
+        self.end = reliable.max(self.sent);
+        self.reset_after_fin = self.fin_sent();
+        self.fin = FinState::ResetAt {
+            reliable,
+            frame_acked: false,
+        };
+        self.free_acked();
+        self.end
+    }
+
+    /// Returns the reliable size after [`reset_at`](Self::reset_at).
+    pub fn reliable_size(&self) -> Option<u64> {
+        match self.fin {
+            FinState::ResetAt { reliable, .. } => Some(reliable),
+            _ => None,
+        }
+    }
+
+    /// Records that a RESET_STREAM_AT carrying `reliable` was acknowledged. Returns whether
+    /// `reliable` is the current reliable size: a frame carrying another one is not the stream's.
+    pub fn on_reset_at_acked(&mut self, reliable: u64) -> bool {
+        if let FinState::ResetAt {
+            reliable: current,
+            frame_acked,
+        } = &mut self.fin
+            && *current == reliable
+        {
+            *frame_acked = true;
+            return true;
+        }
+        false
+    }
+
+    /// Returns whether a lost RESET_STREAM_AT carrying `reliable` goes again: the stream is reset
+    /// at that reliable size and the peer has not acknowledged a copy of the frame.
+    pub fn resends_reset_at(&self, reliable: u64) -> bool {
+        self.fin
+            == FinState::ResetAt {
+                reliable,
+                frame_acked: false,
+            }
+    }
+
+    /// Returns whether every byte and the FIN are acknowledged, or after
+    /// [`reset_at`](Self::reset_at) the RESET_STREAM_AT and every byte below its reliable size:
+    /// the Data Recvd state.
     pub fn is_acked(&self) -> bool {
-        self.fin == FinState::Acked && self.acked == self.end
+        match self.fin {
+            FinState::Acked => self.acked == self.end,
+            FinState::ResetAt {
+                reliable,
+                frame_acked,
+            } => frame_acked && self.acked >= reliable,
+            _ => false,
+        }
     }
 
     /// Returns the retained entries, oldest first.
@@ -451,7 +544,13 @@ impl SendBuffer {
 
     /// Returns the number of bytes the retained entries hold: what the buffer pins in memory.
     pub fn buffered(&self) -> usize {
-        (self.end - self.base) as usize
+        // After `reset_at` the entries end at the reliable size while `end` stays the final size,
+        // and `base` is past the reliable size if bytes past it were freed before the reset.
+        let retained_end = match self.fin {
+            FinState::ResetAt { reliable, .. } => reliable,
+            _ => self.end,
+        };
+        retained_end.saturating_sub(self.base) as usize
     }
 
     /// Returns the number of bytes pushed but never sent.
@@ -518,7 +617,8 @@ impl SendBuffer {
 
     /// Returns [`sent_end`](Self::sent_end) plus one once the FIN was sent, the FIN counting as
     /// the byte at the final size: the end an offset given to [`track_sent`](Self::track_sent) is
-    /// reached at. A reset after the FIN was sent keeps counting it.
+    /// reached at. A [`reset`](Self::reset) or [`reset_at`](Self::reset_at) after the FIN was
+    /// sent keeps counting it.
     pub fn sent_end_with_fin(&self) -> u64 {
         self.sent + u64::from(self.fin_sent())
     }
@@ -541,6 +641,7 @@ impl SendBuffer {
     /// offset. Returns whether the offset is reached already, which stops tracking it.
     pub fn track(&mut self, offset: u64) -> bool {
         self.tracked = offset;
+        self.reached = 0;
         offset == 0 || self.take_progress()
     }
 
@@ -549,7 +650,7 @@ impl SendBuffer {
         if self.tracked == 0 || (self.tracked > self.acked && !self.is_acked()) {
             return false;
         }
-        self.tracked = 0;
+        self.reached = std::mem::take(&mut self.tracked);
         true
     }
 
@@ -578,6 +679,12 @@ impl SendBuffer {
         }
         self.tracked_sent = 0;
         true
+    }
+
+    /// Returns the offset whose progress [`take_progress`](Self::take_progress) reported since the
+    /// last [`track`](Self::track), or 0.
+    pub fn reached(&self) -> u64 {
+        self.reached
     }
 
     /// Returns the final size, once the stream ended with `finish` or `reset`.
@@ -1602,6 +1709,102 @@ mod tests {
         buf.on_ack(b.offset, b.len, b.fin);
         buf.on_lost(a.offset, a.len, a.fin);
         assert_eq!(emit_one(&mut buf, 1000), None);
+    }
+
+    /// Returns a buffer whose ten 1,000-byte entries were all sent.
+    fn ten_entries_sent() -> SendBuffer {
+        let mut buf = SendBuffer::new();
+        for _ in 0..10 {
+            buf.push(Bytes::from(vec![1u8; 1_000])).unwrap();
+        }
+        while emit_one(&mut buf, 1_200).is_some() {}
+        buf
+    }
+
+    #[test]
+    fn after_reset_at_buffered_counts_only_the_retained_bytes_below_the_reliable_size() {
+        let mut buf = ten_entries_sent();
+        assert_eq!(buf.reset_at(4_000), 10_000);
+        assert_eq!(buf.buffered(), 4_000, "the bytes past 4,000 are dropped");
+        buf.on_ack(0, 4_000, false);
+        assert_eq!(buf.entries().count(), 0);
+        assert_eq!(buf.buffered(), 0);
+        assert_eq!(buf.final_size(), Some(10_000));
+
+        // The bytes up to 6,000 were acknowledged and freed before the reset.
+        let mut buf = ten_entries_sent();
+        buf.on_ack(0, 6_000, false);
+        assert_eq!(buf.reset_at(4_000), 10_000);
+        assert_eq!(buf.buffered(), 0);
+        assert_eq!(buf.final_size(), Some(10_000));
+
+        // The bytes were not sent, so the final size is the reliable size.
+        let mut buf = SendBuffer::new();
+        buf.push(Bytes::from(vec![1u8; 10_000])).unwrap();
+        assert_eq!(buf.reset_at(4_000), 4_000);
+        assert_eq!(buf.buffered(), 4_000);
+        assert_eq!(buf.staged(), 4_000);
+    }
+
+    #[test]
+    fn after_reset_at_only_lost_bytes_below_the_reliable_size_go_again_and_never_the_fin() {
+        let mut buf = SendBuffer::new();
+        buf.push(Bytes::from(vec![1u8; 300])).unwrap();
+        buf.finish().unwrap();
+        // 0..100, 100..198, then 198..300 with the FIN.
+        let a = emit_one(&mut buf, 104).unwrap();
+        let b = emit_one(&mut buf, 104).unwrap();
+        let c = emit_one(&mut buf, 1000).unwrap();
+        assert!(c.fin);
+        assert!(buf.on_lost(b.offset, b.len, b.fin));
+        assert_eq!(buf.reset_at(150), 300);
+        assert_eq!(buf.reliable_size(), Some(150));
+        assert!(
+            !buf.on_lost(c.offset, c.len, c.fin),
+            "past the reliable size, the FIN included"
+        );
+        assert!(buf.on_lost(a.offset, a.len, a.fin));
+        let resent: Vec<_> = std::iter::from_fn(|| emit_one(&mut buf, 1000))
+            .map(|e| (e.offset, e.len, e.fin, e.retransmit))
+            .collect();
+        assert_eq!(
+            resent,
+            [(0, 150, false, true)],
+            "the part of b below 150 too"
+        );
+
+        // The FIN's acknowledgement does not end the half. It is done once the bytes below the
+        // reliable size and a RESET_STREAM_AT carrying it are acknowledged.
+        buf.on_ack(c.offset, c.len, c.fin);
+        buf.on_ack(0, 150, false);
+        assert!(!buf.is_acked(), "the frame is not acknowledged");
+        assert!(buf.resends_reset_at(150));
+        assert!(!buf.resends_reset_at(100), "not the current reliable size");
+        assert!(!buf.on_reset_at_acked(100), "not the stream's frame");
+        assert!(buf.resends_reset_at(150));
+        assert!(buf.on_reset_at_acked(150));
+        assert!(!buf.resends_reset_at(150), "a copy was acknowledged");
+        assert!(buf.is_acked());
+        assert_eq!(buf.final_size(), Some(300));
+    }
+
+    #[test]
+    fn reached_holds_the_offset_whose_progress_was_reported_until_the_next_track_or_reset() {
+        let mut buf = SendBuffer::new();
+        buf.push(Bytes::from(vec![1u8; 100])).unwrap();
+        let a = emit_one(&mut buf, 1000).unwrap();
+        assert!(!buf.track(60));
+        assert_eq!(buf.reached(), 0);
+        buf.on_ack(a.offset, a.len, a.fin);
+        assert!(buf.take_progress());
+        assert!(!buf.take_progress(), "reported once");
+        assert_eq!(buf.reached(), 60, "kept after the report");
+        assert!(!buf.track(200), "past the bytes acknowledged");
+        assert_eq!(buf.reached(), 0);
+        assert!(buf.track(80), "reached already");
+        assert_eq!(buf.reached(), 80);
+        buf.reset();
+        assert_eq!(buf.reached(), 0);
     }
 
     #[test]

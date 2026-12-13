@@ -326,7 +326,7 @@ fn readable(stream: &StreamMut<'_>) -> Vec<u8> {
 }
 
 /// Returns every readiness edge the connection reports now.
-fn edges(conn: &mut Connection) -> Vec<(StreamId, StreamReady)> {
+pub(super) fn edges(conn: &mut Connection) -> Vec<(StreamId, StreamReady)> {
     conn.readiness().collect()
 }
 
@@ -466,7 +466,7 @@ fn a_stream_whose_halves_both_end_is_reported_closed_and_reaped() {
 
 /// A frame a peer sent, without its data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sent {
+pub(super) enum Sent {
     Stream {
         id: StreamId,
         offset: u64,
@@ -484,13 +484,19 @@ enum Sent {
         code: u64,
         final_size: u64,
     },
+    ResetStreamAt {
+        id: StreamId,
+        code: u64,
+        final_size: u64,
+        reliable_size: u64,
+    },
     StopSending(StreamId, u64),
     Other,
 }
 
 /// Returns the frames of the 1-RTT packets `peer` sent from its datagram `from` on; earlier
 /// datagrams may hold packets of discarded spaces.
-fn sent_frames(peer: &Peer, from: usize) -> Vec<Sent> {
+pub(super) fn sent_frames(peer: &Peer, from: usize) -> Vec<Sent> {
     frames_in(peer, from..peer.sent.len())
 }
 
@@ -548,6 +554,17 @@ fn push_frames(out: &mut Vec<Sent>, plaintext: &[u8]) {
                 id,
                 code: error_code.into_inner(),
                 final_size: final_size.into_inner(),
+            },
+            Frame::ResetStreamAt {
+                id,
+                error_code,
+                final_size,
+                reliable_size,
+            } => Sent::ResetStreamAt {
+                id,
+                code: error_code.into_inner(),
+                final_size: final_size.into_inner(),
+                reliable_size: reliable_size.into_inner(),
             },
             Frame::StopSending { id, error_code } => Sent::StopSending(id, error_code.into_inner()),
             _ => Sent::Other,
@@ -1540,12 +1557,12 @@ fn stop_sending_makes_the_peer_reset_whatever_its_application_does() {
 
 /// Hands the client one server 1-RTT packet built by hand carrying `frames`. The pair must not
 /// run afterwards: the server never sent this packet number.
-fn to_client(pair: &mut Pair, frames: &[Frame<'_>]) {
+pub(super) fn to_client(pair: &mut Pair, frames: &[Frame<'_>]) {
     to_client_numbered(pair, 10, frames);
 }
 
 /// Returns the send state of stream `id` at `peer`, if the stream is open there.
-fn send_state(peer: &Peer, id: StreamId) -> Option<SendState> {
+pub(super) fn send_state(peer: &Peer, id: StreamId) -> Option<SendState> {
     peer.conn()
         .sources
         .streams
@@ -1771,18 +1788,18 @@ fn a_lost_reset_stream_held_for_the_application_goes_again_with_its_code() {
 
 /// A sender that hands the server client 1-RTT packets built by hand, numbered from `pn`. The
 /// pair must not run afterwards: the client never sent these packet numbers.
-struct ToServer {
+pub(super) struct ToServer {
     pn: u64,
 }
 
 impl ToServer {
-    fn new(pair: &Pair) -> Self {
+    pub(super) fn new(pair: &Pair) -> Self {
         Self {
             pn: pair.client.conn().recovery.space(Space::Data).next_pn() + 10,
         }
     }
 
-    fn send(&mut self, pair: &mut Pair, frames: &[Frame<'_>]) {
+    pub(super) fn send(&mut self, pair: &mut Pair, frames: &[Frame<'_>]) {
         let client = pair.client.conn();
         let packet = Forge::of(client, Space::Data, self.pn, frames).seal(client);
         self.deliver(pair, packet);
@@ -1805,7 +1822,7 @@ impl ToServer {
     }
 }
 
-fn stream_frame(id: StreamId, offset: u64, len: usize, fin: bool) -> Frame<'static> {
+pub(super) fn stream_frame(id: StreamId, offset: u64, len: usize, fin: bool) -> Frame<'static> {
     Frame::Stream {
         id,
         offset: varint(offset),

@@ -130,13 +130,13 @@ const IDLE_SERVER: usize = 2_946;
 /// The most heap that an idle client holds after a handshake without session tickets.
 const IDLE_CLIENT: usize = 6_404;
 /// The most heap that a server holds after one request and response.
-const REQUEST_SERVER: usize = 6_594;
+const REQUEST_SERVER: usize = 6_850;
 /// The most heap that a client holds after one request and response.
-const REQUEST_CLIENT: usize = 10_212;
+const REQUEST_CLIENT: usize = 10_468;
 /// The most heap that a server holds after an HTTP/3-shaped flight.
-const H3_SERVER: usize = 10_402;
+const H3_SERVER: usize = 10_914;
 /// The most heap that a client holds after an HTTP/3-shaped flight.
-const H3_CLIENT: usize = 14_340;
+const H3_CLIENT: usize = 14_852;
 /// The most heap that an idle client holds after its session tickets arrive.
 const TICKETS_CLIENT: usize = 6_564;
 /// The most heap that an idle server holds after a handshake with a production-size chain: no
@@ -150,7 +150,7 @@ const CHAIN_IDLE_CLIENT: usize = 13_901;
 /// a heap box of its own, the allocator's size class for that box, such as jemalloc's, would decide
 /// the real cost. The bound includes the 8 bytes of the hysteresis that holds a busy flow's grown
 /// sent-packet rings, the loss recovery's `drain_pn` and `busy_drain_ms`.
-const CONNECTION_INLINE: usize = 7_960;
+const CONNECTION_INLINE: usize = 8_080;
 
 /// Returns what ring adds to the heap of a connection on `side` when it is the only crypto
 /// backend: ring keeps its keys in Rust allocations, where aws-lc-rs keeps them in C.
@@ -685,13 +685,13 @@ const BURST_WINDOW: u32 = 2_000;
 /// The receive windows of (e), in bytes: they hold the whole burst too.
 const BURST_CREDIT: u64 = 4 << 20;
 /// The most heap that a server holds once idle after a burst of 1,000 packets with CUBIC: what an
-/// idle server holds, what the burst's reaped stream leaves (3,584 bytes, as after a 1 KB burst),
+/// idle server holds, what the burst's reaped stream leaves (3,840 bytes, as after a 1 KB burst),
 /// and the 256 entries that its emptied record and frame rings keep (14,336 bytes) in place of an
 /// idle server's smaller rings.
-const BURST_SERVER_CUBIC: usize = 20_738;
+const BURST_SERVER_CUBIC: usize = 20_994;
 /// The same with BBR3, plus its controller (912 bytes) and the 256 entries that its emptied send
 /// snapshot ring and lost sample buffer keep (20,480 bytes).
-const BURST_SERVER_BBR3: usize = 42_130;
+const BURST_SERVER_BBR3: usize = 42_386;
 
 /// Runs (e) with `cc`, paced if it is BBR3, as BBR3 needs: on a pair connected as for (a), the
 /// server sends [`BURST`] bytes and the FIN on a unidirectional stream, the client reads them, and
@@ -820,11 +820,11 @@ fn census_of_a_server_idle_after_a_burst_with_bbr3() {
 const CONCURRENT: usize = 64;
 /// The most heap that a server holds once idle after the requests of (f), whose streams it has
 /// reaped: what an idle server holds, the 64 slots that the stream table and the vectors beside
-/// it grew to (53,760 bytes), the record and frame rings that the responses' packets grew
-/// (2,336 bytes), and a few smaller buffers (448 bytes). A slot takes 720 bytes in the stream
+/// it grew to (57,856 bytes), the record and frame rings that the responses' packets grew
+/// (2,336 bytes), and a few smaller buffers (448 bytes). A slot takes 784 bytes in the stream
 /// table, 96 in the order tree, 16 among the final sizes of the latest reaped streams, and 4 each
 /// in the table's free list and stream ID window, and the slots stay allocated after the reaps.
-const STREAMS_SERVER: usize = 59_490;
+const STREAMS_SERVER: usize = 63_586;
 
 #[test]
 fn census_of_a_server_idle_after_concurrent_requests() {

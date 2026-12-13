@@ -7,9 +7,9 @@
 
 //! Stream state machines (RFC 9000).
 //!
-//! The send half (Ready, Send, Data Sent, Data Recvd, Reset Sent, Reset Recvd) and the receive
-//! half (Recv, Size Known, Data Recvd, Data Read, Reset Recvd, Reset Read) are data-carrying enums,
-//! with terminal-state detection for reaping.
+//! The send half (Ready, Send, Data Sent, Data Recvd, Reset Sent, Reset Recvd, and Reliable Reset
+//! for RESET_STREAM_AT) and the receive half (Recv, Size Known, Data Recvd, Data Read, Reset Recvd,
+//! Reset Read) are data-carrying enums, with terminal-state detection for reaping.
 //!
 //! Events fall in two groups. Frames from the peer can arrive in any state, as RFC 9000 notes, so
 //! [`RecvState::on_fin`] and [`RecvState::on_reset`] never fail: a late or repeated frame leaves
@@ -76,6 +76,16 @@ pub enum SendState {
         /// The final size the RESET_STREAM carried.
         final_size: u64,
     },
+    /// A RESET_STREAM_AT is pending or in flight, or the bytes below its reliable size are not
+    /// all acknowledged: those bytes are still sent, and retransmitted, but the bytes past them
+    /// and the FIN are not. The reliable stream reset extension calls this Data Sent; it ends in
+    /// Data Recvd.
+    ReliableReset {
+        /// The application error code the RESET_STREAM_AT carries.
+        code: AppCode,
+        /// The final size the RESET_STREAM_AT carries.
+        final_size: u64,
+    },
 }
 
 impl SendState {
@@ -88,6 +98,7 @@ impl SendState {
             SendState::DataRecvd => "Data Recvd",
             SendState::ResetSent { .. } => "Reset Sent",
             SendState::ResetRecvd { .. } => "Reset Recvd",
+            SendState::ReliableReset { .. } => "Reliable Reset",
         }
     }
 
@@ -97,23 +108,27 @@ impl SendState {
         match (*self, fin) {
             (SendState::Ready, false) => *self = SendState::Send,
             (SendState::Ready | SendState::Send, true) => *self = SendState::DataSent,
-            (SendState::Send, false) | (SendState::DataSent, _) => {
+            (SendState::Send, false)
+            | (SendState::DataSent, _)
+            | (SendState::ReliableReset { .. }, false) => {
                 return Ok(Transition::Unchanged);
             }
             (
                 SendState::DataRecvd | SendState::ResetSent { .. } | SendState::ResetRecvd { .. },
                 _,
-            ) => {
+            )
+            | (SendState::ReliableReset { .. }, true) => {
                 return Err(self.invalid("on_sent"));
             }
         }
         Ok(Transition::Moved)
     }
 
-    /// Records that every byte and the FIN are acknowledged.
+    /// Records that every byte and the FIN are acknowledged, or in Reliable Reset the
+    /// RESET_STREAM_AT and every byte below its reliable size.
     pub fn on_all_acked(&mut self) -> Result<Transition, InvalidTransition> {
         match self {
-            SendState::DataSent => *self = SendState::DataRecvd,
+            SendState::DataSent | SendState::ReliableReset { .. } => *self = SendState::DataRecvd,
             SendState::DataRecvd => return Ok(Transition::Unchanged),
             _ => return Err(self.invalid("on_all_acked")),
         }
@@ -121,17 +136,40 @@ impl SendState {
     }
 
     /// Abandons the stream with a RESET_STREAM carrying `code` and `final_size`, after the
-    /// application resets the stream or the peer sends STOP_SENDING.
+    /// application resets the stream or the peer sends STOP_SENDING. In Reliable Reset the
+    /// RESET_STREAM keeps the RESET_STREAM_AT's code, since the peer treats a change as an error.
     pub fn reset(
+        &mut self,
+        code: AppCode,
+        final_size: u64,
+    ) -> Result<Transition, InvalidTransition> {
+        match *self {
+            SendState::Ready | SendState::Send | SendState::DataSent => {
+                *self = SendState::ResetSent { code, final_size };
+            }
+            SendState::ReliableReset { code: first, .. } => {
+                *self = SendState::ResetSent {
+                    code: first,
+                    final_size,
+                };
+            }
+            _ => return Err(self.invalid("reset")),
+        }
+        Ok(Transition::Moved)
+    }
+
+    /// Resets the stream with a RESET_STREAM_AT carrying `code` and `final_size`, which still
+    /// delivers the bytes below its reliable size.
+    pub fn reset_at(
         &mut self,
         code: AppCode,
         final_size: u64,
     ) -> Result<Transition, InvalidTransition> {
         match self {
             SendState::Ready | SendState::Send | SendState::DataSent => {
-                *self = SendState::ResetSent { code, final_size };
+                *self = SendState::ReliableReset { code, final_size };
             }
-            _ => return Err(self.invalid("reset")),
+            _ => return Err(self.invalid("reset_at")),
         }
         Ok(Transition::Moved)
     }
@@ -161,11 +199,15 @@ impl SendState {
     }
 
     /// Returns whether STREAM frames, new or retransmitted, may be sent. RFC 9000 forbids them
-    /// after RESET_STREAM and in a terminal state.
+    /// after RESET_STREAM and in a terminal state; after RESET_STREAM_AT they carry the bytes
+    /// below its reliable size.
     pub const fn may_send_stream(&self) -> bool {
         matches!(
             self,
-            SendState::Ready | SendState::Send | SendState::DataSent
+            SendState::Ready
+                | SendState::Send
+                | SendState::DataSent
+                | SendState::ReliableReset { .. }
         )
     }
 
@@ -402,6 +444,41 @@ mod tests {
     }
 
     #[test]
+    fn send_reliable_reset_from_every_open_state_ends_in_data_recvd() {
+        let reliable_reset = SendState::ReliableReset {
+            code: CODE,
+            final_size: 10,
+        };
+        for start in [SendState::Ready, SendState::Send, SendState::DataSent] {
+            let mut s = start;
+            assert_eq!(s.reset_at(CODE, 10), Ok(Transition::Moved), "{start:?}");
+            assert_eq!(s, reliable_reset);
+            assert!(!s.is_terminal());
+            // The bytes below the reliable size are still sent and retransmitted.
+            assert_eq!(s.on_sent(false), Ok(Transition::Unchanged), "{start:?}");
+            assert_eq!(s.on_all_acked(), Ok(Transition::Moved), "{start:?}");
+            assert_eq!(s, SendState::DataRecvd);
+            assert!(s.is_terminal());
+        }
+    }
+
+    #[test]
+    fn send_reset_in_reliable_reset_keeps_the_first_code() {
+        let mut s = SendState::ReliableReset {
+            code: CODE,
+            final_size: 10,
+        };
+        assert_eq!(s.reset(AppCode::from_u32(8), 6), Ok(Transition::Moved));
+        assert_eq!(
+            s,
+            SendState::ResetSent {
+                code: CODE,
+                final_size: 6
+            }
+        );
+    }
+
+    #[test]
     fn send_rejects_events_its_state_does_not_permit() {
         let reset_sent = SendState::ResetSent {
             code: CODE,
@@ -411,32 +488,44 @@ mod tests {
             code: CODE,
             final_size: 3,
         };
+        let reliable_reset = SendState::ReliableReset {
+            code: CODE,
+            final_size: 3,
+        };
         type Event = fn(&mut SendState) -> Result<Transition, InvalidTransition>;
         let sent: Event = |s| s.on_sent(false);
         let sent_fin: Event = |s| s.on_sent(true);
         let acked: Event = |s| s.on_all_acked();
         let reset: Event = |s| s.reset(CODE, 5);
+        let reset_at: Event = |s| s.reset_at(CODE, 5);
         let reset_acked: Event = |s| s.on_reset_acked();
-        let cases: [(SendState, Event, &str); 14] = [
+        let cases: [(SendState, Event, &str); 20] = [
             // RFC 9000 forbids STREAM and STREAM_DATA_BLOCKED after RESET_STREAM and in a
-            // terminal state.
+            // terminal state, and a RESET_STREAM_AT drops the FIN.
             (SendState::DataRecvd, sent, "on_sent"),
             (SendState::DataRecvd, sent_fin, "on_sent"),
             (reset_sent, sent, "on_sent"),
             (reset_sent, sent_fin, "on_sent"),
             (reset_recvd, sent, "on_sent"),
+            (reliable_reset, sent_fin, "on_sent"),
             // Everything is acknowledged only after the FIN was sent.
             (SendState::Ready, acked, "on_all_acked"),
             (SendState::Send, acked, "on_all_acked"),
             (reset_sent, acked, "on_all_acked"),
             (reset_recvd, acked, "on_all_acked"),
-            // A stream cannot be reset from a terminal state or reset twice (RFC 9000).
+            // A stream cannot be reset from a terminal state or reset twice (RFC 9000), and a
+            // RESET_STREAM_AT does not follow another reset.
             (SendState::DataRecvd, reset, "reset"),
             (reset_sent, reset, "reset"),
             (reset_recvd, reset, "reset"),
+            (SendState::DataRecvd, reset_at, "reset_at"),
+            (reset_sent, reset_at, "reset_at"),
+            (reset_recvd, reset_at, "reset_at"),
+            (reliable_reset, reset_at, "reset_at"),
             // A RESET_STREAM can be acknowledged only once sent.
             (SendState::Send, reset_acked, "on_reset_acked"),
             (SendState::DataRecvd, reset_acked, "on_reset_acked"),
+            (reliable_reset, reset_acked, "on_reset_acked"),
         ];
         for (start, event, name) in cases {
             let mut s = start;
@@ -587,6 +676,10 @@ mod tests {
             code: CODE,
             final_size: 0,
         };
+        let reliable_reset = SendState::ReliableReset {
+            code: CODE,
+            final_size: 0,
+        };
         // (state, STREAM incl. retransmissions, new bytes, STREAM_DATA_BLOCKED)
         let send = [
             (SendState::Ready, true, true, true),
@@ -595,6 +688,7 @@ mod tests {
             (SendState::DataRecvd, false, false, false),
             (reset_sent, false, false, false),
             (reset_recvd, false, false, false),
+            (reliable_reset, true, false, false),
         ];
         for (s, stream, new_data, blocked) in send {
             assert_eq!(s.may_send_stream(), stream, "{s:?}");
