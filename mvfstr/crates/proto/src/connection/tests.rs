@@ -27,6 +27,7 @@ use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Dir;
 use mvfstr_wire::EcnCounts;
 use mvfstr_wire::Frame;
+use mvfstr_wire::FrameKind;
 use mvfstr_wire::Frames;
 use mvfstr_wire::Header;
 use mvfstr_wire::HeaderSpec;
@@ -47,6 +48,7 @@ use super::PathCredit;
 use super::PeerParams;
 use super::State;
 use super::path::AltPath;
+use super::send::padding_reads;
 use super::stream_tests::App;
 use super::stream_tests::ORDER;
 use super::stream_tests::config;
@@ -2237,6 +2239,484 @@ fn a_short_credit_goes_to_the_start_packet_before_any_joiner() {
     // The datagram holds the packet its start was admitted for.
     let datagram = sink.take().remove(0).data;
     assert_eq!(packet_types(&datagram), [PacketType::Initial]);
+}
+
+/// Returns proxygend's server transport: [`credit_of`] with `credit`, padding its ACK-only
+/// Initials with `pad`.
+fn padding_of(credit: AmplificationCredit, pad: bool) -> Arc<TransportConfig> {
+    credit_of(credit)
+        .to_builder()
+        .pad_ack_only_initials(pad)
+        .build()
+        .unwrap()
+}
+
+/// Has `server` send its whole first flight at `now`, and asserts that the credit did not stop it
+/// and that nothing is left to send.
+fn send_first_flight(server: &mut Connection, now: Instant) {
+    let (datagrams, stop) = flight(server, now);
+    assert!(!datagrams.is_empty(), "no first flight");
+    assert_ne!(
+        stop,
+        Stop::Amplification,
+        "the first flight fits the credit"
+    );
+    let (rest, _) = flight(server, now);
+    assert!(
+        rest.is_empty(),
+        "a second poll sends {} datagrams",
+        rest.len()
+    );
+}
+
+/// Returns a client Initial PING with packet number `pn`, padded to `len` bytes.
+fn initial_ping(client: &Connection, pn: u64, len: usize) -> Vec<u8> {
+    Forge {
+        len,
+        ..Forge::of(client, Space::Initial, pn, &[Frame::Ping])
+    }
+    .seal(client)
+}
+
+/// Returns the type of each packet of a datagram `conn` sent, with the kinds of its frames.
+fn frame_kinds(conn: &Connection, datagram: &[u8]) -> Vec<(PacketType, Vec<FrameKind>)> {
+    open_own(conn, datagram)
+        .into_iter()
+        .map(|(ty, plaintext)| {
+            let kinds = Frames::new(&plaintext)
+                .map(|frame| frame.unwrap().kind())
+                .collect();
+            (ty, kinds)
+        })
+        .collect()
+}
+
+#[test]
+fn with_the_setting_a_server_pads_an_ack_only_initial_to_its_datagram_size() {
+    for pad in [false, true] {
+        let setup = Setup {
+            server_transport: padding_of(AmplificationCredit::PerPacket { datagrams: 5 }, pad),
+            ..Setup::default()
+        };
+        let Accepted {
+            now,
+            client,
+            mut server,
+        } = accepted(&setup);
+        send_first_flight(&mut server, now);
+        // A client Initial probe, padded as an mvfst client pads it towards an IPv4 server.
+        deliver(
+            &mut server,
+            now,
+            client_addr(),
+            initial_ping(&client, 1, 1252),
+        );
+        let in_flight = server.bytes_in_flight();
+        let pn = server.recovery.space(Space::Initial).next_pn();
+        let (datagrams, _) = flight(&mut server, now);
+        assert_eq!(datagrams.len(), 1, "pad {pad}");
+        let datagram = &datagrams[0];
+        let kinds = frame_kinds(&server, datagram);
+        if pad {
+            assert_eq!(datagram.len(), 1232, "the send size");
+            assert_eq!(
+                kinds,
+                [(
+                    PacketType::Initial,
+                    vec![FrameKind::Ack, FrameKind::Padding]
+                )]
+            );
+        } else {
+            assert!(datagram.len() < 100, "{} bytes", datagram.len());
+            assert_eq!(kinds, [(PacketType::Initial, vec![FrameKind::Ack])]);
+        }
+        // As mvfst does, the padding does not put the ACK-only packet in flight.
+        assert_eq!(server.bytes_in_flight(), in_flight, "pad {pad}");
+        let record = server
+            .recovery
+            .space(Space::Initial)
+            .get(pn)
+            .expect("the ACK-only Initial is recorded");
+        assert!(
+            !record.flags.contains(SentFlags::IN_FLIGHT),
+            "pad {pad}: {:?}",
+            record.flags
+        );
+    }
+}
+
+/// Leaves `server`, whose credit is RFC 9000's, `credit` bytes of anti-amplification credit.
+fn leave_credit(server: &mut Connection, credit: u64) {
+    server.path.sent = 3 * server.path.received - credit;
+}
+
+/// Returns the instant and the server of a pair whose certificate has `cert_names` names and
+/// whose server sends 1,232-byte datagrams under RFC 9000's credit, padding its ACK-only Initials
+/// with `pad`, once the server has sent what the credit allows of its first flight and processed
+/// a client's Initial PING; also returns why the first flight stopped, and the credit left to the
+/// server: enough for its smallest Initial packet and a few bytes more.
+fn pinged_with_short_credit(cert_names: usize, pad: bool) -> (Instant, Connection, Stop, u64) {
+    let setup = Setup {
+        cert_names,
+        server_transport: TransportConfig::builder()
+            .datagram_size(DatagramSize::Fixed(1232))
+            .pad_ack_only_initials(pad)
+            .build()
+            .unwrap(),
+        ..Setup::default()
+    };
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = accepted(&setup);
+    let (_, stop) = flight(&mut server, now);
+    let (rest, _) = flight(&mut server, now);
+    assert!(
+        rest.is_empty(),
+        "a second poll sends {} datagrams",
+        rest.len()
+    );
+    deliver(
+        &mut server,
+        now,
+        client_addr(),
+        initial_ping(&client, 1, 1200),
+    );
+    let credit = server.min_packet_len(Space::Initial) as u64 + 11;
+    assert!(credit < 1200, "credit {credit}");
+    leave_credit(&mut server, credit);
+    (now, server, stop, credit)
+}
+
+#[test]
+fn with_the_setting_an_ack_only_initial_waits_for_credit_for_a_padded_datagram() {
+    // mvfst writes this ACK and its padding without checking its byte budget, and charges them
+    // afterwards. mvfstr keeps every byte within the credit, and in mvfst's configuration the
+    // credit covers the datagram.
+    let (now, mut server, stop, _) = pinged_with_short_credit(1, false);
+    assert_ne!(stop, Stop::Amplification, "the first flight leaves in full");
+    let (datagrams, _) = flight(&mut server, now);
+    assert_eq!(datagrams.len(), 1, "without the setting");
+    assert!(datagrams[0].len() < 100, "{} bytes", datagrams[0].len());
+    assert_eq!(
+        frame_kinds(&server, &datagrams[0]),
+        [(PacketType::Initial, vec![FrameKind::Ack])]
+    );
+
+    for later in [1210, 2000] {
+        let (now, mut server, stop, _) = pinged_with_short_credit(1, true);
+        assert_ne!(stop, Stop::Amplification, "the first flight leaves in full");
+        let waits = server.poll_transmit(
+            &limits(now),
+            &mut VecSink::new(1500),
+            &mut InlineSealer,
+            None,
+        );
+        assert_eq!(
+            (waits.datagrams, waits.stop),
+            (0, Stop::Amplification),
+            "the ACK waits for credit for a padded datagram"
+        );
+        leave_credit(&mut server, later);
+        let (datagrams, _) = flight(&mut server, now);
+        assert_eq!(datagrams.len(), 1, "credit {later}");
+        assert_eq!(datagrams[0].len() as u64, later.min(1232), "credit {later}");
+        assert_eq!(
+            frame_kinds(&server, &datagrams[0]),
+            [(
+                PacketType::Initial,
+                vec![FrameKind::Ack, FrameKind::Padding]
+            )],
+            "credit {later}"
+        );
+    }
+
+    // Handshake CRYPTO data still queued needs less than the short credit, so it goes while the
+    // ACK waits.
+    let (now, mut server, stop, credit) = pinged_with_short_credit(120, true);
+    assert_eq!(
+        stop,
+        Stop::Amplification,
+        "the first flight stops at the credit"
+    );
+    let mut sink = VecSink::new(1500);
+    let outcome = server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
+    assert_eq!((outcome.datagrams, outcome.stop), (1, Stop::Amplification));
+    let datagram = sink.take().remove(0).data;
+    assert_eq!(packet_types(&datagram), [PacketType::Handshake]);
+    assert!(datagram.len() as u64 <= credit, "{} bytes", datagram.len());
+}
+
+/// The number of names in a certificate that makes the first flight of a server with mvfst's
+/// 1,232-byte datagrams two full datagrams, then a Handshake-only one of 407 bytes.
+const TAIL_CERT_NAMES: usize = 60;
+
+#[test]
+fn with_the_setting_an_ack_only_initial_coalesced_with_the_handshake_flights_end_fills_the_datagram()
+ {
+    for pad in [false, true] {
+        let setup = Setup {
+            cert_names: TAIL_CERT_NAMES,
+            server_transport: padding_of(AmplificationCredit::PerPacket { datagrams: 5 }, pad),
+            ..Setup::default()
+        };
+        // The harness is deterministic, so this server's flight is the next one's.
+        let Accepted {
+            now,
+            server: mut whole,
+            ..
+        } = accepted(&setup);
+        let (full, stop) = flight(&mut whole, now);
+        assert_ne!(stop, Stop::Amplification, "pad {pad}");
+        let (tail, before) = full.split_last().expect("a first flight");
+        let tail_crypto = frame_kinds(&whole, tail);
+        assert_eq!(
+            tail_crypto,
+            [(PacketType::Handshake, vec![FrameKind::Crypto])],
+            "pad {pad}: the flight's last datagram"
+        );
+        assert!(tail.len() < 1000, "pad {pad}: a tail of {}", tail.len());
+        let tail_range = crypto_ranges(&whole, tail);
+
+        let Accepted {
+            now,
+            client,
+            mut server,
+        } = accepted(&setup);
+        let n = u16::try_from(before.len()).unwrap();
+        let lim = TxLimits {
+            max_segments: n,
+            ..limits(now)
+        };
+        let mut sink = VecSink::new(1500);
+        let held = server.poll_transmit(&lim, &mut sink, &mut InlineSealer, None);
+        assert_eq!(
+            (held.datagrams, held.stop),
+            (n, Stop::BatchFull),
+            "pad {pad}: the tail stays queued"
+        );
+        deliver(
+            &mut server,
+            now,
+            client_addr(),
+            initial_ping(&client, 1, 1252),
+        );
+        let pn = server.recovery.space(Space::Handshake).next_pn();
+        let (datagrams, _) = flight(&mut server, now);
+        let datagram = &datagrams[0];
+        let kinds = frame_kinds(&server, datagram);
+        assert_eq!(crypto_ranges(&server, datagram), tail_range, "pad {pad}");
+        if !pad {
+            assert!(datagram.len() < 1200, "{} bytes", datagram.len());
+            assert_eq!(
+                kinds,
+                [
+                    (PacketType::Initial, vec![FrameKind::Ack]),
+                    (PacketType::Handshake, vec![FrameKind::Crypto]),
+                ]
+            );
+            continue;
+        }
+        assert_eq!(datagram.len(), 1232, "the send size");
+        assert_eq!(
+            kinds,
+            [
+                (PacketType::Initial, vec![FrameKind::Ack]),
+                (
+                    PacketType::Handshake,
+                    vec![FrameKind::Crypto, FrameKind::Padding]
+                ),
+            ]
+        );
+        // The padding is in the last packet, which is in flight for its CRYPTO data.
+        let initial_len = packets(datagram)[0].1.len();
+        let record = server
+            .recovery
+            .space(Space::Handshake)
+            .get(pn)
+            .expect("the Handshake packet is recorded");
+        assert!(
+            record.flags.contains(SentFlags::IN_FLIGHT),
+            "{:?}",
+            record.flags
+        );
+        assert_eq!(usize::from(record.size), 1232 - initial_len);
+    }
+}
+
+/// Returns the offset and length of every CRYPTO frame in a datagram `conn` sent, with its
+/// packet type.
+fn crypto_ranges(conn: &Connection, datagram: &[u8]) -> Vec<(PacketType, u64, usize)> {
+    open_own(conn, datagram)
+        .into_iter()
+        .flat_map(|(ty, plaintext)| {
+            Frames::new(&plaintext)
+                .filter_map(|frame| match frame.unwrap() {
+                    Frame::Crypto { offset, data } => Some((ty, offset.into_inner(), data.len())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn with_the_setting_a_closing_servers_initial_close_stays_unpadded() {
+    let lens: Vec<usize> = [false, true]
+        .into_iter()
+        .map(|pad| {
+            let setup = Setup {
+                server_transport: padding_of(AmplificationCredit::PerPacket { datagrams: 5 }, pad),
+                ..Setup::default()
+            };
+            let Accepted {
+                now, mut server, ..
+            } = accepted(&setup);
+            send_first_flight(&mut server, now);
+            server.close(now, AppCode(VarInt::from_u32(1)), Bytes::new());
+            let (datagrams, _) = flight(&mut server, now);
+            let closes: Vec<&Vec<u8>> = datagrams
+                .iter()
+                .filter(|datagram| packet_types(datagram).contains(&PacketType::Initial))
+                .collect();
+            assert_eq!(closes.len(), 1, "pad {pad}");
+            let opened = frame_kinds(&server, closes[0]);
+            let (ty, kinds) = &opened[0];
+            assert_eq!(*ty, PacketType::Initial, "pad {pad}");
+            assert!(
+                kinds.contains(&FrameKind::ConnectionClose),
+                "pad {pad}: {kinds:?}"
+            );
+            closes[0].len()
+        })
+        .collect();
+    // As mvfst does, a server does not pad its Initial CONNECTION_CLOSE.
+    assert_eq!(lens[1], lens[0], "with the setting and without");
+    assert!(lens[1] < 1200, "{} bytes", lens[1]);
+}
+
+#[cfg(feature = "aws-lc-rs")]
+#[test]
+fn with_the_setting_a_split_client_hello_still_gets_its_whole_flight() {
+    for pad in [false, true] {
+        let setup = Setup {
+            pq: true,
+            server_transport: padding_of(AmplificationCredit::PerPacket { datagrams: 5 }, pad),
+            ..Setup::default()
+        };
+        let mut rest = None;
+        let Accepted {
+            now, mut server, ..
+        } = accepted_from(&setup, |mut sent| {
+            assert_eq!(sent.len(), 2, "a ClientHello in two datagrams");
+            rest = sent.pop().map(|datagram| datagram.data);
+            sent.remove(0).data
+        });
+        let (datagrams, _) = flight(&mut server, now);
+        assert_eq!(
+            datagrams.len(),
+            1,
+            "pad {pad}: the ACK of the first datagram"
+        );
+        let ack = &datagrams[0];
+        let kinds = frame_kinds(&server, ack);
+        if pad {
+            assert_eq!(ack.len(), 1232, "the send size");
+            assert_eq!(
+                kinds,
+                [(
+                    PacketType::Initial,
+                    vec![FrameKind::Ack, FrameKind::Padding]
+                )]
+            );
+        } else {
+            assert!(ack.len() < 100, "{} bytes", ack.len());
+            assert_eq!(kinds, [(PacketType::Initial, vec![FrameKind::Ack])]);
+        }
+        deliver(&mut server, now, client_addr(), rest.take().unwrap());
+        let (datagrams, stop) = flight(&mut server, now);
+        assert!(
+            datagrams
+                .iter()
+                .any(|datagram| packet_types(datagram).contains(&PacketType::Handshake)),
+            "pad {pad}: no Handshake flight"
+        );
+        assert_ne!(stop, Stop::Amplification, "pad {pad}");
+        let (more, _) = flight(&mut server, now);
+        assert!(more.is_empty(), "pad {pad}: {} more datagrams", more.len());
+    }
+}
+
+#[test]
+fn one_rtt_sends_do_not_read_whether_ack_only_initials_are_padded() {
+    // The setting decides how a server's ACK-only Initial is padded, so answering a client's
+    // Initial probe reads it.
+    let setup = Setup {
+        server_transport: padding_of(AmplificationCredit::PerPacket { datagrams: 5 }, true),
+        ..Setup::default()
+    };
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = accepted(&setup);
+    send_first_flight(&mut server, now);
+    deliver(
+        &mut server,
+        now,
+        client_addr(),
+        initial_ping(&client, 1, 1252),
+    );
+    padding_reads::reset();
+    let (datagrams, _) = flight(&mut server, now);
+    assert_eq!(datagrams.len(), 1);
+    assert_eq!(datagrams[0].len(), 1232, "the padded ACK");
+    assert!(
+        padding_reads::read() > 0,
+        "the ACK-only Initial was sized and built without reading the setting"
+    );
+
+    // Both sides have the setting. Once the handshake is confirmed, the server sends 128 KiB,
+    // more than 100 datagrams, and the client acknowledges them, all in 1-RTT packets.
+    let transport = TransportConfig::builder()
+        .initial_window(64)
+        .pad_ack_only_initials(true)
+        .build()
+        .unwrap();
+    let (_, mut pair) = handshake(Setup::default().transport(transport).pair());
+    pair.run(pair.now + LIMIT);
+    let (client_from, server_from) = (pair.client.sent.len(), pair.server.sent.len());
+    let server = pair.server.conn_mut();
+    let len = 64 * 1024;
+    for _ in 0..2 {
+        let id = server.open_stream(Dir::Uni, ORDER).unwrap();
+        let mut bytes = Bytes::from(pattern(len));
+        assert_eq!(server.stream(id).unwrap().send(&mut bytes), Ok(len));
+    }
+    padding_reads::reset();
+    pair.run(pair.now + LIMIT);
+    let reads = padding_reads::read();
+    let (client_sent, server_sent) = (
+        &pair.client.sent[client_from..],
+        &pair.server.sent[server_from..],
+    );
+    assert!(
+        server_sent.len() >= 100,
+        "the server sent {} datagrams",
+        server_sent.len()
+    );
+    assert!(!client_sent.is_empty(), "the client sent no ACK");
+    for (_, datagram) in client_sent.iter().chain(server_sent) {
+        assert_eq!(packet_types(&datagram.data), [PacketType::OneRtt]);
+    }
+    assert_eq!(
+        reads,
+        0,
+        "reads of the setting while the server sent {} datagrams and the client {}",
+        server_sent.len(),
+        client_sent.len()
+    );
 }
 
 /// Returns a server, its client and the instant, once the server's first flight has filled its

@@ -30,15 +30,15 @@
 //! Scheduled's current candidate does if the admission table lets it; otherwise a full scan runs.
 //! Debug builds check that a full scan finds the same start.
 //!
-//! The datagram is bounded by the path's anti-amplification credit before validation, so every
-//! byte sent is charged. A client pads every datagram carrying an Initial packet, and a server
-//! every datagram carrying an ack-eliciting one, to the send size within the slot and the credit,
-//! and to at least 1,200 bytes as RFC 9000 requires, with PADDING in the datagram's last packet;
-//! earlier packets leave room for the later ones. An open server's datagram is the exception: an
-//! Initial or Handshake packet with CRYPTO data to send leaves no room, and a packet of a later
-//! space joins only if the packets ahead of it took all the CRYPTO data of the earlier spaces,
-//! since a client cannot open such a packet until it has processed that data, and may drop it
-//! (RFC 9001).
+//! The datagram is bounded by the path's anti-amplification credit before validation, so every byte
+//! sent is charged. A client pads every datagram carrying an Initial packet, and a server every
+//! datagram carrying an ack-eliciting one, or, with the setting to pad ACK-only Initials, every one
+//! while it is open, to the send size within the slot and the credit, and to at least 1,200 bytes
+//! as RFC 9000 requires, with PADDING in the datagram's last packet; earlier packets leave room for
+//! the later ones. An open server's datagram is the exception: an Initial or Handshake packet with
+//! CRYPTO data to send leaves no room, and a packet of a later space joins only if the packets
+//! ahead of it took all the CRYPTO data of the earlier spaces, since a client cannot open such a
+//! packet until it has processed that data, and may drop it (RFC 9001).
 //!
 //! A server configured to hold at its write keys builds nothing from their install until the
 //! application releases it, unless it closes first.
@@ -891,7 +891,8 @@ impl<P: Prioritizer> Connection<P> {
         joins: &JoinLimits,
     ) -> Gate {
         let gate = self.join_gate(cx.space, self.credit_of(cx.path), joins);
-        let datagram_size = if full_size(self.side, cx.space, cand.class) {
+        let pad_ack_only = cx.space == Space::Initial && self.pads_ack_only_initials();
+        let datagram_size = if full_size(self.side, cx.space, cand.class, pad_ack_only) {
             u64::from(MIN_DATAGRAM)
         } else if gate.credit == u64::MAX || may_start(cand.class, &gate) == Start::Never {
             0
@@ -1066,6 +1067,16 @@ impl<P: Prioritizer> Connection<P> {
         self.room_with_dcid(start.space, start.dcid.len(), min_len) as u64
     }
 
+    /// Returns whether the connection pads a datagram carrying an ACK-only Initial packet as it
+    /// pads one with an ack-eliciting Initial: an open server configured to.
+    fn pads_ack_only_initials(&self) -> bool {
+        #[cfg(test)]
+        padding_reads::count();
+        self.side == Side::Server
+            && self.config.pad_ack_only_initials()
+            && self.state == State::Open
+    }
+
     /// Returns whether `space` has CRYPTO data to send that goes ahead of every packet of a later
     /// space: an open server's Initial or Handshake data.
     fn crypto_goes_first(&self, space: Space) -> bool {
@@ -1109,6 +1120,10 @@ impl<P: Prioritizer> Connection<P> {
         let mut pos = 0;
         let mut carries_initial = false;
         let mut eliciting_initial = false;
+        let side = self.side;
+        // Only a datagram that starts with an Initial packet carries one: joiners come from later
+        // spaces.
+        let pad_ack_only = start.space == Space::Initial && self.pads_ack_only_initials();
         for space in Space::ALL {
             if space != start.space && plan[space.index()].is_none() {
                 continue;
@@ -1128,9 +1143,8 @@ impl<P: Prioritizer> Connection<P> {
             let pn_len = packet_number_len(pn, sent.largest_acked());
             let header = self.header_spec(space, start.dcid);
             let gate = self.join_gate(space, room as u64, joins);
-            let side = self.side;
             let admit = move |class: Class| {
-                let forces = full_size(side, space, class);
+                let forces = full_size(side, space, class, pad_ack_only);
                 let gate = Gate {
                     datagram_size: if forces { u64::from(MIN_DATAGRAM) } else { 0 },
                     ..gate
@@ -1174,15 +1188,18 @@ impl<P: Prioritizer> Connection<P> {
             });
             let last = plan[space.index() + 1..].iter().all(Option::is_none);
             let initial_here = space == Space::Initial;
-            let needs_full = match side {
+            let required = match side {
                 Side::Client => carries_initial || initial_here,
                 Side::Server => eliciting_initial || (initial_here && w.is_ack_eliciting()),
             };
+            let parity = pad_ack_only && (carries_initial || initial_here);
             // RFC 9000 requires these datagrams to be at least 1,200 bytes. They are filled as
-            // mvfst fills them: up to the send size, within the slot and the path's credit.
+            // mvfst fills them: up to the send size, within the slot and the path's credit. As in
+            // mvfst, padding that the RFC does not require does not by itself put a packet in
+            // flight.
             let mut padded = false;
-            if last && needs_full && (pos > 0 || !w.is_empty()) {
-                padded = fill_datagram(&mut w, room, pos);
+            if last && (required || parity) && (pos > 0 || !w.is_empty()) {
+                padded = fill_datagram(&mut w, room, pos) && required;
             }
             // A datagram with Path frames is filled too, but only if the credit allows 1,200 bytes.
             if last && packet.path && !padded && end >= usize::from(MIN_DATAGRAM) {
@@ -1704,10 +1721,11 @@ fn fill_datagram(w: &mut PacketWriter<'_>, room: usize, pos: usize) -> bool {
 }
 
 /// Returns whether a datagram carrying `class` in `space` must reach 1,200 bytes: a client's
-/// datagram with any Initial packet, and an ack-eliciting Initial from either side (RFC 9000).
-fn full_size(side: Side, space: Space, class: Class) -> bool {
+/// datagram with any Initial packet, and an ack-eliciting Initial from either side (RFC 9000),
+/// and, with `pad_ack_only`, a server's other Initial packets, as mvfst pads them.
+fn full_size(side: Side, space: Space, class: Class, pad_ack_only: bool) -> bool {
     let ack_eliciting = !matches!(class, Class::Piggyback | Class::AckOnly | Class::Response);
-    space == Space::Initial && (side == Side::Client || ack_eliciting)
+    space == Space::Initial && (side == Side::Client || pad_ack_only || ack_eliciting)
 }
 
 /// Counts the full scans for a datagram's start, the calls of `Connection::scan`, kept per thread
@@ -1740,6 +1758,33 @@ mod full_scans {
     #[cfg(debug_assertions)]
     pub(super) fn restore(count: u64) {
         COUNT.set(count);
+    }
+}
+
+/// Counts the reads of whether ACK-only server Initials are padded, the calls of
+/// `Connection::pads_ack_only_initials`, kept per thread in tests: a test resets the count, runs
+/// an operation and reads how many times it read the setting.
+#[cfg(test)]
+pub(super) mod padding_reads {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Sets the count of this thread to zero.
+    pub(in crate::connection) fn reset() {
+        COUNT.set(0);
+    }
+
+    /// Returns the count of this thread.
+    pub(in crate::connection) fn read() -> u64 {
+        COUNT.get()
+    }
+
+    /// Counts one read on this thread.
+    pub(super) fn count() {
+        COUNT.set(COUNT.get() + 1);
     }
 }
 

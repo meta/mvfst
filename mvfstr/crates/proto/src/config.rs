@@ -508,8 +508,9 @@ pub enum AlpnPolicy {
 /// The size of the datagrams a connection sends, 1,200 to 65,527 bytes. Path MTU discovery is not
 /// supported, so mvfstr does not check that the path carries the size. A datagram that a server
 /// sends with an ack-eliciting Initial packet, that a client sends with any Initial packet, or that
-/// carries a path frame is padded to the size in effect, as mvfst pads them, within the backend's
-/// largest datagram and the path's anti-amplification limit.
+/// carries a path frame, and, with [`TransportConfigBuilder::pad_ack_only_initials`], one a server
+/// sends with any Initial packet, is padded to the size in effect, as mvfst pads them, within the
+/// backend's largest datagram and the path's anti-amplification limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DatagramSize {
     /// Datagrams of up to this many bytes from the first, whatever the peer advertises, as mvfst
@@ -734,6 +735,7 @@ pub struct TransportConfig {
     reset_after_end: bool,
     hold_at_write_keys: bool,
     drain_after_idle_timeout: bool,
+    pad_ack_only_initials: bool,
     receive_timestamps: ReceiveTimestamps,
 }
 
@@ -802,6 +804,7 @@ impl Default for TransportConfig {
             reset_after_end: false,
             hold_at_write_keys: false,
             drain_after_idle_timeout: false,
+            pad_ack_only_initials: false,
             receive_timestamps: ReceiveTimestamps::default(),
         }
     }
@@ -1091,6 +1094,12 @@ impl TransportConfig {
     /// Returns whether a connection keeps a draining period of three PTOs after its idle timeout.
     pub fn drain_after_idle_timeout(&self) -> bool {
         self.drain_after_idle_timeout
+    }
+
+    /// Returns whether a server pads a datagram carrying an ACK-only Initial packet as it pads one
+    /// with an ack-eliciting Initial.
+    pub fn pad_ack_only_initials(&self) -> bool {
+        self.pad_ack_only_initials
     }
 
     /// Returns the ACK receive timestamps and extended ACK features a connection advertises.
@@ -1473,6 +1482,19 @@ impl TransportConfigBuilder {
     /// late packet draws a stateless reset.
     pub fn drain_after_idle_timeout(mut self, drain: bool) -> Self {
         self.config.drain_after_idle_timeout = drain;
+        self
+    }
+
+    /// Sets whether a server that is not closing pads every datagram carrying an Initial packet,
+    /// ACK-only ones included, as mvfst pads every Initial packet it sends: to the send size,
+    /// within the backend's largest datagram and the path's anti-amplification credit, and to at
+    /// least 1,200 bytes. Such a datagram waits for 1,200 bytes of credit, and the padding does not
+    /// by itself put a packet in flight. A CONNECTION_CLOSE in an Initial packet is not padded,
+    /// and a client ignores the setting, as it pads every datagram with an Initial packet. Default
+    /// off: as RFC 9000 requires, a server pads only datagrams carrying an ack-eliciting Initial
+    /// packet.
+    pub fn pad_ack_only_initials(mut self, pad: bool) -> Self {
+        self.config.pad_ack_only_initials = pad;
         self
     }
 
@@ -2139,6 +2161,7 @@ mod tests {
         assert!(!config.reset_after_end());
         assert!(!config.hold_at_write_keys());
         assert!(!config.drain_after_idle_timeout());
+        assert!(!config.pad_ack_only_initials());
     }
 
     #[test]
@@ -2189,6 +2212,7 @@ mod tests {
             .reset_after_end(true)
             .hold_at_write_keys(true)
             .drain_after_idle_timeout(true)
+            .pad_ack_only_initials(true)
             .build()
             .unwrap();
         assert_eq!(config.max_data(), 3 << 20);
@@ -2237,6 +2261,7 @@ mod tests {
         assert!(config.reset_after_end());
         assert!(config.hold_at_write_keys());
         assert!(config.drain_after_idle_timeout());
+        assert!(config.pad_ack_only_initials());
     }
 
     #[test]
