@@ -10193,6 +10193,19 @@ fn a_paced_attempt_requeued_on_a_full_batch_is_flushed_on_its_own_socket_before_
         addr
     });
     let _link = relay.expect("the client connects through the relay");
+    // The pacer is idle once the interval of the client's last handshake datagram has passed:
+    // one 12.5th of the first RTT sample, less than a tenth of the smoothed RTT the handshake
+    // left. A late first answer from the server stretches that sample far past the link's.
+    let (_, srtt) = tx_record::<Bulk, _>(&harness.client, || {
+        with_backend_handle::<Bulk, Gated, _>(|handle| {
+            handle
+                .conn_stats()
+                .iter()
+                .map(|stats| stats.smoothed_rtt)
+                .max()
+        })
+    });
+    std::thread::sleep(srtt.map_or(Duration::ZERO, |srtt| srtt / 4));
     let requeues = harness.client_stats::<Bulk>().requeues;
     valves.client.clear();
     pair.go();
