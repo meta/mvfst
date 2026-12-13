@@ -379,7 +379,8 @@ pub(crate) struct Delivery {
 /// Applies `run`, of `len` bytes, to `buf` as [`SendBuffer::on_ack_run`] does, and stages the
 /// stream tap's records of it in `stage` under its bits: under [`mask::STREAM_PROGRESS`], the
 /// bytes it credits to [`SendBuffer::retx_acked`] and the stream's StreamProgress values after it;
-/// under [`mask::VERBOSE`], a StreamAck record per interval it newly delivered.
+/// under [`mask::VERBOSE`], a StreamAck record per interval it newly delivered, the last with
+/// [`stream::FIN`] when the run newly acknowledges the FIN and that record ends at it.
 #[inline(never)]
 fn staged_ack(buf: &mut SendBuffer, run: &Delivery, len: usize, stage: &mut StreamStage) {
     let credit = run.retx && !run.after_loss && stage.mask & mask::STREAM_PROGRESS != 0;
@@ -399,10 +400,12 @@ fn staged_ack(buf: &mut SendBuffer, run: &Delivery, len: usize, stage: &mut Stre
             flags,
             ..StreamAck::default()
         };
+        let fin_newly = run.fin && !buf.fin_acked();
         let mut newly = |interval: Range<u64>| stage.newly_delivered(record, interval);
         buf.on_ack_run(run.offset, len, run.fin, credit, Some(&mut newly));
-        if run.fin
+        if fin_newly
             && let Some(last) = stage.acks.get_mut(first..).and_then(<[_]>::last_mut)
+            && last.offset + u64::from(last.len) == run.offset + run.len
         {
             last.flags |= stream::FIN;
         }

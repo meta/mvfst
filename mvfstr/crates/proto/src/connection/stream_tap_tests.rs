@@ -563,6 +563,337 @@ fn one_ack_frame_acknowledging_an_original_and_its_retransmission_credits_none()
     }
 }
 
+/// Returns the STREAM frames of the server's 1-RTT packet `pn` as `(offset, len, fin, retx)`.
+fn stream_frame_facts(scene: &Scene, pn: u64) -> Vec<(u64, u16, bool, bool)> {
+    let sent = scene.server().recovery.space(Space::Data);
+    sent.get(pn)
+        .expect("a packet in the record")
+        .frames()
+        .filter_map(|frame| match *frame {
+            SentFrame::Stream {
+                offset,
+                len,
+                fin,
+                retx,
+                ..
+            } => Some((offset, len, fin, retx)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Returns the intervals of stream `id`'s StreamAck records in each StreamAck group of `tap` from
+/// group `from` on, leaving out the groups with no record of `id`.
+fn stream_acks(tap: &TapBuf, id: StreamId, from: usize) -> Vec<Vec<(u64, u16, u64, u8)>> {
+    records_of::<StreamAck>(tap)[from..]
+        .iter()
+        .map(|group| {
+            let of: Vec<StreamAck> = group
+                .iter()
+                .filter(|ack| ack.id == id.into_inner())
+                .copied()
+                .collect();
+            intervals(&of)
+        })
+        .filter(|of| !of.is_empty())
+        .collect()
+}
+
+/// Returns stream `id`'s record in the last StreamProgress group of `tap`.
+fn last_progress(tap: &TapBuf, id: StreamId) -> StreamProgress {
+    *progress_groups(tap)
+        .last()
+        .expect("a StreamProgress group")
+        .iter()
+        .find(|record| record.id == id.into_inner())
+        .expect("a record of the stream")
+}
+
+/// Has `scene`'s server end stream `id`, whose bytes are all sent, and make one attempt at the
+/// current time, which sends the FIN alone. Returns its packet number.
+fn send_fin(scene: &mut Scene, id: StreamId) -> u64 {
+    let server = scene.pair.server.conn_mut();
+    server.stream(id).unwrap().finish().unwrap();
+    let sent = scene.flush();
+    assert_eq!(sent.len(), 1, "one packet");
+    let end = scene.server().stream_send_buf(id).unwrap().sent_end();
+    assert_eq!(stream_frame_facts(scene, sent[0]), [(end, 0, true, false)]);
+    sent[0]
+}
+
+/// Has `scene`'s server send four packets of 100 B on a new stream, a millisecond apart, then
+/// acknowledges them in one ACK frame, so that the packet threshold declares the packets in flight
+/// before them lost.
+fn lose_earlier(scene: &mut Scene) {
+    let other = scene
+        .pair
+        .server
+        .conn_mut()
+        .open_stream(Dir::Uni, ORDER)
+        .unwrap();
+    let pns: Vec<u64> = (0..4)
+        .map(|_| {
+            scene.advance(MS);
+            let pns = send_on(scene, other, 100, false);
+            assert_eq!(pns.start(), pns.end(), "one packet");
+            *pns.start()
+        })
+        .collect();
+    scene.advance(MS);
+    scene.ack(&[pns[0]..=pns[3]], 0);
+}
+
+/// Has `scene`'s server make one attempt at the current time without new data, building datagrams
+/// of at most `max_datagram` bytes. Returns the 1-RTT packet numbers it sent.
+fn flush_within(scene: &mut Scene, max_datagram: u16) -> Vec<u64> {
+    let first = scene.server().recovery.space(Space::Data).next_pn();
+    let mut limits = scene.pair.limits();
+    limits.max_datagram = max_datagram;
+    let (conn, tap) = split(&mut scene.pair.server);
+    let mut sink = VecSink::new(1500);
+    conn.poll_transmit(&limits, &mut sink, &mut InlineSealer, Some(tap));
+    (first..scene.server().recovery.space(Space::Data).next_pn()).collect()
+}
+
+#[test]
+fn a_late_original_under_a_retransmission_that_delivered_the_fin_carries_no_fin() {
+    // The frame 0..150 with the FIN is lost and goes again in two packets, about 0..100 and
+    // 100..150 with the FIN. An ACK of the second delivers 100..150 and the FIN; a later ACK of
+    // the original newly delivers only 0..100, which ends below the FIN, acknowledged before.
+    let mut scene = Scene::new(VERBOSE);
+    let id = scene.stream;
+    scene.advance(MS);
+    let pns = send_on(&mut scene, id, 150, true);
+    assert_eq!(pns.start(), pns.end(), "one packet");
+    let original = *pns.start();
+    assert_eq!(
+        stream_frame_facts(&scene, original),
+        [(0, 150, true, false)]
+    );
+    lose_earlier(&mut scene);
+    assert!(
+        scene.server().stream_send_buf(id).unwrap().has_lost(),
+        "the original was declared lost"
+    );
+    // Datagrams 55 B smaller than the original's leave the first piece about 100 B.
+    let size = scene
+        .server()
+        .recovery
+        .space(Space::Data)
+        .get(original)
+        .unwrap()
+        .size;
+    let resent = flush_within(&mut scene, size - 55);
+    assert_eq!(resent.len(), 2, "the bytes go again in two packets");
+    let first = stream_frame_facts(&scene, resent[0]);
+    let &[(0, cut, false, true)] = first.as_slice() else {
+        panic!("the first piece: {first:?}");
+    };
+    assert!((90..110).contains(&cut), "{first:?}");
+    let rest = 150 - cut;
+    assert_eq!(
+        stream_frame_facts(&scene, resent[1]),
+        [(u64::from(cut), rest, true, true)]
+    );
+
+    let from = records_of::<StreamAck>(scene.tap()).len();
+    scene.advance(MS);
+    scene.ack(&[resent[1]..=resent[1]], 0);
+    scene.advance(MS);
+    scene.ack(&[original..=original], 0);
+    assert_eq!(
+        stream_acks(scene.tap(), id, from),
+        [
+            vec![(u64::from(cut), rest, resent[1], stream::RETX | stream::FIN)],
+            vec![(0, cut, original, stream::AFTER_LOSS)],
+        ],
+        "the FIN once, on the record that ends at it"
+    );
+}
+
+#[test]
+fn a_fin_newly_acknowledged_by_a_run_whose_new_bytes_end_below_it_is_on_no_ack_record() {
+    // 0..100 and 100..200 go in two packets and the FIN alone in a third. All three are lost and
+    // go again as 0..200 with the FIN. A late ACK of 100..200 comes first; the retransmission's
+    // ACK then acknowledges the FIN, but its new bytes, 0..100, end below it.
+    let mut scene = Scene::new(VERBOSE);
+    let id = scene.stream;
+    let sent = sends(&mut scene, &[100, 100]);
+    scene.advance(MS);
+    send_fin(&mut scene, id);
+    lose_earlier(&mut scene);
+    let resent = scene.flush();
+    assert_eq!(
+        resent.len(),
+        1,
+        "the lost bytes and FIN go again in one packet"
+    );
+    let frames = stream_frame_facts(&scene, resent[0]);
+    assert_eq!(
+        frames
+            .last()
+            .map(|&(offset, len, fin, _)| (offset + u64::from(len), fin)),
+        Some((200, true)),
+        "{frames:?}"
+    );
+    assert_eq!(frames[0].0, 0, "{frames:?}");
+
+    let from = records_of::<StreamAck>(scene.tap()).len();
+    scene.advance(MS);
+    scene.ack(&[sent[1]..=sent[1]], 0);
+    assert_eq!(
+        last_progress(scene.tap(), id).flags & progress::FIN_ACKED,
+        0,
+        "the FIN not acknowledged yet"
+    );
+    scene.advance(MS);
+    scene.ack(&[resent[0]..=resent[0]], 0);
+    assert_eq!(
+        last_progress(scene.tap(), id).flags & progress::FIN_ACKED,
+        progress::FIN_ACKED,
+        "the retransmission acknowledged the FIN"
+    );
+    assert_eq!(
+        stream_acks(scene.tap(), id, from),
+        [
+            vec![(100, 100, sent[1], stream::AFTER_LOSS)],
+            vec![(0, 100, resent[0], stream::RETX)],
+        ],
+        "no record ends at the FIN"
+    );
+}
+
+#[test]
+fn a_fin_acknowledged_before_its_bytes_leaves_their_record_without_it() {
+    // 0..100 goes, then the FIN alone; both are lost and go again as 0..100 with the FIN. A late
+    // ACK of the FIN alone comes first, then the retransmission's ACK, whose run reaches the FIN
+    // but acknowledges it a second time.
+    let mut scene = Scene::new(VERBOSE);
+    let id = scene.stream;
+    let data = sends(&mut scene, &[100])[0];
+    assert_eq!(stream_frame_facts(&scene, data), [(0, 100, false, false)]);
+    scene.advance(MS);
+    let fin = send_fin(&mut scene, id);
+    lose_earlier(&mut scene);
+    let resent = scene.flush();
+    assert_eq!(
+        resent.len(),
+        1,
+        "the lost bytes and FIN go again in one packet"
+    );
+    assert_eq!(
+        stream_frame_facts(&scene, resent[0]),
+        [(0, 100, true, true)]
+    );
+
+    let from = records_of::<StreamAck>(scene.tap()).len();
+    scene.advance(MS);
+    scene.ack(&[fin..=fin], 0);
+    assert_eq!(
+        last_progress(scene.tap(), id).flags & progress::FIN_ACKED,
+        progress::FIN_ACKED,
+        "the FIN acknowledged alone"
+    );
+    scene.advance(MS);
+    scene.ack(&[resent[0]..=resent[0]], 0);
+    assert_eq!(
+        stream_acks(scene.tap(), id, from),
+        [vec![(0, 100, resent[0], stream::RETX)]],
+        "the data record has no FIN"
+    );
+}
+
+#[test]
+fn a_fin_acknowledged_alone_gets_no_ack_record_and_shows_in_progress() {
+    let mut scene = Scene::new(VERBOSE);
+    let id = scene.stream;
+    let data = sends(&mut scene, &[100])[0];
+    scene.advance(MS);
+    scene.ack(&[data..=data], 0);
+    scene.advance(MS);
+    let fin = send_fin(&mut scene, id);
+
+    let acks = of_kind(scene.tap(), kind::STREAM_ACK).len();
+    let progress = progress_groups(scene.tap()).len();
+    scene.advance(MS);
+    scene.ack(&[fin..=fin], 0);
+    assert_eq!(
+        of_kind(scene.tap(), kind::STREAM_ACK).len(),
+        acks,
+        "no StreamAck record, so no group"
+    );
+    let groups = progress_groups(scene.tap());
+    assert_eq!(
+        groups.len(),
+        progress + 1,
+        "the frame's StreamProgress group"
+    );
+    let record = last_progress(scene.tap(), id);
+    assert_eq!(
+        (record.acked_end, record.flags & progress::FIN_ACKED),
+        (100, progress::FIN_ACKED),
+        "{record:?}"
+    );
+}
+
+#[test]
+fn a_fin_acknowledged_with_the_bytes_that_reach_it_is_on_their_last_record() {
+    // One frame with the bytes and the FIN.
+    let mut scene = Scene::new(VERBOSE);
+    let id = scene.stream;
+    scene.advance(MS);
+    let pn = *send_on(&mut scene, id, 100, true).start();
+    scene.advance(MS);
+    scene.ack(&[pn..=pn], 0);
+    assert_eq!(
+        stream_acks(scene.tap(), id, 0),
+        [vec![(0, 100, pn, stream::FIN)]],
+        "one frame"
+    );
+
+    // The bytes, then the FIN alone, in two packets that one ACK frame acknowledges: one run.
+    let mut scene = Scene::new(VERBOSE);
+    let id = scene.stream;
+    let data = sends(&mut scene, &[100])[0];
+    scene.advance(MS);
+    let fin = send_fin(&mut scene, id);
+    scene.advance(MS);
+    scene.ack(&[data..=fin], 0);
+    assert_eq!(
+        stream_acks(scene.tap(), id, 0),
+        [vec![(0, 100, data, stream::FIN)]],
+        "the FIN alone after its bytes"
+    );
+
+    // A frame with the FIN is lost and goes again: the late original's ACK, or the
+    // retransmission's, delivers every byte and the FIN.
+    for late in [true, false] {
+        let mut scene = Scene::new(VERBOSE);
+        let id = scene.stream;
+        scene.advance(MS);
+        let original = *send_on(&mut scene, id, 100, true).start();
+        lose_earlier(&mut scene);
+        let resent = scene.flush();
+        assert_eq!(
+            stream_frame_facts(&scene, resent[0]),
+            [(0, 100, true, true)]
+        );
+        let from = records_of::<StreamAck>(scene.tap()).len();
+        scene.advance(MS);
+        let (pn, flags) = if late {
+            (original, stream::AFTER_LOSS)
+        } else {
+            (resent[0], stream::RETX)
+        };
+        scene.ack(&[pn..=pn], 0);
+        assert_eq!(
+            stream_acks(scene.tap(), id, from),
+            [vec![(0, 100, pn, flags | stream::FIN)]],
+            "the late original {late}"
+        );
+    }
+}
+
 /// The base, send, VERBOSE and TxSummary bits.
 const SUMMARY: u16 = mask::BASE | mask::SENT | mask::VERBOSE | mask::TX_SUMMARY;
 

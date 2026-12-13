@@ -2002,6 +2002,13 @@ struct StreamBook {
     progress: Option<StreamProgress>,
     /// Its `retx_acked` by the last StreamProgress record, or the last gap's snapshot.
     retx_acked: u64,
+    /// Its final size, from the StreamTx record of a frame with the FIN.
+    final_size: Option<u64>,
+    /// Whether its last StreamProgress record says the FIN is acknowledged; `None` from a gap
+    /// until the next record.
+    fin_acked: Option<bool>,
+    /// Its StreamAck records with the FIN.
+    fins: usize,
 }
 
 impl StreamBook {
@@ -2011,6 +2018,9 @@ impl StreamBook {
             delivered: Ranges::default(),
             progress: None,
             retx_acked: 0,
+            final_size: None,
+            fin_acked: Some(false),
+            fins: 0,
         }
     }
 }
@@ -2221,6 +2231,7 @@ impl Ledger {
             book.delivered = delivered;
             book.progress = None;
             book.retx_acked = retx_acked;
+            book.fin_acked = None;
         }
         self.sent_count = 0;
         self.unsummarized = 0;
@@ -2308,6 +2319,16 @@ impl Ledger {
             self.sent.contains_key(&(data, record.pn)),
             "a StreamTx record of a packet without a Sent record: {record:?}"
         );
+        if record.flags & stream::FIN != 0
+            && let Some(book) = self.streams.get_mut(&record.id)
+        {
+            let size = record.offset + u64::from(record.len);
+            assert!(
+                book.final_size.is_none_or(|known| known == size),
+                "a FIN at another final size: {record:?}"
+            );
+            book.final_size = Some(size);
+        }
         self.tx.entry(record.pn).or_default().push(record);
     }
 
@@ -2552,6 +2573,9 @@ impl Ledger {
             book.retx_acked = record.retx_acked;
             book.progress = Some(*record);
         }
+        if self.mask & STREAMS == STREAMS {
+            self.check_fins(&frame, &kinds, known);
+        }
         if let Some(oracle) = oracle {
             assert_eq!(
                 fresh, oracle.fresh,
@@ -2562,6 +2586,75 @@ impl Ledger {
             }
             self.same_frame += usize::from(oracle.same_frame);
         }
+    }
+
+    /// Checks the FIN bits of `frame`'s StreamAck records by the rule. A record carries the FIN
+    /// only if it ends at its stream's final size, in the ACK frame that newly acknowledges the
+    /// FIN, so at most one record of a stream does. When `known`, the frame newly acknowledges the
+    /// FIN, and every frame of the stream that ends at the final size in its acknowledged packets
+    /// (the keys of `acked`) has bytes and the FIN, the first run with the FIN is also the first
+    /// to deliver the last byte, so the record that ends at the final size, if any, carries it.
+    fn check_fins(&mut self, frame: &FrameBook, acked: &BTreeMap<u64, u8>, known: bool) {
+        for record in &frame.progress {
+            let book = self
+                .streams
+                .get_mut(&record.id)
+                .unwrap_or_else(|| panic!("a StreamProgress record of another stream: {record:?}"));
+            let acked_now = record.flags & progress::FIN_ACKED != 0;
+            let fin_newly = book.fin_acked.map(|before| acked_now && !before);
+            let acks = || frame.acks.iter().filter(|ack| ack.id == record.id);
+            for ack in acks().filter(|ack| ack.flags & stream::FIN != 0) {
+                book.fins += 1;
+                assert_eq!(
+                    book.fins, 1,
+                    "a second StreamAck record with the FIN: {ack:?}"
+                );
+                assert!(
+                    acked_now,
+                    "a StreamAck FIN of a FIN not acknowledged: {ack:?}"
+                );
+                assert_ne!(
+                    fin_newly,
+                    Some(false),
+                    "a StreamAck FIN of a FIN acknowledged before: {ack:?}"
+                );
+                match book.final_size {
+                    Some(size) => assert_eq!(
+                        ack.offset + u64::from(ack.len),
+                        size,
+                        "a StreamAck FIN on a record that ends below the final size: {ack:?}"
+                    ),
+                    None => assert!(
+                        self.gaps > 0,
+                        "a StreamAck FIN before its StreamTx: {ack:?}"
+                    ),
+                }
+            }
+            if known
+                && fin_newly == Some(true)
+                && let Some(size) = book.final_size
+                && let Some(last) = acks().find(|ack| ack.offset + u64::from(ack.len) == size)
+            {
+                let whole = acked
+                    .keys()
+                    .flat_map(|pn| self.tx.get(pn).into_iter().flatten())
+                    .filter(|tx| tx.id == record.id && tx.offset + u64::from(tx.len) == size)
+                    .all(|tx| tx.len > 0 && tx.flags & stream::FIN != 0);
+                if whole {
+                    assert_ne!(
+                        last.flags & stream::FIN,
+                        0,
+                        "the record that delivered the FIN's last bytes with it: {last:?}"
+                    );
+                }
+            }
+            book.fin_acked = Some(acked_now);
+        }
+    }
+
+    /// Returns the StreamAck records with the FIN of the suite's streams.
+    fn fins(&self) -> usize {
+        self.streams.values().map(|book| book.fins).sum()
     }
 
     fn outcome(&mut self, space: u8, pn: u64, o: &Outcome) {
@@ -3001,6 +3094,13 @@ fn loss_and_reordering(mask: u16) {
         "a late ACK of a lost packet"
     );
     assert!(suite.pair.to_server.reordered() > 0, "a reordered ACK");
+    if mask & mask::VERBOSE != 0 {
+        assert_eq!(
+            suite.server().fins(),
+            1,
+            "the stream's FIN on one StreamAck record"
+        );
+    }
 
     // With a wider jitter on the server's packets, an original declared lost can arrive just
     // before its retransmission, and one ACK frame then newly acknowledges the retransmission and

@@ -216,8 +216,12 @@ pub mod progress {
 
 /// The bits of [`StreamTx::flags`] and [`StreamAck::flags`].
 pub mod stream {
-    /// StreamTx: the frame carried the FIN. StreamAck: the run reached the FIN; only its last
-    /// record carries the bit.
+    /// StreamTx: the frame carried the FIN. StreamAck: the run (adjacent frames of the stream with
+    /// the same flags that one ACK frame acknowledged) newly acknowledged the FIN, and this record,
+    /// the run's last, ends at the FIN's offset, so a stream has at most one record with the bit.
+    /// A FIN acknowledged in a zero-length frame alone in its run, or under bytes acknowledged
+    /// earlier, gets no StreamAck FIN; StreamProgress's
+    /// [`FIN_ACKED`](super::progress::FIN_ACKED) shows it.
     pub const FIN: u8 = 1 << 0;
     /// The frames had the retransmission bit.
     pub const RETX: u8 = 1 << 1;
