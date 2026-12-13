@@ -1565,6 +1565,35 @@ fn a_dropped_datagram_gives_lost_outcomes_with_the_dropped_flag() {
     }
 }
 
+#[test]
+fn a_threshold_loss_and_its_late_ack_give_outcomes_without_the_dropped_flag() {
+    let mut scene = Scene::new(mask::BASE);
+    let p = send_packets(&mut scene, 5);
+    scene.advance(5 * MS);
+    scene.ack(&[p[1]..=p[4]], 0);
+    scene.advance(MS);
+    scene.ack(&[p[0]..=p[4]], 0);
+    let frames = of_kind(scene.tap(), kind::ACK_FRAME);
+    let [first, late] = frames.as_slice() else {
+        panic!("two ACK frames: {frames:?}");
+    };
+    assert_eq!(
+        decoded_flags(first, p[4]),
+        [
+            (p[1], outcome::ACKED, 0),
+            (p[2], outcome::ACKED, 0),
+            (p[3], outcome::ACKED, 0),
+            (p[4], outcome::ACKED, 0),
+            (p[0], outcome::LOST, 0),
+        ]
+    );
+    assert_eq!(
+        decoded_flags(late, p[4]),
+        [(p[0], outcome::ACKED_AFTER_LOSS, 0)],
+        "a late ACK of a declared loss is not a dropped datagram's"
+    );
+}
+
 /// Runs `f` on `scene` with `buf` as its server's buffer.
 fn sharing<T>(scene: &mut Scene, buf: &mut TapBuf, f: impl FnOnce(&mut Scene) -> T) -> T {
     std::mem::swap(&mut scene.pair.server.tap, buf);

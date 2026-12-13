@@ -42,6 +42,9 @@ impl SentFlags {
     /// The packet went to the alternate path's address, not the current path's: it does not count
     /// in the current path's bytes in flight or for its RTT or congestion controller.
     pub const OFF_PATH: SentFlags = SentFlags(1 << 5);
+    /// The backend reported the packet's datagram dropped. Only a [`SentPacket`] view carries it,
+    /// set by the calls that report such a packet; ring records and Sent records never do.
+    pub(crate) const DROPPED: SentFlags = SentFlags(1 << 6);
 
     /// Returns the empty set of flags.
     pub const fn empty() -> SentFlags {
@@ -447,7 +450,7 @@ pub struct SentPacket<'a> {
     pub pn: u64,
     /// Its size in bytes, QUIC header and AEAD tag included.
     pub size: u16,
-    /// What it carried.
+    /// What it carried, and whether its datagram was dropped ([`SentPacket::dropped`]).
     pub flags: SentFlags,
     /// The connection's datagram sequence number of the datagram that carried it.
     pub tx_seq: u64,
@@ -457,9 +460,6 @@ pub struct SentPacket<'a> {
     /// What its send recorded for delivery-rate sampling, for an on-path in-flight packet sent
     /// while the controller takes rate samples.
     pub snapshot: Option<&'a SendSnapshot>,
-    /// Whether the backend reported its datagram dropped: on the `Lost` event of a dropped
-    /// datagram, and on the `AckedAfterLoss` event of such a packet.
-    pub dropped: bool,
     /// On a `Lost` event of loss detection, if the packet passed the time threshold: the
     /// dividend of the threshold in force, [`LossParams::time_dividend`]; 0 otherwise.
     pub timeout_dividend: u32,
@@ -494,6 +494,13 @@ impl<'a> SentPacket<'a> {
     /// Returns the frames the packet carried, in the order they were written.
     pub fn frames(&self) -> vec_deque::Iter<'a, SentFrame> {
         self.frames.clone()
+    }
+
+    /// Returns whether the backend reported its datagram dropped: on the `Lost` event of a
+    /// dropped datagram, on the `AckedAfterLoss` event of such a packet, and from
+    /// [`SentPackets::get`] while its record is dropped.
+    pub fn dropped(&self) -> bool {
+        self.flags.contains(SentFlags::DROPPED)
     }
 }
 
@@ -697,6 +704,10 @@ impl SentPackets {
         if flags.contains(SentFlags::ACK_ELICITING) && !flags.contains(SentFlags::IN_FLIGHT) {
             return Err(SentError::AckElicitingNotInFlight);
         }
+        debug_assert!(
+            !flags.contains(SentFlags::DROPPED),
+            "only a view carries the dropped bit"
+        );
         let time_sent = self.offset(now);
         let record = |pn, size, flags, state| SentPkt {
             pn,
@@ -925,7 +936,9 @@ impl SentPackets {
                     self.declared_lost -= 1;
                 }
                 let mut packet = self.view(i);
-                packet.dropped = pkt.state == PktState::Dropped;
+                if pkt.state == PktState::Dropped {
+                    packet.flags = packet.flags | SentFlags::DROPPED;
+                }
                 on_event(PacketEvent::AckedAfterLoss(packet));
             }
             PktState::Skipped => return Err(AckError::SkippedPacket(pkt.pn)),
@@ -1101,7 +1114,7 @@ impl SentPackets {
             if pkt.tx_seq < tx.end && pkt.state == PktState::Outstanding {
                 self.mark_lost(i, PktState::Dropped, &mut summary);
                 let mut packet = self.view(i);
-                packet.dropped = true;
+                packet.flags = packet.flags | SentFlags::DROPPED;
                 on_event(PacketEvent::Lost(packet));
             }
         }
@@ -1293,7 +1306,9 @@ impl SentPackets {
         let state = self.pkts[i].state;
         (state != PktState::Skipped).then(|| {
             let mut packet = self.view(i);
-            packet.dropped = state == PktState::Dropped;
+            if state == PktState::Dropped {
+                packet.flags = packet.flags | SentFlags::DROPPED;
+            }
             packet
         })
     }
@@ -1325,8 +1340,8 @@ impl SentPackets {
         (i < self.pkts.len()).then_some(i)
     }
 
-    /// Returns the report view of `pkts[i]`, with `dropped` clear: the callers that report a
-    /// dropped packet set it.
+    /// Returns the report view of `pkts[i]`, without [`SentFlags::DROPPED`]: the callers that
+    /// report a dropped packet set it.
     fn view(&self, i: usize) -> SentPacket<'_> {
         let pkt = &self.pkts[i];
         SentPacket {
@@ -1340,7 +1355,6 @@ impl SentPackets {
                 .snapshots
                 .get(pkt.pn.wrapping_sub(self.snapshots_from) as usize)
                 .and_then(Option::as_ref),
-            dropped: false,
             timeout_dividend: 0,
             reorder_distance: 0,
             frames: frames_of(
@@ -3159,6 +3173,119 @@ mod tests {
         let (summary, events) = ack(&mut s, &[0..=2], t0 + 10 * MS).unwrap();
         assert_eq!(summary.spurious, 0);
         assert_eq!(events[1], ("acked-after-loss", 1, vec![stream_frame(1000)]));
+    }
+
+    /// A packet event as (kind, packet number, whether it reads dropped).
+    fn dropped_event(e: &PacketEvent<'_>) -> (&'static str, u64, bool) {
+        let (kind, p) = match e {
+            PacketEvent::Acked(p) => ("acked", p),
+            PacketEvent::AckedAfterLoss(p) => ("acked-after-loss", p),
+            PacketEvent::Lost(p) => ("lost", p),
+        };
+        (kind, p.pn, p.dropped())
+    }
+
+    /// Returns, for each packet number below `n`, whether `s.get` reads it dropped.
+    fn held_dropped(s: &SentPackets, n: u64) -> Vec<(u64, bool)> {
+        (0..n)
+            .map(|pn| (pn, s.get(pn).expect("a held packet").dropped()))
+            .collect()
+    }
+
+    #[test]
+    fn packets_of_a_dropped_datagram_read_dropped_on_their_loss_and_late_ack() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = ring(t0, 4);
+        let mut events = Vec::new();
+        s.on_tx_dropped(TxSeqRange { start: 1, end: 3 }, |e| {
+            events.push(dropped_event(&e));
+        });
+        events.sort_by_key(|e| e.1);
+        assert_eq!(events, [("lost", 1, true), ("lost", 2, true)]);
+        assert_eq!(
+            held_dropped(&s, 4),
+            [(0, false), (1, true), (2, true), (3, false)],
+            "the ring's own view reads them dropped while their records are"
+        );
+
+        let mut events = Vec::new();
+        s.on_ack([0..=3], t0 + 10 * MS, None, None, |e| {
+            events.push(dropped_event(&e))
+        })
+        .unwrap();
+        events.sort_by_key(|e| e.1);
+        assert_eq!(
+            events,
+            [
+                ("acked", 0, false),
+                ("acked-after-loss", 1, true),
+                ("acked-after-loss", 2, true),
+                ("acked", 3, false),
+            ]
+        );
+        // The dropped bit belongs to the view: an acknowledged record no longer reads dropped.
+        assert_eq!(
+            held_dropped(&s, 4),
+            [(0, false), (1, false), (2, false), (3, false)]
+        );
+    }
+
+    #[test]
+    fn packets_acked_or_lost_by_detection_never_read_dropped() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = ring(t0, 6);
+        let mut events = Vec::new();
+        s.on_ack([5..=5], t0 + 6 * MS, None, None, |e| {
+            events.push(dropped_event(&e))
+        })
+        .unwrap();
+        assert_eq!(events, [("acked", 5, false)]);
+
+        // 0-2 pass the packet threshold.
+        let mut events = Vec::new();
+        s.detect_lost(t0 + 6 * MS, &params(Duration::from_secs(1)), &[], |e| {
+            events.push(dropped_event(&e));
+        });
+        assert_eq!(
+            events,
+            [("lost", 0, false), ("lost", 1, false), ("lost", 2, false)]
+        );
+        assert_eq!(
+            held_dropped(&s, 6),
+            (0..6).map(|pn| (pn, false)).collect::<Vec<_>>(),
+            "lost, outstanding and acknowledged records do not read dropped"
+        );
+
+        let mut events = Vec::new();
+        s.on_ack([0..=4], t0 + 7 * MS, None, None, |e| {
+            events.push(dropped_event(&e))
+        })
+        .unwrap();
+        events.sort_by_key(|e| e.1);
+        assert_eq!(
+            events,
+            [
+                ("acked-after-loss", 0, false),
+                ("acked-after-loss", 1, false),
+                ("acked-after-loss", 2, false),
+                ("acked", 3, false),
+                ("acked", 4, false),
+            ],
+            "a late ACK of a declared loss is not a dropped datagram's"
+        );
+        assert_eq!(
+            held_dropped(&s, 6),
+            (0..6).map(|pn| (pn, false)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "only a view carries the dropped bit")]
+    fn recording_a_packet_with_the_dropped_bit_is_a_caller_bug() {
+        let t0 = crate::recovery::test_epoch();
+        let mut s = SentPackets::new(t0, 0);
+        let _ = s.on_sent(0, t0, 1200, ELICITING | SentFlags::DROPPED, 0);
     }
 
     #[test]

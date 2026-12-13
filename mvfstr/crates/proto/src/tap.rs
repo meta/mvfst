@@ -2073,7 +2073,11 @@ fn saturated(saturated: bool) -> u8 {
 
 /// Returns the flags of `packet`'s Outcome.
 fn outcome_flags(packet: &SentPacket<'_>) -> u8 {
-    if packet.dropped { outcome::DROPPED } else { 0 }
+    if packet.dropped() {
+        outcome::DROPPED
+    } else {
+        0
+    }
 }
 
 /// Returns the DETAIL extension of `packet`'s Outcome: the thresholds' values if loss detection
