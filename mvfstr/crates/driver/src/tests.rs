@@ -10655,10 +10655,12 @@ fn a_session_that_coalesces_gets_one_data_edge_per_stream_with_bytes_and_fin() {
 
 /// Has a [`Bulk`] client connection for each of `transports` send 9,000 bytes, within the
 /// window, to one server through its own relay that delays each datagram 10 ms, with the client's
-/// worker held 5 ms after each of its attempts: more than the 1.6 ms between a paced connection's
-/// runs. The connections are told to send in one turn of the client's driver, so their first
-/// attempts share a transmit phase; with `drop_run`, the first data run is dropped. Returns the
-/// client driver's record and counters, read together.
+/// worker held after each of its attempts for a quarter of the largest smoothed RTT the handshakes
+/// left, at least 5 ms: more than the smoothed RTT / 12.5 between a paced connection's runs
+/// (1.6 ms on this link). The first RTT sample sets the smoothed RTT, so a slow first answer from
+/// the server stretches it past the link's. The connections are told to send in one turn of the
+/// client's driver, so their first attempts share a transmit phase; with `drop_run`, the first data
+/// run is dropped. Returns the client driver's record and counters, read together.
 fn stalled_clients(
     limits: Limits,
     transports: &[Arc<TransportConfig>],
@@ -10698,10 +10700,22 @@ fn stalled_clients(
         .collect();
     let each = |report: fn() -> Report| transports.iter().map(|_| report()).collect();
     await_reports(&rx, each(|| Report::Event("client", ConnEvent::Confirmed)));
+    let (_, srtt) = tx_record::<Bulk, _>(&harness.client, || {
+        with_backend_handle::<Bulk, Gated, _>(|handle| {
+            handle
+                .conn_stats()
+                .iter()
+                .map(|stats| stats.smoothed_rtt)
+                .max()
+        })
+    });
+    let stall = srtt
+        .map_or(Duration::ZERO, |srtt| srtt / 4)
+        .max(Duration::from_millis(5));
     if drop_run {
         valves.client.drop_next_run_of(DROP_AT);
     }
-    valves.client.stall(Duration::from_millis(5), usize::MAX);
+    valves.client.stall(stall, usize::MAX);
     let blocked = Harness::block(&harness.client);
     go.store(true, Ordering::SeqCst);
     for conn in &conns {
