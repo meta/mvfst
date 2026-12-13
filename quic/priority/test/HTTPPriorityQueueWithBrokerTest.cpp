@@ -507,8 +507,8 @@ TEST_F(HTTPPriorityQueueWithBrokerTest, RequeueWhileRecordingAPacket) {
 }
 
 // With no stream that writes ahead of the others, the room goes to the base
-// queue's own head, and the head's priority is that stream's, however it's
-// read.
+// queue's own head, at the least urgent level, so lost bytes at any level go
+// first.
 TEST_F(HTTPPriorityQueueWithBrokerTest, IdleRoomGoesToTheBaseQueuesHead) {
   auto lowerGate = std::make_shared<FakeGate>();
   queue_.setStreamGate(0, gate_);
@@ -517,8 +517,10 @@ TEST_F(HTTPPriorityQueueWithBrokerTest, IdleRoomGoesToTheBaseQueuesHead) {
   queue_.insertOrUpdate(sid(4), urgency(5, /*incremental=*/true));
 
   EXPECT_EQ(queue_.peekNextScheduledID(), sid(0));
-  EXPECT_EQ(HTTPPriorityQueue::Priority(queue_.headPriority()), urgency(2));
-  EXPECT_EQ(queue_.headHTTPPriority(), urgency(2));
+  EXPECT_EQ(
+      HTTPPriorityQueue::Priority(queue_.headPriority()),
+      urgency(7, /*incremental=*/true));
+  EXPECT_EQ(queue_.headHTTPPriority(), urgency(7, /*incremental=*/true));
   EXPECT_FALSE(gate_->opportunities.empty());
   EXPECT_FALSE(lowerGate->opportunities.empty());
 

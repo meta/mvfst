@@ -11,6 +11,11 @@
 
 namespace quic {
 
+namespace {
+// HTTP's least urgent urgency.
+constexpr uint8_t kLeastUrgentUrgency = 7;
+} // namespace
+
 HTTPPriorityQueueWithBroker::HTTPPriorityQueueWithBroker()
     : HTTPPriorityQueueWithBroker(
           std::make_shared<const folly::chrono::SteadyClockImpl>()) {}
@@ -146,10 +151,11 @@ HTTPPriorityQueueWithBroker::Head HTTPPriorityQueueWithBroker::head() const {
   }
   // No stream writes ahead of the others, so the room no other stream wants
   // goes to the first gated stream: the base queue's own head, read without
-  // this queue's overrides.
+  // this queue's overrides. That turn is at the least urgent level, so every
+  // lost byte goes before its new data.
   return Head{
       .id = HTTPPriorityQueue::peekNextScheduledID(),
-      .priority = HTTPPriorityQueue::headPriority()};
+      .priority = Priority(kLeastUrgentUrgency, /*incremental=*/true)};
 }
 
 } // namespace quic

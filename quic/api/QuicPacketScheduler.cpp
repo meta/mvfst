@@ -1162,6 +1162,31 @@ quic::Expected<void, QuicError> StreamFrameScheduler::writeStreamsHelper(
   // The streams whose lost bytes are in this packet. Lost bytes count as
   // pending until the packet is recorded, so each stream writes them once.
   std::vector<StreamId> lossWritten;
+  // The least urgent level the loss pass writes before a stream head's turn:
+  // the head's own, or the queue's head priority when that's less urgent, as
+  // for a broker head that takes room no other stream wants. The queue is read
+  // only when a queued stream below the head's level has lost bytes.
+  const auto lossLevelFor =
+      [&](const PriorityQueue::Priority& own) -> PriorityQueue::Priority {
+    const auto below = [&](const PriorityQueue::Priority& priority) {
+      return writableStreams.compareServiceOrder(priority, own) ==
+          PriorityQueue::ServiceOrder::After;
+    };
+    const bool lossBelow = std::ranges::any_of(
+        conn_.streamManager->lossStreams(), [&](StreamId id) {
+          const auto* lossStream = conn_.streamManager->findStream(id);
+          return lossStream && !lossStream->isControl &&
+              lossStream->hasLoss() &&
+              writableStreams.contains(
+                  PriorityQueue::Identifier::fromStreamID(id)) &&
+              below(lossStream->priority);
+        });
+    if (!lossBelow) {
+      return own;
+    }
+    const auto queueHead = writableStreams.headPriority();
+    return below(queueHead) ? queueHead : own;
+  };
   // A stream whose lost bytes the loss pass wrote may have no turn in this
   // packet. If it's left with new data that only connection credit holds
   // back, the transport drops it from the queue once the packet is sent, so
@@ -1249,11 +1274,14 @@ quic::Expected<void, QuicError> StreamFrameScheduler::writeStreamsHelper(
           "state");
       MVCHECK_NOTNULL(stream);
       MVCHECK(stream, "streamId=" << streamId);
-      // The head is at its own priority's level.
-      auto lossResult = lossByLevel
-          ? writeLossThroughLevel(
-                builder, writableStreams, stream->priority, lossWritten)
-          : LossWriteResult::ROOM_LEFT;
+      // The head is at its own priority's level, or lower when the queue
+      // says its turn is.
+      auto lossResult = lossByLevel ? writeLossThroughLevel(
+                                          builder,
+                                          writableStreams,
+                                          lossLevelFor(stream->priority),
+                                          lossWritten)
+                                    : LossWriteResult::ROOM_LEFT;
       if (!lossResult.has_value()) {
         return quic::make_unexpected(lossResult.error());
       }

@@ -29,7 +29,8 @@ namespace quic {
  * base queue's order, that is ungated, unless a gated stream ahead of it says
  * it needs its priority now: those are asked from the back, each once, and
  * the frontmost yes goes first. When no stream is ungated and no gate says
- * yes, the base queue's own head, a gated stream, gets the room. Lost bytes
+ * yes, the base queue's own head, a gated stream, gets the room, after every
+ * lost byte. Lost bytes
  * aren't the queue's to decide: the connection needs
  * TransportSettings::lossWriteOrder set to LossWriteOrder::ByLevelBeforeHead,
  * so the scheduler sends them by priority level ahead of new data, gated
@@ -127,7 +128,9 @@ class HTTPPriorityQueueWithBroker : public HTTPPriorityQueue {
       quic::Optional<uint64_t> previousConsumed) override;
   [[nodiscard]] Identifier peekNextScheduledID() const override;
   // The presented head's priority, which the scheduler compares lost bytes'
-  // levels against.
+  // levels against. When no stream writes ahead of the others it's the least
+  // urgent level, so every lost byte goes before the new data that takes the
+  // room.
   [[nodiscard]] quic::PriorityQueue::Priority headPriority() const override;
   using HTTPPriorityQueue::consume;
   void consume(Identifier id, quic::Optional<uint64_t> consumed) override;

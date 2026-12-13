@@ -1455,6 +1455,53 @@ TEST_F(
   }
 }
 
+// When every gated stream says no, the room no other stream wants goes to the
+// first one, after every lost byte: B's lost bytes at urgency 3 go before A's
+// excess new data at urgency 1.
+TEST_F(
+    HTTPPriorityQueueWithBrokerSchedulingTest,
+    LostBytesGoBeforeIdleRoomNewData) {
+  auto [conn, broker, ids] = gatedConn(
+      {HTTPPriorityQueue::Priority(1, /*incremental=*/false),
+       HTTPPriorityQueue::Priority(3, /*incremental=*/false)},
+      std::make_shared<FixedGate>(/*yes=*/false));
+  broker->setStreamGate(ids[1], std::make_shared<FixedGate>(/*yes=*/false));
+  sendThenLose(*conn, ids[1], 300);
+  queueData(*conn, ids[0], 100000);
+
+  const auto packet = sendPacket(*conn);
+
+  ASSERT_EQ(packet.streamFrames.size(), 2);
+  EXPECT_EQ(packet.streamFrames[0].streamId, ids[1]);
+  EXPECT_EQ(packet.streamFrames[0].offset, 0);
+  EXPECT_EQ(packet.bytesOf(ids[1]), 300);
+  EXPECT_EQ(packet.streamFrames[1].streamId, ids[0]);
+}
+
+// Without gates, lost bytes below the head's level still wait for their own
+// turn: A's new data at urgency 1 fills the packet ahead of B's lost bytes at
+// urgency 3.
+TEST_F(
+    HTTPPriorityQueueWithBrokerSchedulingTest,
+    WithoutGatesLostBytesBelowTheHeadWait) {
+  for (const auto queueType : {QueueType::HTTP, QueueType::BROKER}) {
+    SCOPED_TRACE(static_cast<int>(queueType));
+    auto [conn, broker, ids] = gatedConn(
+        {HTTPPriorityQueue::Priority(1, /*incremental=*/false),
+         HTTPPriorityQueue::Priority(3, /*incremental=*/false)},
+        /*gate=*/nullptr,
+        queueType);
+    sendThenLose(*conn, ids[1], 300);
+    queueData(*conn, ids[0], 100000);
+
+    const auto packet = sendPacket(*conn);
+
+    ASSERT_EQ(packet.streamFrames.size(), 1);
+    EXPECT_EQ(packet.streamFrames[0].streamId, ids[0]);
+    EXPECT_EQ(packet.bytesOf(ids[1]), 0);
+  }
+}
+
 // G1 at urgency 0 goes first ahead of urgency 2 or lower, G2 at urgency 1
 // only ahead of urgency 6, and G3 at urgency 2 ahead of urgency 6, above
 // ungated C at urgency 6. If G1 said no, G2 would too, and G3 would write,
