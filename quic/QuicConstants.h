@@ -323,11 +323,13 @@ constexpr uint64_t kPriorityQueueConfigBroker = 1ULL << 0;
 // kPriorityQueueConfigBroker it means nothing.
 constexpr uint64_t kPriorityQueueConfigBrokerGate = 1ULL << 1;
 //
-// A client that sets this as well tells the application that its
-// PRIORITY_UPDATE frames carry the rate (r) and burst (b), so each update may
-// replace them. mvfst itself doesn't act on it, and without both bits above it
-// means nothing.
-constexpr uint64_t kPriorityQueueConfigUpdatesCarryRate = 1ULL << 2;
+// A client that sets this as well tells the application that each
+// PRIORITY_UPDATE replaces the stream's rate (r), burst (b) and any other
+// broker parameters or flags. Broker parameters aren't sticky across updates:
+// an update that omits one clears or resets it rather than keeping the prior
+// value. mvfst itself doesn't act on it, and without both bits above it means
+// nothing.
+constexpr uint64_t kPriorityQueueConfigBrokerReplaceOnUpdate = 1ULL << 2;
 
 // Identifies which wire format an endpoint uses for receive-timestamp ACK
 // frames in a given direction. Tracked independently from the ACK_EXTENDED

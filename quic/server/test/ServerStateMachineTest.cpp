@@ -577,8 +577,8 @@ TEST_F(
 // Bit 2 is the application's too, and changes nothing here.
 TEST_F(
     ServerStateMachinePriorityQueueConfigTest,
-    UpdatesCarryRateBitAloneInstallsNothing) {
-  processConfig(kPriorityQueueConfigUpdatesCarryRate);
+    ReplaceOnUpdateBitAloneInstallsNothing) {
+  processConfig(kPriorityQueueConfigBrokerReplaceOnUpdate);
   EXPECT_FALSE(brokerInstalled());
 }
 
@@ -587,7 +587,7 @@ TEST_F(
     AllThreeBitsInstallTheBroker) {
   processConfig(
       kPriorityQueueConfigBroker | kPriorityQueueConfigBrokerGate |
-      kPriorityQueueConfigUpdatesCarryRate);
+      kPriorityQueueConfigBrokerReplaceOnUpdate);
   EXPECT_TRUE(brokerInstalled());
 }
 
