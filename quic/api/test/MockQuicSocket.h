@@ -83,6 +83,7 @@ class MockQuicSocket : public QuicSocket {
       (StreamId),
       (const));
   MOCK_METHOD(Optional<std::string>, getAppProtocol, (), (const));
+  MOCK_METHOD(Optional<uint64_t>, getPeerPriorityQueueConfig, (), (const));
   MOCK_METHOD(void, setReceiveWindow, (StreamId, size_t));
   MOCK_METHOD(void, setSendBuffer, (StreamId, size_t, size_t));
   MOCK_METHOD(uint64_t, getConnectionBufferAvailable, (), (const));
