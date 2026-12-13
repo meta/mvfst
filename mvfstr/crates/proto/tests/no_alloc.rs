@@ -2090,9 +2090,10 @@ fn census_a_forged_initial_through_route_and_accept() {
     forge(0, &mut rng);
     let allocations = forge(1, &mut rng);
     // The route copies the datagram. The accept then builds the whole connection, its rustls
-    // session and its Initial keys before it finds that the packet does not open.
+    // session and its Initial keys before it finds that the packet does not open. aws-lc-rs keeps
+    // HKDF keys and AES key schedules in heap allocations of their own.
     assert!(
-        allocations <= 15,
+        allocations <= 20,
         "a forged Initial through route and accept: {allocations}"
     );
 }
@@ -2112,8 +2113,9 @@ fn census_a_key_set_from_raw_secrets_allocates_a_packet_key_and_a_header_key_per
     let keys = KeySet::from_secrets(&AES_128_GCM, &local, &remote);
     let allocations = ALLOCATIONS.with(Cell::get) - before;
     drop(keys);
+    // aws-lc-rs keeps HKDF keys and AES key schedules in heap allocations of their own.
     assert!(
-        allocations <= 4,
+        allocations <= 8,
         "a key set from raw secrets: {allocations}"
     );
 }
@@ -2128,9 +2130,10 @@ fn census_a_key_update_from_raw_secrets_allocates_only_its_two_packet_keys() {
     let next = updater.next_keys();
     let allocations = ALLOCATIONS.with(Cell::get) - before;
     drop(next);
-    // The header-protection keys stay those of the first key set.
+    // The header-protection keys stay those of the first key set. aws-lc-rs keeps HKDF keys in
+    // heap allocations of their own.
     assert!(
-        allocations <= 2,
+        allocations <= 6,
         "a key update from raw secrets: {allocations}"
     );
 }

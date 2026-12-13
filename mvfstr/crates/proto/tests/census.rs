@@ -123,27 +123,28 @@ fn pages() -> u64 {
 }
 
 // A client's bounds include the 8 bytes in which a rustls 0.23.48 QUIC connection keeps the packet
-// number space of the handshake bytes that it reads.
+// number space of the handshake bytes that it reads. aws-lc-rs keeps each HKDF key in a heap
+// allocation of its own, and every bound includes 64 bytes of them.
 /// The most heap that an idle server holds after a handshake without session tickets.
-const IDLE_SERVER: usize = 2_882;
+const IDLE_SERVER: usize = 2_946;
 /// The most heap that an idle client holds after a handshake without session tickets.
-const IDLE_CLIENT: usize = 6_340;
+const IDLE_CLIENT: usize = 6_404;
 /// The most heap that a server holds after one request and response.
-const REQUEST_SERVER: usize = 6_530;
+const REQUEST_SERVER: usize = 6_594;
 /// The most heap that a client holds after one request and response.
-const REQUEST_CLIENT: usize = 10_148;
+const REQUEST_CLIENT: usize = 10_212;
 /// The most heap that a server holds after an HTTP/3-shaped flight.
-const H3_SERVER: usize = 10_338;
+const H3_SERVER: usize = 10_402;
 /// The most heap that a client holds after an HTTP/3-shaped flight.
-const H3_CLIENT: usize = 14_276;
+const H3_CLIENT: usize = 14_340;
 /// The most heap that an idle client holds after its session tickets arrive.
-const TICKETS_CLIENT: usize = 6_500;
+const TICKETS_CLIENT: usize = 6_564;
 /// The most heap that an idle server holds after a handshake with a production-size chain: no
 /// more than with a small certificate, since the server keeps nothing of its flight.
 const CHAIN_IDLE_SERVER: usize = IDLE_SERVER;
 /// The most heap that an idle client holds after a handshake with a production-size chain. The
 /// client keeps the server's certificates.
-const CHAIN_IDLE_CLIENT: usize = 13_837;
+const CHAIN_IDLE_CLIENT: usize = 13_901;
 /// The most bytes that a [`Connection`] takes inline, outside the heap that the scenarios count.
 /// The driver keeps each connection's entry inline in a slab of 64-slot chunks. If each entry were
 /// a heap box of its own, the allocator's size class for that box, such as jemalloc's, would decide
@@ -687,10 +688,10 @@ const BURST_CREDIT: u64 = 4 << 20;
 /// idle server holds, what the burst's reaped stream leaves (3,584 bytes, as after a 1 KB burst),
 /// and the 256 entries that its emptied record and frame rings keep (14,336 bytes) in place of an
 /// idle server's smaller rings.
-const BURST_SERVER_CUBIC: usize = 20_674;
+const BURST_SERVER_CUBIC: usize = 20_738;
 /// The same with BBR3, plus its controller (912 bytes) and the 256 entries that its emptied send
 /// snapshot ring and lost sample buffer keep (20,480 bytes).
-const BURST_SERVER_BBR3: usize = 42_066;
+const BURST_SERVER_BBR3: usize = 42_130;
 
 /// Runs (e) with `cc`, paced if it is BBR3, as BBR3 needs: on a pair connected as for (a), the
 /// server sends [`BURST`] bytes and the FIN on a unidirectional stream, the client reads them, and
@@ -823,7 +824,7 @@ const CONCURRENT: usize = 64;
 /// (2,336 bytes), and a few smaller buffers (448 bytes). A slot takes 720 bytes in the stream
 /// table, 96 in the order tree, 16 among the final sizes of the latest reaped streams, and 4 each
 /// in the table's free list and stream ID window, and the slots stay allocated after the reaps.
-const STREAMS_SERVER: usize = 59_426;
+const STREAMS_SERVER: usize = 59_490;
 
 #[test]
 fn census_of_a_server_idle_after_concurrent_requests() {
