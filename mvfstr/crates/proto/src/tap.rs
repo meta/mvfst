@@ -52,7 +52,7 @@
 //! | 4 ([`mask::SENT`]) | a [`Sent`] record per sealed ack-eliciting packet |
 //! | 5 ([`mask::STREAM_PROGRESS`]) | a [`StreamProgress`] group per ACK frame, one record per stream it acknowledged |
 //! | 6 ([`mask::VERBOSE`]) | a [`StreamTx`] group per transmit attempt, one record per STREAM frame sent, and a [`StreamAck`] group per ACK frame, one record per interval it newly delivered |
-//! | 7 ([`mask::RECV_TS`]) | [`RecvTsHeader`] and its [`RecvTsEntry`] records |
+//! | 7 ([`mask::RECV_TS`]) | a RecvTs group per ACK frame in the application data space whose receive timestamps the connection maps and that newly acknowledges a tracked packet with one: its [`RecvTsHeader`], then a [`RecvTsEntry`] per such packet |
 //! | 8 ([`mask::TX_SUMMARY`]) | a [`TxSummary`] per transmit attempt that sent a datagram |
 //! | 9 ([`mask::DETAIL`]) | the DETAIL extensions ([`SentDetail`], [`AckFrameDetail`], [`OutcomeDetail`], [`AppLimitedDetail`]) |
 //! | 11 ([`mask::ACK_SAMPLE`]) | an [`AckSample`] group per ACK frame that newly acknowledged a tracked packet, in builds with the `ack-samples` feature, which Cargo builds do not have ([`WRITES_ACK_SAMPLES`]) |
@@ -267,6 +267,17 @@ pub mod ack_sample {
 pub mod recv_ts {
     /// The frame newly acknowledged its Largest Acknowledged, a tracked packet.
     pub const L_NEWLY_ACKED: u8 = 1 << 0;
+}
+
+/// The values of [`RecvTsHeader::encoding`]: the ACK form whose receive timestamps the group
+/// holds.
+pub mod encoding {
+    /// mvfst's ACK_RECEIVE_TIMESTAMPS (0xB0).
+    pub const LEGACY: u8 = 1;
+    /// mvfst's ACK_EXTENDED (0xB1), with its receive timestamp feature.
+    pub const EXTENDED: u8 = 2;
+    /// The ACK_RECEIVE_TIMESTAMPS of draft-ietf-quic-receive-ts-02, with or without ECN counts.
+    pub const DRAFT_02: u8 = 3;
 }
 
 /// The values of [`LossEvent::cause`].
@@ -820,6 +831,8 @@ pub struct TapBuf {
     saturated: bool,
     /// The stream tap's records waiting for their group.
     stage: StreamStage,
+    /// The receive timestamps of the ACK frame being processed, waiting for their group.
+    recv_ts: RecvTsStage,
 }
 
 /// The stream tap's records waiting for their group, beside the buffer's bytes rather than in
@@ -901,6 +914,123 @@ impl StreamStage {
     }
 }
 
+/// The receive timestamps of one ACK frame and the tracked packets it newly acknowledges with one,
+/// beside the buffer's bytes as [`StreamStage`] is, since the frame's AckFrame group is still being
+/// written while its packets join their timestamps. The lists keep their capacity.
+#[derive(Debug, Default)]
+pub(crate) struct RecvTsStage {
+    /// The frame's Largest Acknowledged.
+    largest_pn: u64,
+    /// The [`encoding`] of its timestamps.
+    encoding: u8,
+    /// [`recv_ts`] bits.
+    flags: u8,
+    /// The frame's decoded timestamps: packet number, place in the walk and timestamp in µs.
+    pairs: Vec<(u64, u32, u64)>,
+    /// One entry per tracked packet the frame newly acknowledged with a timestamp, in the order of
+    /// its Outcomes.
+    entries: Vec<Stamped>,
+}
+
+/// A tracked packet an ACK frame newly acknowledged, with the peer's timestamp for it.
+#[derive(Clone, Copy, Debug)]
+struct Stamped {
+    pn: u64,
+    recv_time_us: u64,
+    sent: Instant,
+    size: u16,
+}
+
+impl RecvTsStage {
+    /// Takes the timestamp the frame's walk decoded for packet `pn`, after the ones before it.
+    pub(crate) fn decoded(&mut self, pn: u64, recv_time_us: u64) {
+        let place = u32::try_from(self.pairs.len()).unwrap_or(u32::MAX);
+        self.pairs.push((pn, place, recv_time_us));
+    }
+
+    /// Readies the timestamps for the frame's packets to join them, once the walk is over.
+    pub(crate) fn sort(&mut self) {
+        self.pairs
+            .sort_unstable_by_key(|&(pn, place, _)| (pn, place));
+    }
+
+    /// Returns the timestamp of packet `pn`: the last the walk decoded for it, as mvfst's map
+    /// keeps the last (`AckHandlers.cpp`).
+    fn timestamp(&self, pn: u64) -> Option<u64> {
+        let end = self.pairs.partition_point(|&(other, ..)| other <= pn);
+        let &(other, _, recv_time_us) = self.pairs.get(end.checked_sub(1)?)?;
+        (other == pn).then_some(recv_time_us)
+    }
+}
+
+/// What the tracked packets an ACK frame newly acknowledges join besides its writer: nothing, or
+/// the frame's receive timestamps.
+pub(crate) trait Join {
+    /// Takes a tracked packet the frame newly acknowledged.
+    fn acked(&mut self, packet: &SentPacket<'_>);
+
+    /// Writes what the packets joined into `buf`, as a group in `space`, once the frame's earlier
+    /// groups are written.
+    fn write(&mut self, state: &mut TapState, buf: &mut TapBuf, cx: Cx, space: u8);
+}
+
+/// The join of a frame without receive timestamps to record.
+pub(crate) struct NoJoin;
+
+impl Join for NoJoin {
+    #[inline(always)]
+    fn acked(&mut self, _packet: &SentPacket<'_>) {}
+
+    #[inline(always)]
+    fn write(&mut self, _state: &mut TapState, _buf: &mut TapBuf, _cx: Cx, _space: u8) {}
+}
+
+impl Join for RecvTsStage {
+    fn acked(&mut self, packet: &SentPacket<'_>) {
+        if packet.pn == self.largest_pn {
+            self.flags |= recv_ts::L_NEWLY_ACKED;
+        }
+        if let Some(recv_time_us) = self.timestamp(packet.pn)
+            && self.entries.len() < usize::from(u16::MAX)
+        {
+            self.entries.push(Stamped {
+                pn: packet.pn,
+                recv_time_us,
+                sent: packet.time_sent(),
+                size: packet.size,
+            });
+        }
+    }
+
+    fn write(&mut self, state: &mut TapState, buf: &mut TapBuf, cx: Cx, space: u8) {
+        state.recv_ts(buf, cx, space, self);
+    }
+}
+
+/// A writer that hands the tracked packets its frame newly acknowledges to `join` too.
+pub(crate) struct Joined<'a, W, J> {
+    writer: &'a mut W,
+    join: &'a mut J,
+}
+
+impl<'a, W, J> Joined<'a, W, J> {
+    pub(crate) fn new(writer: &'a mut W, join: &'a mut J) -> Self {
+        Self { writer, join }
+    }
+}
+
+impl<W: AckWriter, J: Join> AckWriter for Joined<'_, W, J> {
+    #[inline(always)]
+    fn on_event(&mut self, event: &PacketEvent<'_>) {
+        self.writer.on_event(event);
+        if let PacketEvent::Acked(packet) = event
+            && packet.flags.contains(SentFlags::ACK_ELICITING)
+        {
+            self.join.acked(packet);
+        }
+    }
+}
+
 impl Default for TapBuf {
     fn default() -> Self {
         Self::new(Self::DEFAULT_CAP)
@@ -926,6 +1056,7 @@ impl TapBuf {
             over: false,
             saturated: false,
             stage: StreamStage::default(),
+            recv_ts: RecvTsStage::default(),
         }
     }
 
@@ -1015,6 +1146,23 @@ impl TapBuf {
         stage.progress.clear();
         stage.acks.clear();
         self.stage = stage;
+    }
+
+    /// Takes the receive timestamp lists for one ACK frame with Largest Acknowledged `largest_pn`
+    /// whose timestamps use `encoding`, empty; [`put_recv_ts`](Self::put_recv_ts) gives them back.
+    pub(crate) fn take_recv_ts(&mut self, largest_pn: u64, encoding: u8) -> RecvTsStage {
+        let mut stage = std::mem::take(&mut self.recv_ts);
+        stage.pairs.clear();
+        stage.entries.clear();
+        stage.largest_pn = largest_pn;
+        stage.encoding = encoding;
+        stage.flags = 0;
+        stage
+    }
+
+    /// Gives back the lists [`take_recv_ts`](Self::take_recv_ts) took, keeping their storage.
+    pub(crate) fn put_recv_ts(&mut self, stage: RecvTsStage) {
+        self.recv_ts = stage;
     }
 
     /// Empties the buffer, keeping its capacity, and resets the epoch.
@@ -1370,11 +1518,13 @@ impl TapState {
         &self,
         tap: Option<&'a mut TapBuf>,
     ) -> Option<&'a mut TapBuf> {
-        if self.mask & (mask::ACK | mask::STREAM_PROGRESS | mask::VERBOSE | SAMPLE) == 0 {
-            None
-        } else {
-            tap
-        }
+        if self.writes_ack_groups() { tap } else { None }
+    }
+
+    /// Returns whether an ACK bit, a stream bit or the AckSample bit of the mask is set: whether
+    /// an ACK frame writes groups besides its RecvTs group.
+    pub(crate) fn writes_ack_groups(&self) -> bool {
+        self.mask & (mask::ACK | mask::STREAM_PROGRESS | mask::VERBOSE | SAMPLE) != 0
     }
 
     /// Returns `tap` when a bit of [`mask::RECOVERY`] is set, else `None`.
@@ -1712,6 +1862,35 @@ impl TapState {
         }
     }
 
+    /// Writes the RecvTs group of an ACK frame received in `space` from the entries `stage` holds.
+    /// A frame without entries writes none.
+    fn recv_ts(&mut self, buf: &mut TapBuf, cx: Cx, space: u8, stage: &RecvTsStage) {
+        if stage.entries.is_empty() {
+            return;
+        }
+        let open = self.begin(buf, cx, kind::RECV_TS, space);
+        let header = RecvTsHeader {
+            largest_pn: stage.largest_pn,
+            count: u16::try_from(stage.entries.len()).unwrap_or(u16::MAX),
+            encoding: stage.encoding,
+            flags: stage.flags,
+            reserved: [0; 4],
+        };
+        buf.push_record(&header);
+        for entry in &stage.entries {
+            let delta = stage.largest_pn.saturating_sub(entry.pn);
+            let record = RecvTsEntry {
+                recv_time_us: entry.recv_time_us,
+                send_time_ns: buf.time_ns(entry.sent),
+                pn_delta: u32::try_from(delta).unwrap_or(u32::MAX),
+                size: entry.size,
+                reserved: 0,
+            };
+            buf.push_record(&record);
+        }
+        self.close(buf, open);
+    }
+
     /// Writes the StreamTx group of the transmit attempt from the records its packets staged, if
     /// any, keeping the list's storage.
     fn stream_tx(&mut self, buf: &mut TapBuf, cx: Cx) {
@@ -1926,7 +2105,6 @@ impl TapBuf {
     }
 
     /// Returns `t` as a nanosecond record time: signed nanoseconds from the epoch.
-    #[cfg(feature = "ack-samples")]
     fn time_ns(&self, t: Instant) -> i64 {
         let epoch = self.epoch.unwrap_or(t);
         if t >= epoch {

@@ -19,6 +19,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
+use mvfstr_wire::AckForm;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Dir;
 use mvfstr_wire::EcnCounts;
@@ -32,6 +33,12 @@ use super::Connection;
 use super::client_tests::retry_packet;
 use super::manage_tests::challenge_to;
 use super::manage_tests::stranger;
+use super::receive_timestamp_tests::TimestampRange;
+use super::receive_timestamp_tests::everything;
+use super::receive_timestamp_tests::frame;
+use super::receive_timestamp_tests::frame_of;
+use super::receive_timestamp_tests::handshake_in_flight;
+use super::receive_timestamp_tests::held_finished;
 use super::stream_tap_tests::app_limited_of_sent;
 use super::stream_tap_tests::sent_details;
 use super::stream_tests::App;
@@ -54,9 +61,11 @@ use super::tests::local_close;
 use super::tests::server_addr;
 use super::tests::start;
 use crate::AckPolicy;
+use crate::ConnCounters;
 use crate::ConnEvent;
 use crate::Ecn;
 use crate::InlineSealer;
+use crate::ReceiveTimestamps;
 use crate::RecvSummary;
 use crate::RxDatagram;
 use crate::RxMeta;
@@ -80,6 +89,8 @@ use crate::tap::LossEvent;
 use crate::tap::NO_SPACE;
 use crate::tap::Outcome;
 use crate::tap::OutcomeDetail;
+use crate::tap::RecvTsEntry;
+use crate::tap::RecvTsHeader;
 use crate::tap::Sent;
 use crate::tap::SentDetail;
 use crate::tap::StreamAck;
@@ -88,15 +99,18 @@ use crate::tap::StreamTx;
 use crate::tap::TapBuf;
 use crate::tap::TapRecord;
 use crate::tap::TxSummary;
+use crate::tap::WRITES_ACK_SAMPLES;
 #[cfg(feature = "ack-samples")]
 use crate::tap::ack_sample;
 use crate::tap::cause;
+use crate::tap::encoding;
 use crate::tap::flags;
 use crate::tap::kind;
 use crate::tap::mask;
 use crate::tap::outcome;
 use crate::tap::progress;
 use crate::tap::reason;
+use crate::tap::recv_ts;
 use crate::tap::stream;
 use crate::testing::Loss;
 use crate::testing::Pair;
@@ -715,8 +729,8 @@ fn ack_samples(tap: &TapBuf) -> Vec<(GroupHeader, AckSample)> {
         .collect()
 }
 
-/// Returns `t` as an AckSample time of `tap`: signed nanoseconds from its epoch.
-#[cfg(feature = "ack-samples")]
+/// Returns `t` as a nanosecond time of `tap`, an AckSample's or a RecvTsEntry's: signed
+/// nanoseconds from its epoch.
 fn sample_time(tap: &TapBuf, t: Instant) -> i64 {
     let epoch = tap.epoch().expect("a buffer with records has an epoch");
     let nanos = if t >= epoch {
@@ -4283,4 +4297,443 @@ fn fin_acknowledged_alone(mask: u16) {
             (len as u64, progress::FIN_ACKED)
         );
     }
+}
+
+/// The setup of the receive timestamp cases: a server that advertises every receive timestamp
+/// setting and acknowledges every other ack-eliciting packet.
+fn stamping(timestamps: ReceiveTimestamps) -> Setup {
+    Setup {
+        server_transport: TransportConfig::builder()
+            .receive_timestamps(timestamps)
+            .ack_policy(every_other_packet())
+            .build()
+            .unwrap(),
+        ..Setup::default()
+    }
+}
+
+/// Hands the server, at the current time, a client packet holding `frame` as it is, and checks
+/// that the server took it without closing.
+fn receive_raw(scene: &mut Scene, frame: &[u8]) {
+    let pn = scene.client_pn;
+    let client = scene.pair.client.conn();
+    let mut forge = Forge::of(client, Space::Data, pn, &[]);
+    forge.raw = frame;
+    assert_eq!(scene.receive(&forge).packets, 1);
+    assert_eq!(local_close(scene.pair.server.conn_mut()), None);
+}
+
+/// Returns the RecvTs groups of `tap`, each as its header and its entries' packet numbers,
+/// receive times, send times and sizes, checking that each group holds its header's count.
+fn recv_ts_groups(tap: &TapBuf) -> Vec<(RecvTsHeader, Vec<(u64, u64, i64, u16)>)> {
+    of_kind(tap, kind::RECV_TS)
+        .into_iter()
+        .map(|group| {
+            let header: RecvTsHeader = group.lead();
+            let entries = decode_all::<RecvTsEntry>(&group.payload[RecvTsHeader::SIZE..]);
+            assert_eq!(
+                entries.len(),
+                usize::from(header.count),
+                "{:?}",
+                group.header
+            );
+            let entries = entries
+                .iter()
+                .map(|entry| {
+                    let pn = header.largest_pn - u64::from(entry.pn_delta);
+                    (pn, entry.recv_time_us, entry.send_time_ns, entry.size)
+                })
+                .collect();
+            (header, entries)
+        })
+        .collect()
+}
+
+/// Returns the [`encoding`] of the timestamps of `form`, and its count among the connection's
+/// counters.
+fn encoding_and_count(form: AckForm, counters: &ConnCounters) -> (u8, u32) {
+    match form {
+        AckForm::ReceiveTimestamps => (encoding::LEGACY, counters.ack_timestamps_legacy),
+        AckForm::Extended { .. } => (encoding::EXTENDED, counters.ack_timestamps_extended),
+        _ => (encoding::DRAFT_02, counters.ack_timestamps_draft),
+    }
+}
+
+/// What the server of a receive timestamp case recorded of the frame [`stamped_frame`] hands it,
+/// with what its packets were.
+struct StampedCase {
+    scene: Scene,
+    /// The server's packets: five data packets, an ACK-only packet and two data packets.
+    pns: [u64; 8],
+    /// The send time and size of each data packet the frame newly acknowledged.
+    sent: BTreeMap<u64, (Instant, u16)>,
+    /// The connection's counters after the frame.
+    counters: ConnCounters,
+}
+
+/// Runs the receive timestamp case of `form` with the server's mask at `mask`. The server sends
+/// five data packets d0 to d4, an ACK-only packet a and two data packets e0 and e1; a first frame
+/// acknowledges d1 and d3's datagram does not leave. The buffer is then emptied, and the frame
+/// under test, a frame of `form`, acknowledges a to e1 and d1 to d3 and carries timestamps for e1,
+/// e0 and a in one range and d3, d2 and d1 in another.
+fn stamped_frame(form: AckForm, mask: u16) -> StampedCase {
+    let mut scene = Scene::with(&stamping(everything()), mask);
+    let d = send_packets(&mut scene, 5);
+    let a = send_ack_only(&mut scene);
+    scene.advance(MS);
+    let e = send_packets(&mut scene, 2);
+    let pns = [d[0], d[1], d[2], d[3], d[4], a, e[0], e[1]];
+    assert!(pns.windows(2).all(|w| w[1] == w[0] + 1), "{pns:?}");
+    scene.ack(&[d[1]..=d[1]], 0);
+    let (tx, ..) = sent_record(&scene, d[3]);
+    let now = scene.pair.now;
+    drop_datagrams(&mut scene.pair.server, now, tx..tx + 1);
+    let sent = [e[0], e[1], d[2]]
+        .into_iter()
+        .map(|pn| {
+            let (_, time, size) = sent_record(&scene, pn);
+            (pn, (time, size))
+        })
+        .collect();
+    scene.pair.server.tap.clear();
+    scene.pair.server.conn_mut().take_counters();
+    scene.advance(MS);
+    let (top, bottom): (&[u64], &[u64]) = (&[10_000, 300, 200], &[1_000, 100, 50]);
+    let draft02 = matches!(form, AckForm::Draft02 | AckForm::Draft02Ecn);
+    // A legacy range starts below the one before it; a draft-02 range below Largest Acknowledged.
+    let below = if draft02 { e[1] - d[3] } else { 0 };
+    let ranges: [TimestampRange<'_>; 2] = [(0, top), (below, bottom)];
+    receive_raw(
+        &mut scene,
+        &frame_of(form, &[a..=e[1], d[1]..=d[3]], &ranges),
+    );
+    let counters = scene.pair.server.conn_mut().take_counters();
+    StampedCase {
+        scene,
+        pns,
+        sent,
+        counters,
+    }
+}
+
+/// The forms whose receive timestamps a server that advertises everything maps.
+const STAMPED_FORMS: [AckForm; 4] = [
+    AckForm::ReceiveTimestamps,
+    AckForm::Extended { features: 3 },
+    AckForm::Draft02,
+    AckForm::Draft02Ecn,
+];
+
+/// The mask of the receive timestamp cases, with the RecvTs bit clear: the recovery records, the
+/// StreamProgress records and the AckSample records.
+const STAMPED_MASK: u16 = mask::RECOVERY | mask::STREAM_PROGRESS | mask::ACK_SAMPLE;
+
+#[test]
+fn a_recv_ts_group_holds_the_tracked_packets_its_frame_newly_acknowledged_with_a_timestamp() {
+    for form in STAMPED_FORMS {
+        let case = stamped_frame(form, STAMPED_MASK | mask::RECV_TS);
+        let [_, _, d2, _, _, _, e0, e1] = case.pns;
+        let tap = case.scene.tap();
+        let (encoding, count) = encoding_and_count(form, &case.counters);
+        assert_eq!(
+            count, 6,
+            "{form:?}: every timestamp names an outstanding packet"
+        );
+        let groups = recv_ts_groups(tap);
+        assert_eq!(groups.len(), 1, "{form:?}: {:?}", self::groups(tap));
+        let (header, entries) = &groups[0];
+        assert_eq!(
+            (header.largest_pn, header.encoding, header.flags),
+            (e1, encoding, recv_ts::L_NEWLY_ACKED),
+            "{form:?}"
+        );
+        // Neither the ACK-only packet, nor d3 acknowledged after its loss, nor d1 acknowledged
+        // before, though each has a timestamp.
+        let stamp = |pn: u64, recv_time_us: u64| {
+            let (time, size) = case.sent[&pn];
+            (pn, recv_time_us, sample_time(tap, time), size)
+        };
+        assert_eq!(
+            *entries,
+            [stamp(e0, 9_700), stamp(e1, 10_000), stamp(d2, 8_400)],
+            "{form:?}"
+        );
+        // In the order of the frame's acknowledged Outcomes.
+        let frame_group = of_kind(tap, kind::ACK_FRAME).pop().unwrap();
+        let acked: Vec<u64> = decoded(&frame_group, e1)
+            .into_iter()
+            .filter(|&(_, kind)| kind == outcome::ACKED)
+            .map(|(pn, _)| pn)
+            .collect();
+        assert_eq!(
+            acked,
+            entries.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            "{form:?}"
+        );
+        let mut kinds = vec![kind::ACK_FRAME];
+        if WRITES_ACK_SAMPLES {
+            kinds.push(kind::ACK_SAMPLE);
+        }
+        kinds.extend([kind::RECV_TS, kind::STREAM_PROGRESS]);
+        assert_eq!(
+            self::groups(tap)
+                .iter()
+                .map(|group| group.header.kind)
+                .collect::<Vec<_>>(),
+            kinds,
+            "{form:?}: the frame's groups in their order"
+        );
+        assert_eq!(
+            groups_space(tap, kind::RECV_TS),
+            [Space::Data.index() as u8]
+        );
+    }
+}
+
+/// Returns the spaces of the groups of `kind` in `tap`.
+fn groups_space(tap: &TapBuf, kind: u8) -> Vec<u8> {
+    of_kind(tap, kind)
+        .iter()
+        .map(|group| group.header.space)
+        .collect()
+}
+
+#[test]
+fn without_the_recv_ts_bit_a_frame_writes_what_it_wrote_before() {
+    for form in STAMPED_FORMS {
+        let set = stamped_frame(form, STAMPED_MASK | mask::RECV_TS);
+        let clear = stamped_frame(form, STAMPED_MASK);
+        assert!(
+            of_kind(clear.scene.tap(), kind::RECV_TS).is_empty(),
+            "{form:?}"
+        );
+        let others = |tap: &TapBuf| -> Vec<(GroupHeader, Vec<u8>)> {
+            groups(tap)
+                .into_iter()
+                .filter(|group| group.header.kind != kind::RECV_TS)
+                .map(|group| (group.header, group.payload))
+                .collect()
+        };
+        assert_eq!(
+            others(clear.scene.tap()),
+            others(set.scene.tap()),
+            "{form:?}"
+        );
+        assert_eq!(
+            encoding_and_count(form, &clear.counters).1,
+            6,
+            "{form:?}: the timestamps are counted as before"
+        );
+    }
+}
+
+#[test]
+fn a_frame_whose_timestamps_are_not_mapped_writes_no_recv_ts_group() {
+    // The extended ACK's features are advertised, but no timestamps are requested.
+    let unrequested = ReceiveTimestamps {
+        legacy: false,
+        ietf: false,
+        request: None,
+        extended_ack_features: 3,
+    };
+    let mask = mask::RECOVERY | mask::RECV_TS;
+    let mut scene = Scene::with(&stamping(unrequested), mask);
+    let p = send_packets(&mut scene, 3);
+    scene.advance(MS);
+    let form = AckForm::Extended { features: 3 };
+    receive_raw(
+        &mut scene,
+        &frame(form, &(p[0]..=p[2]), &[(0, &[1_000, 10, 10])]),
+    );
+    assert_eq!(of_kind(scene.tap(), kind::ACK_FRAME).len(), 1);
+    assert!(of_kind(scene.tap(), kind::RECV_TS).is_empty());
+    assert_eq!(
+        scene
+            .pair
+            .server
+            .conn_mut()
+            .take_counters()
+            .ack_timestamps_extended,
+        0
+    );
+
+    // Timestamps in a Handshake packet are not mapped either.
+    for form in [
+        AckForm::ReceiveTimestamps,
+        AckForm::Extended { features: 3 },
+    ] {
+        let mut pair = held_finished(everything());
+        let now = pair.now;
+        pair.server.conn_mut().set_tap_mask(mask, now);
+        let acked = handshake_in_flight(&pair);
+        let bytes = frame(form, &acked, &[(0, &[1_000, 10, 10])]);
+        let client = pair.client.conn();
+        let pn = client.recovery.space(Space::Handshake).next_pn() + 10;
+        let mut forge = Forge::of(client, Space::Handshake, pn, &[]);
+        forge.raw = &bytes;
+        let mut data = forge.seal(client);
+        let meta = RxMeta {
+            src: client_addr(),
+            dst_ip: None,
+            ecn: Ecn::NotEct,
+            ttl: None,
+            stride: 0,
+            rx_time: RxTime::at(now),
+        };
+        let (server, tap) = split(&mut pair.server);
+        let datagram = RxDatagram {
+            meta: &meta,
+            data: &mut data,
+        };
+        assert_eq!(
+            server.recv_batch(now, &mut [datagram], Some(tap)).packets,
+            1
+        );
+        assert_eq!(local_close(pair.server.conn_mut()), None, "{form:?}");
+        let tap = &pair.server.tap;
+        assert_eq!(
+            groups_space(tap, kind::ACK_FRAME),
+            [Space::Handshake.index() as u8],
+            "{form:?}"
+        );
+        assert!(of_kind(tap, kind::RECV_TS).is_empty(), "{form:?}");
+    }
+}
+
+/// Checks that the frame [`stamped_frame`] hands the server wrote one RecvTs group, holding the
+/// tracked packets it newly acknowledged with their timestamps, and that the frame's groups are
+/// `kinds`, in that order.
+fn assert_recv_ts_group(case: &StampedCase, form: AckForm, kinds: &[u8]) {
+    let [_, _, d2, _, _, _, e0, e1] = case.pns;
+    let tap = case.scene.tap();
+    let (encoding, _) = encoding_and_count(form, &case.counters);
+    let groups = recv_ts_groups(tap);
+    assert_eq!(groups.len(), 1, "{form:?}: {:?}", self::groups(tap));
+    let (header, entries) = &groups[0];
+    assert_eq!(
+        (header.largest_pn, header.encoding, header.flags),
+        (e1, encoding, recv_ts::L_NEWLY_ACKED),
+        "{form:?}"
+    );
+    let stamp = |pn: u64, recv_time_us: u64| {
+        let (time, size) = case.sent[&pn];
+        (pn, recv_time_us, sample_time(tap, time), size)
+    };
+    assert_eq!(
+        *entries,
+        [stamp(e0, 9_700), stamp(e1, 10_000), stamp(d2, 8_400)],
+        "{form:?}"
+    );
+    assert_eq!(
+        self::groups(tap)
+            .iter()
+            .map(|group| group.header.kind)
+            .collect::<Vec<_>>(),
+        kinds,
+        "{form:?}: the frame's groups in their order"
+    );
+}
+
+#[test]
+fn a_stream_progress_only_mask_writes_the_recv_ts_group_in_its_place() {
+    // Without an ACK bit or the AckSample bit, the group comes from the untapped ACK path.
+    for form in STAMPED_FORMS {
+        let case = stamped_frame(form, mask::STREAM_PROGRESS | mask::RECV_TS);
+        assert_recv_ts_group(&case, form, &[kind::RECV_TS, kind::STREAM_PROGRESS]);
+    }
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn an_ack_sample_only_mask_writes_the_recv_ts_group_after_the_ack_sample_group() {
+    // With the AckSample bit alone, the group comes from the sampled ACK path.
+    for form in STAMPED_FORMS {
+        let case = stamped_frame(form, mask::ACK_SAMPLE | mask::RECV_TS);
+        assert_recv_ts_group(&case, form, &[kind::ACK_SAMPLE, kind::RECV_TS]);
+    }
+}
+
+/// Runs a case with the server's mask at `mask`: the server sends three data packets, a first
+/// frame acknowledges the last two, so that the first stays outstanding, not lost, and the
+/// connection maps timestamps, and the buffer is then emptied. The frame under test, a frame of
+/// `form`, acknowledges the same two again, with a timestamp for each if `stamped`. Returns the
+/// scene and the timestamps the connection counted.
+fn reacknowledged(form: AckForm, mask: u16, stamped: bool) -> (Scene, u32) {
+    let mut scene = Scene::with(&stamping(everything()), mask);
+    let p = send_packets(&mut scene, 3);
+    scene.ack(&[p[1]..=p[2]], 0);
+    scene.pair.server.tap.clear();
+    scene.pair.server.conn_mut().take_counters();
+    scene.advance(MS);
+    let deltas: &[u64] = &[1_000, 10];
+    let ranges: &[TimestampRange<'_>] = if stamped { &[(0, deltas)] } else { &[] };
+    receive_raw(&mut scene, &frame(form, &(p[1]..=p[2]), ranges));
+    let counters = scene.pair.server.conn_mut().take_counters();
+    (scene, encoding_and_count(form, &counters).1)
+}
+
+#[test]
+fn a_frame_whose_timestamps_name_no_newly_acknowledged_tracked_packet_writes_no_recv_ts_group() {
+    let masks = [
+        STAMPED_MASK | mask::RECV_TS,
+        mask::STREAM_PROGRESS | mask::RECV_TS,
+        mask::ACK_SAMPLE | mask::RECV_TS,
+    ];
+    for mask in masks {
+        for form in STAMPED_FORMS {
+            let (stamped, count) = reacknowledged(form, mask, true);
+            assert_eq!(
+                count, 2,
+                "{form:?} {mask:#x}: the frame's timestamps are mapped"
+            );
+            assert!(
+                of_kind(stamped.tap(), kind::RECV_TS).is_empty(),
+                "{form:?} {mask:#x}"
+            );
+            // The other groups are those of the same frame without timestamps.
+            let (plain, _) = reacknowledged(form, mask, false);
+            assert_eq!(
+                groups(stamped.tap())
+                    .into_iter()
+                    .map(|group| (group.header, group.payload))
+                    .collect::<Vec<_>>(),
+                groups(plain.tap())
+                    .into_iter()
+                    .map(|group| (group.header, group.payload))
+                    .collect::<Vec<_>>(),
+                "{form:?} {mask:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_recv_ts_group_past_the_cap_is_skipped_whole_and_counted_and_the_next_one_carries_the_gap_flag()
+{
+    let mut scene = Scene::with(&stamping(everything()), mask::RECV_TS);
+    let p = send_packets(&mut scene, 5);
+    scene.advance(MS);
+    let form = AckForm::ReceiveTimestamps;
+    // The connection's first group carries the gap flag of the mask's change from 0.
+    receive_raw(&mut scene, &frame(form, &(p[0]..=p[0]), &[(0, &[500])]));
+    assert_eq!(recv_ts_groups(scene.tap()).len(), 1);
+    // A group of three entries takes 104 B, and one of one entry 56 B.
+    let mut small = TapBuf::new(100);
+    let three = frame(form, &(p[1]..=p[3]), &[(0, &[1_000, 10, 10])]);
+    sharing(&mut scene, &mut small, |scene| receive_raw(scene, &three));
+    assert_eq!(overflows(&mut scene), 1);
+    assert!(small.is_empty());
+    assert_eq!(small.epoch(), None);
+    let one = frame(form, &(p[4]..=p[4]), &[(0, &[2_000])]);
+    sharing(&mut scene, &mut small, |scene| receive_raw(scene, &one));
+    assert_eq!(overflows(&mut scene), 0);
+    assert_eq!(
+        groups(&small)
+            .iter()
+            .map(|group| (group.header.kind, group.header.flags & flags::GAP))
+            .collect::<Vec<_>>(),
+        [(kind::RECV_TS, flags::GAP)]
+    );
+    let entries: Vec<u64> = recv_ts_groups(&small)[0].1.iter().map(|e| e.0).collect();
+    assert_eq!(entries, [p[4]]);
 }

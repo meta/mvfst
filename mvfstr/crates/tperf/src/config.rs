@@ -19,8 +19,10 @@ use mvfstr_proto::ConfigError;
 use mvfstr_proto::DatagramSize;
 use mvfstr_proto::EndpointConfig;
 use mvfstr_proto::LossRecoveryRules;
+use mvfstr_proto::ReceiveTimestamps;
 use mvfstr_proto::ServerConfig;
 use mvfstr_proto::ServerTls;
+use mvfstr_proto::TimestampRequest;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::Version;
 use mvfstr_proto::config::TransportConfigBuilder;
@@ -104,7 +106,8 @@ pub(crate) fn client_transport(
 /// minimum burst of 5, or the pacing flags' values, `--writes_per_loop` as the maximum burst, and
 /// the burst credit from `--pacing_burst_credit`, on by default. `--initial_rtt_ms` sets the
 /// initial RTT and `--loss_recovery` the loss recovery, as on the client. Flow-control windows
-/// are mvfst's defaults.
+/// are mvfst's defaults. The server requests receive timestamps in ACKs as
+/// [`receive_timestamps`] says.
 pub(crate) fn server_transport(flags: &Flags) -> Result<Arc<TransportConfig>, ConfigError> {
     let mut builder = loss_recovery(initial_rtt(TransportConfig::builder(), flags), flags);
     if flags.pacing {
@@ -125,7 +128,32 @@ pub(crate) fn server_transport(flags: &Flags) -> Result<Arc<TransportConfig>, Co
         .max_window(flags.max_cwnd_mss)
         .active_connection_id_limit(SERVER_CONNECTION_ID_LIMIT)
         .datagram_size(server_datagram_size(flags))
+        .receive_timestamps(receive_timestamps(flags))
         .build()
+}
+
+/// The exponent of the receive timestamps the server requests: mvfst's
+/// `kDefaultReceiveTimestampsExponent`.
+const RECEIVE_TIMESTAMPS_EXPONENT: u64 = 3;
+
+/// Returns the receive timestamps the server requests of its peer: none unless
+/// `--ack_receive_timestamps` sets a maximum per ACK above 0, as mvfst's tperf server requests none
+/// without `--use_ack_receive_timestamps`; with a maximum, mvfst's legacy parameters, which mvfst's
+/// tperf client answers under that flag.
+fn receive_timestamps(flags: &Flags) -> ReceiveTimestamps {
+    let max = flags.ack_receive_timestamps.unwrap_or(0);
+    if max == 0 {
+        return ReceiveTimestamps::default();
+    }
+    ReceiveTimestamps {
+        legacy: true,
+        ietf: false,
+        request: Some(TimestampRequest {
+            max: u64::from(max),
+            exponent: RECEIVE_TIMESTAMPS_EXPONENT,
+        }),
+        extended_ack_features: 0,
+    }
 }
 
 /// Returns the server's datagram sizes, as [`server_transport`] describes them.
@@ -441,6 +469,49 @@ mod tests {
         assert!(config.pacing());
         assert_eq!(config.max_udp_payload_size(), 1300);
         assert_eq!(config.max_data(), 1 << 20);
+    }
+
+    #[test]
+    fn the_server_requests_receive_timestamps_only_up_to_the_flags_maximum() {
+        let int = |value: Option<mvfstr_proto::VarInt>| value.map(|value| value.into_inner());
+        let requested = |args: &[&str]| {
+            let flags = Flags::parse(args.iter().map(|arg| (*arg).to_owned())).unwrap();
+            server_transport(&flags).unwrap().receive_timestamps()
+        };
+        assert_eq!(
+            requested(&[]),
+            ReceiveTimestamps::default(),
+            "unset requests none, like mvfst's tperf without --use_ack_receive_timestamps"
+        );
+        for (max, args) in [
+            (30, &["--ack_receive_timestamps=30"][..]),
+            (8, &["--ack_receive_timestamps=8"][..]),
+        ] {
+            let params = requested(args).params();
+            assert_eq!(
+                (
+                    int(params.enabled),
+                    int(params.max_per_ack),
+                    int(params.exponent)
+                ),
+                (Some(1), Some(max), Some(3)),
+                "{args:?}"
+            );
+            assert_eq!(
+                (
+                    params.draft02_max_per_ack,
+                    params.draft02_exponent,
+                    params.extended_ack_features
+                ),
+                (None, None, None),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            requested(&["--ack_receive_timestamps=0"]),
+            ReceiveTimestamps::default(),
+            "0 requests none"
+        );
     }
 
     #[test]

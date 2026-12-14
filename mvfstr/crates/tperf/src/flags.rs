@@ -201,6 +201,14 @@ pub struct Flags {
     pub(crate) tickets: bool,
     /// The instrumentation records the server's connections write.
     pub(crate) tap: Tap,
+    /// Whether `--tap` adds the RecvTs records to them.
+    pub(crate) tap_recv_ts: bool,
+    /// With `--ack_receive_timestamps=N`, the most receive timestamps per ACK the server requests
+    /// of its peer; unset or 0 requests none. mvfst's tperf requests none without
+    /// `--use_ack_receive_timestamps`, and with it asks for `--max_ack_receive_timestamps_to_send`,
+    /// which defaults to 10. Production's VIPs ask for 30, and a parity run sets the same maximum
+    /// on both arms.
+    pub(crate) ack_receive_timestamps: Option<u32>,
     /// With `--pacing`, the cap in bytes per second the server sets on each connection's pacing
     /// rate once it is established.
     pub(crate) pacing_cap: Option<NonZeroU64>,
@@ -276,6 +284,8 @@ impl Default for Flags {
             handshake_kind: None,
             tickets: false,
             tap: Tap::Off,
+            tap_recv_ts: false,
+            ack_receive_timestamps: None,
             pacing_cap: None,
             burst_program: None,
             signal_bucket: None,
@@ -286,6 +296,16 @@ impl Default for Flags {
 }
 
 impl Flags {
+    /// Returns the mask each connection the server accepts gets, from `--tap`.
+    pub(crate) fn tap_mask(&self) -> u16 {
+        let recv_ts = if self.tap_recv_ts {
+            tap::mask::RECV_TS
+        } else {
+            0
+        };
+        self.tap.mask() | recv_ts
+    }
+
     /// Returns the server driver's probe of its socket, from `--rx_probe_datagrams` and
     /// `--rx_probe_us`: `None` when both are 0.
     pub(crate) fn rx_probe(&self) -> Option<RxProbe> {
@@ -324,12 +344,12 @@ impl Flags {
             }
         }
         // Only the server opens and ends streams, as in mvfst tperf, and only it takes
-        // `--tls_backend`, `--tickets`, a forward-only group, `--tap`, a release hold, since the
-        // client never builds ahead, and the cap, program and bucket it sets on its connections.
-        // Only the client takes `--handshake_kind`, the handshakes it makes. The client takes
-        // `--num_streams`, `--object_rate` and `--object_size` too, with the server's values, to
-        // read what it receives and label its summary line. Only the server takes a
-        // phase meter, since TRC, which the meter serves, runs on the server.
+        // `--tls_backend`, `--tickets`, a forward-only group, `--tap`, `--ack_receive_timestamps`,
+        // a release hold, since the client never builds ahead, and the cap, program and bucket it
+        // sets on its connections. Only the client takes `--handshake_kind`, the handshakes it
+        // makes. The client takes `--num_streams`, `--object_rate` and `--object_size` too, with
+        // the server's values, to read what it receives and label its summary line. Only the
+        // server takes a phase meter, since TRC, which the meter serves, runs on the server.
         if flags.mode == Mode::Client {
             if flags.bytes_per_stream != 0 {
                 return Err(FlagError::ServerOnly("bytes_per_stream"));
@@ -354,6 +374,9 @@ impl Flags {
             }
             if flags.tap != Tap::Off {
                 return Err(FlagError::ServerOnly("tap"));
+            }
+            if flags.ack_receive_timestamps.is_some() {
+                return Err(FlagError::ServerOnly("ack_receive_timestamps"));
             }
             if flags.pacing_cap.is_some() {
                 return Err(FlagError::ServerOnly("pacing_cap"));
@@ -560,13 +583,23 @@ impl Flags {
             }
             "tickets" => self.tickets = bool_value()?,
             "tap" => {
-                self.tap = match value {
-                    "off" => Tap::Off,
+                // A choice with records may add `,recvts`.
+                let (records, recv_ts) = match value.split_once(',') {
+                    None => (value, false),
+                    Some((records, "recvts")) => (records, true),
+                    Some(_) => return Err(bad()),
+                };
+                self.tap = match records {
+                    "off" if !recv_ts => Tap::Off,
                     "recovery" => Tap::Recovery,
                     "send" => Tap::Send,
                     "acksample" => Tap::AckSample,
                     _ => return Err(bad()),
-                }
+                };
+                self.tap_recv_ts = recv_ts;
+            }
+            "ack_receive_timestamps" => {
+                self.ack_receive_timestamps = Some(value.parse().map_err(|_| bad())?)
             }
             "pacing_cap" => self.pacing_cap = Some(value.parse().map_err(|_| bad())?),
             "burst_program" => {
@@ -621,7 +654,7 @@ const BOOL_FLAGS: [&str; 12] = [
 ];
 
 /// The flags that take a value, which gflags also takes from the next argument.
-const VALUE_FLAGS: [&str; 40] = [
+const VALUE_FLAGS: [&str; 41] = [
     "mode",
     "host",
     "port",
@@ -655,6 +688,7 @@ const VALUE_FLAGS: [&str; 40] = [
     "handshakes",
     "handshake_kind",
     "tap",
+    "ack_receive_timestamps",
     "pacing_cap",
     "burst_program",
     "signal_bucket",
@@ -888,6 +922,8 @@ mod tests {
             handshake_kind: None,
             tickets: false,
             tap: Tap::Off,
+            tap_recv_ts: false,
+            ack_receive_timestamps: None,
             pacing_cap: None,
             burst_program: None,
             signal_bucket: None,
@@ -967,6 +1003,74 @@ mod tests {
     }
 
     #[test]
+    fn the_tap_flag_adds_the_recv_ts_bit_to_a_choice_with_records_on_the_server_only() {
+        assert_eq!(
+            parse(&["--tap=recovery,recvts"]).map(|flags| (flags.tap, flags.tap_mask())),
+            Ok((Tap::Recovery, 0x008f))
+        );
+        assert_eq!(
+            parse(&["--tap", "send,recvts"]).map(|flags| (flags.tap, flags.tap_mask())),
+            Ok((Tap::Send, 0x009f))
+        );
+        assert_eq!(
+            parse(&["--tap=acksample,recvts"]).map(|flags| flags.tap_mask()),
+            Ok(0x0880)
+        );
+        assert_eq!(
+            parse(&["--tap=recovery"]).map(|flags| flags.tap_mask()),
+            Ok(0x000f)
+        );
+        for value in [
+            "off,recvts",
+            "recvts",
+            "recovery,all",
+            "recovery,recvts,recvts",
+        ] {
+            assert_eq!(
+                parse(&[&format!("--tap={value}")]),
+                Err(FlagError::BadValue {
+                    flag: "tap".to_owned(),
+                    value: value.to_owned(),
+                }),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            parse(&["--mode=client", "--tap=recovery,recvts"]),
+            Err(FlagError::ServerOnly("tap"))
+        );
+    }
+
+    #[test]
+    fn ack_receive_timestamps_takes_a_maximum_or_0_on_the_server_only() {
+        let max = |args: &[&str]| parse(args).map(|flags| flags.ack_receive_timestamps);
+        assert_eq!(max(&[]), Ok(None));
+        assert_eq!(max(&["--ack_receive_timestamps=30"]), Ok(Some(30)));
+        assert_eq!(max(&["--ack_receive_timestamps", "8"]), Ok(Some(8)));
+        assert_eq!(max(&["--ack_receive_timestamps=0"]), Ok(Some(0)));
+        for value in ["-1", "x", ""] {
+            assert_eq!(
+                parse(&[&format!("--ack_receive_timestamps={value}")]),
+                Err(FlagError::BadValue {
+                    flag: "ack_receive_timestamps".to_owned(),
+                    value: value.to_owned(),
+                }),
+                "{value:?}"
+            );
+        }
+        for value in ["30", "0"] {
+            assert_eq!(
+                parse(&[
+                    "--mode=client",
+                    &format!("--ack_receive_timestamps={value}")
+                ]),
+                Err(FlagError::ServerOnly("ack_receive_timestamps")),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn every_flag_takes_the_flag_equals_value_form() {
         let client = parse(&[
             "--mode=client",
@@ -1037,6 +1141,8 @@ mod tests {
                 handshake_kind: None,
                 tickets: false,
                 tap: Tap::Off,
+                tap_recv_ts: false,
+                ack_receive_timestamps: None,
                 pacing_cap: None,
                 burst_program: None,
                 signal_bucket: None,

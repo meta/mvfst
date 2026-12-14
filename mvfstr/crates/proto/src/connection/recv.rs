@@ -87,10 +87,15 @@ use crate::tap::AckFacts;
 use crate::tap::AckTap;
 use crate::tap::AckWriter;
 use crate::tap::Cx;
+use crate::tap::Join;
+use crate::tap::Joined;
+use crate::tap::NoJoin;
 use crate::tap::NoTap;
+use crate::tap::RecvTsStage;
 #[cfg(feature = "ack-samples")]
 use crate::tap::SampleTap;
 use crate::tap::TapBuf;
+use crate::tap::encoding;
 use crate::tap::mask;
 use crate::token::NEW_TOKEN_LEN;
 
@@ -1114,9 +1119,11 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Processes an ACK frame of one of mvfst's forms: checks it as [`check_ack_form`] says,
-    /// applies its ranges as a plain ACK's, and then counts its receive timestamps.
+    /// applies its ranges as a plain ACK's, and then counts its receive timestamps. With the
+    /// RecvTs bit set, it goes on as [`recv_ack_stamped`] says.
     ///
     /// [`check_ack_form`]: Self::check_ack_form
+    /// [`recv_ack_stamped`]: Self::recv_ack_stamped
     #[inline(never)]
     fn recv_ack_form(
         &mut self,
@@ -1125,11 +1132,76 @@ impl<P: Prioritizer> Connection<P> {
         ack: &AckFrame<'_>,
         tap: Option<&mut TapBuf>,
     ) -> Result<(), ConnError> {
-        let timestamps = self.check_ack_form(space, ack)?;
+        if self.tap.mask() & mask::RECV_TS != 0
+            && let Some(buf) = tap
+        {
+            return self.recv_ack_stamped(ack_time, space, ack, buf);
+        }
+        let timestamps = self.check_ack_form(space, ack, |_, _| {})?;
         self.apply_ack(ack_time, space, ack, tap)?;
         if timestamps > 0 {
             self.counters.add_ack_timestamps(ack.form(), timestamps);
         }
+        Ok(())
+    }
+
+    /// Processes an ACK frame of one of mvfst's forms as [`recv_ack_form`](Self::recv_ack_form)
+    /// does with the RecvTs bit set: when the connection maps the frame's receive timestamps, the
+    /// tracked packets it newly acknowledges with one write a RecvTs group into `buf`, after its
+    /// AckFrame and AckSample groups and before its stream groups.
+    #[inline(never)]
+    fn recv_ack_stamped(
+        &mut self,
+        ack_time: Instant,
+        space: Space,
+        ack: &AckFrame<'_>,
+        buf: &mut TapBuf,
+    ) -> Result<(), ConnError> {
+        let form = ack.form();
+        let mut stage = buf.take_recv_ts(ack.largest().into_inner(), recv_ts_encoding(form));
+        let result = match self.check_ack_form(space, ack, |pn, ts| stage.decoded(pn, ts)) {
+            Err(error) => Err(error),
+            Ok(0) => self
+                .apply_ack(ack_time, space, ack, Some(&mut *buf))
+                .map(|()| 0),
+            Ok(timestamps) => {
+                stage.sort();
+                self.apply_ack_stamped(ack_time, space, ack, buf, &mut stage)
+                    .map(|()| timestamps)
+            }
+        };
+        buf.put_recv_ts(stage);
+        let timestamps = result?;
+        if timestamps > 0 {
+            self.counters.add_ack_timestamps(form, timestamps);
+        }
+        Ok(())
+    }
+
+    /// Applies the ranges of an ACK frame of one of mvfst's forms as
+    /// [`apply_ack`](Self::apply_ack) does, joining the tracked packets it newly acknowledges with
+    /// the receive timestamps `stage` holds and writing their RecvTs group into `buf`.
+    fn apply_ack_stamped(
+        &mut self,
+        ack_time: Instant,
+        space: Space,
+        ack: &AckFrame<'_>,
+        buf: &mut TapBuf,
+        stage: &mut RecvTsStage,
+    ) -> Result<(), ConnError> {
+        if self.tap.writes_ack_groups() {
+            return self.recv_ack_tapped(ack_time, space, ack, buf, stage);
+        }
+        let cx = self.tap_cx(self.now);
+        let run = AckedRun::default();
+        self.process_ack(
+            ack_time,
+            space,
+            ack,
+            &mut Joined::new(&mut NoTap, stage),
+            run,
+        )?;
+        stage.write(&mut self.tap, buf, cx, space.index() as u8);
         Ok(())
     }
 
@@ -1147,35 +1219,39 @@ impl<P: Prioritizer> Connection<P> {
                 .process_ack(ack_time, space, ack, &mut NoTap, AckedRun::default())
                 .map(drop);
         };
-        self.recv_ack_tapped(ack_time, space, ack, buf)
+        self.recv_ack_tapped(ack_time, space, ack, buf, &mut NoJoin)
     }
 
     /// Processes an ACK frame as [`recv_ack`](Self::recv_ack) does with an ACK bit or a stream
-    /// bit of the mask set: an ACK bit writes the frame's AckFrame group into `buf`, and the stream
-    /// bits its StreamProgress and StreamAck groups.
+    /// bit of the mask set, handing the tracked packets it newly acknowledges to `join`: an ACK bit
+    /// writes the frame's AckFrame group into `buf`, then `join` writes its group, and the stream
+    /// bits write its StreamProgress and StreamAck groups.
     #[inline(never)]
-    fn recv_ack_tapped(
+    fn recv_ack_tapped<J: Join>(
         &mut self,
         ack_time: Instant,
         space: Space,
         ack: &AckFrame<'_>,
         buf: &mut TapBuf,
+        join: &mut J,
     ) -> Result<(), ConnError> {
         let bits = self.tap.mask();
         #[cfg(feature = "ack-samples")]
         if bits & (mask::ACK | mask::STREAM_PROGRESS | mask::VERBOSE) == 0 {
             let cx = self.tap_cx(self.now);
-            return self.recv_ack_sampled(ack_time, space, ack, buf, cx, AckedRun::default());
+            let run = AckedRun::default();
+            return self.recv_ack_sampled(ack_time, space, ack, buf, cx, run, join);
         }
         let mut stage = buf.take_stage(bits);
         let cx = self.tap_cx(self.now);
         let run = StagedRun::new(&mut stage);
         let result = if bits & mask::ACK == 0 {
-            self.recv_ack_untapped(ack_time, space, ack, buf, cx, run)
+            self.recv_ack_untapped(ack_time, space, ack, buf, cx, run, join)
         } else {
             let largest_pn = ack.largest().into_inner();
             let mut writer = AckTap::begin(&mut self.tap, buf, cx, space.index() as u8, largest_pn);
-            match self.process_ack(ack_time, space, ack, &mut writer, run) {
+            let mut joined = Joined::new(&mut writer, join);
+            match self.process_ack(ack_time, space, ack, &mut joined, run) {
                 Err(error) => {
                     writer.abandon(&mut self.tap);
                     Err(error)
@@ -1203,6 +1279,7 @@ impl<P: Prioritizer> Connection<P> {
                     }
                     #[cfg(not(feature = "ack-samples"))]
                     let _ = newly;
+                    join.write(&mut self.tap, buf, cx, space.index() as u8);
                     Ok(())
                 }
             }
@@ -1216,9 +1293,14 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Processes an ACK frame as [`recv_ack`](Self::recv_ack) does without an ACK bit, handing
-    /// the STREAM bytes it acknowledges to `run`: with the AckSample bit set, the frame writes its
-    /// AckSample group into `buf`.
-    fn recv_ack_untapped<R: AckRun>(
+    /// the STREAM bytes it acknowledges to `run` and the tracked packets it newly acknowledges to
+    /// `join`: with the AckSample bit set, the frame writes its AckSample group into `buf`, then
+    /// `join` writes its group.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the ACK path's inputs, its tap buffer and context, and both consumers"
+    )]
+    fn recv_ack_untapped<R: AckRun, J: Join>(
         &mut self,
         ack_time: Instant,
         space: Space,
@@ -1226,22 +1308,33 @@ impl<P: Prioritizer> Connection<P> {
         buf: &mut TapBuf,
         cx: Cx,
         run: R,
+        join: &mut J,
     ) -> Result<(), ConnError> {
         #[cfg(feature = "ack-samples")]
         if self.tap.mask() & mask::ACK_SAMPLE != 0 {
-            return self.recv_ack_sampled(ack_time, space, ack, buf, cx, run);
+            return self.recv_ack_sampled(ack_time, space, ack, buf, cx, run, join);
         }
-        #[cfg(not(feature = "ack-samples"))]
-        let _ = (buf, cx);
-        self.process_ack(ack_time, space, ack, &mut NoTap, run)
-            .map(drop)
+        self.process_ack(
+            ack_time,
+            space,
+            ack,
+            &mut Joined::new(&mut NoTap, join),
+            run,
+        )?;
+        join.write(&mut self.tap, buf, cx, space.index() as u8);
+        Ok(())
     }
 
     /// Processes an ACK frame as [`recv_ack`](Self::recv_ack) does with the AckSample bit set and
-    /// no ACK bit, handing the STREAM bytes it acknowledges to `run`: the frame writes its
-    /// AckSample group into `buf`.
+    /// no ACK bit, handing the STREAM bytes it acknowledges to `run` and the tracked packets it
+    /// newly acknowledges to `join`: the frame writes its AckSample group into `buf`, then `join`
+    /// writes its group.
     #[cfg(feature = "ack-samples")]
-    fn recv_ack_sampled<R: AckRun>(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the ACK path's inputs, its tap buffer and context, and both consumers"
+    )]
+    fn recv_ack_sampled<R: AckRun, J: Join>(
         &mut self,
         ack_time: Instant,
         space: Space,
@@ -1249,12 +1342,15 @@ impl<P: Prioritizer> Connection<P> {
         buf: &mut TapBuf,
         cx: Cx,
         run: R,
+        join: &mut J,
     ) -> Result<(), ConnError> {
         let mut writer = SampleTap::default();
-        let (delay, _) = self.process_ack(ack_time, space, ack, &mut writer, run)?;
+        let mut joined = Joined::new(&mut writer, join);
+        let (delay, _) = self.process_ack(ack_time, space, ack, &mut joined, run)?;
         self.tap.add_acked(writer.newly.bytes);
         let largest_pn = ack.largest().into_inner();
         self.ack_sample(buf, cx, space, largest_pn, ack_time, delay, &writer.newly);
+        join.write(&mut self.tap, buf, cx, space.index() as u8);
         Ok(())
     }
 
@@ -1381,9 +1477,15 @@ impl<P: Prioritizer> Connection<P> {
 
     /// Checks an ACK of one of mvfst's forms against what this connection's config advertised, as
     /// mvfst checks it and in its order, and returns how many of its receive timestamps name
-    /// packets that were outstanding. Those are mapped only in the application data space and
-    /// with timestamps requested, as mvfst maps them (`AckHandlers.cpp`).
-    fn check_ack_form(&self, space: Space, ack: &AckFrame<'_>) -> Result<u32, ConnError> {
+    /// packets that were outstanding, handing each to `decoded` as its packet number and timestamp
+    /// in µs. Those are mapped only in the application data space and with timestamps requested,
+    /// as mvfst maps them (`AckHandlers.cpp`).
+    fn check_ack_form(
+        &self,
+        space: Space,
+        ack: &AckFrame<'_>,
+        mut decoded: impl FnMut(u64, u64),
+    ) -> Result<u32, ConnError> {
         let form = ack.form();
         let config = self.config.receive_timestamps();
         let refuse = |code, reason| ConnError {
@@ -1456,7 +1558,10 @@ impl<P: Prioritizer> Connection<P> {
         let count = ack
             .receive_timestamps(rules)
             .fold(0u32, |count, pair| match pair {
-                Ok(_) => count.saturating_add(1),
+                Ok((pn, ts)) => {
+                    decoded(pn, ts);
+                    count.saturating_add(1)
+                }
                 Err(e) => {
                     error = Some(e);
                     count
@@ -1958,6 +2063,15 @@ fn not_allowed(kind: FrameKind, bytes: &[u8]) -> ConnError {
         code: TransportErrorCode::PROTOCOL_VIOLATION,
         frame_type: Some(frame_type),
         reason: "frame not allowed in this packet type",
+    }
+}
+
+/// Returns the [`encoding`] of the receive timestamps of an ACK of `form`, one of mvfst's forms.
+fn recv_ts_encoding(form: AckForm) -> u8 {
+    match form {
+        AckForm::Plain | AckForm::ReceiveTimestamps => encoding::LEGACY,
+        AckForm::Extended { .. } => encoding::EXTENDED,
+        AckForm::Draft02 | AckForm::Draft02Ecn => encoding::DRAFT_02,
     }
 }
 

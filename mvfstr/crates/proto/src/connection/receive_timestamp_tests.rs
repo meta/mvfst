@@ -119,8 +119,30 @@ pub(super) fn frame(
     acked: &RangeInclusive<u64>,
     ranges: &[TimestampRange<'_>],
 ) -> Vec<u8> {
-    let largest = *acked.end();
-    let mut fields = vec![type_of(form, false), largest, 0, 0, largest - acked.start()];
+    frame_of(form, std::slice::from_ref(acked), ranges)
+}
+
+/// Returns the frame of `form` that [`frame`] returns, acknowledging the ranges `acked`, largest
+/// first, which its Gap and ACK Range Length fields encode (RFC 9000, Section 19.3.1).
+pub(super) fn frame_of(
+    form: AckForm,
+    acked: &[RangeInclusive<u64>],
+    ranges: &[TimestampRange<'_>],
+) -> Vec<u8> {
+    let largest = *acked[0].end();
+    let mut fields = vec![
+        type_of(form, false),
+        largest,
+        0,
+        acked.len() as u64 - 1,
+        largest - acked[0].start(),
+    ];
+    for pair in acked.windows(2) {
+        fields.extend([
+            pair[0].start() - pair[1].end() - 2,
+            pair[1].end() - pair[1].start(),
+        ]);
+    }
     let section = |fields: &mut Vec<u64>, legacy: bool| {
         if legacy {
             fields.extend([largest, 0]);

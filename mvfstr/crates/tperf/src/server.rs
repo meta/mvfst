@@ -74,6 +74,8 @@ use mvfstr_proto::tap;
 use mvfstr_proto::tap::AckFrame;
 use mvfstr_proto::tap::LossEvent;
 use mvfstr_proto::tap::Outcome;
+use mvfstr_proto::tap::RecvTsEntry;
+use mvfstr_proto::tap::RecvTsHeader;
 use mvfstr_proto::tap::Sent;
 use mvfstr_proto::tap::TapGroup;
 use mvfstr_proto::tap::TapRecord;
@@ -111,6 +113,10 @@ pub(crate) struct Closed {
     pub(crate) phase_pacing_wakes: u64,
     /// The Initials of new connections the server has dropped so far.
     pub(crate) dropped_initials: u64,
+    /// The receive timestamps of legacy ACKs the server's connections have counted so far.
+    pub(crate) ack_timestamps_legacy: u64,
+    /// The RecvTs groups the null drain has taken so far, under `--tap`.
+    pub(crate) tap_recv_ts: Option<u64>,
 }
 
 /// A TLS host for the handshakes of a server with `--tls_backend=external`, which a caller of
@@ -240,6 +246,12 @@ pub(crate) struct Settings {
     payload: Bytes,
     /// The records each connection writes, from `--tap`.
     pub(crate) tap: Tap,
+    /// The mask each connection gets, from `--tap`.
+    tap_mask: u16,
+    /// Whether sessions take the driver's counters into the server's: under `--tap`, for the null
+    /// drain's counts, and under `--stats` outside `--handshakes`, for each closed connection's
+    /// line. A server under `--handshakes` leaves them to its handshake summary's take.
+    takes_counts: bool,
     /// What `--pacing_cap`, `--burst_program` and `--signal_bucket` set on each connection once
     /// it is established.
     pacing_cap: Option<NonZeroU64>,
@@ -290,6 +302,8 @@ impl Settings {
                 Bytes::new()
             },
             tap: flags.tap,
+            tap_mask: flags.tap_mask(),
+            takes_counts: flags.tap != Tap::Off || (flags.stats && flags.handshakes.is_none()),
             pacing_cap: flags.pacing_cap,
             burst_program: flags.burst_program,
             signal_bucket: flags.signal_bucket,
@@ -374,6 +388,7 @@ impl<B: Backend> QuicApplication for ServerApp<B> {
                 .as_ref()
                 .map(|pace| PacedWriter::new(Rc::clone(pace), self.settings.num_streams)),
             answers: Vec::new(),
+            closed: None,
         })
     }
 }
@@ -392,6 +407,9 @@ pub(crate) struct ServerSession<B: Backend> {
     paced: Option<PacedWriter>,
     /// Under `--handshakes`, the rest of each answer that its stream has not taken yet.
     answers: Vec<(StreamId, Bytes)>,
+    /// Under `--stats`, the connection's report once it has closed, which the session sends when
+    /// the driver drops it.
+    closed: Option<Closed>,
 }
 
 impl<B: Backend> ServerSession<B> {
@@ -445,7 +463,7 @@ impl<B: Backend> QuicSession for ServerSession<B> {
                 self.handle = Some(conn.handle());
                 if self.settings.tap != Tap::Off {
                     let now = conn.now();
-                    conn.set_tap_mask(self.settings.tap.mask(), now);
+                    conn.set_tap_mask(self.settings.tap_mask, now);
                 }
                 // A run must not go on without a knob it was given.
                 if let Err(error) = self.settings.actuate(conn) {
@@ -475,18 +493,21 @@ impl<B: Backend> QuicSession for ServerSession<B> {
                 if let Some(stats) = &endpoint {
                     self.settings.counters.copy_driver(stats);
                 }
-                if let (Some(tap), Some(driver)) = (&self.settings.counters.tap, self.driver.get())
+                if self.settings.takes_counts
+                    && let Some(driver) = self.driver.get()
                 {
-                    tap.take_counts(driver);
+                    self.settings.counters.take_counts(driver);
                 }
                 if self.settings.stats {
-                    let _ = self.settings.closed.send(Closed {
+                    self.closed = Some(Closed {
                         stats: conn.stats(),
                         socket_stops: endpoint.as_ref().map_or(0, |stats| stats.socket_stops),
                         phase_pacing_wakes: endpoint
                             .as_ref()
                             .map_or(0, |stats| stats.phase_pacing_wakes),
                         dropped_initials: endpoint.map_or(0, |stats| stats.dropped_initials),
+                        ack_timestamps_legacy: 0,
+                        tap_recv_ts: None,
                     });
                 }
             }
@@ -555,11 +576,22 @@ impl<B: Backend> QuicSession for ServerSession<B> {
 }
 
 /// The driver drops a session outside every session callback, once it has moved the connection's
-/// last counts into its stats, so the take here collects all of the connection's tap counters.
+/// last counts into its stats, so the take here collects all of the connection's counters, and the
+/// report of a closed connection carries them.
 impl<B: Backend> Drop for ServerSession<B> {
     fn drop(&mut self) {
-        if let (Some(tap), Some(driver)) = (&self.settings.counters.tap, self.driver.get()) {
-            tap.take_counts(driver);
+        let counters = &self.settings.counters;
+        if self.settings.takes_counts
+            && let Some(driver) = self.driver.get()
+        {
+            counters.take_counts(driver);
+        }
+        if let Some(closed) = self.closed.take() {
+            let _ = self.settings.closed.send(Closed {
+                ack_timestamps_legacy: counters.ack_timestamps_legacy(),
+                tap_recv_ts: counters.tap.as_ref().map(TapCounters::recv_ts),
+                ..closed
+            });
         }
         if self.settings.answer {
             let _ = self.settings.finished.send(());
@@ -936,6 +968,8 @@ pub(crate) struct ServerCounters {
     objects_sent: AtomicU64,
     objects_dropped: AtomicU64,
     late_ticks: AtomicU64,
+    /// The receive timestamps of legacy ACKs the driver's connections counted, over its takes.
+    ack_timestamps_legacy: AtomicU64,
     /// The calls the server's driver made to its TLS host, in tests.
     #[cfg(test)]
     pub(crate) driver_host_calls: AtomicU64,
@@ -992,6 +1026,33 @@ impl ServerCounters {
         }
     }
 
+    /// Adds the counters the driver's connections counted since its stats were last taken, and
+    /// takes them. A connection lent to its session, as one closing is, reports its own at the next
+    /// take.
+    pub(crate) fn take_counts<A: QuicApplication, B: Backend>(
+        &self,
+        driver: &EndpointHandle<A, B>,
+    ) {
+        let mut delta = StatsDelta::default();
+        driver.take_stats(&mut delta);
+        self.add_counts(&delta.counters.conn);
+    }
+
+    /// Adds the counters of one take of the driver's stats.
+    fn add_counts(&self, conn: &ConnTotals) {
+        self.ack_timestamps_legacy
+            .fetch_add(conn.ack_timestamps_legacy, Ordering::Relaxed);
+        if let Some(tap) = &self.tap {
+            tap.add(conn);
+        }
+    }
+
+    /// Returns the receive timestamps of legacy ACKs the driver's connections counted, over its
+    /// takes so far.
+    pub(crate) fn ack_timestamps_legacy(&self) -> u64 {
+        self.ack_timestamps_legacy.load(Ordering::Relaxed)
+    }
+
     /// Counts the records `driver` hands its `on_tap` hook under `--tap`, and takes its tap
     /// counters when a group carries the gap flag.
     pub(crate) fn drain_tap<A: QuicApplication, B: Backend>(
@@ -1003,7 +1064,7 @@ impl ServerCounters {
             && tap.drained(records)
             && let Some(driver) = driver
         {
-            tap.take_counts(driver);
+            self.take_counts(driver);
         }
     }
 }
@@ -1017,34 +1078,26 @@ pub(crate) struct TapCounters {
     overflows: AtomicU64,
     late_starts: AtomicU64,
     step_log_high_water: AtomicU64,
+    /// RecvTs groups drained.
+    recv_ts: AtomicU64,
 }
 
 impl TapCounters {
     /// Counts the records of one drain, which empties the driver's buffer; returns whether a group
     /// carries the gap flag, as the first group after an overflow does.
     pub(crate) fn drained(&self, records: &[u8]) -> bool {
-        let (mut count, mut gap) = (0, false);
+        let (mut count, mut recv_ts, mut gap) = (0, 0, false);
         for group in tap::groups(records) {
             count += group_records(&group);
+            recv_ts += u64::from(group.header.kind == tap::kind::RECV_TS);
             gap |= group.header.flags & tap::flags::GAP != 0;
         }
         let bytes = records.len() as u64;
         self.records.fetch_add(count as u64, Ordering::Relaxed);
+        self.recv_ts.fetch_add(recv_ts, Ordering::Relaxed);
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
         self.high_water.fetch_max(bytes, Ordering::Relaxed);
         gap
-    }
-
-    /// Adds the tap counters the driver's connections counted since its stats were last taken,
-    /// and takes them. A connection lent to its session, as one closing is, reports its own at the
-    /// next take.
-    pub(crate) fn take_counts<A: QuicApplication, B: Backend>(
-        &self,
-        driver: &EndpointHandle<A, B>,
-    ) {
-        let mut delta = StatsDelta::default();
-        driver.take_stats(&mut delta);
-        self.add(&delta.counters.conn);
     }
 
     /// Adds the tap counters of one take: the overflows and late starts add up, and the step log
@@ -1056,6 +1109,11 @@ impl TapCounters {
             .fetch_add(conn.tap_late_starts, Ordering::Relaxed);
         self.step_log_high_water
             .fetch_max(conn.tap_step_log_high_water, Ordering::Relaxed);
+    }
+
+    /// Returns the RecvTs groups drained so far.
+    pub(crate) fn recv_ts(&self) -> u64 {
+        self.recv_ts.load(Ordering::Relaxed)
     }
 
     fn tally(&self) -> TapTally {
@@ -1070,16 +1128,17 @@ impl TapCounters {
     }
 }
 
-/// Returns how many records `group` holds: its leading record and the Outcomes after it, or its
-/// Sent records.
+/// Returns how many records `group` holds: its leading record and the Outcomes or RecvTs entries
+/// after it, or its Sent records.
 fn group_records(group: &TapGroup<'_>) -> usize {
-    let lead = match group.header.kind {
-        tap::kind::ACK_FRAME => AckFrame::SIZE,
-        tap::kind::LOSS_EVENT => LossEvent::SIZE,
+    let (lead, each) = match group.header.kind {
+        tap::kind::ACK_FRAME => (AckFrame::SIZE, Outcome::SIZE),
+        tap::kind::LOSS_EVENT => (LossEvent::SIZE, Outcome::SIZE),
+        tap::kind::RECV_TS => (RecvTsHeader::SIZE, RecvTsEntry::SIZE),
         tap::kind::SENT => return group.payload.len() / Sent::SIZE,
         _ => return 1,
     };
-    1 + group.payload.len().saturating_sub(lead) / Outcome::SIZE
+    1 + group.payload.len().saturating_sub(lead) / each
 }
 
 /// What the server's phase meter counts on the driver's worker, for the summary line.
@@ -1213,6 +1272,7 @@ mod tests {
     use std::num::NonZeroU32;
 
     use mvfstr_proto::Side;
+    use mvfstr_proto::tap::GroupHeader;
 
     use super::*;
     use crate::flags::FlagError;
@@ -1243,6 +1303,60 @@ mod tests {
             ),
             (1, 2, 3)
         );
+    }
+
+    #[test]
+    fn each_take_adds_the_legacy_receive_timestamps_with_or_without_the_tap() {
+        for tap in [None, Some(TapCounters::default())] {
+            let counters = ServerCounters {
+                tap,
+                ..ServerCounters::default()
+            };
+            for legacy in [5, 7] {
+                let mut conn = ConnTotals::default();
+                conn.ack_timestamps_legacy = legacy;
+                counters.add_counts(&conn);
+            }
+            assert_eq!(counters.ack_timestamps_legacy(), 12);
+        }
+    }
+
+    #[test]
+    fn the_null_drain_counts_recv_ts_groups_and_their_entries_as_records() {
+        let tap = TapCounters::default();
+        let len = GroupHeader::SIZE + RecvTsHeader::SIZE + 2 * RecvTsEntry::SIZE;
+        let mut records = vec![0; len];
+        let group = GroupHeader {
+            slot: 0,
+            generation: 0,
+            len: len as u32,
+            kind: tap::kind::RECV_TS,
+            flags: 0,
+            space: 2,
+            reserved: 0,
+        };
+        group.encode(&mut records);
+        let header = RecvTsHeader {
+            largest_pn: 9,
+            count: 2,
+            ..RecvTsHeader::default()
+        };
+        header.encode(&mut records[GroupHeader::SIZE..]);
+        assert!(!tap.drained(&records));
+        assert_eq!((tap.tally().records, tap.recv_ts()), (3, 1));
+    }
+
+    #[test]
+    fn sessions_take_the_drivers_counters_for_the_tap_or_closed_lines_but_not_for_handshakes() {
+        let takes = |args: &[&str]| {
+            let flags = Flags::parse(args.iter().map(|arg| (*arg).to_owned())).unwrap();
+            Settings::new(&flags, mpsc::channel().0, mpsc::channel().0).takes_counts
+        };
+        assert!(!takes(&[]));
+        assert!(takes(&["--stats"]));
+        assert!(takes(&["--tap=recovery"]));
+        assert!(!takes(&["--stats", "--handshakes=5"]));
+        assert!(takes(&["--tap=recovery", "--handshakes=5"]));
     }
 
     #[test]

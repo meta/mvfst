@@ -512,19 +512,25 @@ pub(crate) fn client_stats_line(
     )
 }
 
-/// Returns the server's `--stats` line for a closed connection: its counters, and the
-/// endpoint's cumulative socket stops, pacing wakes taken inside transmit phases and dropped
-/// Initials.
+/// Returns the server's `--stats` line for a closed connection: its counters and the ACK frames
+/// it received, then the server's cumulative receive timestamps of legacy ACKs and, under
+/// `--tap`, RecvTs groups drained, and the endpoint's cumulative socket stops, pacing wakes taken
+/// inside transmit phases and dropped Initials.
 pub(crate) fn closed_line(
     stats: &ConnStats,
     socket_stops: u64,
     phase_pacing_wakes: u64,
     dropped_initials: u64,
+    ack_timestamps_legacy: u64,
+    tap_recv_ts: Option<u64>,
 ) -> String {
+    let tap_recv_ts = tap_recv_ts.map_or_else(String::new, |count| format!(" tap_recv_ts={count}"));
     format!(
-        "{} socket_stops={socket_stops} phase_pacing_wakes={phase_pacing_wakes} \
+        "{} acks_received={} ack_timestamps_legacy={ack_timestamps_legacy}{tap_recv_ts} \
+         socket_stops={socket_stops} phase_pacing_wakes={phase_pacing_wakes} \
          dropped_initials={dropped_initials}",
-        stats_line(stats)
+        stats_line(stats),
+        stats.acks_received
     )
 }
 
@@ -840,9 +846,10 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             ..ConnStats::default()
         };
         assert_eq!(
-            closed_line(&stats, 7, 0, 0),
+            closed_line(&stats, 7, 0, 0, 0, None),
             "Stats: sent_packets=81000 recv_packets=1900 lost_packets=12 cwnd_bytes=1452000 \
-             srtt_us=150 socket_stops=7 phase_pacing_wakes=0 dropped_initials=0"
+             srtt_us=150 acks_received=0 ack_timestamps_legacy=0 socket_stops=7 \
+             phase_pacing_wakes=0 dropped_initials=0"
         );
     }
 
@@ -865,9 +872,10 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             ..ConnStats::default()
         };
         assert_eq!(
-            closed_line(&stats, 7, 4_211, 0),
+            closed_line(&stats, 7, 4_211, 0, 0, None),
             "Stats: sent_packets=81000 recv_packets=1900 lost_packets=12 cwnd_bytes=1452000 \
-             srtt_us=150 socket_stops=7 phase_pacing_wakes=4211 dropped_initials=0"
+             srtt_us=150 acks_received=0 ack_timestamps_legacy=0 socket_stops=7 \
+             phase_pacing_wakes=4211 dropped_initials=0"
         );
     }
 
@@ -890,9 +898,30 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             ..ConnStats::default()
         };
         assert_eq!(
-            closed_line(&stats, 7, 4_211, 389),
+            closed_line(&stats, 7, 4_211, 389, 0, None),
             "Stats: sent_packets=81000 recv_packets=1900 lost_packets=12 cwnd_bytes=1452000 \
-             srtt_us=150 socket_stops=7 phase_pacing_wakes=4211 dropped_initials=389"
+             srtt_us=150 acks_received=0 ack_timestamps_legacy=0 socket_stops=7 \
+             phase_pacing_wakes=4211 dropped_initials=389"
+        );
+    }
+
+    #[test]
+    fn the_servers_closed_connection_line_carries_its_acks_and_the_receive_timestamps() {
+        let stats = ConnStats {
+            acks_received: 4_100,
+            ..ConnStats::default()
+        };
+        assert_eq!(
+            closed_line(&stats, 7, 0, 0, 12_300, None),
+            "Stats: sent_packets=0 recv_packets=0 lost_packets=0 cwnd_bytes=0 srtt_us=0 \
+             acks_received=4100 ack_timestamps_legacy=12300 socket_stops=7 phase_pacing_wakes=0 \
+             dropped_initials=0"
+        );
+        assert_eq!(
+            closed_line(&stats, 7, 0, 0, 12_300, Some(4_000)),
+            "Stats: sent_packets=0 recv_packets=0 lost_packets=0 cwnd_bytes=0 srtt_us=0 \
+             acks_received=4100 ack_timestamps_legacy=12300 tap_recv_ts=4000 socket_stops=7 \
+             phase_pacing_wakes=0 dropped_initials=0"
         );
     }
 

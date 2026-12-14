@@ -160,6 +160,8 @@ fn serve(flags: &Flags, make_host: Option<MakeHost>) -> Result<(), RunError> {
                 closed.socket_stops,
                 closed.phase_pacing_wakes,
                 closed.dropped_initials,
+                closed.ack_timestamps_legacy,
+                closed.tap_recv_ts,
             )
         );
     }

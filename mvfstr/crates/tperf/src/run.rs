@@ -322,6 +322,8 @@ impl HostedServer {
                     closed.socket_stops,
                     closed.phase_pacing_wakes,
                     closed.dropped_initials,
+                    closed.ack_timestamps_legacy,
+                    closed.tap_recv_ts,
                 )
             })
             .collect()
@@ -1257,6 +1259,8 @@ mod tests {
             closed.socket_stops,
             closed.phase_pacing_wakes,
             closed.dropped_initials,
+            closed.ack_timestamps_legacy,
+            closed.tap_recv_ts,
         );
         assert!(line.contains(" socket_stops="), "{line}");
         assert_eq!(

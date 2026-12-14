@@ -1625,6 +1625,90 @@ fn census_an_advertised_ack_with_receive_timestamps_allocates_nothing() {
     assert_eq!(census.allocations, 0, "an ACK with receive timestamps");
 }
 
+#[test]
+fn census_an_ack_with_receive_timestamps_under_the_recv_ts_bit_allocates_nothing() {
+    let timestamps = ReceiveTimestamps {
+        legacy: true,
+        ietf: false,
+        request: Some(TimestampRequest {
+            max: 30,
+            exponent: 0,
+        }),
+        extended_ack_features: 0,
+    };
+    let mut pair = connected(census_config_with(
+        TransportConfig::builder().receive_timestamps(timestamps),
+    ));
+    let now = pair.now;
+    pair.server.conn_mut().set_tap_mask(tap::mask::RECV_TS, now);
+    let mut buf = TapBuf::default();
+    let mut recv_ts = 0;
+    let mut census = Census {
+        side: Side::Server,
+        on: false,
+        allocations: 0,
+    };
+    let mut sink = SlotSink::new();
+    let src = pair.client.addr;
+    for round in 0..200 {
+        census.on = round >= 100;
+        pair.now += Duration::from_millis(1);
+        let now = pair.now;
+        let limits = TxLimits {
+            now,
+            max_segments: 1,
+            max_datagram: 1500,
+            max_bytes: u32::MAX,
+            epoch: None,
+        };
+        let server = pair.server.conn_mut();
+        let first = next_one_rtt_pn(server);
+        for _ in 0..3 {
+            server.ping();
+            server.poll_transmit(&limits, &mut sink, &mut InlineSealer, Some(&mut buf));
+        }
+        assert_eq!(sink.lens.len(), 3, "the PINGs go out");
+        sink.lens.clear();
+        // An ACK_RECEIVE_TIMESTAMPS of the three PINGs, with a timestamp for each.
+        let last = first + 2;
+        let frame = varints(&[0xb0, last, 0, 0, 2, last, 0, 1, 0, 3, 1_000, 10, 10]);
+        let mut data = forge_one_rtt(pair.client.conn(), round, &frame);
+        let meta = RxMeta {
+            src,
+            dst_ip: None,
+            ecn: Ecn::NotEct,
+            ttl: None,
+            stride: u16::try_from(data.len()).expect("a datagram fits a u16"),
+            rx_time: RxTime::at(now),
+        };
+        let server = pair.server.conn_mut();
+        let summary = census.count(Side::Server, || {
+            let summary = server.recv_batch(
+                now,
+                &mut [RxDatagram {
+                    meta: &meta,
+                    data: &mut data,
+                }],
+                Some(&mut buf),
+            );
+            buf.drain(|records, _| {
+                recv_ts += tap::groups(records)
+                    .filter(|group| group.header.kind == tap::kind::RECV_TS)
+                    .count();
+            });
+            summary
+        });
+        assert_eq!(summary.packets, 1);
+    }
+    assert_eq!(recv_ts, 200, "each ACK writes its RecvTs group");
+    let server = pair.server.conn_mut();
+    assert_eq!(server.take_counters().ack_timestamps_legacy, 600);
+    assert_eq!(
+        census.allocations, 0,
+        "an ACK with receive timestamps under the RecvTs bit"
+    );
+}
+
 /// The paced census's rates in bytes per second: its pacing cap and burst program ceiling, the
 /// program's refill and tail rates, and its throttle bucket's rate, which binds during the burst.
 const PACED_CAP: u64 = 3_000_000;
