@@ -4367,7 +4367,7 @@ class LifetimeRecordingFactory : public QuicServerTransportFactory {
     return nullptr;
   }
 
-  int value() const {
+  [[nodiscard]] int value() const {
     return 42;
   }
 
