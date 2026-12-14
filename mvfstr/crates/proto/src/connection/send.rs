@@ -1405,7 +1405,13 @@ impl<P: Prioritizer> Connection<P> {
         }
         let cx = self.tap_cx(now);
         let written = self.written();
-        self.tap.attempt_end(buf, cx, reason, bytes, written);
+        let from_idle = self.tap.attempt_end(buf, cx, reason, bytes, written);
+        #[cfg(feature = "ack-samples")]
+        if let Some((tx_seq, app_limited_us)) = from_idle {
+            self.sample_write(tx_seq, app_limited_us);
+        }
+        #[cfg(not(feature = "ack-samples"))]
+        let _ = from_idle;
     }
 
     /// Writes into `buf`, under the mask's send bits, the records of `packet`, sealed in the

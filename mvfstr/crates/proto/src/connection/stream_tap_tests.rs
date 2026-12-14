@@ -73,8 +73,8 @@ use crate::testing::SentDatagram;
 use crate::testing::VecSink;
 use crate::testing::fixtures::Setup;
 
-/// The base, send and StreamProgress bits.
-const PROGRESS: u16 = mask::BASE | mask::SENT | mask::STREAM_PROGRESS;
+/// The recovery, send and StreamProgress bits.
+const PROGRESS: u16 = mask::RECOVERY | mask::SENT | mask::STREAM_PROGRESS;
 
 /// [`PROGRESS`] and VERBOSE.
 const VERBOSE: u16 = PROGRESS | mask::VERBOSE;
@@ -214,7 +214,7 @@ fn a_stream_finished_in_the_frame_gets_its_final_record() {
 
 #[test]
 fn without_its_bit_no_progress_record_is_written() {
-    let mut scene = Scene::new(mask::BASE | mask::SENT);
+    let mut scene = Scene::new(mask::RECOVERY | mask::SENT);
     let pns = scene.send(100);
     scene.advance(MS);
     scene.ack(&[pns], 0);
@@ -394,7 +394,11 @@ fn ack_records_after_the_mask_turns_on_skip_bytes_acknowledged_before() {
     assert_eq!(resent.len(), 1, "the lost bytes go again in one packet");
     scene.advance(MS);
     scene.ack(&[sent[1]..=sent[1]], 0);
-    scene.pair.server.conn_mut().set_tap_mask(VERBOSE);
+    scene
+        .pair
+        .server
+        .conn_mut()
+        .set_tap_mask(VERBOSE, scene.pair.now);
     scene.advance(MS);
     scene.ack(&[resent[0]..=resent[0]], 0);
     assert_eq!(
@@ -894,11 +898,11 @@ fn a_fin_acknowledged_with_the_bytes_that_reach_it_is_on_their_last_record() {
     }
 }
 
-/// The base, send, VERBOSE and TxSummary bits.
-const SUMMARY: u16 = mask::BASE | mask::SENT | mask::VERBOSE | mask::TX_SUMMARY;
+/// The recovery, send, VERBOSE and TxSummary bits.
+const SUMMARY: u16 = mask::RECOVERY | mask::SENT | mask::VERBOSE | mask::TX_SUMMARY;
 
-/// The base, send and DETAIL bits.
-const DETAIL: u16 = mask::BASE | mask::SENT | mask::DETAIL;
+/// The recovery, send and DETAIL bits.
+const DETAIL: u16 = mask::RECOVERY | mask::SENT | mask::DETAIL;
 
 /// A setup whose server acknowledges every other ack-eliciting packet, as [`send_ack_only`]
 /// needs.
@@ -1068,7 +1072,7 @@ fn each_attempt_that_sends_a_datagram_gives_one_tx_summary() {
 
 /// Returns the Sent records of `tap` with their DETAIL extensions, checking that each Sent group
 /// carries the DETAIL flag.
-fn sent_details(tap: &TapBuf) -> Vec<(Sent, SentDetail)> {
+pub(super) fn sent_details(tap: &TapBuf) -> Vec<(Sent, SentDetail)> {
     let mut details = Vec::new();
     for group in of_kind(tap, kind::SENT) {
         assert_ne!(group.header.flags & flags::DETAIL, 0, "{:?}", group.header);
@@ -1230,7 +1234,7 @@ fn the_app_limited_time_counts_from_the_first_bit_set_whatever_the_bit() {
         .pair
         .server
         .conn_mut()
-        .set_tap_mask(mask::SENT | mask::DETAIL);
+        .set_tap_mask(mask::SENT | mask::DETAIL, scene.pair.now);
     write_attempt(&mut scene, 3_000);
     scene.advance(7 * MS);
     write_attempt(&mut scene, 3_000);
@@ -1351,18 +1355,21 @@ fn an_overflow_leaves_the_app_limited_time_of_a_write_that_ends_idle() {
 }
 
 /// Returns the application-limited time of the Sent records in `scene`'s server buffer.
-fn app_limited_of_sent(scene: &Scene) -> Vec<u64> {
+pub(super) fn app_limited_of_sent(scene: &Scene) -> Vec<u64> {
     sent_details(scene.tap())
         .iter()
         .map(|(_, d)| d.total_app_limited_us)
         .collect()
 }
 
-/// Sets the server's mask at the current time, which an attempt that sends nothing first hands
-/// the connection.
+/// Sets the server's mask at the current time, after an attempt that finds nothing to send.
 fn set_mask_now(scene: &mut Scene, mask: u16) {
     assert!(scene.flush().is_empty(), "nothing to send");
-    scene.pair.server.conn_mut().set_tap_mask(mask);
+    scene
+        .pair
+        .server
+        .conn_mut()
+        .set_tap_mask(mask, scene.pair.now);
 }
 
 #[test]
@@ -1379,7 +1386,11 @@ fn a_write_at_mask_0_does_not_count_as_app_limited_time() {
     let last = *scene.send(30_000).end();
     assert_eq!(scene.server().app_limited, 0, "blocked by the window");
     scene.advance(15 * MS);
-    scene.pair.server.conn_mut().set_tap_mask(DETAIL);
+    scene
+        .pair
+        .server
+        .conn_mut()
+        .set_tap_mask(DETAIL, scene.pair.now);
     scene.advance(7 * MS);
     scene.ack(&[first..=last], 0);
     scene.pair.server.tap.clear();
@@ -1466,21 +1477,21 @@ const NO_APP_LIMITED: u16 = DETAIL & !mask::APP_LIMITED;
 
 /// What a test does to the server's mask between an attempt that sends nothing and the next ACK
 /// frame.
-type Toggle = fn(&mut Connection);
+type Toggle = fn(&mut Connection, Instant);
 
 /// Leaves the mask as it is: the oracle's run.
-fn untoggled(_: &mut Connection) {}
+fn untoggled(_: &mut Connection, _: Instant) {}
 
 /// Turns bit 3 on.
-fn bit_3_on(conn: &mut Connection) {
-    conn.set_tap_mask(conn.tap_mask() | mask::APP_LIMITED);
+fn bit_3_on(conn: &mut Connection, now: Instant) {
+    conn.set_tap_mask(conn.tap_mask() | mask::APP_LIMITED, now);
 }
 
 /// Turns bit 3 off, then on again.
-fn bit_3_off_and_on(conn: &mut Connection) {
+fn bit_3_off_and_on(conn: &mut Connection, now: Instant) {
     let bits = conn.tap_mask();
-    conn.set_tap_mask(bits & !mask::APP_LIMITED);
-    conn.set_tap_mask(bits | mask::APP_LIMITED);
+    conn.set_tap_mask(bits & !mask::APP_LIMITED, now);
+    conn.set_tap_mask(bits | mask::APP_LIMITED, now);
 }
 
 /// Has `scene`'s server write `len` bytes on its stream and make one attempt at the current time
@@ -1514,7 +1525,7 @@ fn times_after_a_refused_write(mask: u16, toggle: Toggle, cut: bool) -> Vec<u64>
         0,
         "the socket refused the write"
     );
-    toggle(scene.pair.server.conn_mut());
+    toggle(scene.pair.server.conn_mut(), scene.pair.now);
     scene.advance(2 * MS);
     scene.pair.server.tap.clear();
     let normal = cut_buffer(&mut scene, cut, GroupHeader::SIZE);
@@ -1538,7 +1549,7 @@ fn times_after_an_empty_attempt_that_ends_idle(mask: u16, toggle: Toggle, cut: b
     scene.ack(&[p[0]..=p[1]], 0);
     assert!(scene.flush().is_empty());
     assert_eq!(scene.server().app_limited, reason::IDLE);
-    toggle(scene.pair.server.conn_mut());
+    toggle(scene.pair.server.conn_mut(), scene.pair.now);
     scene.advance(2 * MS);
     let normal = cut_buffer(&mut scene, cut, GroupHeader::SIZE);
     scene.ack(&[p[2]..=p[2]], 0);
@@ -1617,7 +1628,7 @@ fn turning_the_app_limited_bit_on_starts_the_records_from_the_connections_reason
         .pair
         .server
         .conn_mut()
-        .set_tap_mask(bits | mask::APP_LIMITED);
+        .set_tap_mask(bits | mask::APP_LIMITED, scene.pair.now);
     scene.advance(2 * MS);
     scene.pair.server.tap.clear();
     let tx_seq = scene.server().tx_seq;
@@ -1654,6 +1665,42 @@ fn the_app_limited_time_counts_from_a_set_from_0() {
     }
 }
 
+#[test]
+fn a_set_from_0_starts_the_time_at_the_callers_time() {
+    // The connection's latest time is that of the last write, 10 ms before the set; a set mid
+    // connection, between entry points, starts the time at the time it is given.
+    let mut scene = Scene::new(0);
+    scene.send(100);
+    assert_eq!(scene.server().app_limited, reason::IDLE);
+    scene.advance(10 * MS);
+    scene
+        .pair
+        .server
+        .conn_mut()
+        .set_tap_mask(DETAIL, scene.pair.now);
+    scene.advance(5 * MS);
+    scene.pair.server.tap.clear();
+    scene.send(100);
+    assert_eq!(app_limited_of_sent(&scene), [5_000]);
+}
+
+#[test]
+fn a_set_from_0_at_a_time_before_the_latest_starts_the_time_at_the_latest() {
+    // The set is given the time of a write 10 ms before the connection's latest time, that of
+    // another write under mask 0: the time starts at the latest time.
+    let mut scene = Scene::new(0);
+    scene.send(100);
+    let stale = scene.pair.now;
+    scene.advance(10 * MS);
+    scene.send(100);
+    assert_eq!(scene.server().app_limited, reason::IDLE);
+    scene.pair.server.conn_mut().set_tap_mask(DETAIL, stale);
+    scene.advance(5 * MS);
+    scene.pair.server.tap.clear();
+    scene.send(100);
+    assert_eq!(app_limited_of_sent(&scene), [5_000]);
+}
+
 #[cfg(feature = "aws-lc-rs")]
 #[test]
 fn a_sent_records_bytes_in_flight_leave_out_packets_that_are_not_ack_eliciting() {
@@ -1669,7 +1716,7 @@ fn a_sent_records_bytes_in_flight_leave_out_packets_that_are_not_ack_eliciting()
     let (epoch, mut pair) = start(config);
     pair.client
         .conn_mut()
-        .set_tap_mask(mask::SENT | mask::DETAIL);
+        .set_tap_mask(mask::SENT | mask::DETAIL, pair.now);
     assert!(pair.run_until(epoch + Duration::from_secs(1), |pair| {
         padded_initial_in_flight(pair.client.conn())
     }));
@@ -1712,7 +1759,7 @@ fn an_ack_frame_carries_the_controllers_state_after_it_and_its_ecn_counts() {
         ..Setup::default()
     };
     for setup in [Setup::default(), bbr3] {
-        let mut scene = Scene::with(&setup, mask::BASE | mask::DETAIL);
+        let mut scene = Scene::with(&setup, mask::RECOVERY | mask::DETAIL);
         let expected = |scene: &Scene, ecn: [u32; 3]| {
             let (cwnd, writable) = window(scene);
             let bandwidth = scene.server().cc.bandwidth();
@@ -1779,7 +1826,7 @@ fn outcome_details(group: &Group) -> Vec<(Outcome, OutcomeDetail)> {
 
 #[test]
 fn a_lost_outcome_carries_its_reorder_distance_or_its_timeout_dividend() {
-    let mut scene = Scene::new(mask::BASE | mask::DETAIL);
+    let mut scene = Scene::new(mask::RECOVERY | mask::DETAIL);
     let none = OutcomeDetail {
         timeout_dividend: 0,
         reorder_distance: 0,
@@ -1871,7 +1918,7 @@ fn app_limited_details(tap: &TapBuf) -> Vec<(AppLimited, AppLimitedDetail)> {
 
 #[test]
 fn an_app_limited_record_carries_the_write_count_the_window_and_the_last_send() {
-    let mut scene = Scene::with(&ack_only_setup(), mask::BASE | mask::DETAIL);
+    let mut scene = Scene::with(&ack_only_setup(), mask::RECOVERY | mask::DETAIL);
     // The count starts when the bit is set.
     let mut writes = 0;
     // A write that ends idle.
@@ -1917,7 +1964,7 @@ fn an_app_limited_record_carries_the_write_count_the_window_and_the_last_send() 
 
 #[test]
 fn a_send_bit_set_after_the_last_packet_was_pruned_still_takes_its_send_time() {
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     let pns = scene.send(3_000);
     let last = *pns.end();
     let data_sent = last_send(&scene);
@@ -1930,7 +1977,7 @@ fn a_send_bit_set_after_the_last_packet_was_pruned_still_takes_its_send_time() {
         .pair
         .server
         .conn_mut()
-        .set_tap_mask(mask::BASE | mask::DETAIL);
+        .set_tap_mask(mask::RECOVERY | mask::DETAIL, scene.pair.now);
     scene.advance(10 * MS);
     scene.pair.server.tap.clear();
     attempt_out(&mut scene, 1_000);
@@ -1942,7 +1989,7 @@ fn a_send_bit_set_after_the_last_packet_was_pruned_still_takes_its_send_time() {
 
 #[test]
 fn a_send_bit_set_after_a_pruned_ack_only_packet_takes_that_packets_send_time() {
-    let mut scene = Scene::with(&ack_only_setup(), mask::BASE);
+    let mut scene = Scene::with(&ack_only_setup(), mask::RECOVERY);
     let pns = scene.send(3_000);
     scene.advance(MS);
     let ack_only = send_ack_only(&mut scene);
@@ -1964,7 +2011,7 @@ fn a_send_bit_set_after_a_pruned_ack_only_packet_takes_that_packets_send_time() 
         .pair
         .server
         .conn_mut()
-        .set_tap_mask(mask::BASE | mask::DETAIL);
+        .set_tap_mask(mask::RECOVERY | mask::DETAIL, scene.pair.now);
     scene.advance(10 * MS);
     scene.pair.server.tap.clear();
     attempt_out(&mut scene, 1_000);
@@ -1977,7 +2024,7 @@ fn a_send_bit_set_after_a_pruned_ack_only_packet_takes_that_packets_send_time() 
 /// Runs, on `scene`, writes, an ACK frame with a loss by the packet threshold, a loss by the
 /// loss timer, the retransmission of the lost bytes, an ACK frame of everything and an ACK-only
 /// packet.
-fn base_records_scenario(scene: &mut Scene) {
+fn recovery_records_scenario(scene: &mut Scene) {
     let mut p = Vec::new();
     for _ in 0..5 {
         p.extend(scene.send(100));
@@ -2000,13 +2047,13 @@ fn base_records_scenario(scene: &mut Scene) {
 }
 
 #[test]
-fn without_the_detail_bit_the_base_and_sent_records_keep_their_sizes_and_contents() {
+fn without_the_detail_bit_the_recovery_and_sent_records_keep_their_sizes_and_contents() {
     let setup = ack_only_setup();
-    let mut base = Scene::with(&setup, mask::BASE | mask::SENT);
-    base_records_scenario(&mut base);
+    let mut base = Scene::with(&setup, mask::RECOVERY | mask::SENT);
+    recovery_records_scenario(&mut base);
     // Bits 0-7: every bit but TxSummary's and DETAIL's.
     let mut most = Scene::with(&setup, 0x00ff);
-    base_records_scenario(&mut most);
+    recovery_records_scenario(&mut most);
     let read = |groups: Vec<Group>| -> Vec<(GroupHeader, Vec<u8>)> {
         groups
             .into_iter()

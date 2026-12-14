@@ -293,6 +293,8 @@ pub struct AckSummary {
     /// In-flight packets acknowledged after loss detection declared them lost. They are not counted
     /// as newly acknowledged, because RFC 9002 stops tracking a packet declared lost.
     pub spurious: u32,
+    /// Whether some newly acknowledged packet was ack-eliciting.
+    pub eliciting_acked: bool,
 }
 
 /// A packet below the largest acknowledged whose record is not acknowledged.
@@ -862,6 +864,7 @@ impl SentPackets {
             largest_newly_acked_eliciting: walk.largest_new_eliciting,
             rtt_sample,
             spurious: walk.spurious,
+            eliciting_acked: walk.eliciting_acked,
         })
     }
 

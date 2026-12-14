@@ -1411,7 +1411,8 @@ impl QuicSession for Bulk {
         self.probe.connected.set(true);
         *self.probe.handle.borrow_mut() = Some(conn.handle());
         if self.tap_mask != 0 {
-            conn.set_tap_mask(self.tap_mask);
+            let now = conn.now();
+            conn.set_tap_mask(self.tap_mask, now);
         }
         self.open(conn, self.streams);
     }

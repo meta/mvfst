@@ -86,7 +86,10 @@ use crate::streams::recv_buf::RecvError;
 use crate::tap::AckFacts;
 use crate::tap::AckTap;
 use crate::tap::AckWriter;
+use crate::tap::Cx;
 use crate::tap::NoTap;
+#[cfg(feature = "ack-samples")]
+use crate::tap::SampleTap;
 use crate::tap::TapBuf;
 use crate::tap::mask;
 use crate::token::NEW_TOKEN_LEN;
@@ -376,7 +379,7 @@ impl<P: Prioritizer> Connection<P> {
         let cx = self.tap_cx(now);
         self.app_limited = 0;
         if let Some(buf) = self.tap.app(tap) {
-            self.tap.change(buf, cx, 0);
+            self.tap.restart(buf, cx, 0);
         }
         self.spaces[Space::Initial.index()].keys = Some(keys);
         self.sources.cids.peer.set_handshake_cid(scid);
@@ -1159,12 +1162,16 @@ impl<P: Prioritizer> Connection<P> {
         buf: &mut TapBuf,
     ) -> Result<(), ConnError> {
         let bits = self.tap.mask();
+        #[cfg(feature = "ack-samples")]
+        if bits & (mask::ACK | mask::STREAM_PROGRESS | mask::VERBOSE) == 0 {
+            let cx = self.tap_cx(self.now);
+            return self.recv_ack_sampled(ack_time, space, ack, buf, cx, AckedRun::default());
+        }
         let mut stage = buf.take_stage(bits);
         let cx = self.tap_cx(self.now);
         let run = StagedRun::new(&mut stage);
         let result = if bits & mask::ACK == 0 {
-            self.process_ack(ack_time, space, ack, &mut NoTap, run)
-                .map(drop)
+            self.recv_ack_untapped(ack_time, space, ack, buf, cx, run)
         } else {
             let largest_pn = ack.largest().into_inner();
             let mut writer = AckTap::begin(&mut self.tap, buf, cx, space.index() as u8, largest_pn);
@@ -1189,7 +1196,13 @@ impl<P: Prioritizer> Connection<P> {
                             .ecn()
                             .map(|e| [count(e.ect0), count(e.ect1), count(e.ce)]),
                     };
-                    writer.commit(&mut self.tap, &facts);
+                    let newly = writer.commit(&mut self.tap, &facts);
+                    #[cfg(feature = "ack-samples")]
+                    if bits & mask::ACK_SAMPLE != 0 {
+                        self.ack_sample(buf, cx, space, largest_pn, ack_time, delay, &newly);
+                    }
+                    #[cfg(not(feature = "ack-samples"))]
+                    let _ = newly;
                     Ok(())
                 }
             }
@@ -1202,10 +1215,53 @@ impl<P: Prioritizer> Connection<P> {
         result
     }
 
+    /// Processes an ACK frame as [`recv_ack`](Self::recv_ack) does without an ACK bit, handing
+    /// the STREAM bytes it acknowledges to `run`: with the AckSample bit set, the frame writes its
+    /// AckSample group into `buf`.
+    fn recv_ack_untapped<R: AckRun>(
+        &mut self,
+        ack_time: Instant,
+        space: Space,
+        ack: &AckFrame<'_>,
+        buf: &mut TapBuf,
+        cx: Cx,
+        run: R,
+    ) -> Result<(), ConnError> {
+        #[cfg(feature = "ack-samples")]
+        if self.tap.mask() & mask::ACK_SAMPLE != 0 {
+            return self.recv_ack_sampled(ack_time, space, ack, buf, cx, run);
+        }
+        #[cfg(not(feature = "ack-samples"))]
+        let _ = (buf, cx);
+        self.process_ack(ack_time, space, ack, &mut NoTap, run)
+            .map(drop)
+    }
+
+    /// Processes an ACK frame as [`recv_ack`](Self::recv_ack) does with the AckSample bit set and
+    /// no ACK bit, handing the STREAM bytes it acknowledges to `run`: the frame writes its
+    /// AckSample group into `buf`.
+    #[cfg(feature = "ack-samples")]
+    fn recv_ack_sampled<R: AckRun>(
+        &mut self,
+        ack_time: Instant,
+        space: Space,
+        ack: &AckFrame<'_>,
+        buf: &mut TapBuf,
+        cx: Cx,
+        run: R,
+    ) -> Result<(), ConnError> {
+        let mut writer = SampleTap::default();
+        let (delay, _) = self.process_ack(ack_time, space, ack, &mut writer, run)?;
+        self.tap.add_acked(writer.newly.bytes);
+        let largest_pn = ack.largest().into_inner();
+        self.ack_sample(buf, cx, space, largest_pn, ack_time, delay, &writer.newly);
+        Ok(())
+    }
+
     /// Returns the smallest tx_seq of the front records of the sent rings, or the connection's
     /// tx_seq when they are empty: no later ACK frame newly acknowledges a packet sent in an earlier
     /// datagram.
-    fn oldest_tx_seq(&self) -> u64 {
+    pub(super) fn oldest_tx_seq(&self) -> u64 {
         Space::ALL
             .into_iter()
             .filter_map(|space| self.recovery.space(space).front_tx_seq())
@@ -1315,6 +1371,10 @@ impl<P: Prioritizer> Connection<P> {
         }
         if self.sources.ping.take_acked() {
             self.push_event(ConnEvent::PingAcked);
+        }
+        #[cfg(feature = "ack-samples")]
+        {
+            self.eliciting_acked |= outcome.ack.eliciting_acked;
         }
         Ok((delay, outcome.ack.rtt_sample))
     }

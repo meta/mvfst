@@ -693,7 +693,7 @@ impl Pair {
                 ConnOptions::default(),
             )
             .expect("the client config creates a connection");
-        conn.set_tap_mask(client.tap_mask);
+        conn.set_tap_mask(client.tap_mask, self.now);
         client.conn = Some(conn);
     }
 
@@ -873,7 +873,7 @@ impl Pair {
                             ConnOptions::default(),
                         )
                         .expect("the server accepts the Initial");
-                    conn.set_tap_mask(peer.tap_mask);
+                    conn.set_tap_mask(peer.tap_mask, now);
                     peer.conn = Some(conn);
                 }
                 Route::Stateless(reply) => self.to_client.send(now, reply.datagram().to_vec()),

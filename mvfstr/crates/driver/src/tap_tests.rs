@@ -6,7 +6,7 @@
  */
 
 //! Tests of the driver's instrumentation buffer: endpoint drivers in the lab whose server
-//! sessions set the base mask once connected. Each group carries the key of the connection that
+//! sessions set the recovery mask once connected. Each group carries the key of the connection that
 //! wrote it, and both ways of draining hand over whole groups and leave the buffer empty with its
 //! capacity.
 
@@ -44,7 +44,7 @@ const LEN: usize = 20_000;
 /// What the drains handed over: the records and their epoch.
 type Drained = Rc<RefCell<Vec<(Vec<u8>, Instant)>>>;
 
-/// A server driver whose sessions each send [`LEN`] bytes with the base mask set, and a client
+/// A server driver whose sessions each send [`LEN`] bytes with the recovery mask set, and a client
 /// driver, on one lab worker.
 struct Scene {
     server: Handle,
@@ -67,7 +67,7 @@ impl Scene {
         let app = LabApp::new(&lab.net, move |_, _| {
             let (session, probe) = Bulk::new(&net, 1, Some(LEN));
             probes.borrow_mut().push(probe);
-            session.tapped(tap::mask::BASE)
+            session.tapped(tap::mask::RECOVERY)
         });
         let options = MemOptions {
             net: Some(lab.net.clone()),

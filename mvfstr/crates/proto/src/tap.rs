@@ -22,23 +22,25 @@
 //! 8, header included), its kind, its flags and its packet number space. A reader skips a group
 //! whose kind it does not know by its length. An [`Outcome`] rides inside its AckFrame or LossEvent
 //! group, after the group's leading record. The Sent records of one transmit attempt share a
-//! group. One ACK frame's groups come in this order: AckFrame, StreamProgress, StreamAck; one
-//! transmit attempt's: Sent, StreamTx, TxSummary, then its AppLimited record. Every field is
-//! little-endian at the offset of its `#[repr(C)]` struct, which [`LAYOUTS`] lists. Times are
-//! signed microseconds from the buffer's epoch, the time of the first record after the last drain;
-//! a time that does not fit saturates and sets [`flags::TIME_SATURATED`].
+//! group. One ACK frame's groups come in this order: AckFrame, AckSample, RecvTs, StreamProgress,
+//! StreamAck; one transmit attempt's: Sent, StreamTx, TxSummary, then its AppLimited record. Every
+//! field is little-endian at the offset of its `#[repr(C)]` struct, which [`LAYOUTS`] lists. Times
+//! are signed microseconds from the buffer's epoch, the time of the first record after the last
+//! drain; a time that does not fit saturates and sets [`flags::TIME_SATURATED`]. The `_ns` times
+//! of [`AckSample`] and [`RecvTsEntry`] are signed nanoseconds from the same epoch.
 //!
 //! Under bit 9, each Sent, AckFrame, Outcome and AppLimited record is followed by its DETAIL
 //! extension, and its group's header carries [`flags::DETAIL`]: an AckFrame group's Outcomes then
 //! start after its [`AckFrameDetail`], and each Outcome takes 16 bytes with its [`OutcomeDetail`].
 //! A [`SentDetail`]'s application-limited time is mvfst's getTotalAppLimitedTime, counted while the
-//! mask is not 0 by a tracker that, after the set, only the connection's writes move. The
-//! AppLimited records, under bit 3, start at the first group after the bit turns on, from the
-//! connection's reason, which an attempt that sent nothing may have changed, so the time they give
-//! can differ from the tracker's. The write count and the
-//! ack-eliciting packets that the TxSummary records and the DETAIL extensions carry count only
-//! while bit 8 or 9 is set, and a [`StreamProgress`]'s `retx_acked` only while bit 5 is: no count
-//! is kept that no bit reads.
+//! mask is not 0 by a tracker that moves only on the connection's writes that send a datagram, on a
+//! change of the mask from or to 0, and on a client's Retry, which starts it again from 0 as
+//! mvfst's new connection state does; a migration does not move it. The AppLimited records, under
+//! bit 3, start at the first group after the bit turns on, from the connection's reason, which an
+//! attempt that sent nothing may have changed, so the time they give can differ from the tracker's.
+//! The write count and the ack-eliciting packets that the TxSummary records and the DETAIL
+//! extensions carry count only while bit 8 or 9 is set, and a [`StreamProgress`]'s `retx_acked`
+//! only while bit 5 is: no count is kept that no bit reads.
 //!
 //! # Mask bits
 //!
@@ -53,12 +55,13 @@
 //! | 7 ([`mask::RECV_TS`]) | [`RecvTsHeader`] and its [`RecvTsEntry`] records |
 //! | 8 ([`mask::TX_SUMMARY`]) | a [`TxSummary`] per transmit attempt that sent a datagram |
 //! | 9 ([`mask::DETAIL`]) | the DETAIL extensions ([`SentDetail`], [`AckFrameDetail`], [`OutcomeDetail`], [`AppLimitedDetail`]) |
+//! | 11 ([`mask::ACK_SAMPLE`]) | an [`AckSample`] group per ACK frame that newly acknowledged a tracked packet, in builds with the `ack-samples` feature, which Cargo builds do not have ([`WRITES_ACK_SAMPLES`]) |
 //!
-//! Bits 0-3 are the base mask, [`mask::BASE`]. The stream groups of bits 5 and 6 are written
-//! without the ACK bits too. A mask change from 0 sets the gap flag on the
-//! connection's next group, and a change between two non-zero masks does not set it. The first
-//! group a connection writes with bit 3 set comes after an AppLimited record with its current
-//! reason.
+//! Bits 0-3 are the recovery mask, [`mask::RECOVERY`]. The stream groups of bits 5 and 6 and the
+//! AckSample groups of bit 11 are written without the ACK bits too. A mask change from 0 sets the
+//! gap flag on the connection's next group, and a change between two non-zero masks does not set
+//! it. The first group a connection writes with bit 3 set comes after an AppLimited record with
+//! its current reason.
 //!
 //! # Overflow
 //!
@@ -106,12 +109,18 @@ pub mod mask {
     pub const TX_SUMMARY: u16 = 1 << 8;
     /// The DETAIL extensions of Sent, AckFrame, Outcome and AppLimited records.
     pub const DETAIL: u16 = 1 << 9;
-    /// The base mask, which a host sets on every connection it monitors: AckFrame, Outcome,
-    /// LossEvent and AppLimited.
-    pub const BASE: u16 = 0x000f;
+    /// [`AckSample`](super::AckSample) records.
+    pub const ACK_SAMPLE: u16 = 1 << 11;
+    /// The recovery records: AckFrame, Outcome, LossEvent and AppLimited.
+    pub const RECOVERY: u16 = 0x000f;
     /// Any of these turns on the AckFrame and LossEvent groups with their Outcomes.
     pub(crate) const ACK: u16 = ACK_FRAME | OUTCOME | LOSS_EVENT;
 }
+
+/// Whether this build's connections write the AckSample records of [`mask::ACK_SAMPLE`]. Only
+/// builds with the `ack-samples` feature do, and Cargo builds do not have it; without it, the bit
+/// is accepted and writes nothing.
+pub const WRITES_ACK_SAMPLES: bool = cfg!(feature = "ack-samples");
 
 /// The kind numbers of the records, as [`GroupHeader::kind`] and [`LAYOUTS`] carry them. A group's
 /// kind is the kind of its leading record.
@@ -151,6 +160,8 @@ pub mod kind {
     /// [`AppLimitedDetail`](super::AppLimitedDetail), appended to the AppLimited record under
     /// DETAIL.
     pub const APP_LIMITED_DETAIL: u8 = 16;
+    /// [`AckSample`](super::AckSample), a group kind.
+    pub const ACK_SAMPLE: u8 = 17;
 
     /// Returns whether a group may have kind `kind`.
     pub const fn is_group(kind: u8) -> bool {
@@ -166,6 +177,7 @@ pub mod kind {
                 | STREAM_ACK
                 | RECV_TS
                 | TX_SUMMARY
+                | ACK_SAMPLE
         )
     }
 }
@@ -227,6 +239,34 @@ pub mod stream {
     pub const RETX: u8 = 1 << 1;
     /// StreamAck: the packet was acknowledged after it was declared lost.
     pub const AFTER_LOSS: u8 = 1 << 2;
+}
+
+/// The bits of [`AckSample::flags`]. When [`L_NEWLY_ACKED`](ack_sample::L_NEWLY_ACKED) is clear,
+/// the others are clear too; [`GATE_PASS`](ack_sample::GATE_PASS) comes only with
+/// [`LAST_ACKED`](ack_sample::LAST_ACKED).
+pub mod ack_sample {
+    /// The frame newly acknowledged its Largest Acknowledged, a tracked packet, L: mvfst's
+    /// `getLargestAckedPacket()` is not null.
+    pub const L_NEWLY_ACKED: u8 = 1 << 0;
+    /// L was sent after the connection processed its first ACK frame that newly acknowledged a
+    /// tracked packet, so mvfst stamped it with `lastAckedPacketInfo`.
+    pub const LAST_ACKED: u8 = 1 << 1;
+    /// The frame's adjusted ACK time, its receive time less its ACK Delay, is at or after the
+    /// adjusted ACK time in L's `lastAckedPacketInfo`.
+    pub const GATE_PASS: u8 = 1 << 2;
+    /// L's last-acked adjusted ACK time is unknown and the frame's does not reach L's send time,
+    /// so the gate is undecided.
+    pub const GATE_UNRESOLVED: u8 = 1 << 3;
+    /// L was sent before the connection's derivation began, so `al_us` is unknown. After a late
+    /// start, so is whether mvfst stamped L with `lastAckedPacketInfo`, and
+    /// [`LAST_ACKED`] is then clear.
+    pub const AL_UNKNOWN: u8 = 1 << 4;
+}
+
+/// The bits of [`RecvTsHeader::flags`].
+pub mod recv_ts {
+    /// The frame newly acknowledged its Largest Acknowledged, a tracked packet.
+    pub const L_NEWLY_ACKED: u8 = 1 << 0;
 }
 
 /// The values of [`LossEvent::cause`].
@@ -321,7 +361,7 @@ macro_rules! int_field {
     )*};
 }
 
-int_field!(u8, u16, u32, u64, i32);
+int_field!(u8, u16, u32, u64, i32, i64);
 
 impl<const N: usize> Field for [u8; N] {
     const SIZE: usize = N;
@@ -407,8 +447,9 @@ record! {
         /// The connection's tx_seq when it processed the frame: the sequence number of the next
         /// datagram it builds.
         tx_seq: u64,
-        /// The bytes of ack-eliciting packets newly acknowledged while an ACK bit was set, this
-        /// frame included, on every path: mvfst's `totalBytesAcked`.
+        /// The bytes of ack-eliciting packets newly acknowledged while an ACK bit was set, or
+        /// bit 11 in builds that write AckSample records ([`WRITES_ACK_SAMPLES`]), this frame
+        /// included, on every path: mvfst's `totalBytesAcked`.
         bytes_acked: u64,
         /// The tx_seq of the oldest record any space's sent-packet ring still holds after the
         /// frame, or `tx_seq` when every ring is empty: no later frame newly acknowledges a packet
@@ -582,7 +623,7 @@ record! {
         count: u16,
         /// The timestamp encoding the frame used.
         encoding: u8,
-        /// Per-record flags.
+        /// [`recv_ts`] bits.
         flags: u8,
         /// Zero.
         reserved: [u8; 4],
@@ -591,13 +632,17 @@ record! {
 
 record! {
     /// One newly acknowledged ack-eliciting packet with a peer receive timestamp.
-    RecvTsEntry = kind::RECV_TS_ENTRY, 16 {
+    RecvTsEntry = kind::RECV_TS_ENTRY, 24 {
         /// The peer's receive time, in µs as the frame decodes it.
         recv_time_us: u64,
+        /// The packet's send time, in signed nanoseconds from the buffer's epoch.
+        send_time_ns: i64,
         /// The packet's number below the header's `largest_pn`.
         pn_delta: u32,
-        /// The packet's send time as µs before the ACK arrived, saturating.
-        send_age_us: u32,
+        /// The packet's size, QUIC header and AEAD tag included.
+        size: u16,
+        /// Zero.
+        reserved: u16,
     }
 }
 
@@ -689,6 +734,38 @@ record! {
     }
 }
 
+record! {
+    /// One ACK frame that newly acknowledged a tracked packet, with what mvfst's per-packet
+    /// state gives a per-frame bandwidth estimator for it. The space is in the header, and times
+    /// are signed nanoseconds from the buffer's epoch, which do not saturate.
+    AckSample = kind::ACK_SAMPLE, 56 {
+        /// The frame's Largest Acknowledged.
+        largest_pn: u64,
+        /// The bytes of tracked packets newly acknowledged while an ACK bit or bit 11 was set,
+        /// this frame included: mvfst's `totalBytesAcked`, as in [`AckFrame::bytes_acked`].
+        bytes_acked: u64,
+        /// When the frame arrived.
+        t_recv_ns: i64,
+        /// L's send time with [`ack_sample::L_NEWLY_ACKED`], else 0.
+        l_sent_ns: i64,
+        /// With [`ack_sample::L_NEWLY_ACKED`] and without [`ack_sample::AL_UNKNOWN`], the
+        /// application-limited time when L was sent, in µs, as the DETAIL extension of its Sent
+        /// record carries it: mvfst's `totalAppLimitedTimeUsecs`. Else 0.
+        al_us: u64,
+        /// The decoded ACK Delay, in µs, or 0 for one over 1000 s, as mvfst's decoder takes it:
+        /// the frame's adjusted ACK time is `t_recv_ns` less this.
+        ack_delay_us: u32,
+        /// The bytes of the tracked packets the frame newly acknowledged, saturating.
+        frame_bytes: u32,
+        /// The tracked packets the frame newly acknowledged, saturating.
+        frame_count: u16,
+        /// [`ack_sample`] bits.
+        flags: u8,
+        /// Zero.
+        reserved: [u8; 5],
+    }
+}
+
 const fn layout<R: TapRecord>() -> TapLayout {
     TapLayout {
         kind: R::KIND,
@@ -717,6 +794,7 @@ pub const LAYOUTS: &[TapLayout] = &[
     layout::<AckFrameDetail>(),
     layout::<OutcomeDetail>(),
     layout::<AppLimitedDetail>(),
+    layout::<AckSample>(),
 ];
 
 /// The driver-owned buffer connections write their records into. It starts empty, so a host that
@@ -1056,6 +1134,13 @@ const SENDS: u16 = mask::SENT | mask::VERBOSE | mask::TX_SUMMARY | mask::DETAIL;
 /// the TxSummary records and the DETAIL extensions carry.
 const COUNTS: u16 = mask::TX_SUMMARY | mask::DETAIL;
 
+/// The bit of the AckSample records in builds that write them ([`WRITES_ACK_SAMPLES`]), else 0.
+const SAMPLE: u16 = if WRITES_ACK_SAMPLES {
+    mask::ACK_SAMPLE
+} else {
+    0
+};
+
 /// What a connection keeps for its tap: the mask and the state its records continue from.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TapState {
@@ -1075,9 +1160,9 @@ pub(crate) struct TapState {
     /// connection's, not the shared buffer's, so an attempt that a contained panic cut short
     /// leaves nothing that another connection's records read.
     attempt: Option<Moment>,
-    /// The application-limited time, while the mask is not 0. Only the connection's writes, a
-    /// change of the mask from or to 0 and the Retry and migration resets move it; the AppLimited
-    /// records, their overflows and rollbacks do not.
+    /// The application-limited time, while the mask is not 0. Only the connection's writes that
+    /// send a datagram, a change of the mask from or to 0 and a client's Retry move it; a
+    /// migration, the AppLimited records, their overflows and rollbacks do not.
     tracker: Tracker,
     /// The release time of the connection's last packet of any kind, kept while a bit of
     /// [`SENDS`] is set.
@@ -1211,14 +1296,14 @@ impl TapState {
         self.mask
     }
 
-    /// Sets the mask at `now`, the connection's latest time, while the connection's reason is
-    /// `reason`. A change from 0 makes the next group carry the gap flag, since totals do not
-    /// continue across the time the mask was 0, and starts the application-limited tracker from
-    /// `reason` at `now`; a change to 0 stops it, so an interval running ends at `now`. Turning
-    /// bit 3 on makes the next group follow an AppLimited record with the connection's reason,
-    /// and moves the tracker no more than any other bit does. Returns whether a bit under which
-    /// transmit attempts hand the tap their packets turned on, after which the connection gives
-    /// it its last send time ([`note_sent`](Self::note_sent)).
+    /// Sets the mask at `now`, the caller's time and not before the connection's latest, while the
+    /// connection's reason is `reason`. A change from 0 makes the next group carry the gap flag,
+    /// since totals do not continue across the time the mask was 0, and starts the
+    /// application-limited tracker from `reason` at `now`; a change to 0 stops it, so an interval
+    /// running ends at `now`. Turning bit 3 on makes the next group follow an AppLimited record
+    /// with the connection's reason, and moves the tracker no more than any other bit does. Returns
+    /// whether a bit under which transmit attempts hand the tap their packets turned on, after
+    /// which the connection gives it its last send time ([`note_sent`](Self::note_sent)).
     pub(crate) fn set_mask(&mut self, mask: u16, now: Instant, reason: u8) -> bool {
         let old = self.mask;
         self.mask = mask;
@@ -1236,6 +1321,12 @@ impl TapState {
             self.last_reason = UNKNOWN;
         }
         old & SENDS == 0 && mask & SENDS != 0
+    }
+
+    /// Returns the application-limited time of the intervals that ended, in µs.
+    #[cfg(feature = "ack-samples")]
+    pub(crate) fn app_limited_closed_us(&self) -> u64 {
+        self.tracker.total_us
     }
 
     /// Notes the release time of the connection's last packet of any kind.
@@ -1273,22 +1364,22 @@ impl TapState {
         }
     }
 
-    /// Returns `tap` when an ACK bit or a stream bit of the mask is set, else `None`: what an ACK
-    /// frame reads of the mask.
+    /// Returns `tap` when an ACK bit, a stream bit or the AckSample bit of the mask is set, else
+    /// `None`: what an ACK frame reads of the mask.
     pub(crate) fn acks_or_streams<'a>(
         &self,
         tap: Option<&'a mut TapBuf>,
     ) -> Option<&'a mut TapBuf> {
-        if self.mask & (mask::ACK | mask::STREAM_PROGRESS | mask::VERBOSE) == 0 {
+        if self.mask & (mask::ACK | mask::STREAM_PROGRESS | mask::VERBOSE | SAMPLE) == 0 {
             None
         } else {
             tap
         }
     }
 
-    /// Returns `tap` when a base bit of the mask is set, else `None`.
-    pub(crate) fn base<'a>(&self, tap: Option<&'a mut TapBuf>) -> Option<&'a mut TapBuf> {
-        if self.mask & mask::BASE == 0 {
+    /// Returns `tap` when a bit of [`mask::RECOVERY`] is set, else `None`.
+    pub(crate) fn recovery<'a>(&self, tap: Option<&'a mut TapBuf>) -> Option<&'a mut TapBuf> {
+        if self.mask & mask::RECOVERY == 0 {
             None
         } else {
             tap
@@ -1356,7 +1447,9 @@ impl TapState {
     /// connection's totals, now `written`. It is a write, which the application-limited tracker
     /// takes, ending with `reason`, and under bit 3 it then writes the records it still owes and
     /// an AppLimited record if `reason` differs from the last one. One that sent nothing does
-    /// neither, as mvfst makes no write when it has nothing to send.
+    /// neither, as mvfst makes no write when it has nothing to send. Returns, for a write that
+    /// started application-limited, the tx_seq of its first datagram and the application-limited
+    /// time its packets carry.
     pub(crate) fn attempt_end(
         &mut self,
         buf: &mut TapBuf,
@@ -1364,27 +1457,45 @@ impl TapState {
         reason: u8,
         bytes: u32,
         written: Written,
-    ) {
+    ) -> Option<(u64, u64)> {
         buf.sent = None;
         self.stream_tx(buf, cx);
         let sent = bytes > 0;
         if sent && self.mask & mask::TX_SUMMARY != 0 {
             self.tx_summary(buf, cx, bytes, written);
         }
+        let mut from_idle = None;
         if sent {
             let start = self.attempt.map_or(cx.now, |at| at.now);
+            let limited = self.tracker.since.is_some();
             self.tracker.write(start, cx.now, reason);
+            if limited {
+                let tx_seq = self.attempt.map_or(cx.tx_seq, |at| at.tx_seq);
+                from_idle = Some((tx_seq, self.tracker.total_us));
+            }
             self.record_change(buf, cx, reason);
         }
         self.pending &= !WRITE_START;
         self.attempt = None;
+        from_idle
     }
 
     /// Notes the connection's reason changing to `reason` at `cx.now` outside a transmit attempt,
-    /// as the Retry and migration resets change it: the application-limited tracker follows it,
-    /// and under bit 3 so do the records.
+    /// as the migration reset changes it: under bit 3 the records follow it. The
+    /// application-limited tracker does not, as mvfst's moves only on its writes.
     pub(crate) fn change(&mut self, buf: &mut TapBuf, cx: Cx, reason: u8) {
-        self.tracker.follow(cx.now, reason);
+        self.record_change(buf, cx, reason);
+    }
+
+    /// Notes the connection's state starting again at `cx.now` with the reason `reason`, as a
+    /// client's Retry restarts it: the application-limited tracker starts from 0, limited from
+    /// `cx.now`, as mvfst's tracker in the state it builds on a Retry does. Under bit 3 the records
+    /// follow the reason.
+    pub(crate) fn restart(&mut self, buf: &mut TapBuf, cx: Cx, reason: u8) {
+        self.tracker = Tracker {
+            since: Some(cx.now),
+            total_us: 0,
+        };
         self.record_change(buf, cx, reason);
     }
 
@@ -1545,6 +1656,32 @@ impl TapState {
             total_app_limited_us: self.tracker.micros_at(start),
             ..detail
         }
+    }
+
+    /// Adds `bytes` of tracked packets newly acknowledged by a frame that writes no AckFrame group.
+    #[cfg(feature = "ack-samples")]
+    pub(crate) fn add_acked(&mut self, bytes: u64) {
+        self.bytes_acked += bytes;
+    }
+
+    /// Writes the AckSample group of a frame received in `space`, from `sample`.
+    #[cfg(feature = "ack-samples")]
+    pub(crate) fn ack_sample(&mut self, buf: &mut TapBuf, cx: Cx, space: u8, sample: &Sample) {
+        let open = self.begin(buf, cx, kind::ACK_SAMPLE, space);
+        let record = AckSample {
+            largest_pn: sample.largest_pn,
+            bytes_acked: self.bytes_acked,
+            t_recv_ns: buf.time_ns(sample.ack_time),
+            l_sent_ns: sample.l_sent.map_or(0, |t| buf.time_ns(t)),
+            al_us: sample.al_us,
+            ack_delay_us: micros(sample.delay),
+            frame_bytes: u32::try_from(sample.newly.bytes).unwrap_or(u32::MAX),
+            frame_count: u16::try_from(sample.newly.count).unwrap_or(u16::MAX),
+            flags: sample.flags,
+            reserved: [0; 5],
+        };
+        buf.push_record(&record);
+        self.close(buf, open);
     }
 
     /// Writes the stream groups of an ACK frame received in `space` at `t_recv` from the records
@@ -1788,6 +1925,17 @@ impl TapBuf {
         self.high_water = self.high_water.max(self.committed);
     }
 
+    /// Returns `t` as a nanosecond record time: signed nanoseconds from the epoch.
+    #[cfg(feature = "ack-samples")]
+    fn time_ns(&self, t: Instant) -> i64 {
+        let epoch = self.epoch.unwrap_or(t);
+        if t >= epoch {
+            i64::try_from((t - epoch).as_nanos()).unwrap_or(i64::MAX)
+        } else {
+            i64::try_from((epoch - t).as_nanos()).map_or(i64::MIN, |nanos| -nanos)
+        }
+    }
+
     /// Returns `t` as a record time, or 0 for `None`.
     fn time_of(&mut self, t: Option<Instant>) -> i32 {
         t.map_or(0, |t| self.time(t))
@@ -1826,18 +1974,79 @@ impl AckWriter for NoTap {
     fn on_event(&mut self, _event: &PacketEvent<'_>) {}
 }
 
+/// The tracked packets an ACK frame newly acknowledged.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Newly {
+    /// The packet number, send time and tx_seq of the largest.
+    pub(crate) largest: Option<(u64, Instant, u64)>,
+    /// Their bytes.
+    pub(crate) bytes: u64,
+    /// How many there are.
+    pub(crate) count: u32,
+}
+
+impl Newly {
+    /// Adds `packet`.
+    #[inline(always)]
+    fn add(&mut self, packet: &SentPacket<'_>) {
+        if self.largest.is_none_or(|(pn, ..)| packet.pn > pn) {
+            self.largest = Some((packet.pn, packet.time_sent(), packet.tx_seq));
+        }
+        self.bytes += u64::from(packet.size);
+        self.count += 1;
+    }
+}
+
 /// The writer of an AckFrame group: its Outcomes as the events come, then the AckFrame record.
 pub(crate) struct AckTap<'a> {
     buf: &'a mut TapBuf,
     open: Open,
     /// The frame's Largest Acknowledged.
     largest_pn: u64,
-    /// The packet number, send time and tx_seq of the largest packet newly acknowledged.
-    largest: Option<(u64, Instant, u64)>,
-    /// The bytes of the packets newly acknowledged.
-    bytes: u64,
+    /// The tracked packets newly acknowledged.
+    newly: Newly,
     /// Whether the records carry their DETAIL extensions.
     detail: bool,
+}
+
+/// The writer of a connection without the ACK bits whose frames write AckSample records: it takes
+/// the tracked packets each frame newly acknowledges.
+#[cfg(feature = "ack-samples")]
+#[derive(Default)]
+pub(crate) struct SampleTap {
+    /// The tracked packets newly acknowledged.
+    pub(crate) newly: Newly,
+}
+
+#[cfg(feature = "ack-samples")]
+impl AckWriter for SampleTap {
+    #[inline(always)]
+    fn on_event(&mut self, event: &PacketEvent<'_>) {
+        if let PacketEvent::Acked(packet) = event
+            && packet.flags.contains(SentFlags::ACK_ELICITING)
+        {
+            self.newly.add(packet);
+        }
+    }
+}
+
+/// What an AckSample record takes from its frame.
+#[cfg(feature = "ack-samples")]
+pub(crate) struct Sample {
+    /// The frame's Largest Acknowledged.
+    pub(crate) largest_pn: u64,
+    /// When the frame arrived.
+    pub(crate) ack_time: Instant,
+    /// The decoded ACK Delay.
+    pub(crate) delay: Duration,
+    /// L's send time, if the frame newly acknowledged L.
+    pub(crate) l_sent: Option<Instant>,
+    /// The application-limited time when L was sent, in µs.
+    pub(crate) al_us: u64,
+    /// The tracked packets the frame newly acknowledged.
+    pub(crate) newly: Newly,
+    /// [`ack_sample`] bits.
+    pub(crate) flags: u8,
 }
 
 /// What the AckFrame record takes from the connection once the frame is processed.
@@ -1884,8 +2093,7 @@ impl<'a> AckTap<'a> {
             buf,
             open,
             largest_pn,
-            largest: None,
-            bytes: 0,
+            newly: Newly::default(),
             detail,
         }
     }
@@ -1895,17 +2103,18 @@ impl<'a> AckTap<'a> {
         state.abandon(self.buf, self.open);
     }
 
-    /// Fills in the AckFrame record from the frame's facts and commits the group.
-    pub(crate) fn commit(self, state: &mut TapState, facts: &AckFacts) {
+    /// Fills in the AckFrame record from the frame's facts and commits the group. Returns the
+    /// tracked packets the frame newly acknowledged.
+    pub(crate) fn commit(self, state: &mut TapState, facts: &AckFacts) -> Newly {
         let Self {
             buf,
             mut open,
             largest_pn,
-            largest,
-            bytes,
+            newly,
             detail,
         } = self;
-        state.bytes_acked += bytes;
+        let largest = newly.largest;
+        state.bytes_acked += newly.bytes;
         let (newly_acked_tx_seq, newly_acked_time_sent) = match largest {
             Some((_, time_sent, tx_seq)) => (tx_seq, buf.time(time_sent)),
             None => {
@@ -1954,6 +2163,7 @@ impl<'a> AckTap<'a> {
             buf.put_at(&open, AckFrame::SIZE, &extension);
         }
         state.close(buf, open);
+        newly
     }
 }
 
@@ -1970,10 +2180,7 @@ impl AckWriter for AckTap<'_> {
             return;
         }
         let flags = if kind == outcome::ACKED {
-            if self.largest.is_none_or(|(pn, ..)| packet.pn > pn) {
-                self.largest = Some((packet.pn, packet.time_sent(), packet.tx_seq));
-            }
-            self.bytes += u64::from(packet.size);
+            self.newly.add(packet);
             // A packet acknowledged while outstanding was never dropped.
             0
         } else {
@@ -2258,11 +2465,13 @@ mod tests {
             }),
         );
         check::<RecvTsEntry>(
-            16,
+            24,
             &fields!(RecvTsEntry {
                 recv_time_us,
+                send_time_ns,
                 pn_delta,
-                send_age_us
+                size,
+                reserved
             }),
         );
         check::<TxSummary>(
@@ -2318,8 +2527,59 @@ mod tests {
                 reserved
             }),
         );
+        check::<AckSample>(
+            56,
+            &fields!(AckSample {
+                largest_pn,
+                bytes_acked,
+                t_recv_ns,
+                l_sent_ns,
+                al_us,
+                ack_delay_us,
+                frame_bytes,
+                frame_count,
+                flags,
+                reserved
+            }),
+        );
         let kinds: Vec<u8> = LAYOUTS.iter().map(|layout| layout.kind).collect();
-        assert_eq!(kinds, (0..=kind::APP_LIMITED_DETAIL).collect::<Vec<_>>());
+        assert_eq!(kinds, (0..=kind::ACK_SAMPLE).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_sample_bit_and_flags_have_the_values_hosts_mirror() {
+        assert_eq!(mask::ACK_SAMPLE, 1 << 11);
+        assert_eq!(mask::RECOVERY, 0x000f);
+        assert_eq!(
+            [
+                ack_sample::L_NEWLY_ACKED,
+                ack_sample::LAST_ACKED,
+                ack_sample::GATE_PASS,
+                ack_sample::GATE_UNRESOLVED,
+                ack_sample::AL_UNKNOWN,
+            ],
+            [1, 2, 4, 8, 16]
+        );
+        assert_eq!(recv_ts::L_NEWLY_ACKED, 1);
+        assert!(kind::is_group(kind::ACK_SAMPLE));
+    }
+
+    /// A Buck build whose proto lost the `ack-samples` feature, or names it differently from the
+    /// code, compiles the AckSample path out without an error, and the tests written to pass
+    /// without the feature still pass. Buck sets `fbcode_build` and the feature; Cargo sets
+    /// neither.
+    #[test]
+    fn buck_builds_write_ack_samples_and_cargo_builds_do_not() {
+        assert_eq!(
+            WRITES_ACK_SAMPLES,
+            cfg!(fbcode_build),
+            "WRITES_ACK_SAMPLES against fbcode_build"
+        );
+        assert_eq!(
+            WRITES_ACK_SAMPLES,
+            cfg!(feature = "ack-samples"),
+            "WRITES_ACK_SAMPLES against the ack-samples feature"
+        );
     }
 
     #[test]

@@ -40,6 +40,7 @@ use std::time::Instant;
 use mvfstr_driver::Conn;
 use mvfstr_driver::ConnHandle;
 use mvfstr_driver::ConnInfo;
+use mvfstr_driver::ConnTotals;
 use mvfstr_driver::EndpointHandle;
 use mvfstr_driver::EndpointStats;
 use mvfstr_driver::MeterSampling;
@@ -443,7 +444,8 @@ impl<B: Backend> QuicSession for ServerSession<B> {
             ConnEvent::Connected => {
                 self.handle = Some(conn.handle());
                 if self.settings.tap != Tap::Off {
-                    conn.set_tap_mask(self.settings.tap.mask());
+                    let now = conn.now();
+                    conn.set_tap_mask(self.settings.tap.mask(), now);
                 }
                 // A run must not go on without a knob it was given.
                 if let Err(error) = self.settings.actuate(conn) {
@@ -475,7 +477,7 @@ impl<B: Backend> QuicSession for ServerSession<B> {
                 }
                 if let (Some(tap), Some(driver)) = (&self.settings.counters.tap, self.driver.get())
                 {
-                    tap.take_overflows(driver);
+                    tap.take_counts(driver);
                 }
                 if self.settings.stats {
                     let _ = self.settings.closed.send(Closed {
@@ -553,11 +555,11 @@ impl<B: Backend> QuicSession for ServerSession<B> {
 }
 
 /// The driver drops a session outside every session callback, once it has moved the connection's
-/// last counts into its stats, so the take here collects all of the connection's `tap_overflows`.
+/// last counts into its stats, so the take here collects all of the connection's tap counters.
 impl<B: Backend> Drop for ServerSession<B> {
     fn drop(&mut self) {
         if let (Some(tap), Some(driver)) = (&self.settings.counters.tap, self.driver.get()) {
-            tap.take_overflows(driver);
+            tap.take_counts(driver);
         }
         if self.settings.answer {
             let _ = self.settings.finished.send(());
@@ -990,8 +992,8 @@ impl ServerCounters {
         }
     }
 
-    /// Counts the records `driver` hands its `on_tap` hook under `--tap`, and takes its
-    /// `tap_overflows` when a group carries the gap flag.
+    /// Counts the records `driver` hands its `on_tap` hook under `--tap`, and takes its tap
+    /// counters when a group carries the gap flag.
     pub(crate) fn drain_tap<A: QuicApplication, B: Backend>(
         &self,
         records: &[u8],
@@ -1001,7 +1003,7 @@ impl ServerCounters {
             && tap.drained(records)
             && let Some(driver) = driver
         {
-            tap.take_overflows(driver);
+            tap.take_counts(driver);
         }
     }
 }
@@ -1013,6 +1015,8 @@ pub(crate) struct TapCounters {
     bytes: AtomicU64,
     high_water: AtomicU64,
     overflows: AtomicU64,
+    late_starts: AtomicU64,
+    step_log_high_water: AtomicU64,
 }
 
 impl TapCounters {
@@ -1031,17 +1035,27 @@ impl TapCounters {
         gap
     }
 
-    /// Adds the `tap_overflows` the driver's connections counted since its stats were last taken,
+    /// Adds the tap counters the driver's connections counted since its stats were last taken,
     /// and takes them. A connection lent to its session, as one closing is, reports its own at the
     /// next take.
-    pub(crate) fn take_overflows<A: QuicApplication, B: Backend>(
+    pub(crate) fn take_counts<A: QuicApplication, B: Backend>(
         &self,
         driver: &EndpointHandle<A, B>,
     ) {
         let mut delta = StatsDelta::default();
         driver.take_stats(&mut delta);
+        self.add(&delta.counters.conn);
+    }
+
+    /// Adds the tap counters of one take: the overflows and late starts add up, and the step log
+    /// high water keeps the largest.
+    fn add(&self, conn: &ConnTotals) {
         self.overflows
-            .fetch_add(delta.counters.conn.tap_overflows, Ordering::Relaxed);
+            .fetch_add(conn.tap_overflows, Ordering::Relaxed);
+        self.late_starts
+            .fetch_add(conn.tap_late_starts, Ordering::Relaxed);
+        self.step_log_high_water
+            .fetch_max(conn.tap_step_log_high_water, Ordering::Relaxed);
     }
 
     fn tally(&self) -> TapTally {
@@ -1050,6 +1064,8 @@ impl TapCounters {
             bytes: self.bytes.load(Ordering::Relaxed),
             high_water: self.high_water.load(Ordering::Relaxed),
             overflows: self.overflows.load(Ordering::Relaxed),
+            late_starts: self.late_starts.load(Ordering::Relaxed),
+            step_log_high_water: self.step_log_high_water.load(Ordering::Relaxed),
         }
     }
 }
@@ -1207,6 +1223,27 @@ mod tests {
     use crate::report;
     use crate::run::run_client;
     use crate::run::start_server;
+
+    #[test]
+    fn the_tap_counters_of_each_take_add_up_but_the_step_log_high_water() {
+        let tap = TapCounters::default();
+        for (overflows, late_starts, high_water) in [(1, 1, 3), (0, 1, 2)] {
+            let mut conn = ConnTotals::default();
+            conn.tap_overflows = overflows;
+            conn.tap_late_starts = late_starts;
+            conn.tap_step_log_high_water = high_water;
+            tap.add(&conn);
+        }
+        let tally = tap.tally();
+        assert_eq!(
+            (
+                tally.overflows,
+                tally.late_starts,
+                tally.step_log_high_water
+            ),
+            (1, 2, 3)
+        );
+    }
 
     #[test]
     fn the_work_budget_flag_gives_the_driver_a_slice_per_poll_unless_zero() {

@@ -236,6 +236,10 @@ pub(crate) struct TapTally {
     pub(crate) high_water: u64,
     /// The driver's `tap_overflows`, as of the last take of its stats.
     pub(crate) overflows: u64,
+    /// The driver's `tap_late_starts`, as of the last take of its stats.
+    pub(crate) late_starts: u64,
+    /// The largest `tap_step_log_high_water` of the driver's takes.
+    pub(crate) step_log_high_water: u64,
 }
 
 /// What the server's phase meter counted, for the summary line.
@@ -460,8 +464,14 @@ pub(crate) fn server_summary_line(mode: WriteMode, tally: &ServerTally) -> Strin
     ));
     if let Some(tap) = tally.tap {
         line.push_str(&format!(
-            " tap_records={} tap_bytes={} tap_high_water={} tap_overflows={}",
-            tap.records, tap.bytes, tap.high_water, tap.overflows
+            " tap_records={} tap_bytes={} tap_high_water={} tap_overflows={} tap_late_starts={} \
+             tap_step_log_high_water={}",
+            tap.records,
+            tap.bytes,
+            tap.high_water,
+            tap.overflows,
+            tap.late_starts,
+            tap.step_log_high_water
         ));
     }
     if let Some(meter) = &tally.meter {

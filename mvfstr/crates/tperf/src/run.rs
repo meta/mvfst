@@ -1097,6 +1097,7 @@ mod tests {
     use mvfstr_proto::TlsInput;
     use mvfstr_proto::TlsPoll;
     use mvfstr_proto::TlsStep;
+    use mvfstr_proto::tap::WRITES_ACK_SAMPLES;
     use mvfstr_tls::testing::RustlsHost;
     use rustls::time_provider::DefaultTimeProvider;
 
@@ -1141,7 +1142,7 @@ mod tests {
 
     #[test]
     fn a_server_with_the_tap_on_drains_records_and_reports_them() {
-        for tap in [Tap::Base, Tap::Send, Tap::Off] {
+        for tap in [Tap::Recovery, Tap::Send, Tap::AckSample, Tap::Off] {
             let server = start_server(&Flags {
                 tap,
                 ..loopback(Mode::Server, 0)
@@ -1163,9 +1164,17 @@ mod tests {
             let records = field("tap_records").unwrap_or_else(|| panic!("{tap:?}: {line}"));
             let bytes = field("tap_bytes").unwrap_or_default();
             let high_water = field("tap_high_water").unwrap_or_default();
-            assert!(records > 0 && bytes > records, "{tap:?}: {line}");
-            assert!(high_water > 0 && high_water <= bytes, "{tap:?}: {line}");
+            if tap == Tap::AckSample && !WRITES_ACK_SAMPLES {
+                assert_eq!((records, bytes, high_water), (0, 0, 0), "{tap:?}: {line}");
+            } else {
+                assert!(records > 0 && bytes > records, "{tap:?}: {line}");
+                assert!(high_water > 0 && high_water <= bytes, "{tap:?}: {line}");
+            }
             assert_eq!(field("tap_overflows"), Some(0), "{tap:?}: {line}");
+            // The connection may still be closing, so its counters may not have come yet.
+            for name in ["tap_late_starts", "tap_step_log_high_water"] {
+                assert!(field(name).is_some(), "{name}: {line}");
+            }
         }
     }
 

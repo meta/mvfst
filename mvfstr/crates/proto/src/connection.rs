@@ -55,6 +55,8 @@ mod receive_timestamp_tests;
 mod recv;
 #[cfg(test)]
 mod reset_at_tests;
+#[cfg(feature = "ack-samples")]
+mod sample;
 mod send;
 #[cfg(test)]
 mod share_tests;
@@ -521,6 +523,13 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     tx_seq: u64,
     /// The instrumentation mask and the state its records continue from.
     tap: TapState,
+    /// The derivation of the AckSample records, while bit 11 of the mask is set.
+    #[cfg(feature = "ack-samples")]
+    sample: Option<Box<sample::Derivation>>,
+    /// Whether an ACK frame has newly acknowledged an ack-eliciting packet: bit 11 turned on after
+    /// that starts late.
+    #[cfg(feature = "ack-samples")]
+    eliciting_acked: bool,
     /// The packets without an ack-eliciting frame that the running transmit attempt has sent, and
     /// their bytes. The attempt takes them when it ends to count the others.
     tx_untracked_packets: u32,
@@ -754,6 +763,10 @@ impl<P: Prioritizer> Connection<P> {
             sent_frames: Default::default(),
             tx_seq: 0,
             tap: TapState::default(),
+            #[cfg(feature = "ack-samples")]
+            sample: None,
+            #[cfg(feature = "ack-samples")]
+            eliciting_acked: false,
             tx_untracked_packets: 0,
             tx_untracked_bytes: 0,
             datagrams_received: datagram::RecvQueue::new(config.datagram_recv_queue()),
@@ -1725,14 +1738,20 @@ impl<P: Prioritizer> Connection<P> {
         self.counters != ConnCounters::default()
     }
 
-    /// Sets the instrumentation mask, whose bits [`tap::mask`](crate::tap::mask) lists: the
-    /// records the connection writes into the [`TapBuf`] its caller passes to an entry point. The
-    /// mask is 0 by default, and with mask 0 the connection writes nothing. The
-    /// application-limited time the records carry counts only while the mask is not 0: a change
-    /// from 0 starts it from the connection's reason and a change to 0 ends it, both at the
-    /// connection's latest time, which the stream API's calls also take.
-    pub fn set_tap_mask(&mut self, mask: u16) {
-        if self.tap.set_mask(mask, self.now, self.app_limited) {
+    /// Sets the instrumentation mask at `now`, the caller's current time, whose bits
+    /// [`tap::mask`](crate::tap::mask) lists: the records the connection writes into the
+    /// [`TapBuf`] its caller passes to an entry point. The mask is 0 by default, and with mask 0
+    /// the connection writes nothing. The application-limited time the records carry counts only
+    /// while the mask is not 0: a change from 0 starts it from the connection's reason and a change
+    /// to 0 ends it, both at `now`, or at the connection's latest time if `now` is earlier. Bit 11
+    /// turned on after an ACK frame newly acknowledged an ack-eliciting packet is a late start,
+    /// which [`ConnCounters::tap_late_starts`] counts.
+    pub fn set_tap_mask(&mut self, mask: u16, now: Instant) {
+        let now = now.max(self.now);
+        let sends = self.tap.set_mask(mask, now, self.app_limited);
+        #[cfg(feature = "ack-samples")]
+        self.follow_sample_bit(now);
+        if sends {
             // The pacer stamps every run, ACK-only ones included, so it keeps the last send time
             // once the rings have pruned that packet; a move to a new address restarts the pacer,
             // and the rings then give it.
@@ -2322,15 +2341,15 @@ impl<P: Prioritizer> Connection<P> {
         [current, alternate]
     }
 
-    /// Discards the keys and all state of `space` (RFC 9001, RFC 9002). With a base bit of the
-    /// mask set, writes a Dropped group into `tap`.
+    /// Discards the keys and all state of `space` (RFC 9001, RFC 9002). With a bit of the
+    /// recovery mask set, writes a Dropped group into `tap`.
     fn discard_space(&mut self, space: Space, now: Instant, tap: Option<&mut TapBuf>) {
         let state = &mut self.spaces[space.index()];
         if state.discarded {
             return;
         }
         state.discarded = true;
-        if let Some(buf) = self.tap.base(tap) {
+        if let Some(buf) = self.tap.recovery(tap) {
             let bytes = self.recovery.space(space).ack_eliciting_bytes_in_flight();
             let cx = self.tap_cx(now);
             self.tap.dropped(buf, cx, space, bytes);
@@ -2813,6 +2832,17 @@ pub struct ConnCounters {
     /// passed to the connection (see [`tap`](crate::tap)): one per skipped write (a start or
     /// write-start record skipped with its group counts once).
     pub tap_overflows: u32,
+    /// Times bit 11 of the instrumentation mask turned on after an ACK frame had newly
+    /// acknowledged an ack-eliciting packet, so that its AckSample records start without the
+    /// adjusted ACK time of the frames before: late starts. Builds without the `ack-samples`
+    /// feature count none.
+    pub tap_late_starts: u32,
+    /// The largest step-log high water an AckSample derivation reached since the last take, else
+    /// 0. A derivation's high water is the most steps its log has held since bit 11 of the
+    /// instrumentation mask turned on, and counts here when it rises. The log holds a step per
+    /// change of the stamps of the packets in flight. Builds without the `ack-samples` feature
+    /// count none.
+    pub tap_step_log_high_water: u32,
     /// RESET_STREAM and RESET_STREAM_AT frames this endpoint chose to send, by the code each
     /// carries: the application's resets, and those that answer the peer's STOP_SENDING without
     /// waiting for the application (`stream_reset_reason_*`, as mvfst counts its `resetStream`

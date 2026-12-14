@@ -94,10 +94,12 @@ pub(crate) enum Tap {
     /// None: the driver's buffer is passed, and every mask is 0.
     #[default]
     Off,
-    /// The base records, mask `0x000f`.
-    Base,
-    /// The base records and the Sent records, mask `0x001f`.
+    /// The recovery records, mask `0x000f`.
+    Recovery,
+    /// The recovery records and the Sent records, mask `0x001f`.
     Send,
+    /// The AckSample records alone, mask `0x0800`.
+    AckSample,
 }
 
 impl Tap {
@@ -105,8 +107,9 @@ impl Tap {
     pub(crate) fn mask(self) -> u16 {
         match self {
             Self::Off => 0,
-            Self::Base => tap::mask::BASE,
-            Self::Send => tap::mask::BASE | tap::mask::SENT,
+            Self::Recovery => tap::mask::RECOVERY,
+            Self::Send => tap::mask::RECOVERY | tap::mask::SENT,
+            Self::AckSample => tap::mask::ACK_SAMPLE,
         }
     }
 }
@@ -559,8 +562,9 @@ impl Flags {
             "tap" => {
                 self.tap = match value {
                     "off" => Tap::Off,
-                    "base" => Tap::Base,
+                    "recovery" => Tap::Recovery,
                     "send" => Tap::Send,
+                    "acksample" => Tap::AckSample,
                     _ => return Err(bad()),
                 }
             }
@@ -898,22 +902,31 @@ mod tests {
     }
 
     #[test]
-    fn the_tap_flag_takes_off_base_or_send_on_the_server_only() {
+    fn the_tap_flag_takes_off_recovery_send_or_acksample_on_the_server_only() {
         assert_eq!(parse(&[]).map(|flags| flags.tap), Ok(Tap::Off));
         assert_eq!(parse(&["--tap=off"]).map(|flags| flags.tap), Ok(Tap::Off));
-        assert_eq!(parse(&["--tap=base"]).map(|flags| flags.tap), Ok(Tap::Base));
+        assert_eq!(
+            parse(&["--tap=recovery"]).map(|flags| flags.tap),
+            Ok(Tap::Recovery)
+        );
+        assert_eq!(
+            parse(&["--tap=acksample"]).map(|flags| flags.tap),
+            Ok(Tap::AckSample)
+        );
         assert_eq!(
             parse(&["--tap", "send"]).map(|flags| flags.tap),
             Ok(Tap::Send)
         );
-        assert_eq!(
-            parse(&["--tap=all"]),
-            Err(FlagError::BadValue {
-                flag: "tap".to_owned(),
-                value: "all".to_owned(),
-            })
-        );
-        for value in ["base", "send"] {
+        for value in ["all", "base", "ull"] {
+            assert_eq!(
+                parse(&[&format!("--tap={value}")]),
+                Err(FlagError::BadValue {
+                    flag: "tap".to_owned(),
+                    value: value.to_owned(),
+                })
+            );
+        }
+        for value in ["recovery", "send", "acksample"] {
             assert_eq!(
                 parse(&["--mode=client", &format!("--tap={value}")]),
                 Err(FlagError::ServerOnly("tap"))
@@ -921,8 +934,8 @@ mod tests {
         }
         assert!(parse(&["--mode=client", "--tap=off"]).is_ok());
         assert_eq!(
-            [Tap::Off, Tap::Base, Tap::Send].map(Tap::mask),
-            [0, 0x000f, 0x001f]
+            [Tap::Off, Tap::Recovery, Tap::Send, Tap::AckSample].map(Tap::mask),
+            [0, 0x000f, 0x001f, 0x0800]
         );
     }
 

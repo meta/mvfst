@@ -32,14 +32,24 @@ use super::Connection;
 use super::client_tests::retry_packet;
 use super::manage_tests::challenge_to;
 use super::manage_tests::stranger;
+use super::stream_tap_tests::app_limited_of_sent;
+use super::stream_tap_tests::sent_details;
 use super::stream_tests::App;
 use super::stream_tests::ORDER;
 use super::stream_tests::config;
 use super::stream_tests::pattern;
+#[cfg(feature = "ack-samples")]
+use super::tests::Accepted;
 use super::tests::Forge;
+#[cfg(feature = "ack-samples")]
+use super::tests::accepted;
 use super::tests::client_addr;
+#[cfg(feature = "ack-samples")]
+use super::tests::deliver;
 use super::tests::every_other_packet;
 use super::tests::handshake;
+#[cfg(feature = "ack-samples")]
+use super::tests::limits;
 use super::tests::local_close;
 use super::tests::server_addr;
 use super::tests::start;
@@ -61,6 +71,8 @@ use crate::recovery::sent::SentFlags;
 use crate::streams::send_buf::SendBuffer;
 use crate::tap::AckFrame;
 use crate::tap::AckFrameDetail;
+#[cfg(feature = "ack-samples")]
+use crate::tap::AckSample;
 use crate::tap::AppLimited;
 use crate::tap::Dropped;
 use crate::tap::GroupHeader;
@@ -76,6 +88,8 @@ use crate::tap::StreamTx;
 use crate::tap::TapBuf;
 use crate::tap::TapRecord;
 use crate::tap::TxSummary;
+#[cfg(feature = "ack-samples")]
+use crate::tap::ack_sample;
 use crate::tap::cause;
 use crate::tap::flags;
 use crate::tap::kind;
@@ -216,7 +230,7 @@ impl Scene {
         );
         let client_pn = pair.client.conn().recovery.space(Space::Data).next_pn();
         let server = pair.server.conn_mut();
-        server.set_tap_mask(mask);
+        server.set_tap_mask(mask, pair.now);
         let stream = server.open_stream(Dir::Uni, ORDER).unwrap();
         Self {
             pair,
@@ -354,7 +368,7 @@ impl Scene {
 
 #[test]
 fn an_acked_range_gives_one_ack_frame_and_ascending_outcomes() {
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     let mut pns = Vec::new();
     for _ in 0..5 {
         pns.extend(scene.send(100));
@@ -449,7 +463,9 @@ fn an_acked_range_gives_one_ack_frame_and_ascending_outcomes() {
 #[test]
 fn the_oldest_tx_seq_is_the_smallest_front_over_the_spaces() {
     let (_, mut pair) = start(Setup::default().pair());
-    pair.client.conn_mut().set_tap_mask(mask::BASE);
+    pair.client
+        .conn_mut()
+        .set_tap_mask(mask::RECOVERY, pair.now);
     let limit = pair.now + Duration::from_secs(1);
     assert!(
         pair.run_until(limit, |pair| {
@@ -558,7 +574,7 @@ fn send_packets(scene: &mut Scene, n: usize) -> Vec<u64> {
 #[test]
 fn outcomes_come_in_the_order_ack_processing_reports_them() {
     // Two ranges: the larger range first, each ascending.
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     let p = send_packets(&mut scene, 5);
     scene.advance(5 * MS);
     scene.ack(&[p[3]..=p[4], p[0]..=p[1]], 0);
@@ -572,7 +588,7 @@ fn outcomes_come_in_the_order_ack_processing_reports_them() {
 
     // One range over a hole and packets above the previous largest: the new packets first,
     // ascending, then the hole.
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     let q = send_packets(&mut scene, 4);
     scene.advance(5 * MS);
     scene.ack(&[q[1]..=q[1]], 0);
@@ -588,7 +604,7 @@ fn outcomes_come_in_the_order_ack_processing_reports_them() {
 
 #[test]
 fn threshold_loss_gives_a_lost_outcome_and_a_late_ack_one_acked_after_loss() {
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     let p = send_packets(&mut scene, 5);
     scene.advance(5 * MS);
     scene.ack(&[p[1]..=p[4]], 0);
@@ -686,6 +702,484 @@ fn untracked_acks(mask: u16) -> Untracked {
     }
 }
 
+/// Returns the AckSample records of `tap`, each with its group's header, checking that each group
+/// holds one record.
+#[cfg(feature = "ack-samples")]
+fn ack_samples(tap: &TapBuf) -> Vec<(GroupHeader, AckSample)> {
+    of_kind(tap, kind::ACK_SAMPLE)
+        .into_iter()
+        .map(|group| {
+            assert_eq!(group.payload.len(), AckSample::SIZE, "{:?}", group.header);
+            (group.header, group.lead())
+        })
+        .collect()
+}
+
+/// Returns `t` as an AckSample time of `tap`: signed nanoseconds from its epoch.
+#[cfg(feature = "ack-samples")]
+fn sample_time(tap: &TapBuf, t: Instant) -> i64 {
+    let epoch = tap.epoch().expect("a buffer with records has an epoch");
+    let nanos = if t >= epoch {
+        i128::try_from((t - epoch).as_nanos()).unwrap()
+    } else {
+        -i128::try_from((epoch - t).as_nanos()).unwrap()
+    };
+    i64::try_from(nanos).unwrap()
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn an_ack_frame_under_the_sample_bit_writes_an_ack_sample_of_its_facts() {
+    let mut scene = Scene::new(mask::ACK_SAMPLE);
+    let p = send_packets(&mut scene, 3);
+    let records: Vec<_> = p.iter().map(|&pn| sent_record(&scene, pn)).collect();
+    let bytes: u64 = records.iter().map(|&(_, _, size)| u64::from(size)).sum();
+    scene.advance(2 * MS);
+    scene.pair.server.tap.clear();
+    // An ACK Delay of 100 in the peer's units, 2^3 µs.
+    scene.ack(&[p[0]..=p[2]], 100);
+    let tap = scene.tap();
+    assert_eq!(groups(tap).len(), 1, "the AckSample group alone");
+    let [(header, record)] = ack_samples(tap)[..] else {
+        panic!("one AckSample");
+    };
+    assert_eq!(header.space, Space::Data.index() as u8);
+    assert_eq!(header.flags & flags::DETAIL, 0);
+    assert_ne!(record.flags & ack_sample::L_NEWLY_ACKED, 0, "{record:?}");
+    let expected = AckSample {
+        largest_pn: p[2],
+        bytes_acked: bytes,
+        t_recv_ns: sample_time(tap, scene.pair.now),
+        l_sent_ns: sample_time(tap, records[2].1),
+        al_us: record.al_us,
+        ack_delay_us: 800,
+        frame_bytes: u32::try_from(bytes).unwrap(),
+        frame_count: 3,
+        flags: record.flags,
+        reserved: [0; 5],
+    };
+    assert_eq!(record, expected);
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn a_frame_writes_an_ack_sample_if_it_newly_acknowledges_a_tracked_packet() {
+    let Untracked {
+        scene,
+        ack_only: [_, a1, _],
+        data,
+        ..
+    } = untracked_acks(mask::ACK_SAMPLE);
+    let samples: Vec<AckSample> = ack_samples(scene.tap())
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect();
+    let (d0, (_, _, d0_size)) = data[0];
+    let d3 = data[4].0;
+    // The frame whose largest packet is ACK-only newly acknowledges one data packet, and the
+    // frame of an ACK-only packet alone writes none.
+    assert_eq!(
+        samples
+            .iter()
+            .map(|r| (r.largest_pn, r.frame_count, r.flags))
+            .collect::<Vec<_>>(),
+        [(a1, 1, 0), (d3, 4, samples[1].flags)]
+    );
+    assert_eq!(samples[0].frame_bytes, u32::from(d0_size));
+    assert_eq!((samples[0].l_sent_ns, samples[0].al_us), (0, 0));
+    assert_ne!(samples[1].flags & ack_sample::L_NEWLY_ACKED, 0);
+    assert!(d0 < a1);
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn after_a_late_start_a_packet_sent_after_the_set_carries_last_acked_state() {
+    // The scene sets the mask after the handshake's acknowledgments: a late start. A frame that
+    // arrives after the packet was sent passes the gate, as the frame before the set that the
+    // packet's state holds arrived before the send.
+    let mut scene = Scene::new(mask::ACK_SAMPLE);
+    let counters = scene.pair.server.conn_mut().take_counters();
+    assert_eq!(counters.tap_late_starts, 1);
+    let p = send_packets(&mut scene, 1);
+    scene.ack(&[p[0]..=p[0]], 0);
+    let [(_, record)] = ack_samples(scene.tap())[..] else {
+        panic!("one AckSample");
+    };
+    assert_eq!(
+        record.flags,
+        ack_sample::L_NEWLY_ACKED | ack_sample::LAST_ACKED | ack_sample::GATE_PASS
+    );
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn a_frame_of_untracked_packets_alone_before_the_set_makes_no_late_start() {
+    // The client's padded ACK-only Initial is in flight but not ack-eliciting. A frame that newly
+    // acknowledges it alone gives mvfst no last-acked state, so a set after it is not late.
+    let Accepted {
+        now,
+        mut client,
+        server,
+    } = accepted(&Setup::default());
+    let ping = Forge::of(&server, Space::Initial, 0, &[Frame::Ping]);
+    deliver(&mut client, now, server_addr(), ping.seal(&server));
+    let mut sink = VecSink::new(1500);
+    client.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
+    assert!(padded_initial_in_flight(&client));
+    let padded = client.recovery.space(Space::Initial).next_pn() - 1;
+    let mut ack = Forge::of(&server, Space::Initial, 1, &[]);
+    ack.ack = Some(padded..=padded);
+    deliver(&mut client, now, server_addr(), ack.seal(&server));
+    assert!(
+        client.stats.bytes_acked > 0,
+        "the padded packet newly acknowledged"
+    );
+    client.set_tap_mask(mask::ACK_SAMPLE, now);
+    assert_eq!(client.take_counters().tap_late_starts, 0);
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn an_ack_delay_past_the_rtt_leaves_the_gate_unresolved_or_fails_it() {
+    // After a late start, a frame whose ACK Delay takes its adjusted time before its largest
+    // packet's send time leaves the gate unresolved. A packet sent after that frame holds its
+    // adjusted time, and a later frame with an earlier adjusted time fails the gate.
+    let mut scene = Scene::new(mask::ACK_SAMPLE);
+    let p = send_packets(&mut scene, 2);
+    // 8 ms of ACK Delay, 2 ms after the first packet.
+    scene.ack(&[p[0]..=p[0]], 1_000);
+    let q = send_packets(&mut scene, 1);
+    // 12 ms, 1 ms later.
+    scene.ack(&[q[0]..=q[0]], 1_500);
+    scene.ack(&[p[1]..=p[1]], 0);
+    let flags: Vec<u8> = ack_samples(scene.tap())
+        .iter()
+        .map(|(_, r)| r.flags)
+        .collect();
+    let state = ack_sample::L_NEWLY_ACKED | ack_sample::LAST_ACKED;
+    assert_eq!(
+        flags,
+        [
+            state | ack_sample::GATE_UNRESOLVED,
+            state,
+            state | ack_sample::GATE_PASS
+        ]
+    );
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn an_ack_delay_over_1000_s_counts_as_0() {
+    // mvfst's decoder takes an ACK Delay above 1000 s as 0, so the frame's adjusted time is its
+    // receive time, and its record carries 0. An ACK Delay of 1000 s stays.
+    let mut scene = Scene::new(mask::ACK_SAMPLE);
+    // In the peer's units of 8 µs: 0, then 1000 s and 8 µs, then 1000 s.
+    for delay in [0, 125_000_001, 125_000_000] {
+        let p = scene.send(100);
+        scene.advance(MS);
+        scene.ack(&[p], delay);
+    }
+    let samples: Vec<(u32, u8)> = ack_samples(scene.tap())
+        .iter()
+        .map(|(_, r)| (r.ack_delay_us, r.flags))
+        .collect();
+    let state = ack_sample::L_NEWLY_ACKED | ack_sample::LAST_ACKED;
+    assert_eq!(
+        samples,
+        [
+            (0, state | ack_sample::GATE_PASS),
+            (0, state | ack_sample::GATE_PASS),
+            (1_000_000_000, state)
+        ]
+    );
+}
+
+/// Runs, on a scene under `mask`, 5 ms of idle time from the set, a write, an ACK frame of it 1 ms
+/// later, 7 ms more and another write and ACK frame. Returns each AckSample's application-limited
+/// time and the server's buffer.
+#[cfg(feature = "ack-samples")]
+fn sampled_app_limited_times(mask: u16) -> (Vec<u64>, TapBuf) {
+    let mut scene = Scene::new(mask);
+    assert_eq!(scene.server().app_limited, reason::IDLE);
+    for idle in [5 * MS, 7 * MS] {
+        scene.advance(idle);
+        let p = scene.send(100);
+        scene.advance(MS);
+        scene.ack(&[p], 0);
+    }
+    let times = ack_samples(scene.tap())
+        .iter()
+        .map(|(_, r)| r.al_us)
+        .collect();
+    let tap = std::mem::take(&mut scene.pair.server.tap);
+    (times, tap)
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn an_ack_sample_carries_the_app_limited_time_of_its_largest_packet() {
+    // The tracker runs under bit 11 alone, and a sample's time is that of the DETAIL extension
+    // of its largest packet's Sent record.
+    let (times, _) = sampled_app_limited_times(mask::ACK_SAMPLE);
+    // The second write follows 1 + 7 ms of idle time after the first.
+    assert_eq!(times, [5_000, 13_000]);
+    let (with_detail, tap) =
+        sampled_app_limited_times(mask::ACK_SAMPLE | mask::SENT | mask::DETAIL);
+    assert_eq!(with_detail, times);
+    let details = sent_details(&tap);
+    for (_, record) in ack_samples(&tap) {
+        let (_, detail) = details
+            .iter()
+            .find(|(sent, _)| sent.pn == record.largest_pn)
+            .expect("the largest packet's Sent record");
+        assert_eq!(record.al_us, detail.total_app_limited_us);
+    }
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn a_packet_sent_before_the_set_has_an_unknown_app_limited_time() {
+    let mut scene = Scene::new(0);
+    let p = scene.send(100);
+    scene.advance(MS);
+    let now = scene.pair.now;
+    scene
+        .pair
+        .server
+        .conn_mut()
+        .set_tap_mask(mask::ACK_SAMPLE, now);
+    scene.ack(&[p], 0);
+    let [(_, record)] = ack_samples(scene.tap())[..] else {
+        panic!("one AckSample");
+    };
+    assert_eq!(
+        (record.flags, record.al_us),
+        (ack_sample::L_NEWLY_ACKED | ack_sample::AL_UNKNOWN, 0)
+    );
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn bit_11_set_after_application_limited_time_starts_from_its_total() {
+    // DETAIL counts 5 ms of idle time before a write that fills the window, so the connection is
+    // not application-limited when bit 11 turns on. A packet sent before any write from idle
+    // carries the total from before the set, as the DETAIL extension of its Sent record does.
+    let mut scene = Scene::new(mask::SENT | mask::DETAIL);
+    scene.advance(5 * MS);
+    let first = *fill_window(&mut scene).start();
+    let now = scene.pair.now;
+    scene
+        .pair
+        .server
+        .conn_mut()
+        .set_tap_mask(mask::SENT | mask::DETAIL | mask::ACK_SAMPLE, now);
+    scene.advance(MS);
+    scene.ack(&[first..=first], 0);
+    scene.pair.server.tap.clear();
+    let p = scene.send(100);
+    scene.advance(MS);
+    scene.ack(&[p], 0);
+    let [(_, record)] = ack_samples(scene.tap())[..] else {
+        panic!("one AckSample");
+    };
+    let details = sent_details(scene.tap());
+    let (_, detail) = details
+        .iter()
+        .find(|(sent, _)| sent.pn == record.largest_pn)
+        .expect("the largest packet's Sent record");
+    assert_eq!(record.flags & ack_sample::AL_UNKNOWN, 0);
+    assert_eq!((record.al_us, detail.total_app_limited_us), (5_000, 5_000));
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn a_mask_set_at_the_start_has_no_late_start() {
+    // The client's first datagram acknowledges the server's Initial and Handshake packets in two
+    // frames, whose largest packets were sealed before any frame, so they have no last-acked
+    // state; the packet sealed after them has, and arrives after their adjusted times.
+    let (epoch, mut pair) = start(Setup::default().pair());
+    pair.server.tap_mask = mask::ACK_SAMPLE;
+    assert!(pair.handshake(epoch + Duration::from_secs(10)));
+    pair.run(pair.now + Duration::from_secs(1));
+    assert_eq!(pair.server.conn_mut().take_counters().tap_late_starts, 0);
+    let flags: Vec<u8> = ack_samples(&pair.server.tap)
+        .iter()
+        .map(|(_, r)| r.flags)
+        .collect();
+    let state = ack_sample::LAST_ACKED | ack_sample::GATE_PASS;
+    assert_eq!(
+        flags,
+        [
+            ack_sample::L_NEWLY_ACKED,
+            ack_sample::L_NEWLY_ACKED,
+            ack_sample::L_NEWLY_ACKED | state
+        ]
+    );
+}
+
+/// Runs, on a scene under `mask`, a write and an ACK frame of it.
+#[cfg(feature = "ack-samples")]
+fn sampled_write(mask: u16) -> Scene {
+    let mut scene = Scene::new(mask);
+    let p = scene.send(100);
+    scene.advance(MS);
+    scene.ack(&[p], 0);
+    scene
+}
+
+/// Takes the server's counters and returns its step log's high water.
+#[cfg(feature = "ack-samples")]
+fn take_high_water(scene: &mut Scene) -> u32 {
+    let counters = scene.pair.server.conn_mut().take_counters();
+    counters.tap_step_log_high_water
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn without_the_sample_bit_there_is_no_ack_sample_or_step_log() {
+    for mask in [0, FULL_MASK] {
+        let mut scene = sampled_write(mask);
+        assert!(ack_samples(scene.tap()).is_empty(), "{mask:#x}");
+        assert!(scene.server().sample.is_none(), "{mask:#x}");
+        assert_eq!(take_high_water(&mut scene), 0, "{mask:#x}");
+    }
+    // Bit 11 turned off with an ACK bit left on: the derivation goes, and the next frame writes
+    // no AckSample.
+    let mut scene = sampled_write(mask::ACK_SAMPLE | mask::ACK_FRAME);
+    assert!(scene.server().sample.is_some());
+    let now = scene.pair.now;
+    scene
+        .pair
+        .server
+        .conn_mut()
+        .set_tap_mask(mask::ACK_FRAME, now);
+    assert!(scene.server().sample.is_none());
+    take_high_water(&mut scene);
+    scene.pair.server.tap.clear();
+    let p = scene.send(100);
+    scene.advance(MS);
+    scene.ack(&[p], 0);
+    assert_eq!(of_kind(scene.tap(), kind::ACK_FRAME).len(), 1);
+    assert!(ack_samples(scene.tap()).is_empty());
+    assert_eq!(take_high_water(&mut scene), 0);
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn the_step_logs_high_water_is_counted_when_it_rises() {
+    // The set's step, then the frame's after the write's datagram.
+    let mut scene = sampled_write(mask::ACK_SAMPLE);
+    assert_eq!(take_high_water(&mut scene), 2);
+    // The frame pruned the set's step, so another write and its frame do not raise it.
+    scene.advance(MS);
+    let p = scene.send(100);
+    scene.advance(MS);
+    scene.ack(&[p], 0);
+    assert_eq!(take_high_water(&mut scene), 0);
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn the_step_logs_high_water_counts_the_sets_step_and_a_writes() {
+    let mut scene = Scene::new(mask::ACK_SAMPLE);
+    assert_eq!(take_high_water(&mut scene), 1, "the set's step");
+    // A write at once leaves the total at the set's and logs nothing; one after 5 ms of idle
+    // time logs its total after the first write's datagram.
+    scene.send(100);
+    assert_eq!(take_high_water(&mut scene), 0);
+    scene.advance(5 * MS);
+    scene.send(100);
+    assert_eq!(take_high_water(&mut scene), 2);
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn an_ack_sample_follows_its_frames_ack_frame_and_precedes_its_stream_groups() {
+    let cases: [(u16, &[u8]); 3] = [
+        (mask::ACK_FRAME, &[kind::ACK_FRAME, kind::ACK_SAMPLE]),
+        (
+            STREAMS,
+            &[kind::ACK_SAMPLE, kind::STREAM_PROGRESS, kind::STREAM_ACK],
+        ),
+        (
+            FULL_MASK,
+            &[
+                kind::ACK_FRAME,
+                kind::ACK_SAMPLE,
+                kind::STREAM_PROGRESS,
+                kind::STREAM_ACK,
+            ],
+        ),
+    ];
+    let alone = sampled_write(mask::ACK_SAMPLE);
+    let [(_, expected)] = ack_samples(alone.tap())[..] else {
+        panic!("one AckSample");
+    };
+    for (others, kinds) in cases {
+        let mut scene = Scene::new(mask::ACK_SAMPLE | others);
+        let p = scene.send(100);
+        scene.advance(MS);
+        scene.pair.server.tap.clear();
+        scene.ack(&[p], 0);
+        let written: Vec<u8> = groups(scene.tap()).iter().map(|g| g.header.kind).collect();
+        assert_eq!(written, kinds, "{others:#x}");
+        let [(_, record)] = ack_samples(scene.tap())[..] else {
+            panic!("one AckSample");
+        };
+        let facts = |r: &AckSample| {
+            (
+                r.largest_pn,
+                r.bytes_acked,
+                r.al_us,
+                r.ack_delay_us,
+                r.frame_bytes,
+                r.frame_count,
+                r.flags,
+            )
+        };
+        assert_eq!(facts(&record), facts(&expected), "{others:#x}");
+    }
+}
+
+#[cfg(feature = "ack-samples")]
+#[test]
+fn bit_11_and_the_ack_bits_count_one_byte_total() {
+    // A frame under bit 11 alone, one with an ACK bit, then one with the stream bits: each
+    // AckSample carries the running total, and the AckFrame of its frame the same.
+    let mut scene = Scene::new(mask::ACK_SAMPLE);
+    let mut total = 0;
+    let mut expected = Vec::new();
+    let mut written = Vec::new();
+    for others in [0, mask::ACK_FRAME, STREAMS] {
+        let now = scene.pair.now;
+        scene
+            .pair
+            .server
+            .conn_mut()
+            .set_tap_mask(mask::ACK_SAMPLE | others, now);
+        let p = scene.send(100);
+        total += u64::from(sent_record(&scene, *p.start()).2);
+        scene.advance(MS);
+        scene.pair.server.tap.clear();
+        scene.ack(&[p], 0);
+        let [(_, record)] = ack_samples(scene.tap())[..] else {
+            panic!("one AckSample");
+        };
+        let frames: Vec<u64> = of_kind(scene.tap(), kind::ACK_FRAME)
+            .iter()
+            .map(|g| g.lead::<AckFrame>().bytes_acked)
+            .collect();
+        let ack_frames = if others == mask::ACK_FRAME {
+            vec![total]
+        } else {
+            vec![]
+        };
+        expected.push((total, ack_frames));
+        written.push((record.bytes_acked, frames));
+    }
+    assert_eq!(written, expected);
+}
+
 #[test]
 fn untracked_packets_write_nothing_on_the_ack_side() {
     let Untracked {
@@ -693,7 +1187,7 @@ fn untracked_packets_write_nothing_on_the_ack_side() {
         ack_only: [a0, a1, a2],
         data,
         lossy_lost,
-    } = untracked_acks(mask::BASE);
+    } = untracked_acks(mask::RECOVERY);
     let acks = of_kind(scene.tap(), kind::ACK_FRAME);
     let pns = |group: &Group| -> Vec<u64> {
         let frame: AckFrame = group.lead();
@@ -771,7 +1265,7 @@ fn untracked_packets_write_nothing_on_the_ack_side() {
 #[test]
 fn an_ack_of_an_unsent_packet_leaves_the_buffer_as_it_was() {
     // After a group: the frame's partial group is dropped.
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     let p = send_packets(&mut scene, 2);
     scene.ack(&[p[0]..=p[0]], 0);
     let before = (scene.tap().records().to_vec(), scene.tap().epoch());
@@ -789,7 +1283,7 @@ fn an_ack_of_an_unsent_packet_leaves_the_buffer_as_it_was() {
     );
 
     // In an empty buffer: no group and no epoch.
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     let p = send_packets(&mut scene, 2);
     scene.pair.server.tap.clear();
     let unsent = scene.server().recovery.space(Space::Data).next_pn();
@@ -805,7 +1299,7 @@ fn an_ack_of_an_unsent_packet_leaves_the_buffer_as_it_was() {
 
 #[test]
 fn timeout_loss_gives_a_loss_event_and_lost_outcomes() {
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     // Two packets sent together, which pass the time threshold together, then a third.
     let mut p: Vec<u64> = scene.send(100).chain(scene.send(100)).collect();
     scene.advance(MS);
@@ -850,7 +1344,7 @@ fn timeout_loss_gives_a_loss_event_and_lost_outcomes() {
             .unwrap(),
         ..Setup::default()
     };
-    let mut scene = Scene::with(&setup, mask::BASE);
+    let mut scene = Scene::with(&setup, mask::RECOVERY);
     send_ack_only(&mut scene);
     let d = send_packets(&mut scene, 1);
     scene.ack(&[d[0]..=d[0]], 0);
@@ -877,10 +1371,14 @@ fn discarded(peer: &Peer) -> Vec<Space> {
 #[test]
 fn discarded_keys_give_dropped() {
     let (_, mut pair) = start(Setup::default().pair());
-    pair.client.conn_mut().set_tap_mask(mask::BASE);
+    pair.client
+        .conn_mut()
+        .set_tap_mask(mask::RECOVERY, pair.now);
     let limit = pair.now + Duration::from_secs(2);
     assert!(pair.run_until(limit, |pair| pair.server.conn.is_some()));
-    pair.server.conn_mut().set_tap_mask(mask::BASE);
+    pair.server
+        .conn_mut()
+        .set_tap_mask(mask::RECOVERY, pair.now);
     // When each side discarded each space.
     let mut when: Vec<(bool, Space, Instant)> = Vec::new();
     loop {
@@ -928,7 +1426,9 @@ fn discarded_keys_give_dropped() {
 
     // The bytes are those of the ack-eliciting packets that leave flight.
     let (_, mut pair) = start(Setup::default().pair());
-    pair.client.conn_mut().set_tap_mask(mask::APP_LIMITED);
+    pair.client
+        .conn_mut()
+        .set_tap_mask(mask::APP_LIMITED, pair.now);
     pair.step();
     let now = pair.now;
     let (client, tap) = split(&mut pair.client);
@@ -951,9 +1451,9 @@ fn discarded_keys_give_dropped() {
         (Space::Initial.index() as u8, record_time(tap, now), bytes)
     );
 
-    // Without a base bit, nothing.
+    // Without a recovery bit, nothing.
     let (_, mut pair) = start(Setup::default().pair());
-    pair.client.conn_mut().set_tap_mask(mask::SENT);
+    pair.client.conn_mut().set_tap_mask(mask::SENT, pair.now);
     pair.step();
     let now = pair.now;
     let (client, tap) = split(&mut pair.client);
@@ -967,7 +1467,11 @@ fn the_first_group_after_the_mask_turns_on_follows_an_app_limited_record() {
     let mut scene = Scene::new(0);
     let p = send_packets(&mut scene, 2);
     assert_eq!(scene.server().app_limited, reason::IDLE);
-    scene.pair.server.conn_mut().set_tap_mask(mask::BASE);
+    scene
+        .pair
+        .server
+        .conn_mut()
+        .set_tap_mask(mask::RECOVERY, scene.pair.now);
     let tx_seq = scene.server().tx_seq;
     scene.ack(&[p[0]..=p[1]], 0);
     let all = groups(scene.tap());
@@ -1002,7 +1506,11 @@ fn the_first_group_after_the_mask_turns_on_follows_an_app_limited_record() {
     scene.send(1 << 20);
     assert_eq!(scene.server().app_limited, 0, "the window stopped it");
     let first = scene.server().recovery.space(Space::Data).next_pn() - 1;
-    scene.pair.server.conn_mut().set_tap_mask(mask::BASE);
+    scene
+        .pair
+        .server
+        .conn_mut()
+        .set_tap_mask(mask::RECOVERY, scene.pair.now);
     scene.ack(&[first..=first], 0);
     let all = groups(scene.tap());
     assert_eq!(all[0].header.kind, kind::APP_LIMITED, "{all:?}");
@@ -1012,7 +1520,11 @@ fn the_first_group_after_the_mask_turns_on_follows_an_app_limited_record() {
     // Without bit 3, no AppLimited record, but the gap flag still marks the first group.
     let mut scene = Scene::new(0);
     let p = send_packets(&mut scene, 1);
-    scene.pair.server.conn_mut().set_tap_mask(mask::ACK_FRAME);
+    scene
+        .pair
+        .server
+        .conn_mut()
+        .set_tap_mask(mask::ACK_FRAME, scene.pair.now);
     scene.ack(&[p[0]..=p[0]], 0);
     let all = groups(scene.tap());
     assert_eq!(
@@ -1026,7 +1538,11 @@ fn the_first_group_after_the_mask_turns_on_follows_an_app_limited_record() {
     // the records had reached, idle here, and the gap flag.
     let mut scene = Scene::new(0);
     let p = send_packets(&mut scene, 4);
-    scene.pair.server.conn_mut().set_tap_mask(mask::BASE);
+    scene
+        .pair
+        .server
+        .conn_mut()
+        .set_tap_mask(mask::RECOVERY, scene.pair.now);
     scene.pair.server.tap = TapBuf::new(128);
     scene.ack(&[p[0]..=p[0]], 0);
     assert_eq!(
@@ -1065,7 +1581,7 @@ fn the_start_record_after_an_overflow_carries_the_reason_the_records_reached() {
     // A write fills the window, so the last reason written is 0. The ACK that frees the window
     // leaves nothing to send: the attempt it triggers turns the connection's reason idle, but it
     // sends nothing, so mvfst makes no write and its tracker stays not limited.
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     scene.advance(MS);
     let p: Vec<u64> = fill_window(&mut scene).collect();
     assert!(p.len() >= 4, "{p:?}");
@@ -1125,7 +1641,11 @@ fn app_limited_records_come_on_a_change_of_reason_with_the_tx_seq() {
     let first = scene.server().recovery.space(Space::Data).next_pn();
     scene.send(30_000);
     assert_eq!(scene.server().app_limited, 0);
-    scene.pair.server.conn_mut().set_tap_mask(mask::BASE);
+    scene
+        .pair
+        .server
+        .conn_mut()
+        .set_tap_mask(mask::RECOVERY, scene.pair.now);
     let at_mask = scene.server().tx_seq;
     let t_mask = scene.pair.now + MS;
     // ACKs open the window until an attempt runs out of data with window to spare.
@@ -1170,7 +1690,7 @@ fn app_limited_records_come_on_a_change_of_reason_with_the_tx_seq() {
         client_transport: TransportConfig::builder().max_data(5_000).build().unwrap(),
         ..Setup::default()
     };
-    let mut scene = Scene::with(&setup, mask::BASE);
+    let mut scene = Scene::with(&setup, mask::RECOVERY);
     scene.send(10_000);
     assert_eq!(scene.server().app_limited, reason::CONN_FLOW_CONTROL);
     let end = scene.server().tx_seq;
@@ -1181,7 +1701,7 @@ fn app_limited_records_come_on_a_change_of_reason_with_the_tx_seq() {
     );
 
     // A move to a new address resets the reason to 0.
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     let client = scene.pair.client.conn();
     let moved = Forge::of(
         client,
@@ -1207,7 +1727,7 @@ fn app_limited_records_come_on_a_change_of_reason_with_the_tx_seq() {
     let (epoch, mut pair) = start(Setup::default().pair());
     let limits = pair.limits();
     let (client, tap) = split(&mut pair.client);
-    client.set_tap_mask(mask::BASE);
+    client.set_tap_mask(mask::RECOVERY, pair.now);
     let mut sink = VecSink::new(1500);
     client.poll_transmit(&limits, &mut sink, &mut InlineSealer, Some(&mut *tap));
     assert_eq!(client.app_limited, reason::IDLE);
@@ -1232,6 +1752,83 @@ fn app_limited_records_come_on_a_change_of_reason_with_the_tx_seq() {
     let tx_seq = client.tx_seq;
     let now = record_time(tap, now);
     assert_eq!(app_limited(tap).last(), Some(&(0, tx_seq, now)));
+}
+
+#[test]
+fn a_migration_leaves_the_app_limited_time_running() {
+    // mvfst's tracker moves only on its writes: the reset of the reason when the peer's move to a
+    // new address is validated does not end the time, which runs from the write that ended idle
+    // to the next.
+    let mut scene = Scene::new(mask::SENT | mask::DETAIL);
+    scene.send(100);
+    assert_eq!(scene.server().app_limited, reason::IDLE);
+    scene.advance(2 * MS);
+    let client = scene.pair.client.conn();
+    let moved = Forge::of(
+        client,
+        Space::Data,
+        scene.client_pn,
+        &[Frame::Ping, Frame::Padding { len: 1200 }],
+    );
+    scene.receive_from(stranger(), &moved);
+    let sent = scene.attempt();
+    let challenge = challenge_to(scene.server(), &sent, stranger()).expect("a challenge");
+    assert_eq!(scene.server().app_limited, reason::IDLE);
+    scene.advance(3 * MS);
+    let client = scene.pair.client.conn();
+    let frames = [Frame::PathResponse(challenge), Frame::Padding { len: 1200 }];
+    let response = Forge::of(client, Space::Data, scene.client_pn, &frames);
+    scene.receive_from(stranger(), &response);
+    assert_eq!(scene.server().app_limited, 0, "the migration reset");
+    scene.advance(4 * MS);
+    scene.pair.server.tap.clear();
+    scene.send(100);
+    let times = app_limited_of_sent(&scene);
+    assert!(!times.is_empty());
+    assert!(times.iter().all(|&t| t == 9_000), "{times:?}");
+}
+
+#[test]
+fn a_retry_restarts_the_app_limited_time() {
+    // On a Retry, mvfst's client builds a new connection state, whose tracker starts from 0,
+    // application-limited from the Retry. The client's first Initial ended idle 20 ms before.
+    let (epoch, mut pair) = start(Setup::default().pair());
+    let limits = pair.limits();
+    let (client, tap) = split(&mut pair.client);
+    client.set_tap_mask(mask::SENT | mask::DETAIL, epoch);
+    let mut sink = VecSink::new(1500);
+    client.poll_transmit(&limits, &mut sink, &mut InlineSealer, Some(&mut *tap));
+    assert_eq!(client.app_limited, reason::IDLE);
+    let now = epoch + 20 * MS;
+    let scid = ConnectionId::new(&[0xab; 8]).unwrap();
+    let mut retry = retry_packet(client, scid, b"retry token", client.original_dcid);
+    let meta = RxMeta {
+        src: server_addr(),
+        dst_ip: None,
+        ecn: Ecn::NotEct,
+        ttl: None,
+        stride: 0,
+        rx_time: RxTime::at(now),
+    };
+    let datagram = RxDatagram {
+        meta: &meta,
+        data: &mut retry,
+    };
+    let summary = client.recv_batch(now, &mut [datagram], Some(&mut *tap));
+    assert_eq!(summary.dropped(), 0);
+    tap.clear();
+    // 5 ms later the client sends its Initial again.
+    pair.now = now + 5 * MS;
+    let limits = pair.limits();
+    let (client, tap) = split(&mut pair.client);
+    let mut sink = VecSink::new(1500);
+    client.poll_transmit(&limits, &mut sink, &mut InlineSealer, Some(&mut *tap));
+    let times: Vec<u64> = sent_details(tap)
+        .iter()
+        .map(|(_, detail)| detail.total_app_limited_us)
+        .collect();
+    assert!(!times.is_empty(), "the Initial again");
+    assert!(times.iter().all(|&t| t == 5_000), "{times:?}");
 }
 
 /// Has the scene's server send one write whose last datagram leaves less than a datagram of
@@ -1260,7 +1857,7 @@ fn a_write_from_idle_starts_with_an_app_limited_record_with_the_idle_bit_clear()
             .unwrap(),
         ..Setup::default()
     };
-    let mut scene = Scene::with(&setup, mask::BASE);
+    let mut scene = Scene::with(&setup, mask::RECOVERY);
     assert_eq!(scene.server().app_limited, reason::IDLE);
     let mut expected = Vec::new();
     // Two writes in separate turns, each ending idle.
@@ -1285,7 +1882,7 @@ fn a_write_from_idle_starts_with_an_app_limited_record_with_the_idle_bit_clear()
     assert_eq!(records[1..], expected);
 
     // An attempt that sends nothing writes no record when its end turns the connection idle.
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     scene.advance(MS);
     let filled = fill_window(&mut scene);
     let count = app_limited(scene.tap()).len();
@@ -1336,7 +1933,7 @@ fn sent_pkt(conn: &Connection, tap: &TapBuf, record: &Sent) -> Sent {
 #[test]
 fn sealed_packets_give_sent_records() {
     // Without the send bit, none.
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     scene.send(5_000);
     assert!(of_kind(scene.tap(), kind::SENT).is_empty());
 
@@ -1364,7 +1961,7 @@ fn sealed_packets_give_sent_records() {
     pair.to_client.set_loss(Loss::Drop((0..8).collect()));
     let limit = pair.now + Duration::from_secs(5);
     assert!(pair.run_until(limit, |pair| pair.server.conn.is_some()));
-    pair.server.conn_mut().set_tap_mask(mask::SENT);
+    pair.server.conn_mut().set_tap_mask(mask::SENT, pair.now);
     assert!(pair.run_until(limit, |pair| !pair.server.tap.is_empty()));
     let records: Vec<Sent> = sent_groups(&pair.server.tap).concat();
     let tx_seq = records[0].tx_seq;
@@ -1391,7 +1988,7 @@ fn sealed_packets_give_sent_records() {
 #[test]
 fn sent_records_survive_a_group_started_mid_attempt() {
     // The server's last data goes out in an attempt that ends idle.
-    let mut scene = Scene::new(mask::BASE | mask::SENT);
+    let mut scene = Scene::new(mask::RECOVERY | mask::SENT);
     let pns = scene.send(3_000);
     assert_eq!(scene.server().app_limited, reason::IDLE);
     let all = groups(scene.tap());
@@ -1423,7 +2020,7 @@ fn sent_records_survive_a_group_started_mid_attempt() {
     pair.run(pair.now + Duration::from_millis(200));
     let (_, mut pair) = start(config);
     let client = pair.client.conn_mut();
-    client.set_tap_mask(mask::BASE | mask::SENT);
+    client.set_tap_mask(mask::RECOVERY | mask::SENT, pair.now);
     let id = client.open_stream(Dir::Bi, ORDER).unwrap();
     let mut data = Bytes::from(vec![7; 60_000]);
     client.stream(id).unwrap().send(&mut data).unwrap();
@@ -1488,7 +2085,7 @@ fn decoded_flags(group: &Group, reference: u64) -> Vec<(u64, u8, u8)> {
 
 #[test]
 fn a_dropped_datagram_gives_lost_outcomes_with_the_dropped_flag() {
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     let tx = scene.server().tx_seq;
     let pns: Vec<u64> = scene.send(3_000).collect();
     assert!(pns.len() > 1);
@@ -1528,7 +2125,9 @@ fn a_dropped_datagram_gives_lost_outcomes_with_the_dropped_flag() {
     let (_, mut pair) = start(Setup::default().pair());
     let limit = pair.now + Duration::from_secs(2);
     assert!(pair.run_until(limit, |pair| pair.server.conn.is_some()));
-    pair.server.conn_mut().set_tap_mask(mask::BASE);
+    pair.server
+        .conn_mut()
+        .set_tap_mask(mask::RECOVERY, pair.now);
     let server = pair.server.conn();
     let tracked = |space: Space| -> Vec<u64> {
         let sent = server.recovery.space(space);
@@ -1567,7 +2166,7 @@ fn a_dropped_datagram_gives_lost_outcomes_with_the_dropped_flag() {
 
 #[test]
 fn a_threshold_loss_and_its_late_ack_give_outcomes_without_the_dropped_flag() {
-    let mut scene = Scene::new(mask::BASE);
+    let mut scene = Scene::new(mask::RECOVERY);
     let p = send_packets(&mut scene, 5);
     scene.advance(5 * MS);
     scene.ack(&[p[1]..=p[4]], 0);
@@ -1668,7 +2267,7 @@ fn a_transmit_attempt_cut_short_by_a_panic_leaves_another_connection_its_own_sta
     let mut shared = TapBuf::default();
     // Connection a, with bit 3 set, starts an attempt that panics before it ends, as a panic the
     // driver contains would.
-    let mut a = Scene::new(mask::BASE);
+    let mut a = Scene::new(mask::RECOVERY);
     send_packets(&mut a, 3);
     let mut data = Bytes::from(vec![7; 100]);
     let stream = a.stream;
@@ -1687,7 +2286,10 @@ fn a_transmit_attempt_cut_short_by_a_panic_leaves_another_connection_its_own_sta
     // own time and tx_seq.
     let mut b = Scene::new(0);
     let q = send_packets(&mut b, 1);
-    b.pair.server.conn_mut().set_tap_mask(mask::BASE);
+    b.pair
+        .server
+        .conn_mut()
+        .set_tap_mask(mask::RECOVERY, b.pair.now);
     b.advance(50 * MS);
     let tx_seq = b.server().tx_seq;
     assert_ne!(tx_seq, a.server().tx_seq);
@@ -1746,7 +2348,7 @@ fn untracked_packets_write_nothing_on_the_send_side() {
         ack_only,
         data,
         ..
-    } = untracked_acks(mask::BASE | mask::SENT);
+    } = untracked_acks(mask::RECOVERY | mask::SENT);
     let sent: Vec<u64> = sent_groups(scene.tap())
         .concat()
         .iter()
@@ -1798,7 +2400,9 @@ fn a_padded_ack_only_initial_adds_nothing_to_its_dropped_record() {
     let mut config = setup.pair();
     config.to_client.loss = Loss::Drop((1..20).collect());
     let (epoch, mut pair) = start(config);
-    pair.client.conn_mut().set_tap_mask(mask::BASE);
+    pair.client
+        .conn_mut()
+        .set_tap_mask(mask::RECOVERY, pair.now);
     assert!(pair.run_until(epoch + Duration::from_secs(1), |pair| {
         padded_initial_in_flight(pair.client.conn())
     }));
@@ -1813,13 +2417,14 @@ fn a_padded_ack_only_initial_adds_nothing_to_its_dropped_record() {
     assert_eq!(u64::from(record.bytes), bytes);
 }
 
-// The reconciliation suite: scripted scenarios on the pair, both connections writing the base
+// The reconciliation suite: scripted scenarios on the pair, both connections writing the recovery
 // records and the Sent records from their first packet into buffers drained after every step,
-// and again with every record bit. Each step's groups are checked against the records before
-// them, and the totals the records give against the connection's own.
+// again with every record bit but bit 11, and with every record bit. Each step's groups are
+// checked against the records before them, and the totals the records give against the
+// connection's own.
 
 /// The mask of the suite's connections.
-const SUITE_MASK: u16 = mask::BASE | mask::SENT;
+const SUITE_MASK: u16 = mask::RECOVERY | mask::SENT;
 
 /// The bits of the stream records the suite reconciles.
 const STREAMS: u16 = mask::STREAM_PROGRESS | mask::VERBOSE;
@@ -1829,7 +2434,7 @@ const STREAMS: u16 = mask::STREAM_PROGRESS | mask::VERBOSE;
 const FULL_MASK: u16 = SUITE_MASK | STREAMS | mask::RECV_TS | mask::TX_SUMMARY | mask::DETAIL;
 
 /// The masks each scenario runs with.
-const MASKS: [u16; 2] = [SUITE_MASK, FULL_MASK];
+const MASKS: [u16; 3] = [SUITE_MASK, FULL_MASK, FULL_MASK | mask::ACK_SAMPLE];
 
 /// Byte ranges of one stream, merged, in ascending order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1917,6 +2522,18 @@ fn space_of(index: u8) -> Space {
 fn at(epoch: Instant, micros: i32) -> Instant {
     let offset = Duration::from_micros(u64::from(micros.unsigned_abs()));
     if micros >= 0 {
+        epoch + offset
+    } else {
+        epoch - offset
+    }
+}
+
+/// Returns the instant of an AckSample time of a buffer with epoch `epoch`, `nanos` signed
+/// nanoseconds from it.
+#[cfg(feature = "ack-samples")]
+fn at_ns(epoch: Instant, nanos: i64) -> Instant {
+    let offset = Duration::from_nanos(nanos.unsigned_abs());
+    if nanos >= 0 {
         epoch + offset
     } else {
         epoch - offset
@@ -2015,6 +2632,12 @@ impl Model {
 struct Life {
     size: u16,
     tx_seq: u64,
+    /// Its send time, while its connection still holds the packet when its Sent record is read.
+    #[cfg(feature = "ack-samples")]
+    time_sent: Option<Instant>,
+    /// The application-limited time of its DETAIL extension, under bit 9.
+    #[cfg(feature = "ack-samples")]
+    app_limited_us: Option<u64>,
     /// The kind of its acked or lost Outcome, once one came.
     terminal: Option<u8>,
     /// Whether an acked-after-loss Outcome came.
@@ -2058,6 +2681,10 @@ impl StreamBook {
 #[derive(Debug)]
 struct FrameBook {
     space: u8,
+    #[cfg(feature = "ack-samples")]
+    record: AckFrame,
+    /// Whether its AckSample group came.
+    sampled: bool,
     outcomes: Vec<(u64, Outcome)>,
     progress: Vec<StreamProgress>,
     acks: Vec<StreamAck>,
@@ -2140,6 +2767,25 @@ struct Ledger {
     long_runs: usize,
     /// The ACK frames whose oracle found [`Oracle::same_frame`].
     same_frame: usize,
+    /// What its AckSample records say.
+    #[cfg(feature = "ack-samples")]
+    samples: SampleBook,
+}
+
+/// What one connection's AckSample records say.
+#[cfg(feature = "ack-samples")]
+#[derive(Debug, Default)]
+struct SampleBook {
+    /// The `tx_seq` of the first frame with an AckSample group.
+    first: Option<u64>,
+    /// Each frame with an AckSample group: its `tx_seq` and its adjusted ACK time.
+    frames: Vec<(u64, Instant)>,
+    /// The records checked whose L had no last-acked state, passed the gate, and failed it.
+    gates: [usize; 3],
+    /// The derivation rebuilt from the records alone, from the connection's start.
+    rebuilt: Option<mvfstr_send_stamps::Derivation>,
+    /// The instant the rebuilt derivation's times count from.
+    origin: Option<Instant>,
 }
 
 impl Ledger {
@@ -2165,7 +2811,7 @@ impl Ledger {
             let header = group.header;
             if !matches!(
                 header.kind,
-                kind::STREAM_PROGRESS | kind::STREAM_ACK | kind::RECV_TS
+                kind::ACK_SAMPLE | kind::STREAM_PROGRESS | kind::STREAM_ACK | kind::RECV_TS
             ) {
                 self.close_frame();
             }
@@ -2235,6 +2881,8 @@ impl Ledger {
                     }
                 }
                 kind::TX_SUMMARY => self.tx_summary(&group.lead()),
+                #[cfg(feature = "ack-samples")]
+                kind::ACK_SAMPLE => self.ack_sample(&group, epoch),
                 kind::RECV_TS => {}
                 other => panic!("a group of kind {other}"),
             }
@@ -2281,7 +2929,8 @@ impl Ledger {
                 "a write from idle without its write-start record: {record:?}"
             );
         }
-        match conn.recovery.space(space).get(record.pn) {
+        let packet = conn.recovery.space(space).get(record.pn);
+        match &packet {
             Some(packet) => {
                 assert!(
                     packet.flags.contains(SentFlags::ACK_ELICITING),
@@ -2294,6 +2943,10 @@ impl Ledger {
         let life = Life {
             size: record.size,
             tx_seq: record.tx_seq,
+            #[cfg(feature = "ack-samples")]
+            time_sent: packet.map(|packet| packet.time_sent()),
+            #[cfg(feature = "ack-samples")]
+            app_limited_us: None,
             terminal: None,
             late: false,
         };
@@ -2339,6 +2992,14 @@ impl Ledger {
             (theirs - ours - offset).abs() <= slack,
             "application-limited time through {record:?}: {theirs} µs against {ours} + {offset}"
         );
+        #[cfg(feature = "ack-samples")]
+        {
+            let key = (record.space, record.pn);
+            self.sent.get_mut(&key).unwrap().app_limited_us = Some(detail.total_app_limited_us);
+            if let Some(rebuilt) = &mut self.samples.rebuilt {
+                rebuilt.on_write(record.tx_seq, detail.total_app_limited_us, 0);
+            }
+        }
     }
 
     /// Reads StreamTx record `record`, of a 1-RTT packet with a Sent record.
@@ -2460,10 +3121,144 @@ impl Ledger {
         ));
         self.frame = Some(FrameBook {
             space,
+            #[cfg(feature = "ack-samples")]
+            record: frame,
+            sampled: false,
             outcomes,
             progress: Vec::new(),
             acks: Vec::new(),
         });
+    }
+
+    /// Checks the AckSample group `group` against its frame's AckFrame group and Outcomes, and
+    /// its last-acked state and application-limited time against the stamps mvfst gives L, the
+    /// frame's newly acknowledged Largest Acknowledged, when it is sealed: once a frame has newly
+    /// acknowledged a tracked packet, mvfst's lastAckedPacketInfo with the adjusted ACK time of
+    /// the last such frame before, and the application-limited time of L's DETAIL extension.
+    /// Then rebuilds the record's stamps from the records alone, through the derivation crate.
+    /// After a gap, the frames it skipped leave the stamps unchecked.
+    #[cfg(feature = "ack-samples")]
+    fn ack_sample(&mut self, group: &Group, epoch: Instant) {
+        assert_eq!(group.payload.len(), AckSample::SIZE, "{:?}", group.header);
+        assert_eq!(group.header.flags & flags::DETAIL, 0, "{:?}", group.header);
+        let record: AckSample = group.lead();
+        let frame = self.frame.as_mut().expect("an AckFrame group before");
+        assert!(
+            !frame.sampled,
+            "two AckSample groups of one frame: {record:?}"
+        );
+        frame.sampled = true;
+        assert_eq!(group.header.space, frame.space, "{record:?}");
+        let ack = frame.record;
+        let acked: Vec<(u64, u16)> = frame
+            .outcomes
+            .iter()
+            .filter(|(_, o)| o.kind == outcome::ACKED)
+            .map(|&(pn, o)| (pn, o.size))
+            .collect();
+        let bytes: u64 = acked.iter().map(|&(_, size)| u64::from(size)).sum();
+        // mvfst's decoder takes an ACK Delay over 1000 s as 0.
+        let delay_us = if ack.ack_delay_us > 1_000_000_000 {
+            0
+        } else {
+            ack.ack_delay_us
+        };
+        assert_eq!(
+            (
+                record.largest_pn,
+                record.bytes_acked,
+                record.ack_delay_us,
+                u64::from(record.frame_bytes),
+                usize::from(record.frame_count),
+                record.t_recv_ns / 1_000,
+            ),
+            (
+                ack.largest_pn,
+                ack.bytes_acked,
+                delay_us,
+                bytes,
+                acked.len(),
+                i64::from(ack.t_recv),
+            ),
+            "an AckSample against its frame's AckFrame group and Outcomes: {record:?}"
+        );
+        let space = frame.space;
+        let adjusted = at_ns(epoch, record.t_recv_ns)
+            .checked_sub(Duration::from_micros(u64::from(record.ack_delay_us)))
+            .unwrap();
+        let l_sent = at_ns(epoch, record.l_sent_ns);
+        let book = &mut self.samples;
+        let first = *book.first.get_or_insert(ack.tx_seq);
+        let largest = acked
+            .iter()
+            .any(|&(pn, _)| pn == ack.largest_pn)
+            .then(|| self.sent.get(&(space, ack.largest_pn)).copied());
+        if self.gaps == 0 {
+            match largest {
+                None => assert_eq!(
+                    (record.flags, record.al_us, record.l_sent_ns),
+                    (0, 0, 0),
+                    "{record:?}"
+                ),
+                Some(life) => {
+                    let life = life.expect("a Sent record of every tracked packet");
+                    if let Some(time_sent) = life.time_sent {
+                        assert_eq!(l_sent, time_sent, "{record:?}");
+                    }
+                    let state = if life.tx_seq < first {
+                        book.gates[0] += 1;
+                        0
+                    } else {
+                        let (_, last) = book
+                            .frames
+                            .iter()
+                            .rev()
+                            .find(|&&(tx_seq, _)| tx_seq <= life.tx_seq)
+                            .expect("a frame before the first frame's tx_seq");
+                        let pass = if adjusted >= *last {
+                            book.gates[1] += 1;
+                            ack_sample::GATE_PASS
+                        } else {
+                            book.gates[2] += 1;
+                            0
+                        };
+                        ack_sample::LAST_ACKED | pass
+                    };
+                    assert_eq!(
+                        record.flags,
+                        ack_sample::L_NEWLY_ACKED | state,
+                        "the stamps of {life:?} for {record:?}"
+                    );
+                    if let Some(al) = life.app_limited_us {
+                        assert_eq!(record.al_us, al, "{record:?}");
+                    }
+                }
+            }
+            if let Some(rebuilt) = &mut book.rebuilt {
+                let origin = *book.origin.get_or_insert(epoch);
+                let ns = |t: Instant| {
+                    let nanos = if t >= origin {
+                        i128::try_from((t - origin).as_nanos()).unwrap()
+                    } else {
+                        -i128::try_from((origin - t).as_nanos()).unwrap()
+                    };
+                    i64::try_from(nanos).unwrap()
+                };
+                let l = largest.flatten().map(|life| mvfstr_send_stamps::Largest {
+                    tx_seq: life.tx_seq,
+                    sent_ns: ns(l_sent),
+                });
+                let stamps = rebuilt.on_frame(l, ns(adjusted), ack.tx_seq, ack.oldest_tx_seq);
+                let al_us = stamps.and_then(|s| s.app_limited_us).unwrap_or(0);
+                let flags = stamps.map_or(0, super::sample::flags);
+                assert_eq!(
+                    (record.flags, record.al_us),
+                    (flags, al_us),
+                    "the rebuilt stamps of {record:?}"
+                );
+            }
+        }
+        book.frames.push((ack.tx_seq, adjusted));
     }
 
     /// Returns what the StreamTx records of `frame`'s packets say it delivered.
@@ -2524,6 +3319,12 @@ impl Ledger {
         let Some(frame) = self.frame.take() else {
             return;
         };
+        let newly = frame.outcomes.iter().any(|(_, o)| o.kind == outcome::ACKED);
+        assert_eq!(
+            frame.sampled,
+            cfg!(feature = "ack-samples") && self.mask & mask::ACK_SAMPLE != 0 && newly,
+            "an AckSample group, of a frame that newly acknowledged a tracked packet: {frame:?}"
+        );
         if self.mask & mask::STREAM_PROGRESS == 0 {
             assert!(frame.progress.is_empty(), "{frame:?}");
         }
@@ -2925,10 +3726,16 @@ impl Suite {
             peer.tap_mask = mask;
             peer.probe = Some(limited);
         }
-        pair.client.conn_mut().set_tap_mask(mask);
+        pair.client.conn_mut().set_tap_mask(mask, pair.now);
         let mut books: [Book; 2] = Default::default();
         for book in &mut books {
             book.ledger.mask = mask;
+            // Each connection's mask is set at its start, at tx_seq 0 with no time counted.
+            #[cfg(feature = "ack-samples")]
+            if mask & (mask::ACK_SAMPLE | mask::DETAIL) == mask::ACK_SAMPLE | mask::DETAIL {
+                book.ledger.samples.rebuilt =
+                    Some(mvfstr_send_stamps::Derivation::new(0, 0, false));
+            }
         }
         Self {
             name,
@@ -3123,6 +3930,11 @@ fn loss_and_reordering(mask: u16) {
         "a late ACK of a lost packet"
     );
     assert!(suite.pair.to_server.reordered() > 0, "a reordered ACK");
+    #[cfg(feature = "ack-samples")]
+    if mask & mask::ACK_SAMPLE != 0 {
+        let [_, passed, _] = suite.server().samples.gates;
+        assert!(passed > 0, "AckSample records whose L passed the gate");
+    }
     if mask & mask::VERBOSE != 0 {
         assert_eq!(
             suite.server().fins(),

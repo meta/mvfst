@@ -242,17 +242,22 @@ impl Default for CodeCounts {
 
 /// Declares [`ConnTotals`] with one `u64` field per [`ConnCounters`] field but the replayed
 /// packets, their drops, the connection's own resets and its buffered 0-RTT packets, which
-/// [`StatsBlock`] counts with the others.
+/// [`StatsBlock`] counts with the others: the counts, then after `;` the high waters.
 macro_rules! conn_totals {
-    ($($(#[$doc:meta])* $field:ident,)*) => {
-        /// The [`ConnCounters`] of the driver's connections, summed. The replayed packets, their
-        /// drops, the connections' own resets and their buffered 0-RTT packets are counted in
-        /// [`StatsBlock::packets_processed`], [`StatsBlock::drops`],
-        /// [`StatsBlock::stream_resets`] and [`StatsBlock::buffered_for_keys`].
+    (
+        $($(#[$doc:meta])* $field:ident,)*;
+        $($(#[$high_doc:meta])* $high:ident,)*
+    ) => {
+        /// The [`ConnCounters`] of the driver's connections: the counts summed, and the high
+        /// waters the largest. The replayed packets, their drops, the connections' own resets and
+        /// their buffered 0-RTT packets are counted in [`StatsBlock::packets_processed`],
+        /// [`StatsBlock::drops`], [`StatsBlock::stream_resets`] and
+        /// [`StatsBlock::buffered_for_keys`].
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         #[non_exhaustive]
         pub struct ConnTotals {
             $($(#[$doc])* pub $field: u64,)*
+            $($(#[$high_doc])* pub $high: u64,)*
         }
 
         impl ConnTotals {
@@ -269,8 +274,10 @@ macro_rules! conn_totals {
                     local_resets,
                     buffered_zero_rtt,
                     $($field,)*
+                    $($high,)*
                 } = counters;
                 $(self.$field += u64::from($field);)*
+                $(self.$high = self.$high.max(u64::from($high));)*
                 (replayed_packets, drops, local_resets, buffered_zero_rtt)
             }
         }
@@ -345,6 +352,12 @@ conn_totals! {
     datagram_send_dropped,
     /// Received datagrams dropped unread (`datagram_read_dropped`).
     datagram_recv_dropped,
+    /// Times the AckSample bit turned on after an ACK frame had newly acknowledged an
+    /// ack-eliciting packet.
+    tap_late_starts,
+    ;
+    /// The most steps an AckSample step log held.
+    tap_step_log_high_water,
 }
 
 /// What one endpoint driver counted, for mvfst's QUIC stats; the name each field feeds is in its
@@ -1217,6 +1230,22 @@ mod tests {
         let mut delta = StatsDelta::default();
         collector.take(&mut delta);
         delta.counters
+    }
+
+    #[test]
+    fn the_connections_high_waters_give_their_largest_and_their_counts_add() {
+        let mut totals = ConnTotals::default();
+        for (high_water, late_starts) in [(3, 1), (2, 1)] {
+            totals.add(ConnCounters {
+                tap_step_log_high_water: high_water,
+                tap_late_starts: late_starts,
+                ..ConnCounters::default()
+            });
+        }
+        assert_eq!(
+            (totals.tap_step_log_high_water, totals.tap_late_starts),
+            (3, 2)
+        );
     }
 
     #[test]

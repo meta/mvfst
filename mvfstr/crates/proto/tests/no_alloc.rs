@@ -1229,20 +1229,36 @@ struct Window {
     deferred: usize,
 }
 
-/// The mask of the census with instrumentation: the base bits and the send bit.
-const TAP_MASK: u16 = tap::mask::BASE | tap::mask::SENT;
+/// The mask of the census with instrumentation: the recovery bits and the send bit.
+const TAP_MASK: u16 = tap::mask::RECOVERY | tap::mask::SENT;
 /// [`TAP_MASK`] with the stream records.
 const STREAM_MASK: u16 = TAP_MASK | tap::mask::STREAM_PROGRESS | tap::mask::VERBOSE;
-/// Every record bit: [`STREAM_MASK`] with the receive timestamps, the TxSummary records and the
-/// DETAIL extensions.
-const FULL_MASK: u16 = STREAM_MASK | tap::mask::RECV_TS | tap::mask::TX_SUMMARY | tap::mask::DETAIL;
+/// Every record bit: [`STREAM_MASK`] with the receive timestamps, the TxSummary records, the
+/// DETAIL extensions and the AckSample records.
+const FULL_MASK: u16 = STREAM_MASK
+    | tap::mask::RECV_TS
+    | tap::mask::TX_SUMMARY
+    | tap::mask::DETAIL
+    | tap::mask::ACK_SAMPLE;
 /// The masks of the bulk censuses.
-const CENSUS_MASKS: [u16; 4] = [0, TAP_MASK, STREAM_MASK, FULL_MASK];
+const CENSUS_MASKS: [u16; 5] = [0, tap::mask::ACK_SAMPLE, TAP_MASK, STREAM_MASK, FULL_MASK];
+
+/// Whether the server writes records at a census mask: at any mask but 0, except that bit 11
+/// writes only in builds that write AckSample records.
+fn writes_records(mask: u16) -> bool {
+    let unwritten = if tap::WRITES_ACK_SAMPLES {
+        0
+    } else {
+        tap::mask::ACK_SAMPLE
+    };
+    mask & !unwritten != 0
+}
 
 /// Runs the census of a bulk transfer on one stream, as [`Bulk::census`] does, with the server's
 /// instrumentation mask at `mask`.
 fn bulk_census(mut pair: Pair, side: Side, warm_up: u64, counted: u64, mask: u16) -> Window {
-    pair.server.conn_mut().set_tap_mask(mask);
+    let now = pair.now;
+    pair.server.conn_mut().set_tap_mask(mask, now);
     Bulk::start(&mut pair).census(pair, side, warm_up, counted)
 }
 
@@ -1258,7 +1274,11 @@ fn census_bulk_send_with_ack_processing_allocates_nothing() {
     for mask in CENSUS_MASKS {
         let window = bulk_census(connected(census_config()), Side::Server, 2000, 2000, mask);
         assert!(window.acks > 0, "the server processes ACKs");
-        assert_eq!(window.drained > 0, mask != 0, "records with mask {mask:#x}");
+        assert_eq!(
+            window.drained > 0,
+            writes_records(mask),
+            "records with mask {mask:#x}"
+        );
         assert_eq!(
             window.allocations, 0,
             "bulk send with ACK processing, mask {mask:#x}"
@@ -1301,7 +1321,8 @@ fn loss_and_retransmit_census(transport: impl Fn() -> TransportConfigBuilder) {
         ));
         // The losses run through the warm-up and the counted packets.
         lose_one_in_100(&mut pair);
-        pair.server.conn_mut().set_tap_mask(mask);
+        let now = pair.now;
+        pair.server.conn_mut().set_tap_mask(mask, now);
         // So do late arrivals, whose losses prove spurious: the first raise the packet threshold
         // in the warm-up, and in the counted packets each late acknowledgment checks it again.
         let late = Late {
@@ -1321,7 +1342,11 @@ fn loss_and_retransmit_census(transport: impl Fn() -> TransportConfigBuilder) {
             "the server sees late acknowledgments of lost packets: {}",
             window.spurious
         );
-        assert_eq!(window.drained > 0, mask != 0, "records with mask {mask:#x}");
+        assert_eq!(
+            window.drained > 0,
+            writes_records(mask),
+            "records with mask {mask:#x}"
+        );
         assert_eq!(
             window.deferred > 0,
             mask & tap::mask::VERBOSE != 0,
