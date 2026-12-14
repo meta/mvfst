@@ -512,6 +512,12 @@ impl<T> StreamTable<T> {
         self.peer[dir_index(dir)].max
     }
 
+    /// Returns whether any stream is open: in the map, or opened implicitly by the peer and not
+    /// yet materialized.
+    pub fn has_open(&self) -> bool {
+        !self.map.is_empty() || self.peer.iter().any(|ids| !ids.implicit.ranges.is_empty())
+    }
+
     /// Returns whether `id` is a peer stream opened implicitly and not yet materialized.
     pub fn implicitly_open(&self, id: StreamId) -> bool {
         id.initiator() != self.side && self.peer[dir_index(id.dir())].implicit.contains(id.index())
@@ -1068,6 +1074,30 @@ mod tests {
         peer_opens(&mut table, 0..1);
         table.reap(c(0)).unwrap();
         assert_eq!(table.max_streams(Dir::Uni), 6);
+    }
+
+    #[test]
+    fn streams_are_open_until_reaped_implicitly_opened_ones_included() {
+        let mut table = StreamTable::new(Side::Server, 0, 4);
+        table.on_peer_max_streams(Dir::Uni, 1).unwrap();
+        assert!(!table.has_open());
+        let (local, _) = table.open_local(Dir::Uni, |_| ()).unwrap();
+        assert!(table.has_open(), "a local stream");
+        table.reap(local).unwrap();
+        assert!(!table.has_open());
+        let c = |index| id(Side::Client, Dir::Uni, index);
+        peer_opens(&mut table, 2..3);
+        assert!(table.has_open(), "a peer stream");
+        table.reap(c(2)).unwrap();
+        assert!(
+            table.has_open(),
+            "streams 0 and 1 opened implicitly with stream 2"
+        );
+        peer_opens(&mut table, 0..2);
+        table.reap(c(0)).unwrap();
+        assert!(table.has_open(), "stream 1");
+        table.reap(c(1)).unwrap();
+        assert!(!table.has_open());
     }
 
     #[test]

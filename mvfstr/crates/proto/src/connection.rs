@@ -1396,6 +1396,12 @@ impl<P: Prioritizer> Connection<P> {
         self.sources.streams.streams.shutdown();
     }
 
+    /// Returns whether a stream is open: one this end opened, or one the peer opened explicitly
+    /// or implicitly, until its `Closed` edge is delivered.
+    pub fn has_open_streams(&self) -> bool {
+        self.sources.streams.streams.has_open()
+    }
+
     /// Ends the connection at once without sending anything: `Closed` and then `Drained` follow.
     pub fn abort(&mut self) {
         match self.state {

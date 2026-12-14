@@ -138,6 +138,18 @@ impl<P: Prioritizer> StreamMut<'_, P> {
             .map_or(0, SendBuffer::sent_end_with_fin)
     }
 
+    /// Returns the bytes the send buffer pins: staged bytes and every entry from the oldest one
+    /// not yet wholly acknowledged on, a partly acknowledged entry counting whole and an entry
+    /// acknowledged out of order behind it counting too; zero without a send half. After a plain
+    /// reset, by [`reset`](Self::reset) or the peer's STOP_SENDING, it is zero. After
+    /// [`reset_at`](Self::reset_at) only the entries below its reliable size stay, cut at it, and
+    /// they count the same way until they are acknowledged.
+    pub fn buffered(&self) -> usize {
+        self.conn
+            .stream_send_buf(self.id)
+            .map_or(0, SendBuffer::buffered)
+    }
+
     /// Tracks `offset`, so that a [`StreamReady::Progress`](crate::StreamReady::Progress) edge is
     /// marked once the peer has acknowledged every byte below it. The FIN counts as the byte at
     /// the final size, so an offset past the final size is reached when every byte and the FIN

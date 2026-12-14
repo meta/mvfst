@@ -665,6 +665,7 @@ fn a_routed_session_receives_every_call_and_gives_its_answers() {
                     .conn_mut()
                     .stream(id)
                     .expect("the stream is open"),
+                pair.now,
             ),
         );
         let now = pair.now;

@@ -127,6 +127,7 @@ impl fmt::Debug for Conn<'_> {
 /// leave. Pushing past the allowance fails without storing anything.
 pub struct SendSink<'a> {
     stream: StreamMut<'a>,
+    now: Instant,
     progressed: bool,
     /// Bytes stored through this sink.
     staged: u64,
@@ -140,10 +141,11 @@ pub struct SendSink<'a> {
 }
 
 impl<'a> SendSink<'a> {
-    /// Creates a sink over `stream` for one `poll_send`.
-    pub(crate) fn new(stream: StreamMut<'a>) -> Self {
+    /// Creates a sink over `stream` for one `poll_send` in the phase that began at `now`.
+    pub(crate) fn new(stream: StreamMut<'a>, now: Instant) -> Self {
         Self {
             stream,
+            now,
             progressed: false,
             staged: 0,
             allowance: Cell::new(None),
@@ -152,10 +154,10 @@ impl<'a> SendSink<'a> {
         }
     }
 
-    /// Creates a sink over `stream` for one `poll_send`, given the stream's allowance as it stands
-    /// now.
-    pub(crate) fn with_allowance(stream: StreamMut<'a>, allowance: usize) -> Self {
-        let sink = Self::new(stream);
+    /// Creates a sink over `stream` for one `poll_send` in the phase that began at `now`, given the
+    /// stream's allowance as it stands now.
+    pub(crate) fn with_allowance(stream: StreamMut<'a>, allowance: usize, now: Instant) -> Self {
+        let sink = Self::new(stream, now);
         sink.allowance.set(Some(allowance));
         sink
     }
@@ -189,6 +191,11 @@ impl<'a> SendSink<'a> {
 }
 
 impl SendSink<'_> {
+    /// Returns the time the driver read when the current phase began, as [`Conn::now`] does.
+    pub fn now(&self) -> Instant {
+        self.now
+    }
+
     /// Returns how many bytes the stream accepts now.
     pub fn allowance(&self) -> usize {
         if let Some(allowance) = self.allowance.get() {
@@ -477,10 +484,12 @@ mod tests {
     #[test]
     fn a_send_sink_stores_all_or_nothing_and_reports_progress() {
         let mut pair = handshaken_pair();
+        let now = pair.now;
         let conn = pair.client.conn_mut();
         let id = conn.open_stream(Dir::Bi, ORDER).expect("a stream opens");
         {
-            let mut sink = SendSink::new(conn.stream(id).expect("the stream is open"));
+            let mut sink = SendSink::new(conn.stream(id).expect("the stream is open"), now);
+            assert_eq!(sink.now(), now);
             let allowance = sink.allowance();
             assert!(allowance > 100, "a new stream has an allowance");
             assert_eq!(
@@ -513,7 +522,7 @@ mod tests {
         }
 
         let id = conn.open_stream(Dir::Uni, ORDER).expect("a stream opens");
-        let mut sink = SendSink::new(conn.stream(id).expect("the stream is open"));
+        let mut sink = SendSink::new(conn.stream(id).expect("the stream is open"), now);
         sink.finish().expect("the stream finishes");
         assert!(sink.progressed(), "a finish alone is progress");
     }

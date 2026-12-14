@@ -3205,9 +3205,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     .or_insert_with(|| wake.stream_waker(id));
                 let mut sink = match first.take() {
                     Some(allowance) if index == polled => {
-                        SendSink::with_allowance(stream, allowance)
+                        SendSink::with_allowance(stream, allowance, now)
                     }
-                    _ => SendSink::new(stream),
+                    _ => SendSink::new(stream, now),
                 };
                 let poll = session.poll_send(&mut Context::from_waker(waker), id, &mut sink);
                 let progressed = sink.progressed();

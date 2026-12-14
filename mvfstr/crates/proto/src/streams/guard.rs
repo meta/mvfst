@@ -906,6 +906,11 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         self.table.shutdown();
     }
 
+    /// Returns whether any stream is open (see [`StreamTable::has_open`]).
+    pub(crate) fn has_open(&self) -> bool {
+        self.table.has_open()
+    }
+
     fn guard(&mut self, slot: u32, id: StreamId) -> StreamGuard<'_, D, P> {
         StreamGuard {
             streams: self,

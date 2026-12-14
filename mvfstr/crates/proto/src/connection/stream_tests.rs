@@ -4483,6 +4483,30 @@ fn acked_end_reports_the_offset_below_which_every_byte_is_acknowledged() {
 }
 
 #[test]
+fn buffered_reports_the_bytes_the_send_buffer_pins_until_they_are_acknowledged() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let conn = pair.client.conn_mut();
+    let a = conn.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut stream = conn.stream(a).unwrap();
+    assert_eq!(stream.buffered(), 0);
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    assert_eq!(stream.buffered(), 5, "staged bytes count");
+    pair.step();
+    assert_eq!(
+        pair.client.conn_mut().stream(a).unwrap().buffered(),
+        5,
+        "sent; the ACK is a round trip away"
+    );
+    pair.run(pair.now + RTT);
+    let mut stream = pair.client.conn_mut().stream(a).unwrap();
+    assert_eq!(stream.buffered(), 0, "every byte is acknowledged");
+    assert_eq!(stream.send(&mut Bytes::from_static(b"world")), Ok(5));
+    assert_eq!(stream.buffered(), 5);
+    assert_eq!(stream.reset(AppCode::from_u32(1)), Ok(()));
+    assert_eq!(stream.buffered(), 0, "a plain reset frees the staged bytes");
+}
+
+#[test]
 fn progress_is_reported_once_when_the_acknowledged_bytes_reach_the_tracked_offset() {
     let (_, mut pair) = handshake(Setup::default().pair());
     let conn = pair.client.conn_mut();
