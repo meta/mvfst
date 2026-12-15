@@ -6,7 +6,8 @@ mvfstr is a QUIC implementation in Rust for clients and servers. Its protocol
 core is sans-IO and implements QUIC version 1 as RFC 9000, RFC 9001 and RFC
 9002 define it. A UDP backend and an endpoint driver on the runtime of
 [Roxygen][roxygen], Meta's HTTP library for Rust, run that core on sockets.
-mvfstr runs on Linux only.
+The protocol core is portable, and the UDP backend and the driver run on Linux
+today.
 
 mvfstr is under active development, and its APIs will change before 1.0.
 
