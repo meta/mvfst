@@ -56,8 +56,9 @@ pub enum ConnEvent {
     WriteKeysReady,
     /// A client resuming a session that allows early data holds 0-RTT keys: streams open and
     /// carry data before the handshake completes, within the limits the server remembered with
-    /// the session. Queued by `Connection::client`, so it is the first event, ready before the
-    /// first transmit attempt; at most once per connection.
+    /// the session. Queued by `Connection::client` on rustls, or for an External client by the
+    /// `Connection::tls_deliver` of its host's first step, so it is the first event, ready before
+    /// the first transmit attempt that can carry 0-RTT; at most once per connection.
     EarlyDataWritable,
     /// The server decided on the client's 0-RTT, at most once per connection.
     ///

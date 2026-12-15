@@ -1819,10 +1819,13 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Installs a server's 0-RTT read keys, which TLS reports before its Handshake keys if it
-    /// accepts early data. A client's are not taken from TLS output.
+    /// accepts early data, or an External client's 0-RTT write keys. A client on rustls takes its
+    /// own when it is created.
     #[cold]
     fn install_zero_rtt_keys(&mut self, keys: mvfstr_crypto::PacketKeys) {
-        if self.side == Side::Server && !self.early_data_decided() && self.early.is_none() {
+        if self.side == Side::Client {
+            self.start_external_early_data(keys);
+        } else if !self.early_data_decided() && self.early.is_none() {
             self.early = Some(Box::new(super::EarlyState {
                 keys: Some(keys),
                 params: None,

@@ -22,6 +22,7 @@ use mvfstr_crypto::retry_integrity_tag;
 use mvfstr_crypto::unprotect_header;
 use mvfstr_tls::AcceptAnyServerCert;
 use mvfstr_tls::ManualTimeProvider;
+use mvfstr_tls::testing::RustlsHost;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Dir;
 use mvfstr_wire::Frame;
@@ -76,6 +77,10 @@ use crate::SendError;
 use crate::ServerConfig;
 use crate::ServerTls;
 use crate::StreamReady;
+use crate::TlsConnId;
+use crate::TlsHost;
+use crate::TlsPoll;
+use crate::TlsStep;
 use crate::TokenCipher;
 use crate::TransportConfig;
 use crate::config::TransportConfigBuilder;
@@ -2107,4 +2112,155 @@ fn a_0rtt_client_resets_reliably_only_once_the_servers_parameters_arrive() {
     );
     assert!(pair.handshake(epoch + LIMIT));
     assert!(pair.client.conn().peer_reset_stream_at());
+}
+
+/// A pair whose External client, on a [`RustlsHost`], resumes a session that allows early data,
+/// against an inline server that shares the session cache and accepts 0-RTT if
+/// `accept_early_data`. The client's host has answered its `Start` input with the step `edit`
+/// changed, so the 0-RTT keys are in before the first transmit attempt, as with a driver that
+/// hands the host that input when it connects.
+fn resumed_on_host(accept_early_data: bool, edit: fn(&mut TlsStep)) -> (Instant, Pair) {
+    let setup = with_ack_progress(early_setup());
+    let (server_tls, client_tls) = setup.rustls();
+    let config = setup.pair_with(ServerTls::Rustls(server_tls), ClientTls::External);
+    let host = || Box::new(RustlsHost::client(client_tls.clone()));
+    let (epoch, mut first) = start(config.clone());
+    first.set_tls_host(Side::Client, host(), Duration::ZERO);
+    assert!(first.handshake(epoch + LIMIT));
+    // The server's tickets reach the client's host.
+    let quiet = first.now + Duration::from_millis(200);
+    first.run(quiet);
+
+    let config = with_server(
+        &config,
+        Arc::new(TransportConfig::default()),
+        accept_early_data,
+    );
+    let now = first.now;
+    let mut pair = Pair::new(now, unix_now(), config);
+    let mut host = host();
+    let id = TlsConnId(u64::from(pair.client.key.index));
+    let client = pair.client.conn_mut();
+    let input = client.tls_input().expect("the client's Start input");
+    let TlsPoll::Ready(mut step) = host.handle(id, input) else {
+        panic!("the host answers at once");
+    };
+    edit(&mut step);
+    client.tls_deliver(now, step, None).unwrap();
+    pair.set_tls_host(Side::Client, host, Duration::ZERO);
+    (now, pair)
+}
+
+#[test]
+fn an_external_clients_accepted_0rtt_reaches_the_server_before_either_handshake_completes() {
+    let (now, mut pair) = resumed_on_host(true, |_| {});
+    let client = pair.client.conn_mut();
+    assert_eq!(client.poll_event(), Some(ConnEvent::EarlyDataWritable));
+    pair.client.events.push(ConnEvent::EarlyDataWritable);
+    let client = pair.client.conn_mut();
+    // The remembered limits are in force.
+    assert_eq!(client.peer_max_streams(Dir::Bi), 100);
+    let id = client.open_stream(Dir::Bi, ORDER).unwrap();
+    send_all(client, id, 1_000);
+    assert!(pair.run_until(now + LIMIT, |pair| pair.server.conn.is_some()));
+    assert_eq!(
+        packet_types(&client_datagrams(&pair)[0]),
+        [PacketType::Initial, PacketType::ZeroRtt]
+    );
+    for peer in [&pair.client, &pair.server] {
+        assert!(!peer.has_event(&ConnEvent::Connected), "{:?}", peer.events);
+    }
+    assert_eq!(read_all(pair.server.conn_mut(), id), (1_000, true));
+
+    assert!(pair.run_until(now + LIMIT, |pair| {
+        pair.client.has_event(&ConnEvent::Confirmed)
+    }));
+    assert!(
+        early_events_in_order(&pair.client.events, true),
+        "{:?}",
+        pair.client.events
+    );
+    send_all(pair.server.conn_mut(), id, 500);
+    let quiet = pair.now + Duration::from_millis(200);
+    pair.run(quiet);
+    let client = pair.client.conn_mut();
+    assert_eq!(read_all(client, id), (500, true));
+    assert_eq!(drain_acked(client), [(id, 1_000)]);
+    assert_eq!(client.stats().lost_packets, 0);
+}
+
+#[test]
+fn an_external_clients_rejected_0rtt_raises_the_rejection_and_its_data_arrives_once_in_1rtt() {
+    let (now, mut pair) = resumed_on_host(false, |_| {});
+    let client = pair.client.conn_mut();
+    let bidi = client.open_stream(Dir::Bi, ORDER).unwrap();
+    send_all(client, bidi, 1_000);
+    assert!(pair.run_until(now + LIMIT, |pair| {
+        pair.client.has_event(&ConnEvent::Confirmed)
+    }));
+    assert!(
+        early_events_in_order(&pair.client.events, false),
+        "{:?}",
+        pair.client.events
+    );
+    assert!(
+        client_datagrams(&pair)
+            .iter()
+            .any(|datagram| packet_types(datagram).contains(&PacketType::ZeroRtt))
+    );
+    let client = pair.client.conn_mut();
+    assert!(client.early.is_none(), "the 0-RTT keys are discarded");
+    assert!(client.stream(bidi).is_err());
+    assert_eq!(client.stats().lost_packets, 0);
+
+    // The application answers the rejection by sending its request again.
+    let again = client.open_stream(Dir::Bi, ORDER).unwrap();
+    assert_eq!(again, bidi);
+    send_all(client, again, 300);
+    let resent_from = pair.client.sent.len();
+    let quiet = pair.now + Duration::from_millis(200);
+    pair.run(quiet);
+    assert!(
+        pair.client.sent[resent_from..]
+            .iter()
+            .all(|(_, datagram)| !packet_types(&datagram.data).contains(&PacketType::ZeroRtt))
+    );
+    // The server read the request once: the 300 bytes sent again, none of the 1,000 sent early.
+    assert_eq!(read_all(pair.server.conn_mut(), again), (300, true));
+}
+
+#[test]
+fn an_external_client_sends_no_0rtt_without_remembered_parameters_it_can_decode() {
+    let edits: [fn(&mut TlsStep); 2] = [
+        |step| step.resumed_transport_params = None,
+        // A parameter ID cut short.
+        |step| step.resumed_transport_params = Some(vec![0x40]),
+    ];
+    for edit in edits {
+        let (now, mut pair) = resumed_on_host(true, edit);
+        let client = pair.client.conn_mut();
+        assert_eq!(
+            client.open_stream(Dir::Bi, ORDER),
+            Err(OpenError::StreamLimit)
+        );
+        assert!(pair.handshake(now + LIMIT));
+        let client = pair.client.conn_mut();
+        assert!(
+            client.tls.is_early_data_accepted(),
+            "the host reports acceptance"
+        );
+        assert!(!pair.client.has_event(&ConnEvent::EarlyDataWritable));
+        assert!(
+            !pair
+                .client
+                .events
+                .iter()
+                .any(|event| matches!(event, ConnEvent::EarlyData { .. }))
+        );
+        assert!(
+            client_datagrams(&pair)
+                .iter()
+                .all(|datagram| !packet_types(datagram).contains(&PacketType::ZeroRtt))
+        );
+    }
 }

@@ -174,10 +174,15 @@ pub struct TlsStep {
     pub exporter: Option<TrafficSecret>,
     /// The transport parameters the peer sent, raw, in wire order.
     pub peer_transport_params: Option<Vec<u8>>,
+    /// The server's transport parameters remembered with the session a client resumes, raw, in
+    /// wire order, which bound its 0-RTT (RFC 9000). A client's host delivers them with
+    /// `client_early`, in the step of its first flight; a later step with either is invalid.
+    pub resumed_transport_params: Option<Vec<u8>>,
     /// The negotiated application protocol.
     pub alpn: Option<Vec<u8>>,
     /// Early data is accepted: a server's host accepted the client's 0-RTT, or a client's host
-    /// read the server's acceptance.
+    /// read the server's acceptance, which it reports no later than the server's transport
+    /// parameters; a later step that first reports it is invalid.
     pub early_success: bool,
     /// The host has verified the peer's Finished and, with this step's bytes, sent its own.
     pub handshake_success: bool,
@@ -319,8 +324,9 @@ pub struct ExternalSession {
     server_name: Option<Box<str>>,
     /// A server's client address, for the host.
     peer: Option<IpAddr>,
-    /// Whether the host has had the `Start` input.
+    /// Whether the host has had the `Start` input, and whether it has answered it.
     started: bool,
+    start_answered: bool,
     /// Whether the host has an input whose step is not delivered.
     pending: bool,
     /// The app token of a ticket a server asked for, and whether the host has the request.
@@ -345,6 +351,7 @@ pub struct ExternalSession {
     /// The write level once every queued output is drained.
     queued_level: Level,
     peer_transport_params: Option<Vec<u8>>,
+    resumed_transport_params: Option<Vec<u8>>,
     alpn: Option<Vec<u8>>,
     /// Whether the host reported the handshake's success.
     handshake_success: bool,
@@ -380,6 +387,7 @@ impl ExternalSession {
             server_name: server_name.map(Box::from),
             peer,
             started: false,
+            start_answered: false,
             pending: false,
             ticket: None,
             ticket_handed: false,
@@ -394,6 +402,7 @@ impl ExternalSession {
             outputs: VecDeque::new(),
             queued_level: Level::Initial,
             peer_transport_params: None,
+            resumed_transport_params: None,
             alpn: None,
             handshake_success: false,
             early_accepted: false,
@@ -517,6 +526,10 @@ impl ExternalSession {
         self.peer_transport_params.as_deref()
     }
 
+    pub(crate) fn resumed_transport_params(&self) -> Option<&[u8]> {
+        self.resumed_transport_params.as_deref()
+    }
+
     pub(crate) fn alpn(&self) -> Option<&[u8]> {
         self.alpn.as_deref()
     }
@@ -601,6 +614,8 @@ impl ExternalSession {
             return Err(TlsError::NotPending);
         }
         self.pending = false;
+        let first = !self.start_answered;
+        self.start_answered = true;
         if self.ticket_handed {
             self.ticket = None;
             self.ticket_handed = false;
@@ -616,6 +631,9 @@ impl ExternalSession {
             self.alert = Some(alert);
             return Err(TlsError::HostAlert(alert));
         }
+        if self.side == Side::Client && !self.client_step_fits(&step, first) {
+            return Err(TlsError::InvalidStep);
+        }
         let queued = self.outputs.len();
         let Some(level) = self.queue_outputs(&mut step) else {
             self.outputs.truncate(queued);
@@ -630,8 +648,12 @@ impl ExternalSession {
             return Err(TlsError::LeftUnread { level: reading });
         }
         self.queued_level = level;
+        if let Some(params) = step.resumed_transport_params {
+            self.resumed_transport_params = Some(params);
+        }
         if let Some(params) = step.peer_transport_params {
             self.peer_transport_params = Some(params);
+            self.resumed_transport_params = None;
         }
         if let Some(alpn) = step.alpn {
             self.alpn = Some(alpn);
@@ -646,6 +668,17 @@ impl ExternalSession {
         }
         self.release();
         Ok(())
+    }
+
+    /// Returns whether a client's step is in order: a resumption's 0-RTT keys and remembered
+    /// parameters come in the `first` step, and the server's acceptance of early data no later
+    /// than its transport parameters, with which mvfstr_proto settles 0-RTT. Repeating an
+    /// acceptance already reported changes nothing.
+    fn client_step_fits(&self, step: &TlsStep, first: bool) -> bool {
+        let resumes = step.client_early.is_some() || step.resumed_transport_params.is_some();
+        let accepts_late =
+            step.early_success && !self.early_accepted && self.peer_transport_params.is_some();
+        (first || !resumes) && !accepts_late
     }
 
     /// Queues a step's CRYPTO bytes and keys as outputs, a level at a time from `queued_level`.
@@ -1722,6 +1755,108 @@ mod tests {
         tls.deliver(step).unwrap();
         assert_eq!(tls.handshake_summary(), Some(&summary));
         assert_eq!(tls.app_token_verdict(), Some(&verdict));
+    }
+
+    #[test]
+    fn an_external_client_keeps_resumed_transport_parameters_until_the_servers_own_arrive() {
+        let mut tls = TlsSession::external_client(Version::V1, "localhost", Vec::new()).unwrap();
+        assert!(tls.tls_input().is_some());
+        let step = TlsStep {
+            resumed_transport_params: Some(SERVER_PARAMS.to_vec()),
+            ..TlsStep::default()
+        };
+        tls.deliver(step).unwrap();
+        assert_eq!(tls.resumed_transport_params(), Some(SERVER_PARAMS));
+        assert_eq!(tls.peer_transport_params(), None);
+
+        hand_server_bytes(&mut tls);
+        let step = TlsStep {
+            peer_transport_params: Some(b"current parameters".to_vec()),
+            ..TlsStep::default()
+        };
+        tls.deliver(step).unwrap();
+        assert_eq!(
+            tls.peer_transport_params(),
+            Some(&b"current parameters"[..])
+        );
+        assert_eq!(tls.resumed_transport_params(), None);
+    }
+
+    /// Hands the host of an External client CRYPTO bytes from the server.
+    fn hand_server_bytes(tls: &mut TlsSession) {
+        tls.read_crypto(Level::Initial, b"server flight").unwrap();
+        assert!(tls.tls_input().is_some());
+    }
+
+    /// An External client whose host answered its `Start` input and has server bytes to read.
+    fn client_past_its_first_flight() -> TlsSession {
+        let mut tls = TlsSession::external_client(Version::V1, "localhost", Vec::new()).unwrap();
+        assert!(tls.tls_input().is_some());
+        tls.deliver(TlsStep::default()).unwrap();
+        hand_server_bytes(&mut tls);
+        tls
+    }
+
+    #[test]
+    fn a_client_host_delivering_0rtt_keys_after_its_first_flight_fails_the_step() {
+        let mut tls = client_past_its_first_flight();
+        let late = TlsStep {
+            suite: Some(TlsSuite::Aes128GcmSha256),
+            client_early: Some(TrafficSecret::new(&[3; 32]).unwrap()),
+            ..TlsStep::default()
+        };
+        let error = tls.deliver(late).unwrap_err();
+        assert!(matches!(error, TlsError::InvalidStep), "{error}");
+        assert!(matches!(tls.write_crypto(&mut Vec::new()), Ok(None)));
+    }
+
+    #[test]
+    fn a_client_host_delivering_resumed_parameters_after_its_first_flight_fails_the_step() {
+        let mut tls = client_past_its_first_flight();
+        let late = TlsStep {
+            resumed_transport_params: Some(SERVER_PARAMS.to_vec()),
+            ..TlsStep::default()
+        };
+        let error = tls.deliver(late).unwrap_err();
+        assert!(matches!(error, TlsError::InvalidStep), "{error}");
+        assert_eq!(tls.resumed_transport_params(), None);
+    }
+
+    /// mvfstr_proto settles 0-RTT when the server's transport parameters arrive.
+    #[test]
+    fn a_client_host_reporting_early_acceptance_after_the_servers_parameters_fails_the_step() {
+        let mut tls = client_past_its_first_flight();
+        let params = TlsStep {
+            peer_transport_params: Some(SERVER_PARAMS.to_vec()),
+            ..TlsStep::default()
+        };
+        tls.deliver(params).unwrap();
+        hand_server_bytes(&mut tls);
+        let late = TlsStep {
+            early_success: true,
+            ..TlsStep::default()
+        };
+        let error = tls.deliver(late).unwrap_err();
+        assert!(matches!(error, TlsError::InvalidStep), "{error}");
+        assert!(!tls.is_early_data_accepted());
+    }
+
+    #[test]
+    fn a_client_host_may_repeat_the_early_acceptance_it_reported_with_the_servers_parameters() {
+        let mut tls = client_past_its_first_flight();
+        let params = TlsStep {
+            peer_transport_params: Some(SERVER_PARAMS.to_vec()),
+            early_success: true,
+            ..TlsStep::default()
+        };
+        tls.deliver(params).unwrap();
+        hand_server_bytes(&mut tls);
+        let again = TlsStep {
+            early_success: true,
+            ..TlsStep::default()
+        };
+        tls.deliver(again).unwrap();
+        assert!(tls.is_early_data_accepted());
     }
 
     #[test]

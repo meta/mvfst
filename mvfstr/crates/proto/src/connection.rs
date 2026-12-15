@@ -621,7 +621,7 @@ impl<P: Prioritizer> Connection<P> {
         if let Err(error) = conn.drain_tls() {
             conn.close_on_error(now, error);
         }
-        conn.start_early_data();
+        conn.start_rustls_early_data();
         Ok(conn)
     }
 
@@ -2036,13 +2036,9 @@ impl<P: Prioritizer> Connection<P> {
             .map(|interval| self.keepalive_base + interval)
     }
 
-    /// For a client resuming a session that allows early data, installs the 0-RTT write keys and
-    /// the remembered parameters as 0-RTT uses them (RFC 9000 and RFC 9001). The client does not
-    /// send 0-RTT when either cannot be used.
-    fn start_early_data(&mut self) {
-        if self.state != State::Open {
-            return;
-        }
+    /// For a client on rustls resuming a session that allows early data, takes the 0-RTT keys and
+    /// the remembered parameters from rustls.
+    fn start_rustls_early_data(&mut self) {
         let Some(tls) = self.tls.rustls() else {
             return;
         };
@@ -2058,7 +2054,30 @@ impl<P: Prioritizer> Connection<P> {
         else {
             return;
         };
-        let view = params::zero_rtt_view(&remembered);
+        self.start_early_data(keys, &remembered);
+    }
+
+    /// For an External client whose host delivered 0-RTT keys, takes the remembered parameters the
+    /// host delivered with them.
+    fn start_external_early_data(&mut self, keys: PacketKeys) {
+        let Some(remembered) = self
+            .tls
+            .resumed_transport_params()
+            .and_then(|raw| TransportParameters::decode(raw, &[]).ok())
+        else {
+            return;
+        };
+        self.start_early_data(keys, &remembered);
+    }
+
+    /// For a client resuming a session that allows early data, installs the 0-RTT write keys and
+    /// the remembered parameters as 0-RTT uses them (RFC 9000 and RFC 9001). The client does not
+    /// send 0-RTT when either cannot be used.
+    fn start_early_data(&mut self, keys: PacketKeys, remembered: &TransportParameters) {
+        if self.state != State::Open {
+            return;
+        }
+        let view = params::zero_rtt_view(remembered);
         if self.apply_peer_payload_size(&view).is_err() {
             return;
         }

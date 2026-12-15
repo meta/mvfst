@@ -11,6 +11,13 @@ Notable changes to mvfstr are recorded here. The format follows
   `StreamMut::notify_credit_above`, which arms one `StreamReady::CreditRaised`
   edge for a raise of that limit above a given value. `StreamReady` gains the
   `CreditRaised` variant, so exhaustive matches on it need a new arm.
+- 0-RTT for `ClientTls::External` clients. `TlsStep` gains
+  `resumed_transport_params`, the server's transport parameters remembered with
+  the resumed session, which a client's TLS host delivers with `client_early`
+  in its first step. Code that builds a `TlsStep` without `..Default::default()`
+  needs the new field. A client step that brings either later, or that first
+  reports early data accepted after the server's transport parameters, fails
+  with `TlsError::InvalidStep`.
 
 ## 0.1.0
 

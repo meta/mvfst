@@ -134,7 +134,9 @@ pub enum TlsError {
     NotPending,
     /// The TLS host of an External session delivered a step the session cannot apply: secrets
     /// without a suite or with a hash other than the suite's, or CRYPTO bytes or secrets for a
-    /// level its keys do not reach in order.
+    /// level its keys do not reach in order. Or a client's host delivered 0-RTT keys or remembered
+    /// parameters after its first flight, or first reported the server's acceptance of early data
+    /// after the server's parameters.
     InvalidStep,
     /// rustls installed keys whose AEAD tag or header-protection sample is not 16 bytes, which
     /// mvfstr cannot seal or open packets with.
@@ -597,6 +599,17 @@ impl TlsSession {
         match self {
             Self::Rustls(session) => session.peer_transport_params(),
             Self::External(session) => session.peer_transport_params(),
+        }
+    }
+
+    /// Returns the server's transport parameters that the host of an External client delivered as
+    /// remembered with the session it resumes, until the server's own arrive. A client on rustls
+    /// returns `None`: rustls holds those parameters in place of the server's own until they
+    /// arrive.
+    pub fn resumed_transport_params(&self) -> Option<&[u8]> {
+        match self {
+            Self::Rustls(_) => None,
+            Self::External(session) => session.resumed_transport_params(),
         }
     }
 

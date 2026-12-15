@@ -1937,7 +1937,12 @@ pub enum ClientTls {
     /// through [`Connection::tls_input`](crate::Connection::tls_input) and
     /// [`Connection::tls_deliver`](crate::Connection::tls_deliver). The host verifies the
     /// server and chooses what to offer, and keeps its state for the connection until the
-    /// connection closes, so that it reads the server's session tickets.
+    /// connection closes, so that it reads the server's session tickets. A host that resumes a
+    /// session allowing early data delivers the client's early secret and the transport
+    /// parameters remembered with the session in the step of its first flight, and the
+    /// connection then sends 0-RTT within those parameters. The host reports the server's
+    /// acceptance no later than the server's transport parameters, when the connection settles
+    /// its 0-RTT.
     External,
 }
 

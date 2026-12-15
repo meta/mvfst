@@ -207,10 +207,18 @@ impl Hosted {
             self.early_delivered = true;
             step.client_early = Some(early);
             step.suite = self.suite();
-            // A server has the keys only once it accepts early data.
-            if let quic::Connection::Server(_) = self.conn {
-                step.early_success = true;
-                self.early_reported = true;
+            match self.conn {
+                // A server has the keys only once it accepts early data.
+                quic::Connection::Server(_) => {
+                    step.early_success = true;
+                    self.early_reported = true;
+                }
+                // Until the server's own arrive, rustls returns the parameters stored with the
+                // session.
+                quic::Connection::Client(_) => {
+                    step.resumed_transport_params =
+                        self.conn.quic_transport_parameters().map(<[u8]>::to_vec);
+                }
             }
         }
         while let Some(change) = self.conn.write_hs(&mut step.crypto[self.level as usize]) {
@@ -942,6 +950,44 @@ mod tests {
             ),
         ];
         assert_eq!(client.fingerprints(), ours);
+    }
+
+    #[test]
+    fn a_resuming_client_host_delivers_the_remembered_parameters_with_the_early_secret() {
+        let cert = Cert::new();
+        let mut server_tls = ServerConfig::clone(&server_config(&cert, &[b"h3"], &[&X25519]));
+        server_tls.max_early_data_size = u32::MAX;
+        let mut client_tls = ClientConfig::clone(&client_config(&[b"h3"]));
+        client_tls.enable_early_data = true;
+        let client_tls = Arc::new(client_tls);
+        let start = || TlsInput::Start {
+            side: Side::Client,
+            version: Version::V1,
+            transport_params: CLIENT_PARAMS,
+            server_name: Some("localhost"),
+            peer: None,
+        };
+
+        let first = ready(RustlsHost::client(client_tls.clone()).handle(CONN, start()));
+        assert!(first.client_early.is_none() && first.resumed_transport_params.is_none());
+        // A full handshake leaves the client config a ticket that allows early data.
+        let tls = TlsSession::client(
+            client_tls.clone(),
+            Version::V1,
+            localhost(),
+            CLIENT_PARAMS.to_vec(),
+        );
+        let mut client = Peer::inline(tls.unwrap());
+        let mut server = Peer::rustls_server(Arc::new(server_tls), Version::V1);
+        run(&mut client, &mut server).unwrap();
+
+        let resumed = ready(RustlsHost::client(client_tls).handle(CONN, start()));
+        assert!(resumed.client_early.is_some());
+        assert_eq!(
+            resumed.resumed_transport_params.as_deref(),
+            Some(SERVER_PARAMS)
+        );
+        assert!(resumed.peer_transport_params.is_none());
     }
 
     #[test]
