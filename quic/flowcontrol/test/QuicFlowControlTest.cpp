@@ -689,6 +689,31 @@ TEST_F(QuicFlowControlTest, UpdateFlowControlClearsStreamBlockedFlag) {
   EXPECT_TRUE(stream.flowControlState.pendingBlockedFrame);
 }
 
+TEST_F(QuicFlowControlTest, RepeatedStreamLimitKeepsStreamBlockedFlag) {
+  StreamId id = 3;
+  QuicStreamState stream(id, conn_);
+  stream.conn.transportSettings.useNewStreamBlockedCondition = true;
+  stream.currentWriteOffset = 300;
+  stream.flowControlState.peerAdvertisedMaxOffset = 300;
+
+  EXPECT_CALL(*quicStats_, onStreamFlowControlBlocked()).Times(1);
+  maybeWriteBlockAfterSocketWrite(stream);
+  EXPECT_TRUE(stream.flowControlState.pendingBlockedFrame);
+  // The STREAM_DATA_BLOCKED frame is written.
+  conn_.streamManager->removeBlocked(id);
+
+  // An update that repeats the limit leaves that frame outstanding, so its
+  // loss queues no new one.
+  handleStreamWindowUpdate(stream, 300, 1 /* PacketNum */);
+  EXPECT_TRUE(stream.flowControlState.pendingBlockedFrame);
+  onBlockedLost(stream);
+  EXPECT_FALSE(conn_.streamManager->hasBlocked());
+
+  // A raise clears the flag.
+  handleStreamWindowUpdate(stream, 500, 2 /* PacketNum */);
+  EXPECT_FALSE(stream.flowControlState.pendingBlockedFrame);
+}
+
 TEST_F(QuicFlowControlTest, MaybeWriteBlockedAfterSocketWrite) {
   StreamId id = 3;
   QuicStreamState stream(id, conn_);

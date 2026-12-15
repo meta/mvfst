@@ -590,8 +590,14 @@ void handleStreamWindowUpdate(
     return;
   }
   if (stream.flowControlState.peerAdvertisedMaxOffset <= maximumData) {
+    const bool raised =
+        maximumData > stream.flowControlState.peerAdvertisedMaxOffset;
     stream.flowControlState.peerAdvertisedMaxOffset = maximumData;
-    stream.flowControlState.pendingBlockedFrame = false;
+    if (raised) {
+      // A repeated limit leaves the STREAM_DATA_BLOCKED sent for it
+      // outstanding.
+      stream.flowControlState.pendingBlockedFrame = false;
+    }
     if (stream.flowControlState.peerAdvertisedMaxOffset >
         stream.writeBufferEndOffset()) {
       updateFlowControlList(stream);
