@@ -95,6 +95,14 @@ quic::QuicError maybeSetGenericAppError(
       emptyLoops,
       headPart);
 }
+
+// Stream bytes sent at least once on a stream this endpoint can send on.
+uint64_t getStreamBytesSentAtLeastOnce(const quic::QuicStreamState& stream) {
+  // Once the FIN is sent, the legacy send path counts it as one more offset.
+  return std::min(
+      stream.nextOffsetToWrite(),
+      stream.finalWriteOffset.value_or(std::numeric_limits<uint64_t>::max()));
+}
 } // namespace
 
 namespace quic {
@@ -1469,6 +1477,9 @@ QuicTransportBaseLite::getStreamTransportInfo(StreamId id) const {
       .streamLossCount = stream->streamLossCount,
       .streamBytesSent = stream->finalWriteOffset,
       .maybeLargestDeliverableOffset = getLargestDeliverableOffset(*stream),
+      .streamBytesSentAtLeastOnce = isReceivingStream(conn_->nodeType, id)
+          ? std::nullopt
+          : Optional<uint64_t>(getStreamBytesSentAtLeastOnce(*stream)),
       .streamBytesReceived = stream->finalReadOffset,
       .streamReadError = stream->streamReadError,
       .streamWriteError = stream->streamWriteError,

@@ -261,6 +261,11 @@ class QuicSocketLite {
     // matching the offsets used by delivery callbacks.
     Optional<uint64_t> maybeLargestDeliverableOffset;
 
+    // Stream bytes sent at least once: 0 when nothing has been sent, and unset
+    // on a stream this endpoint can't send on. Retransmissions and the FIN
+    // don't count.
+    Optional<uint64_t> streamBytesSentAtLeastOnce;
+
     // Total number of stream bytes received on this stream.
     Optional<uint64_t> streamBytesReceived{0};
 
