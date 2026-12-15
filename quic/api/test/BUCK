@@ -131,6 +131,7 @@ mvfst_cpp_test(
         "fbsource//xplat/quic/logging:qlogger_constants",
         "fbsource//xplat/quic/server/state:server",
         "fbsource//xplat/quic/state/test:mocks",
+        ":api_mocks",
         ":mocks",
     ],
 )

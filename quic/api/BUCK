@@ -219,6 +219,7 @@ mvfst_cpp_library(
         "fbsource//xplat/quic/logging:qlogger_macros",
         "fbsource//xplat/quic/logging/oops_logger:oops_logger",
         "fbsource//xplat/quic/loss:loss",
+        "fbsource//xplat/quic/observer:socket_observer_macros",
         "fbsource//xplat/quic/state:ack_frequency_functions",
         "fbsource//xplat/quic/state:ack_handler",
         "fbsource//xplat/quic/state:connection_oops_fields",

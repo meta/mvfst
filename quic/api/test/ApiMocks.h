@@ -294,6 +294,11 @@ class MockLegacyObserver : public LegacyObserver {
       sendFlowControlUnblocked,
       (QuicSocketLite*, const SendFlowControlEvent&),
       (noexcept));
+  MOCK_METHOD(
+      (void),
+      streamSendBufferDrained,
+      (QuicSocketLite*, const StreamSendBufferDrainedEvent&),
+      (noexcept));
 
   static auto getLossPacketNum(PacketNum packetNum) {
     return testing::Field(

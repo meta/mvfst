@@ -22,6 +22,7 @@
 #include <quic/logging/QLoggerMacros.h>
 #include <quic/logging/oops_logger/OopsLogger.h>
 #include <quic/loss/QuicLossFunctions.h>
+#include <quic/observer/SocketObserverMacros.h>
 
 #include <quic/state/AckHandlers.h>
 #include <quic/state/ConnectionOopsFields.h>
@@ -887,6 +888,38 @@ static quic::Expected<bool, QuicError> handleUnifiedCryptoWritten(
           frameLen)));
 }
 
+namespace {
+
+// Tells observers when a write sent the last byte the application had written
+// to a stream it has not ended.
+void maybeNotifyStreamSendBufferDrained(
+    const QuicStreamState& stream,
+    PacketNum packetNum,
+    TimePoint sentTime) {
+  if (stream.pendingWriteBytes() > 0 || stream.finalWriteOffset.has_value()) {
+    return;
+  }
+  const auto observerContainer = stream.conn.getSocketObserverContainer();
+  SOCKET_OBSERVER_IF(
+      observerContainer,
+      SocketObserverInterface::Events::streamSendBufferEvents) {
+    const SocketObserverInterface::StreamSendBufferDrainedEvent event{
+        .streamId = stream.id,
+        .streamOffset = stream.nextOffsetToWrite(),
+        .peerMaxOffset = stream.flowControlState.peerAdvertisedMaxOffset,
+        .packetNum = packetNum,
+        .time = sentTime,
+    };
+    observerContainer->invokeInterfaceMethod<
+        SocketObserverInterface::Events::streamSendBufferEvents>(
+        [&event](auto observer, auto observed) {
+          observer->streamSendBufferDrained(observed, event);
+        });
+  }
+}
+
+} // namespace
+
 quic::Expected<void, QuicError> updateConnection(
     QuicConnectionStateBase& conn,
     const PathInfo& pathInfo,
@@ -965,6 +998,7 @@ quic::Expected<void, QuicError> updateConnection(
           maybeWriteDataBlockedAfterSocketWrite(conn);
           conn.streamManager->addTx(writeStreamFrame.streamId);
           newStreamBytesSent += writeStreamFrame.len;
+          maybeNotifyStreamSendBufferDrained(*stream, packetNum, sentTime);
         }
         // This call could take an argument whether the packet scheduler already
         // removed stream from writeQueue

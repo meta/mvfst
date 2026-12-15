@@ -43,6 +43,7 @@ class SocketObserverInterface {
     l4sWeightUpdatedEvents = 12,
     pacingRateUpdatedEvents = 13,
     sendFlowControlEvents = 16,
+    streamSendBufferEvents = 17,
   };
   virtual ~SocketObserverInterface() = default;
 
@@ -491,6 +492,24 @@ class SocketObserverInterface {
   };
 
   /**
+   * The transport sent every byte the application had written to a stream
+   * that the application has not ended, so the stream now waits for the
+   * application.
+   */
+  struct StreamSendBufferDrainedEvent {
+    StreamId streamId{0};
+    // Stream bytes sent at least once: the stream's next offset to write.
+    uint64_t streamOffset{0};
+    // The peer's flow-control limit on the stream. When it equals
+    // streamOffset, new data would also wait for the peer.
+    uint64_t peerMaxOffset{0};
+    // The packet that carried the last byte.
+    PacketNum packetNum{0};
+    // When that packet was written.
+    TimePoint time;
+  };
+
+  /**
    * Events.
    */
 
@@ -707,6 +726,21 @@ class SocketObserverInterface {
   virtual void sendFlowControlUnblocked(
       QuicSocketLite* /* socket */,
       const SendFlowControlEvent& /* event */) noexcept {}
+
+  /**
+   * streamSendBufferDrained() is invoked when the transport writes into a
+   * packet the last byte the application had written to a stream that the
+   * application has not ended (no FIN written). It fires each time the
+   * stream's buffer drains, as the packet is written and before
+   * packetsWritten() reports it.
+   *
+   * @param socket   Socket associated with the event
+   * @param event    Event with the stream, how far it has sent, its
+   *                 flow-control limit and the packet
+   */
+  virtual void streamSendBufferDrained(
+      QuicSocketLite* /* socket */,
+      const StreamSendBufferDrainedEvent& /* event */) noexcept {}
 };
 
 } // namespace quic

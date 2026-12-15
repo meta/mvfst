@@ -9,6 +9,7 @@
 #include <quic/api/QuicTransportFunctions.h>
 #include <quic/common/MvfstLogging.h>
 
+#include <quic/api/test/MockQuicSocket.h>
 #include <quic/api/test/Mocks.h>
 #include <quic/client/state/ClientStateMachine.h>
 #include <quic/codec/QuicPacketBuilder.h>
@@ -822,6 +823,101 @@ TEST_F(QuicTransportFunctionsTest, TestUpdateConnection) {
       EXPECT_TRUE(frame->fin);
     }
   }
+}
+
+using StreamSendBufferDrainedEvent =
+    SocketObserverInterface::StreamSendBufferDrainedEvent;
+
+TEST_F(QuicTransportFunctionsTest, StreamSendBufferDrainedEvents) {
+  auto conn = createConn();
+  MockQuicSocket socket;
+  const auto observerContainer =
+      std::make_shared<SocketObserverContainer>(&socket);
+  conn->observerContainer = observerContainer;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::streamSendBufferEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  observerContainer->addObserver(observer.get());
+
+  auto stream = conn->streamManager->createNextBidirectionalStream().value();
+  ASSERT_FALSE(
+      writeDataToQuicStream(*stream, IOBuf::copyBuffer("hey whats up"), false)
+          .hasError());
+  const auto writePacket = [&](WriteStreamFrame frame, TimePoint sentTime) {
+    auto packet = buildEmptyPacket(*conn, PacketNumberSpace::AppData);
+    packet.packet.frames.emplace_back(frame);
+    ASSERT_FALSE(updateConnection(
+                     *conn,
+                     *currentPathInfo_,
+                     std::nullopt,
+                     std::move(packet.packet),
+                     sentTime,
+                     getEncodedSize(packet),
+                     getEncodedBodySize(packet))
+                     .hasError());
+  };
+
+  // A write that leaves bytes buffered reports nothing.
+  EXPECT_CALL(*observer, streamSendBufferDrained(_, _)).Times(0);
+  writePacket(WriteStreamFrame(stream->id, 0, 5, false), Clock::now());
+  Mock::VerifyAndClearExpectations(observer.get());
+
+  // The write that sends the last buffered byte reports the stream drained.
+  const auto sentTime = Clock::now();
+  const auto packetNum = conn->ackStates.appDataAckState.nextPacketNum;
+  EXPECT_CALL(
+      *observer,
+      streamSendBufferDrained(
+          _,
+          AllOf(
+              Field(&StreamSendBufferDrainedEvent::streamId, stream->id),
+              Field(&StreamSendBufferDrainedEvent::streamOffset, 12),
+              Field(
+                  &StreamSendBufferDrainedEvent::peerMaxOffset,
+                  stream->flowControlState.peerAdvertisedMaxOffset),
+              Field(&StreamSendBufferDrainedEvent::packetNum, packetNum),
+              Field(&StreamSendBufferDrainedEvent::time, sentTime))));
+  writePacket(WriteStreamFrame(stream->id, 5, 7, false), sentTime);
+  Mock::VerifyAndClearExpectations(observer.get());
+
+  // Once the application ends the stream, sending its last bytes does not.
+  ASSERT_FALSE(writeDataToQuicStream(*stream, IOBuf::copyBuffer("bye"), true)
+                   .hasError());
+  EXPECT_CALL(*observer, streamSendBufferDrained(_, _)).Times(0);
+  writePacket(WriteStreamFrame(stream->id, 12, 3, true), Clock::now());
+
+  observerContainer->removeObserver(observer.get());
+}
+
+TEST_F(QuicTransportFunctionsTest, NoStreamSendBufferDrainedEventUnsubscribed) {
+  auto conn = createConn();
+  MockQuicSocket socket;
+  const auto observerContainer =
+      std::make_shared<SocketObserverContainer>(&socket);
+  conn->observerContainer = observerContainer;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsWrittenEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  observerContainer->addObserver(observer.get());
+
+  auto stream = conn->streamManager->createNextBidirectionalStream().value();
+  ASSERT_FALSE(
+      writeDataToQuicStream(*stream, IOBuf::copyBuffer("hey whats up"), false)
+          .hasError());
+  EXPECT_CALL(*observer, streamSendBufferDrained(_, _)).Times(0);
+  auto packet = buildEmptyPacket(*conn, PacketNumberSpace::AppData);
+  packet.packet.frames.emplace_back(WriteStreamFrame(stream->id, 0, 12, false));
+  ASSERT_FALSE(updateConnection(
+                   *conn,
+                   *currentPathInfo_,
+                   std::nullopt,
+                   std::move(packet.packet),
+                   Clock::now(),
+                   getEncodedSize(packet),
+                   getEncodedBodySize(packet))
+                   .hasError());
+
+  observerContainer->removeObserver(observer.get());
 }
 
 TEST_F(QuicTransportFunctionsTest, TestUpdateConnectionPacketRetrans) {
