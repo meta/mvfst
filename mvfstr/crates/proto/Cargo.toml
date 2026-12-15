@@ -28,7 +28,7 @@ mvfstr_wire = { version = "0.1.0", path = "../wire" }
 rustls = { version = "0.23.48", features = ["std"], default-features = false }
 
 [dev-dependencies]
-rcgen = "0.14.10"
+rcgen = "0.14.12"
 rustls = { version = "0.23.48", features = ["std", "tls12"], default-features = false }
 
 [features]
