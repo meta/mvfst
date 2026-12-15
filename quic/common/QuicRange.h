@@ -23,15 +23,13 @@ struct Range {
   template <class T, class Alloc>
   explicit Range(
       std::vector<T, Alloc>& vec,
-      typename std::enable_if<std::is_convertible<T*, Iter>::value>::type* =
-          nullptr)
+      std::enable_if_t<std::is_convertible_v<T*, Iter>>* = nullptr)
       : begin_(vec.data()), end_(vec.data() + vec.size()) {}
 
   template <class T, class Alloc>
   /* implicit */ Range(
       const std::vector<T, Alloc>& vec,
-      typename std::enable_if<
-          std::is_convertible<const T*, Iter>::value>::type* = nullptr)
+      std::enable_if_t<std::is_convertible_v<const T*, Iter>>* = nullptr)
       : begin_(vec.data()), end_(vec.data() + vec.size()) {}
 
   template <class T, class Alloc>
@@ -47,8 +45,7 @@ struct Range {
   template <class OtherIter>
   Range(
       const Range<OtherIter>& other,
-      typename std::enable_if<
-          std::is_convertible<OtherIter, Iter>::value>::type* = nullptr)
+      std::enable_if_t<std::is_convertible_v<OtherIter, Iter>>* = nullptr)
       : begin_(other.begin_), end_(other.end_) {}
 
   [[nodiscard]] size_t size() const {
