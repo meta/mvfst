@@ -858,7 +858,8 @@ void QuicServerTransport::maybeIssueConnectionIds() {
   // ids then only issue a small number at first, since the server still
   // needs to be able to search through all issued ids for routing.
   const uint64_t maximumIdsToIssue = maximumConnectionIdsToIssue(*conn_);
-  if (!conn_->transportSettings.disableMigration &&
+  // Extra connection IDs need a routing callback to reach this transport.
+  if (!conn_->transportSettings.disableMigration && routingCb_ &&
       (conn_->selfConnectionIds.size() < maximumIdsToIssue) &&
       serverConn_->serverHandshakeLayer->isHandshakeDone()) {
     PROTO_OOPS_LOG_BUILDER_IF(
@@ -877,14 +878,6 @@ void QuicServerTransport::maybeIssueConnectionIds() {
         return;
       }
 
-      PROTO_OOPS_LOG_BUILDER_IF(
-          !routingCb_,
-          conn_->oopsLogger,
-          proto_oops::makeConnectionSpecificOopsFieldsBuilder(*conn_),
-          "quic_server_transport",
-          "invariant_violation: connection id available without routing "
-          "callback");
-      MVCHECK(routingCb_);
       routingCb_->onConnectionIdAvailable(
           shared_from_this(), newConnIdData->connId);
 

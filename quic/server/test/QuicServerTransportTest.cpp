@@ -556,6 +556,18 @@ TEST_F(QuicServerTransportTest, InvalidMigrationNoDrain) {
   ASSERT_FALSE(server->drainTimeout().isTimerCallbackScheduled());
 }
 
+TEST_F(
+    QuicServerTransportTest,
+    MigrationWithoutRoutingCallbackDoesNotIssueConnectionIds) {
+  server->setRoutingCallback(nullptr);
+  server->getNonConstConn().transportSettings.disableMigration = false;
+  ASSERT_EQ(server->getConn().selfConnectionIds.size(), 1);
+
+  server->triggerCryptoEvent();
+
+  EXPECT_EQ(server->getConn().selfConnectionIds.size(), 1);
+}
+
 TEST_F(QuicServerTransportTest, IdleTimeoutExpired) {
   server->idleTimeout().timeoutExpired();
 
@@ -4942,7 +4954,7 @@ TEST_F(QuicServerTransportTest, TestCCConfigKnobHandlerRejectsZeroDivisor) {
 TEST_F(QuicServerTransportTest, TestConnMigrationKnobHandler) {
   auto& transportSettings = server->getNonConstConn().transportSettings;
 
-  // Migration is disabled by default
+  // The fixture disables migration.
   ASSERT_EQ(transportSettings.disableMigration, true);
 
   server->handleKnobParams(

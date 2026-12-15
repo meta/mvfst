@@ -343,7 +343,7 @@ struct TransportSettings {
   // not be called
   uint64_t totalBufferSpaceAvailable{kDefaultBufferSpaceAvailable};
   // (Server only) Whether to allow the client to migrate to a new address
-  bool disableMigration{true};
+  bool disableMigration{false};
   // Whether or not the socket should gracefully drain on close
   bool shouldDrain{true};
   // default stateless reset secret for stateless reset token
