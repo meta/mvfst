@@ -34,9 +34,14 @@ mvfst_cpp_library(
                 "QuicEnum.h": "QuicEnum.h",
             },
         }),
-        "ovr_config//os/constraints:iphoneos": {
-            "QuicEnum.h": "facebook/QuicEnumMobile.h",
-        },
+        "ovr_config//os/constraints:iphoneos": select({
+            "DEFAULT": {
+                "QuicEnum.h": "facebook/QuicEnumMobile.h",
+            },
+            "ovr_config//build_mode:arvr_mode[enabled]": {
+                "QuicEnum.h": "QuicEnum.h",
+            },
+        }),
     }),
     exported_deps = select({
         "DEFAULT": [
@@ -50,7 +55,13 @@ mvfst_cpp_library(
                 "fbsource//xplat/quic/common/third-party:better_enums",
             ],
         }),
-        "ovr_config//os/constraints:iphoneos": [],
+        "ovr_config//os/constraints:iphoneos": select({
+            "DEFAULT": [],
+            "ovr_config//build_mode:arvr_mode[enabled]": [
+                "fbsource//xplat/folly/lang:assume",
+                "fbsource//xplat/quic/common/third-party:better_enums",
+            ],
+        }),
     }),
 )
 
@@ -238,7 +249,10 @@ mvfst_cpp_library(
             "DEFAULT": ["facebook/mbed/QuicTLSExceptionMbed.cpp"],  # @fb-only
             "ovr_config//build_mode:arvr_mode[enabled]": ["QuicTLSExceptionFizz.cpp"],
         }),
-        "ovr_config//os/constraints:iphoneos": ["facebook/mbed/QuicTLSExceptionMbed.cpp"],  # @fb-only
+        "ovr_config//os/constraints:iphoneos": select({
+            "DEFAULT": ["facebook/mbed/QuicTLSExceptionMbed.cpp"],  # @fb-only
+            "ovr_config//build_mode:arvr_mode[enabled]": ["QuicTLSExceptionFizz.cpp"],
+        }),
     }),
     headers = [
         "QuicTLSException.h",
@@ -255,9 +269,14 @@ mvfst_cpp_library(
                 "fbsource//xplat/fizz/record:record",
             ],
         }),
-        "ovr_config//os/constraints:iphoneos": [
-            "fbsource//xplat/mobilenetwork:tls_common",  # @manual
-        ],
+        "ovr_config//os/constraints:iphoneos": select({
+            "DEFAULT": [
+                "fbsource//xplat/mobilenetwork:tls_common",  # @manual
+            ],
+            "ovr_config//build_mode:arvr_mode[enabled]": [
+                "fbsource//xplat/fizz/record:record",
+            ],
+        }),
     }),
     exported_deps = [
         ":constants",
