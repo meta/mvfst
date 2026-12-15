@@ -438,4 +438,43 @@ SocketObserverInterface::AcksProcessedEvent::AcksProcessedEvent(
         return builderFields.maybeAckEventsRef.value();
       }()) {}
 
+SocketObserverInterface::SendFlowControlEvent::Builder&&
+SocketObserverInterface::SendFlowControlEvent::Builder::setStreamId(
+    const StreamId streamIdIn) {
+  maybeStreamId = streamIdIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::SendFlowControlEvent::Builder&&
+SocketObserverInterface::SendFlowControlEvent::Builder::setPeerMaxOffset(
+    const uint64_t peerMaxOffsetIn) {
+  maybePeerMaxOffset = peerMaxOffsetIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::SendFlowControlEvent::Builder&&
+SocketObserverInterface::SendFlowControlEvent::Builder::setTime(
+    const TimePoint timeIn) {
+  maybeTime = timeIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::SendFlowControlEvent
+SocketObserverInterface::SendFlowControlEvent::Builder::build() && {
+  return SendFlowControlEvent(std::move(*this));
+}
+
+SocketObserverInterface::SendFlowControlEvent::SendFlowControlEvent(
+    SocketObserverInterface::SendFlowControlEvent::BuilderFields&&
+        builderFields)
+    : maybeStreamId(builderFields.maybeStreamId),
+      peerMaxOffset([&]() {
+        MVCHECK(builderFields.maybePeerMaxOffset.has_value());
+        return builderFields.maybePeerMaxOffset.value();
+      }()),
+      time([&]() {
+        MVCHECK(builderFields.maybeTime.has_value());
+        return builderFields.maybeTime.value();
+      }()) {}
+
 } // namespace quic

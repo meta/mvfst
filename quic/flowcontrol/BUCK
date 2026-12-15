@@ -14,6 +14,7 @@ mvfst_cpp_library(
         "fbsource//xplat/quic:exception",
         "fbsource//xplat/quic/common:mvfst_logging",
         "fbsource//xplat/quic/logging/oops_logger:oops_logger",
+        "fbsource//xplat/quic/observer:socket_observer_macros",
         "fbsource//xplat/quic/state:connection_oops_fields",
     ],
     exported_deps = [

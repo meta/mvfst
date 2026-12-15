@@ -13,6 +13,7 @@
 #include <quic/QuicException.h>
 
 #include <quic/logging/oops_logger/OopsLogger.h>
+#include <quic/observer/SocketObserverMacros.h>
 #include <quic/state/ConnectionOopsFields.h>
 #include <quic/state/StreamData.h>
 #include <algorithm>
@@ -20,6 +21,36 @@
 
 namespace quic {
 namespace {
+
+void notifySendFlowControlEvent(
+    QuicConnectionStateBase& conn,
+    bool blocked,
+    const Optional<StreamId>& maybeStreamId,
+    uint64_t peerMaxOffset) {
+  const auto observerContainer = conn.getSocketObserverContainer();
+  SOCKET_OBSERVER_IF(
+      observerContainer,
+      SocketObserverInterface::Events::sendFlowControlEvents) {
+    SocketObserverInterface::SendFlowControlEvent::Builder builder;
+    if (maybeStreamId.has_value()) {
+      builder.setStreamId(*maybeStreamId);
+    }
+    const auto event = std::move(builder)
+                           .setPeerMaxOffset(peerMaxOffset)
+                           .setTime(Clock::now())
+                           .build();
+    observerContainer->invokeInterfaceMethod<
+        SocketObserverInterface::Events::sendFlowControlEvents>(
+        [&event, blocked](auto observer, auto observed) {
+          if (blocked) {
+            observer->sendFlowControlBlocked(observed, event);
+          } else {
+            observer->sendFlowControlUnblocked(observed, event);
+          }
+        });
+  }
+}
+
 uint64_t addAndClampToMaxVarInt(uint64_t offset, uint64_t windowSize) {
   if (offset >= kMaxVarInt || windowSize >= kMaxVarInt - offset) {
     return kMaxVarInt;
@@ -493,6 +524,26 @@ quic::Expected<void, QuicError> updateFlowControlOnWriteToSocket(
       stream.conn.flowControlState.peerAdvertisedMaxOffset) {
     // Note: Flow control blocked events are redundant
     QUIC_STATS(stream.conn.statsCallback, onConnFlowControlBlocked);
+    // New data never goes past the limit, so only one write per limit
+    // reaches it.
+    if (length > 0) {
+      notifySendFlowControlEvent(
+          stream.conn,
+          true /* blocked */,
+          std::nullopt,
+          stream.conn.flowControlState.peerAdvertisedMaxOffset);
+    }
+  }
+  // Likewise for the stream, whether or not more data waits to be sent. A
+  // stream that has sent its FIN needs no more credit, and a reset stream
+  // ignores the peer's later limits, so no unblock could follow.
+  if (length > 0 && stream.sendState != StreamSendState::ResetSent &&
+      !stream.hasSentFIN() && getSendStreamFlowControlBytesWire(stream) == 0) {
+    notifySendFlowControlEvent(
+        stream.conn,
+        true /* blocked */,
+        stream.id,
+        stream.flowControlState.peerAdvertisedMaxOffset);
   }
   return {};
 }
@@ -590,13 +641,24 @@ void handleStreamWindowUpdate(
     return;
   }
   if (stream.flowControlState.peerAdvertisedMaxOffset <= maximumData) {
-    const bool raised =
-        maximumData > stream.flowControlState.peerAdvertisedMaxOffset;
+    const auto previousMaxOffset =
+        stream.flowControlState.peerAdvertisedMaxOffset;
+    const bool raised = maximumData > previousMaxOffset;
+    // Only a write of new data brings sending to the limit, and that write
+    // reported the stream blocked; a stream that has sent nothing never was.
+    // A stream that has sent its FIN needs no more credit.
+    const auto nextOffsetToWrite = stream.nextOffsetToWrite();
+    const bool unblocks = raised && !stream.hasSentFIN() &&
+        nextOffsetToWrite > 0 && nextOffsetToWrite == previousMaxOffset;
     stream.flowControlState.peerAdvertisedMaxOffset = maximumData;
     if (raised) {
       // A repeated limit leaves the STREAM_DATA_BLOCKED sent for it
       // outstanding.
       stream.flowControlState.pendingBlockedFrame = false;
+    }
+    if (unblocks) {
+      notifySendFlowControlEvent(
+          stream.conn, false /* blocked */, stream.id, maximumData);
     }
     if (stream.flowControlState.peerAdvertisedMaxOffset >
         stream.writeBufferEndOffset()) {
@@ -616,7 +678,17 @@ void handleConnWindowUpdate(
     const MaxDataFrame& frame,
     [[maybe_unused]] PacketNum packetNum) {
   if (conn.flowControlState.peerAdvertisedMaxOffset <= frame.maximumData) {
+    // Only a write brings sending to the limit, and that write reported the
+    // connection blocked; a connection that has sent nothing never was.
+    const auto& state = conn.flowControlState;
+    const bool unblocks = frame.maximumData > state.peerAdvertisedMaxOffset &&
+        state.sumCurWriteOffset > 0 &&
+        state.sumCurWriteOffset >= state.peerAdvertisedMaxOffset;
     conn.flowControlState.peerAdvertisedMaxOffset = frame.maximumData;
+    if (unblocks) {
+      notifySendFlowControlEvent(
+          conn, false /* blocked */, std::nullopt, frame.maximumData);
+    }
     conn.streamManager->onMaxData();
     // Note: Connection window updates are redundant - MAX_DATA frames already
     // logged in packet events

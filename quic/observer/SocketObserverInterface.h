@@ -42,6 +42,7 @@ class SocketObserverInterface {
     packetsReceivedEvents = 11,
     l4sWeightUpdatedEvents = 12,
     pacingRateUpdatedEvents = 13,
+    sendFlowControlEvents = 16,
   };
   virtual ~SocketObserverInterface() = default;
 
@@ -458,6 +459,38 @@ class SocketObserverInterface {
   };
 
   /**
+   * Sending new data on a stream or on the connection reached the peer's flow
+   * control limit, or the peer raised a limit that sending had reached.
+   */
+  struct SendFlowControlEvent {
+    // The stream, or unset for the connection-level limit.
+    const Optional<StreamId> maybeStreamId;
+    // The peer's limit: the max offset that sending reached, or the new max
+    // offset that allows sending again.
+    const uint64_t peerMaxOffset;
+    // When the transport noticed the change.
+    const TimePoint time;
+
+    struct BuilderFields {
+      Optional<StreamId> maybeStreamId;
+      Optional<uint64_t> maybePeerMaxOffset;
+      Optional<TimePoint> maybeTime;
+      explicit BuilderFields() = default;
+    };
+
+    struct Builder : public BuilderFields {
+      Builder&& setStreamId(const StreamId streamIdIn);
+      Builder&& setPeerMaxOffset(const uint64_t peerMaxOffsetIn);
+      Builder&& setTime(const TimePoint timeIn);
+      SendFlowControlEvent build() &&;
+      explicit Builder() = default;
+    };
+
+    // Use builder to construct.
+    explicit SendFlowControlEvent(BuilderFields&& builderFields);
+  };
+
+  /**
    * Events.
    */
 
@@ -646,6 +679,34 @@ class SocketObserverInterface {
   virtual void pacingRateUpdated(
       QuicSocketLite* /* socket */,
       const PacingRateUpdateEvent& /* event */) noexcept {}
+
+  /**
+   * sendFlowControlBlocked() is invoked when a write of new data uses up the
+   * peer's flow control limit on a stream or on the connection, whether or
+   * not more data waits to be sent. Reported once per limit, and not for a
+   * stream that has sent its FIN or been reset.
+   *
+   * @param socket   Socket associated with the event
+   * @param event    Event with the stream (none for the connection) and the
+   *                 limit that sending reached
+   */
+  virtual void sendFlowControlBlocked(
+      QuicSocketLite* /* socket */,
+      const SendFlowControlEvent& /* event */) noexcept {}
+
+  /**
+   * sendFlowControlUnblocked() is invoked when the peer raises, with
+   * MAX_STREAM_DATA or MAX_DATA, a limit that sending had reached. Not
+   * reported for a stream that has since sent its FIN, which needs no more
+   * credit.
+   *
+   * @param socket   Socket associated with the event
+   * @param event    Event with the stream (none for the connection) and the
+   *                 new limit
+   */
+  virtual void sendFlowControlUnblocked(
+      QuicSocketLite* /* socket */,
+      const SendFlowControlEvent& /* event */) noexcept {}
 };
 
 } // namespace quic

@@ -13,6 +13,7 @@ mvfst_add_library(mvfst_flowcontrol_flow_control
     mvfst_constants
     mvfst_exception
     mvfst_logging_oops_logger
+    mvfst_observer_socket_observer_macros
     mvfst_state_connection_oops_fields
     fmt::fmt
   EXPORTED_DEPS

@@ -12,6 +12,7 @@ quic_add_test(TARGET QuicFlowControlTest
   QuicFlowControlTest.cpp
   DEPENDS
   Folly::folly
+  mvfst_api_test_mocks
   mvfst_client_client
   mvfst_flowcontrol_flow_control
   mvfst_test_utils

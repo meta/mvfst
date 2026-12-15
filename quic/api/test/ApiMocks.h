@@ -284,6 +284,16 @@ class MockLegacyObserver : public LegacyObserver {
       l4sWeightUpdated,
       (QuicSocketLite*, const L4sWeightUpdateEvent&),
       (noexcept));
+  MOCK_METHOD(
+      (void),
+      sendFlowControlBlocked,
+      (QuicSocketLite*, const SendFlowControlEvent&),
+      (noexcept));
+  MOCK_METHOD(
+      (void),
+      sendFlowControlUnblocked,
+      (QuicSocketLite*, const SendFlowControlEvent&),
+      (noexcept));
 
   static auto getLossPacketNum(PacketNum packetNum) {
     return testing::Field(

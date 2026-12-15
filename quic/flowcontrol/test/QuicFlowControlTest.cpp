@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <quic/api/test/ApiMocks.h>
+#include <quic/api/test/MockQuicSocket.h>
 #include <quic/client/state/ClientStateMachine.h>
 #include <quic/common/test/TestUtils.h>
 #include <quic/flowcontrol/QuicFlowController.h>
@@ -1416,6 +1418,225 @@ TEST_F(QuicFlowControlTest, HandleStreamWindowUpdate) {
 
   EXPECT_NO_THROW(handleStreamWindowUpdate(stream, 200, 3));
   EXPECT_EQ(stream.flowControlState.peerAdvertisedMaxOffset, 300);
+}
+
+namespace {
+
+using SendFlowControlEvent = SocketObserverInterface::SendFlowControlEvent;
+
+auto sendFlowControlEventIs(
+    const Optional<StreamId>& maybeStreamId,
+    uint64_t peerMaxOffset) {
+  return AllOf(
+      Field(&SendFlowControlEvent::maybeStreamId, Eq(maybeStreamId)),
+      Field(&SendFlowControlEvent::peerMaxOffset, peerMaxOffset));
+}
+
+} // namespace
+
+TEST_F(QuicFlowControlTest, SendFlowControlEventsForStream) {
+  MockQuicSocket socket;
+  const auto observerContainer =
+      std::make_shared<SocketObserverContainer>(&socket);
+  conn_.observerContainer = observerContainer;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::sendFlowControlEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  observerContainer->addObserver(observer.get());
+
+  StreamId id = 3;
+  QuicStreamState stream(id, conn_);
+  stream.flowControlState.peerAdvertisedMaxOffset = 300;
+  conn_.flowControlState.peerAdvertisedMaxOffset = 1000;
+  conn_.flowControlState.sumCurStreamBufferLen = 600;
+
+  // A write that stops short of the limit reports nothing; the one that uses
+  // it up reports the stream blocked at that limit, once.
+  EXPECT_CALL(*observer, sendFlowControlBlocked(_, _)).Times(0);
+  stream.currentWriteOffset = 200;
+  ASSERT_FALSE(updateFlowControlOnWriteToSocket(stream, 200).hasError());
+  Mock::VerifyAndClearExpectations(observer.get());
+  EXPECT_CALL(
+      *observer, sendFlowControlBlocked(_, sendFlowControlEventIs(id, 300)));
+  stream.currentWriteOffset = 300;
+  ASSERT_FALSE(updateFlowControlOnWriteToSocket(stream, 100).hasError());
+  Mock::VerifyAndClearExpectations(observer.get());
+
+  // Raising the limit reports the new limit once.
+  EXPECT_CALL(
+      *observer, sendFlowControlUnblocked(_, sendFlowControlEventIs(id, 500)));
+  handleStreamWindowUpdate(stream, 500, 2);
+  handleStreamWindowUpdate(stream, 600, 3);
+  Mock::VerifyAndClearExpectations(observer.get());
+
+  // A write that sends the FIN at the limit is not blocked.
+  EXPECT_CALL(*observer, sendFlowControlBlocked(_, _)).Times(0);
+  stream.finalWriteOffset = 600;
+  stream.currentWriteOffset = 601;
+  ASSERT_FALSE(updateFlowControlOnWriteToSocket(stream, 300).hasError());
+
+  observerContainer->removeObserver(observer.get());
+}
+
+TEST_F(QuicFlowControlTest, StreamBlockedByWriteThatLeavesNothingPending) {
+  MockQuicSocket socket;
+  const auto observerContainer =
+      std::make_shared<SocketObserverContainer>(&socket);
+  conn_.observerContainer = observerContainer;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::sendFlowControlEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  observerContainer->addObserver(observer.get());
+
+  // As when the application writes no more than the stream's limit: the write
+  // uses it up with nothing left to send, so without
+  // useNewStreamBlockedCondition no STREAM_DATA_BLOCKED is queued.
+  StreamId id = 3;
+  QuicStreamState stream(id, conn_);
+  ASSERT_FALSE(stream.conn.transportSettings.useNewStreamBlockedCondition);
+  stream.flowControlState.peerAdvertisedMaxOffset = 300;
+  conn_.flowControlState.peerAdvertisedMaxOffset = 1000;
+  conn_.flowControlState.sumCurStreamBufferLen = 300;
+
+  InSequence sequence;
+  EXPECT_CALL(
+      *observer, sendFlowControlBlocked(_, sendFlowControlEventIs(id, 300)));
+  EXPECT_CALL(
+      *observer, sendFlowControlUnblocked(_, sendFlowControlEventIs(id, 500)));
+  stream.currentWriteOffset = 300;
+  ASSERT_FALSE(updateFlowControlOnWriteToSocket(stream, 300).hasError());
+  maybeWriteBlockAfterSocketWrite(stream);
+  EXPECT_EQ(stream.pendingWriteBytes(), 0);
+  EXPECT_FALSE(stream.flowControlState.pendingBlockedFrame);
+
+  // A duplicate update that does not raise the limit reports nothing; the
+  // raise after it reports the unblock.
+  handleStreamWindowUpdate(stream, 300, 1);
+  handleStreamWindowUpdate(stream, 500, 2);
+
+  observerContainer->removeObserver(observer.get());
+}
+
+TEST_F(QuicFlowControlTest, NoSendFlowControlBlockedForResetStream) {
+  MockQuicSocket socket;
+  const auto observerContainer =
+      std::make_shared<SocketObserverContainer>(&socket);
+  conn_.observerContainer = observerContainer;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::sendFlowControlEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  observerContainer->addObserver(observer.get());
+  EXPECT_CALL(*observer, sendFlowControlBlocked(_, _)).Times(0);
+
+  // A reset stream ignores the peer's later limits, so its reliable bytes
+  // using up the limit report nothing.
+  QuicStreamState stream(3, conn_);
+  stream.sendState = StreamSendState::ResetSent;
+  stream.flowControlState.peerAdvertisedMaxOffset = 100;
+  stream.currentWriteOffset = 100;
+  conn_.flowControlState.peerAdvertisedMaxOffset = 1000;
+  conn_.flowControlState.sumCurStreamBufferLen = 100;
+  ASSERT_FALSE(updateFlowControlOnWriteToSocket(stream, 100).hasError());
+
+  observerContainer->removeObserver(observer.get());
+}
+
+TEST_F(QuicFlowControlTest, NoSendFlowControlEventsWithoutSubscription) {
+  MockQuicSocket socket;
+  const auto observerContainer =
+      std::make_shared<SocketObserverContainer>(&socket);
+  conn_.observerContainer = observerContainer;
+  // Subscribed to another event only, as an observer that needs no
+  // flow-control events would be.
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::acksProcessedEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  observerContainer->addObserver(observer.get());
+  EXPECT_FALSE(observerContainer->hasObserversForEvent<
+               SocketObserverInterface::Events::sendFlowControlEvents>());
+  EXPECT_CALL(*observer, sendFlowControlBlocked(_, _)).Times(0);
+  EXPECT_CALL(*observer, sendFlowControlUnblocked(_, _)).Times(0);
+
+  // The stream and the connection use up their limits and are raised again.
+  QuicStreamState stream(3, conn_);
+  stream.flowControlState.peerAdvertisedMaxOffset = 100;
+  stream.currentWriteOffset = 100;
+  conn_.flowControlState.peerAdvertisedMaxOffset = 100;
+  conn_.flowControlState.sumCurWriteOffset = 0;
+  conn_.flowControlState.sumCurStreamBufferLen = 100;
+  ASSERT_FALSE(updateFlowControlOnWriteToSocket(stream, 100).hasError());
+  handleStreamWindowUpdate(stream, 200, 1);
+  handleConnWindowUpdate(conn_, MaxDataFrame(200), 1);
+
+  observerContainer->removeObserver(observer.get());
+}
+
+TEST_F(QuicFlowControlTest, NoSendFlowControlUnblockedWithoutBlocked) {
+  MockQuicSocket socket;
+  const auto observerContainer =
+      std::make_shared<SocketObserverContainer>(&socket);
+  conn_.observerContainer = observerContainer;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::sendFlowControlEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  observerContainer->addObserver(observer.get());
+  EXPECT_CALL(*observer, sendFlowControlBlocked(_, _)).Times(0);
+  EXPECT_CALL(*observer, sendFlowControlUnblocked(_, _)).Times(0);
+
+  // A stream that used up its limit with its FIN was never blocked, so
+  // raising the limit reports nothing.
+  QuicStreamState finishedStream(3, conn_);
+  finishedStream.flowControlState.peerAdvertisedMaxOffset = 300;
+  finishedStream.finalWriteOffset = 300;
+  finishedStream.currentWriteOffset = 301;
+  conn_.flowControlState.peerAdvertisedMaxOffset = 1000;
+  conn_.flowControlState.sumCurStreamBufferLen = 300;
+  ASSERT_FALSE(
+      updateFlowControlOnWriteToSocket(finishedStream, 300).hasError());
+  handleStreamWindowUpdate(finishedStream, 500, 1);
+
+  // Nor were a stream and a connection that started with a zero window and
+  // have sent nothing.
+  QuicStreamState idleStream(7, conn_);
+  idleStream.flowControlState.peerAdvertisedMaxOffset = 0;
+  handleStreamWindowUpdate(idleStream, 100, 2);
+  conn_.flowControlState.peerAdvertisedMaxOffset = 0;
+  conn_.flowControlState.sumCurWriteOffset = 0;
+  handleConnWindowUpdate(conn_, MaxDataFrame(100), 3);
+
+  observerContainer->removeObserver(observer.get());
+}
+
+TEST_F(QuicFlowControlTest, SendFlowControlEventsForConnection) {
+  MockQuicSocket socket;
+  const auto observerContainer =
+      std::make_shared<SocketObserverContainer>(&socket);
+  conn_.observerContainer = observerContainer;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::sendFlowControlEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  observerContainer->addObserver(observer.get());
+
+  QuicStreamState stream(3, conn_);
+  stream.flowControlState.peerAdvertisedMaxOffset = 1000;
+  stream.currentWriteOffset = 100;
+  conn_.flowControlState.peerAdvertisedMaxOffset = 300;
+  conn_.flowControlState.sumCurWriteOffset = 200;
+  conn_.flowControlState.sumCurStreamBufferLen = 100;
+
+  EXPECT_CALL(
+      *observer,
+      sendFlowControlBlocked(_, sendFlowControlEventIs(std::nullopt, 300)));
+  ASSERT_FALSE(updateFlowControlOnWriteToSocket(stream, 100).hasError());
+  Mock::VerifyAndClearExpectations(observer.get());
+
+  EXPECT_CALL(
+      *observer,
+      sendFlowControlUnblocked(_, sendFlowControlEventIs(std::nullopt, 400)));
+  handleConnWindowUpdate(conn_, MaxDataFrame(400), 1);
+  handleConnWindowUpdate(conn_, MaxDataFrame(500), 2);
+
+  observerContainer->removeObserver(observer.get());
 }
 
 TEST_F(QuicFlowControlTest, HandleConnWindowUpdate) {
