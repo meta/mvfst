@@ -61,6 +61,7 @@ use mvfstr_crypto::SlotId;
 use mvfstr_crypto::TAG_LEN;
 use mvfstr_crypto::TOKEN_SALT_LEN;
 use mvfstr_tls::TlsError;
+use mvfstr_tls::TlsFailure;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Frame;
 use mvfstr_wire::Header;
@@ -724,8 +725,8 @@ pub struct CidTaken {
 /// Why [`Endpoint::accept`] failed. The Initial is dropped.
 #[derive(Debug)]
 pub enum AcceptError {
-    /// rustls refused to create the server session.
-    Tls(rustls::Error),
+    /// TLS refused to create the server session.
+    Tls(TlsFailure),
     /// A connection ID of the Initial is already routed to another connection.
     CidInUse(ConnectionId),
     /// The endpoint did not find an unused connection ID of the configured length: with
@@ -752,8 +753,8 @@ impl std::error::Error for AcceptError {}
 /// Why [`Endpoint::connect`] failed. The endpoint did not create a connection.
 #[derive(Debug)]
 pub enum ConnectError {
-    /// rustls refused to create the client session.
-    Tls(rustls::Error),
+    /// TLS refused to create the client session.
+    Tls(TlsFailure),
     /// The remote address is unspecified or has port 0.
     InvalidRemoteAddress(SocketAddr),
     /// The endpoint did not find an unused connection ID of the configured length: with
@@ -1880,7 +1881,7 @@ impl<P: Prioritizer> Endpoint<P> {
             }),
         };
         let mut conn = Connection::server(setup, tls, without_alpn.cloned())
-            .map_err(|e| AcceptError::Tls(rustls_error(e)))?;
+            .map_err(|e| AcceptError::Tls(tls_failure(e)))?;
         let meta = incoming.meta;
         let mut datagram = incoming.datagram;
         // No mask can be set before the connection exists, so the first datagram writes no record.
@@ -1980,7 +1981,7 @@ impl<P: Prioritizer> Endpoint<P> {
             tokens: None,
         };
         let conn = Connection::client(setup, config.tls(), server_name)
-            .map_err(|e| ConnectError::Tls(rustls_error(e)))?;
+            .map_err(|e| ConnectError::Tls(tls_failure(e)))?;
         let routed = self.insert_route(local_cid, key);
         debug_assert!(routed, "fresh_cid checked the ID unrouted");
         self.counters.count_draws(draws);
@@ -2250,8 +2251,8 @@ fn version_negotiation(
     })
 }
 
-/// Returns the rustls error behind a failure to create a TLS session.
-fn rustls_error(error: TlsError) -> rustls::Error {
+/// Returns what went wrong in a failure to create a TLS session.
+fn tls_failure(error: TlsError) -> TlsFailure {
     match error {
         TlsError::Config(error) | TlsError::Alert { error, .. } | TlsError::Failed(error) => error,
         TlsError::UnsupportedVersion(_)
@@ -2262,7 +2263,7 @@ fn rustls_error(error: TlsError) -> rustls::Error {
         | TlsError::HostAlert(_)
         | TlsError::NotPending
         | TlsError::InvalidStep
-        | TlsError::UnsupportedKeys(_) => rustls::Error::General(error.to_string()),
+        | TlsError::UnsupportedKeys(_) => TlsFailure::General(error.to_string()),
     }
 }
 

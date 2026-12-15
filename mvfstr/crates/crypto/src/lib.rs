@@ -11,8 +11,9 @@
 //! two ([`initial_keys`]), computes Retry integrity tags with the key mvfst picks for each version
 //! ([`retry_integrity_tag`]), seals and opens address validation tokens as mvfst's servers do
 //! ([`TokenKey`]), and implements AES-128-GCM,
-//! AES-256-GCM and ChaCha20-Poly1305 packet and header protection as rustls `PacketKey`s and
-//! `HeaderProtectionKey`s, with the usage limits of RFC 9001 on every packet key.
+//! AES-256-GCM and ChaCha20-Poly1305 packet and header protection as [`PacketKey`]s and
+//! [`HeaderProtectionKey`]s that implement rustls's traits of the same names too, with the usage
+//! limits of RFC 9001 on every packet key.
 //! [`QuicAlgorithm`] is the `rustls::quic::Algorithm` through which rustls's TLS 1.3 key schedule
 //! builds every Handshake, 1-RTT and key-update key as an mvfstr key; [`with_quic_suites`]
 //! rewrites a caller's `CryptoProvider` to suites that carry it. [`KeySet`] holds the keys of one
@@ -72,7 +73,9 @@ pub use algorithm::MAX_KEY_LEN;
 pub use algorithm::QuicAlgorithm;
 pub use backend::default_provider;
 pub use header::AeadHeaderKey;
+pub use header::HeaderKeyError;
 pub use header::HeaderProtectionError;
+pub use header::HeaderProtectionKey;
 pub use header::MASK_LEN;
 pub use header::SAMPLE_LEN;
 pub use header::protect_header;
@@ -96,7 +99,10 @@ pub use keys::PacketKeys;
 pub use keys::UnsupportedKeyError;
 pub use packet::AeadPacketKey;
 pub use packet::NONCE_LEN;
+pub use packet::PacketKey;
+pub use packet::PacketKeyError;
 pub use packet::TAG_LEN;
+pub use packet::Tag;
 pub use retry::RETRY_TAG_LEN;
 pub use retry::retry_integrity_tag;
 pub use retry::verify_retry_integrity;

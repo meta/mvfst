@@ -19,6 +19,24 @@ Notable changes to mvfstr are recorded here. The format follows
   reports early data accepted after the server's transport parameters, fails
   with `TlsError::InvalidStep`.
 
+### Changed
+
+- mvfstr-crypto has its own `PacketKey` and `HeaderProtectionKey` traits, with
+  `Tag`, `PacketKeyError` and `HeaderKeyError`, in place of rustls's.
+  `PacketKeys::new` and `with_shared_header` take them, `PacketKeys::packet`
+  and `header` return keys that implement them, and `protect_header` and
+  `unprotect_header` take any key that implements mvfstr's trait. mvfstr's keys
+  still implement rustls's traits, and `PacketKeys::from_rustls` still takes
+  rustls's keys.
+- mvfstr-tls reports failures in `TlsError::Config`, `TlsError::Alert` and
+  `TlsError::Failed` with its own `TlsFailure`, `AlertDescription`,
+  `HandshakeType` and `PeerMisbehaved`, in place of rustls's. Their text is
+  rustls's for the same failure, and a failure rustls reported is
+  `TlsFailure::Rustls`.
+- mvfstr-proto's `ConnectError::Tls`, `AcceptError::Tls` and
+  `Connection::local_tls_error` carry a `TlsFailure`, which mvfstr-proto
+  re-exports.
+
 ## 0.1.0
 
 The first public version of mvfstr:

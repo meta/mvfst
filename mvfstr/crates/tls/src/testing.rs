@@ -410,6 +410,7 @@ pub(crate) mod fixtures {
     use std::time::Duration;
 
     use mvfstr_crypto::KeySet;
+    use mvfstr_crypto::PacketKey;
     use mvfstr_crypto::PacketKeys;
     use mvfstr_crypto::protect_header;
     use mvfstr_wire::Side;

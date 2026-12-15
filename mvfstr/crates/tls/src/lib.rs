@@ -9,8 +9,9 @@
 //!
 //! [`TlsSession`] runs one handshake in either role: it takes and yields CRYPTO bytes per
 //! encryption [`Level`], reports key changes as mvfstr [`KeyChange`]s, exposes the peer's
-//! transport parameters and the negotiated ALPN, and maps TLS alerts to CRYPTO_ERROR codes. A
-//! session on rustls runs only the TLS 1.3 state machine, through `rustls::quic`, as RFC 9001
+//! transport parameters and the negotiated ALPN, and maps TLS alerts to CRYPTO_ERROR codes. Its
+//! failures carry the crate's own [`AlertDescription`]s and [`TlsFailure`]s, which read as rustls's
+//! do. A session on rustls runs only the TLS 1.3 state machine, through `rustls::quic`, as RFC 9001
 //! describes. An External session hands out [`TlsInput`]s for a [`TlsHost`] and applies the
 //! [`TlsStep`]s the host returns, which carry raw traffic secrets; [`testing::RustlsHost`] is a
 //! host on rustls for tests.
@@ -27,6 +28,7 @@
 pub mod app_token;
 mod config;
 mod external;
+mod failure;
 mod session;
 pub mod testing;
 mod time;
@@ -53,6 +55,10 @@ pub use external::TlsInput;
 pub use external::TlsPoll;
 pub use external::TlsStep;
 pub use external::TlsSuite;
+pub use failure::AlertDescription;
+pub use failure::HandshakeType;
+pub use failure::PeerMisbehaved;
+pub use failure::TlsFailure;
 pub use session::CryptoOutput;
 pub use session::KeyChange;
 pub use session::Level;

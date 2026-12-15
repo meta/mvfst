@@ -116,6 +116,7 @@ pub fn initial_keys(
 mod tests {
     use super::*;
     use crate::header::unprotect_header;
+    use crate::packet::PacketKey;
     use crate::seal::InlineSealer;
     use crate::seal::SealJob;
     use crate::seal::Sealer;

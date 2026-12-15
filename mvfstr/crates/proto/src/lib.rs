@@ -146,6 +146,7 @@ pub use mvfstr_crypto::SealJob;
 pub use mvfstr_crypto::Sealer;
 pub use mvfstr_crypto::SlotId;
 pub use mvfstr_tls::TlsConnId;
+pub use mvfstr_tls::TlsFailure;
 pub use mvfstr_tls::TlsHost;
 pub use mvfstr_tls::TlsInput;
 pub use mvfstr_tls::TlsPoll;

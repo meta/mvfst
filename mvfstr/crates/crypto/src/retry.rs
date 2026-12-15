@@ -9,10 +9,10 @@
 
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Version;
-use rustls::quic::PacketKey;
 
 use crate::algorithm::AES_128_GCM;
 use crate::packet::AeadPacketKey;
+use crate::packet::PacketKey;
 
 /// The length of a Retry Integrity Tag.
 pub const RETRY_TAG_LEN: usize = 16;

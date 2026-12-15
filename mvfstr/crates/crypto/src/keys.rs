@@ -10,20 +10,22 @@
 use std::fmt;
 use std::sync::Arc;
 
-use rustls::quic::HeaderProtectionKey;
-use rustls::quic::PacketKey;
+use rustls::quic;
 
 use crate::algorithm::MAX_KEY_LEN;
 use crate::algorithm::QuicAlgorithm;
 use crate::header::AeadHeaderKey;
+use crate::header::HeaderProtectionKey;
 use crate::header::SAMPLE_LEN;
 use crate::hkdf::LabelExpander;
 use crate::hkdf::SHA256_LEN;
 use crate::packet::AeadPacketKey;
 use crate::packet::NONCE_LEN;
+use crate::packet::PacketKey;
 use crate::packet::TAG_LEN;
 use crate::secrets::SecretHash;
 use crate::secrets::TrafficSecret;
+use crate::suite::MvfstrKey;
 
 /// The AEAD key, IV and header-protection key derived from one traffic secret with the labels
 /// "quic key", "quic iv" and "quic hp" (RFC 9001).
@@ -120,8 +122,10 @@ impl std::error::Error for UnsupportedKeyError {}
 /// Sealing and header protection use the 16-byte tag and sample of every QUIC v1 cipher suite, not
 /// the lengths the keys report; [`from_rustls`](Self::from_rustls) refuses keys that report others.
 pub struct PacketKeys {
-    packet: Box<dyn PacketKey>,
-    header: Arc<dyn HeaderProtectionKey>,
+    // Held as rustls keys, which mvfstr's keys are too, so that a key rustls built is held as it
+    // came, without another allocation or dynamic call.
+    packet: Box<dyn quic::PacketKey>,
+    header: Arc<dyn quic::HeaderProtectionKey>,
 }
 
 impl PacketKeys {
@@ -136,7 +140,10 @@ impl PacketKeys {
         packet: Box<dyn PacketKey>,
         header: Arc<dyn HeaderProtectionKey>,
     ) -> PacketKeys {
-        PacketKeys { packet, header }
+        PacketKeys {
+            packet: Box::new(MvfstrKey(packet)),
+            header: Arc::new(MvfstrKey(header)),
+        }
     }
 
     /// Derives the keys of `alg` from a SHA-256 traffic secret with HKDF-SHA256 (RFC 9001).
@@ -154,10 +161,10 @@ impl PacketKeys {
         // `KeyMaterial` holds keys of exactly `alg`'s length.
         let header =
             AeadHeaderKey::new(alg, material.hp()).expect("derived key has the algorithm's length");
-        let keys = PacketKeys::with_shared_header(
-            Box::new(aead_packet_key(alg, material)),
-            Arc::new(header),
-        );
+        let keys = PacketKeys {
+            packet: Box::new(aead_packet_key(alg, material)),
+            header: Arc::new(header),
+        };
         debug_assert!(
             keys.has_quic_lengths(),
             "derived keys use 16-byte tags and samples"
@@ -171,7 +178,10 @@ impl PacketKeys {
     pub fn from_rustls(
         keys: rustls::quic::DirectionalKeys,
     ) -> Result<PacketKeys, UnsupportedKeyError> {
-        let keys = PacketKeys::new(keys.packet, keys.header);
+        let keys = PacketKeys {
+            packet: keys.packet,
+            header: Arc::from(keys.header),
+        };
         if !keys.has_quic_lengths() {
             return Err(UnsupportedKeyError);
         }
@@ -185,12 +195,12 @@ impl PacketKeys {
     }
 
     /// Returns the AEAD packet key.
-    pub fn packet(&self) -> &dyn PacketKey {
+    pub fn packet(&self) -> &(impl PacketKey + ?Sized) {
         &*self.packet
     }
 
     /// Returns the header-protection key.
-    pub fn header(&self) -> &dyn HeaderProtectionKey {
+    pub fn header(&self) -> &(impl HeaderProtectionKey + ?Sized) {
         &*self.header
     }
 
@@ -274,8 +284,8 @@ pub struct KeyUpdater {
     // Boxed because the secrets are about 200 bytes and every key change from TLS would otherwise
     // be as large as the 1-RTT one, which carries the updater.
     secrets: Box<UpdateSecrets>,
-    local_header: Arc<dyn HeaderProtectionKey>,
-    remote_header: Arc<dyn HeaderProtectionKey>,
+    local_header: Arc<dyn quic::HeaderProtectionKey>,
+    remote_header: Arc<dyn quic::HeaderProtectionKey>,
 }
 
 /// The secrets a [`KeyUpdater`] advances.
@@ -364,15 +374,21 @@ impl KeyUpdater {
 }
 
 /// Builds the packet key of a later key phase from its raw traffic secret.
-fn update_packet_key(alg: &QuicAlgorithm, secret: &TrafficSecret) -> Box<dyn PacketKey> {
+fn update_packet_key(alg: &QuicAlgorithm, secret: &TrafficSecret) -> Box<dyn quic::PacketKey> {
     let labels = LabelExpander::new(secret.hash(), secret.as_bytes());
     let material = KeyMaterial::expand_packet(alg, &labels);
     Box::new(aead_packet_key(alg, &material))
 }
 
 /// Pairs the packet key of a later key phase with the header-protection key of the first.
-fn updated_keys(packet: Box<dyn PacketKey>, header: &Arc<dyn HeaderProtectionKey>) -> PacketKeys {
-    let keys = PacketKeys::with_shared_header(packet, header.clone());
+fn updated_keys(
+    packet: Box<dyn quic::PacketKey>,
+    header: &Arc<dyn quic::HeaderProtectionKey>,
+) -> PacketKeys {
+    let keys = PacketKeys {
+        packet,
+        header: header.clone(),
+    };
     debug_assert!(
         keys.has_quic_lengths(),
         "a key update keeps the 16-byte tag and sample of the first 1-RTT keys"
@@ -467,11 +483,11 @@ mod tests {
     /// A packet key that reports `tag_len` as its tag length and otherwise seals and opens as
     /// `inner` does.
     struct TagLenDouble {
-        inner: Box<dyn PacketKey>,
+        inner: Box<dyn quic::PacketKey>,
         tag_len: usize,
     }
 
-    impl PacketKey for TagLenDouble {
+    impl quic::PacketKey for TagLenDouble {
         fn encrypt_in_place(
             &self,
             packet_number: u64,
@@ -506,11 +522,11 @@ mod tests {
     /// A header-protection key that reports `sample_len` as its sample length and otherwise masks
     /// as `inner` does.
     struct SampleLenDouble {
-        inner: Box<dyn HeaderProtectionKey>,
+        inner: Box<dyn quic::HeaderProtectionKey>,
         sample_len: usize,
     }
 
-    impl HeaderProtectionKey for SampleLenDouble {
+    impl quic::HeaderProtectionKey for SampleLenDouble {
         fn encrypt_in_place(
             &self,
             sample: &[u8],

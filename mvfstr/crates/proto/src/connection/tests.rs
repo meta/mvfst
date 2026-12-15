@@ -17,6 +17,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
+use mvfstr_crypto::PacketKey;
 use mvfstr_crypto::PacketKeys;
 use mvfstr_crypto::TAG_LEN;
 use mvfstr_crypto::unprotect_header;

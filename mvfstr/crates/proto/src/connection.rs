@@ -102,6 +102,7 @@ use mvfstr_crypto::PacketKeys;
 use mvfstr_crypto::Sealer;
 use mvfstr_tls::Level;
 use mvfstr_tls::TlsError;
+use mvfstr_tls::TlsFailure;
 use mvfstr_tls::TlsInput;
 use mvfstr_tls::TlsSession;
 use mvfstr_tls::TlsStep;
@@ -544,8 +545,8 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     /// The low 32 bits of the datagram drop totals `gather_counters` last folded into `counters`.
     /// Fewer than 2^32 drops come between two folds, so a wrapping difference is exact.
     dgram_dropped_seen: (u32, u32),
-    /// The rustls error behind a local TLS failure.
-    local_tls_error: Option<Box<rustls::Error>>,
+    /// What went wrong in a local TLS failure.
+    local_tls_error: Option<Box<TlsFailure>>,
     /// The Retry a client followed.
     retry: Option<Box<RetryState>>,
     /// What a server issues its NEW_TOKEN token with once its handshake is done.
@@ -1334,9 +1335,9 @@ impl<P: Prioritizer> Connection<P> {
         self.sources.streams.poll_acked()
     }
 
-    /// Returns the rustls error behind the TLS failure that closed this connection, if one did
-    /// here; if TLS raised an alert, the CONNECTION_CLOSE carried it as CRYPTO_ERROR (RFC 9001).
-    pub fn local_tls_error(&self) -> Option<&rustls::Error> {
+    /// Returns what went wrong in the TLS failure that closed this connection, if one did here; if
+    /// TLS raised an alert, the CONNECTION_CLOSE carried it as CRYPTO_ERROR (RFC 9001).
+    pub fn local_tls_error(&self) -> Option<&TlsFailure> {
         self.local_tls_error.as_deref()
     }
 

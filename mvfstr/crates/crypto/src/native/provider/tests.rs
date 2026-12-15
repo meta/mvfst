@@ -32,11 +32,11 @@ use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::pki_types::ServerName;
 use rustls::pki_types::UnixTime;
 use rustls::quic;
-use rustls::quic::PacketKey;
 
 use super::*;
 use crate::KeySet;
 use crate::KeyUpdater;
+use crate::PacketKey;
 use crate::testcerts::KeyType;
 use crate::testcerts::self_signed;
 
@@ -338,7 +338,7 @@ impl QuicPeer {
 }
 
 /// Seals a packet with `tx` and opens it with `rx`.
-fn seal_open(tx: &dyn PacketKey, rx: &dyn PacketKey, packet_number: u64) {
+fn seal_open(tx: &(impl PacketKey + ?Sized), rx: &(impl PacketKey + ?Sized), packet_number: u64) {
     let header = [0x41, 0x01, 0x02, 0x03];
     let mut packet = b"a 1-RTT packet".to_vec();
     let tag = tx

@@ -18,6 +18,7 @@ use crate::header::SAMPLE_LEN;
 use crate::header::protect_header;
 // Also exported from this module, beside the `SealJob` that holds it.
 pub use crate::keys::PacketKeys;
+use crate::packet::PacketKey;
 use crate::packet::TAG_LEN;
 
 /// A datagram slot in a transmit backend's buffer pool, stable until the backend sends or
@@ -105,15 +106,16 @@ impl Sealer for InlineSealer {
 
 #[cfg(test)]
 mod tests {
-    use rustls::quic::HeaderProtectionKey;
-    use rustls::quic::PacketKey;
-
     use super::*;
     use crate::algorithm::AES_128_GCM;
     use crate::header::AeadHeaderKey;
+    use crate::header::HeaderKeyError;
+    use crate::header::HeaderProtectionKey;
     use crate::header::unprotect_header;
     use crate::keys::KeyMaterial;
     use crate::packet::AeadPacketKey;
+    use crate::packet::PacketKeyError;
+    use crate::packet::Tag;
     use crate::testdata::A2_CRYPTO;
     use crate::testdata::A2_HEADER;
     use crate::testdata::A2_PACKET;
@@ -210,7 +212,7 @@ mod tests {
             packet_number: u64,
             header: &[u8],
             payload: &mut [u8],
-        ) -> Result<rustls::quic::Tag, rustls::Error> {
+        ) -> Result<Tag, PacketKeyError> {
             self.0.encrypt_in_place(packet_number, header, payload)
         }
 
@@ -219,7 +221,7 @@ mod tests {
             packet_number: u64,
             header: &[u8],
             payload: &'a mut [u8],
-        ) -> Result<&'a [u8], rustls::Error> {
+        ) -> Result<&'a [u8], PacketKeyError> {
             self.0.decrypt_in_place(packet_number, header, payload)
         }
 
@@ -242,7 +244,7 @@ mod tests {
             sample: &[u8],
             first: &mut u8,
             packet_number: &mut [u8],
-        ) -> Result<(), rustls::Error> {
+        ) -> Result<(), HeaderKeyError> {
             self.0.encrypt_in_place(sample, first, packet_number)
         }
 
@@ -251,7 +253,7 @@ mod tests {
             sample: &[u8],
             first: &mut u8,
             packet_number: &mut [u8],
-        ) -> Result<(), rustls::Error> {
+        ) -> Result<(), HeaderKeyError> {
             self.0.decrypt_in_place(sample, first, packet_number)
         }
 

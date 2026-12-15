@@ -9,9 +9,6 @@
 
 use std::fmt;
 
-use rustls::quic::PacketKey;
-use rustls::quic::Tag;
-
 use crate::algorithm::KeyLengthError;
 use crate::algorithm::QuicAlgorithm;
 use crate::backend::aead;
@@ -21,6 +18,74 @@ pub const NONCE_LEN: usize = 12;
 
 /// The AEAD tag length of every QUIC AEAD.
 pub const TAG_LEN: usize = 16;
+
+/// The packet protection of one key generation in one direction (RFC 9001): it seals and opens
+/// packet payloads in place, with the packet header as associated data.
+pub trait PacketKey: Send + Sync {
+    /// Seals `payload` in place as packet `packet_number` under `header`, and returns the tag
+    /// that follows it.
+    fn encrypt_in_place(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<Tag, PacketKeyError>;
+
+    /// Opens `payload`, ciphertext and tag, in place as packet `packet_number` under `header`,
+    /// and returns the plaintext at its start.
+    fn decrypt_in_place<'a>(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        payload: &'a mut [u8],
+    ) -> Result<&'a [u8], PacketKeyError>;
+
+    /// Returns the tag length.
+    fn tag_len(&self) -> usize;
+
+    /// Returns the number of packets the key may seal (RFC 9001).
+    fn confidentiality_limit(&self) -> u64;
+
+    /// Returns the number of packets that may fail to open in the connection (RFC 9001).
+    fn integrity_limit(&self) -> u64;
+}
+
+/// The AEAD tag of a sealed packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tag([u8; TAG_LEN]);
+
+impl From<[u8; TAG_LEN]> for Tag {
+    fn from(bytes: [u8; TAG_LEN]) -> Self {
+        Tag(bytes)
+    }
+}
+
+impl AsRef<[u8]> for Tag {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Why a [`PacketKey`] did not seal or open a packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketKeyError {
+    /// The payload could not be sealed.
+    Encrypt,
+    /// The payload did not open: it was not sealed with this key under this header and packet
+    /// number.
+    Decrypt,
+}
+
+impl fmt::Display for PacketKeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Encrypt => "the packet could not be sealed",
+            Self::Decrypt => "the packet did not open",
+        })
+    }
+}
+
+impl std::error::Error for PacketKeyError {}
 
 /// A packet-protection key: the AEAD key and IV of one key generation in one direction, with
 /// the algorithm's usage limits.
@@ -68,13 +133,15 @@ impl PacketKey for AeadPacketKey {
         packet_number: u64,
         header: &[u8],
         payload: &mut [u8],
-    ) -> Result<Tag, rustls::Error> {
+    ) -> Result<Tag, PacketKeyError> {
         let tag = self
             .key
             .seal_in_place_separate_tag(self.nonce(packet_number), aead::Aad::from(header), payload)
-            .map_err(|_| rustls::Error::EncryptError)?;
-        // Every QUIC AEAD has a 16-byte tag, the length `Tag::from` requires.
-        Ok(Tag::from(tag.as_ref()))
+            .map_err(|_| PacketKeyError::Encrypt)?;
+        let mut bytes = [0; TAG_LEN];
+        // Every QUIC AEAD has a 16-byte tag.
+        bytes.copy_from_slice(tag.as_ref());
+        Ok(Tag(bytes))
     }
 
     fn decrypt_in_place<'a>(
@@ -82,11 +149,11 @@ impl PacketKey for AeadPacketKey {
         packet_number: u64,
         header: &[u8],
         payload: &'a mut [u8],
-    ) -> Result<&'a [u8], rustls::Error> {
+    ) -> Result<&'a [u8], PacketKeyError> {
         let plain = self
             .key
             .open_in_place(self.nonce(packet_number), aead::Aad::from(header), payload)
-            .map_err(|_| rustls::Error::DecryptError)?;
+            .map_err(|_| PacketKeyError::Decrypt)?;
         Ok(plain)
     }
 
@@ -153,7 +220,7 @@ mod tests {
         for (pn, header, mut packet) in attempts {
             assert!(matches!(
                 key.decrypt_in_place(pn, header, &mut packet),
-                Err(rustls::Error::DecryptError)
+                Err(PacketKeyError::Decrypt)
             ));
         }
     }

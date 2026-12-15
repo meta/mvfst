@@ -250,14 +250,14 @@ mod tests {
     use mvfstr_crypto::AeadHeaderKey;
     use mvfstr_crypto::AeadPacketKey;
     use mvfstr_crypto::CHACHA20_POLY1305;
+    use mvfstr_crypto::HeaderProtectionKey;
+    use mvfstr_crypto::PacketKey;
     use mvfstr_crypto::QuicAlgorithm;
     use mvfstr_tls::testing::RustlsHost;
     use mvfstr_wire::Side;
     use rustls::CipherSuite;
     use rustls::Tls13CipherSuite;
     use rustls::crypto::tls13::OkmBlock;
-    use rustls::quic::HeaderProtectionKey;
-    use rustls::quic::PacketKey;
 
     use super::ReadKey;
     use crate::ClientTls;
@@ -441,7 +441,7 @@ mod tests {
     }
 
     /// Seals a fixed payload under a fixed short header with `key`.
-    fn sealed(key: &dyn PacketKey) -> Vec<u8> {
+    fn sealed(key: &(impl PacketKey + ?Sized)) -> Vec<u8> {
         let header = [0x43, 0xd1, 0xd1, 0xd1, 0xd1, 0x00, 0x00, 0x00, 0x05];
         let mut payload = [0x42; 32];
         let tag = key.encrypt_in_place(5, &header, &mut payload).unwrap();
@@ -449,7 +449,7 @@ mod tests {
     }
 
     /// Masks a fixed short-header first byte and packet number with `key`.
-    fn masked(key: &dyn HeaderProtectionKey) -> Vec<u8> {
+    fn masked(key: &(impl HeaderProtectionKey + ?Sized)) -> Vec<u8> {
         let (mut first, mut pn) = (0x43, [0; 4]);
         key.encrypt_in_place(&[0x5a; 16], &mut first, &mut pn)
             .unwrap();

@@ -16,12 +16,14 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use mvfstr_crypto::AES_128_GCM;
+use mvfstr_crypto::PacketKey;
 use mvfstr_crypto::PacketKeys;
 use mvfstr_crypto::TAG_LEN;
 use mvfstr_crypto::retry_integrity_tag;
 use mvfstr_crypto::unprotect_header;
 use mvfstr_tls::AcceptAnyServerCert;
 use mvfstr_tls::ManualTimeProvider;
+use mvfstr_tls::TlsFailure;
 use mvfstr_tls::testing::RustlsHost;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Dir;
@@ -453,7 +455,7 @@ fn a_tls_failure_keeps_the_rustls_error_and_closes_with_its_alert() {
     assert!(
         matches!(
             client.local_tls_error(),
-            Some(rustls::Error::InvalidCertificate(_))
+            Some(TlsFailure::Rustls(rustls::Error::InvalidCertificate(_)))
         ),
         "{:?}",
         client.local_tls_error()

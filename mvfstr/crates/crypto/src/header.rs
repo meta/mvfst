@@ -9,8 +9,6 @@
 
 use std::fmt;
 
-use rustls::quic::HeaderProtectionKey;
-
 use crate::algorithm::KeyLengthError;
 use crate::algorithm::QuicAlgorithm;
 use crate::backend::aead;
@@ -24,6 +22,58 @@ pub const MASK_LEN: usize = 5;
 
 /// The longest packet number field, in bytes (RFC 9000).
 const MAX_PN_LEN: usize = 4;
+
+/// The header protection of one encryption level in one direction (RFC 9001): it masks and
+/// unmasks the first byte and the packet number field of a packet with a mask computed from a
+/// sample of its ciphertext.
+pub trait HeaderProtectionKey: Send + Sync {
+    /// Masks the low bits of `first` and the packet number field at the start of
+    /// `packet_number`, whose length the unmasked `first` gives, with the mask for `sample`.
+    fn encrypt_in_place(
+        &self,
+        sample: &[u8],
+        first: &mut u8,
+        packet_number: &mut [u8],
+    ) -> Result<(), HeaderKeyError>;
+
+    /// Unmasks the low bits of `first` and then the packet number field at the start of
+    /// `packet_number`, whose length the unmasked `first` gives, with the mask for `sample`.
+    fn decrypt_in_place(
+        &self,
+        sample: &[u8],
+        first: &mut u8,
+        packet_number: &mut [u8],
+    ) -> Result<(), HeaderKeyError>;
+
+    /// Returns the length of the ciphertext sample.
+    fn sample_len(&self) -> usize;
+}
+
+/// Why a [`HeaderProtectionKey`] refused to mask or unmask a header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderKeyError {
+    /// The packet number bytes passed are more than four.
+    PacketNumberTooLong,
+    /// The sample does not have the key's sample length.
+    SampleLength,
+    /// The packet number bytes passed are fewer than the first byte gives.
+    PacketNumberTruncated,
+    /// A key that is not mvfstr's, such as one of rustls's own suites, refused the header.
+    Refused,
+}
+
+impl fmt::Display for HeaderKeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::PacketNumberTooLong => "packet number field too long",
+            Self::SampleLength => "header protection sample length",
+            Self::PacketNumberTruncated => "packet number field truncated",
+            Self::Refused => "the header protection key refused the header",
+        })
+    }
+}
+
+impl std::error::Error for HeaderKeyError {}
 
 /// A header-protection key: AES-ECB for the AES suites, raw ChaCha20 for ChaCha20-Poly1305
 /// (RFC 9001).
@@ -64,15 +114,11 @@ impl AeadHeaderKey {
         first: &mut u8,
         packet_number: &mut [u8],
         direction: Direction,
-    ) -> Result<(), rustls::Error> {
+    ) -> Result<(), HeaderKeyError> {
         if packet_number.len() > MAX_PN_LEN {
-            return Err(rustls::Error::General(
-                "packet number field too long".into(),
-            ));
+            return Err(HeaderKeyError::PacketNumberTooLong);
         }
-        let mask = self
-            .mask(sample)
-            .ok_or_else(|| rustls::Error::General("header protection sample length".into()))?;
+        let mask = self.mask(sample).ok_or(HeaderKeyError::SampleLength)?;
         let first_bits = if *first & 0x80 != 0 { 0x0f } else { 0x1f };
         let plain_first = match direction {
             Direction::Protect => *first,
@@ -80,9 +126,7 @@ impl AeadHeaderKey {
         };
         let pn_len = usize::from(plain_first & 0x03) + 1;
         if packet_number.len() < pn_len {
-            return Err(rustls::Error::General(
-                "packet number field truncated".into(),
-            ));
+            return Err(HeaderKeyError::PacketNumberTruncated);
         }
         *first ^= mask[0] & first_bits;
         for (byte, m) in packet_number[..pn_len].iter_mut().zip(&mask[1..]) {
@@ -98,7 +142,7 @@ impl HeaderProtectionKey for AeadHeaderKey {
         sample: &[u8],
         first: &mut u8,
         packet_number: &mut [u8],
-    ) -> Result<(), rustls::Error> {
+    ) -> Result<(), HeaderKeyError> {
         self.xor_in_place(sample, first, packet_number, Direction::Protect)
     }
 
@@ -107,7 +151,7 @@ impl HeaderProtectionKey for AeadHeaderKey {
         sample: &[u8],
         first: &mut u8,
         packet_number: &mut [u8],
-    ) -> Result<(), rustls::Error> {
+    ) -> Result<(), HeaderKeyError> {
         self.xor_in_place(sample, first, packet_number, Direction::Unprotect)
     }
 
@@ -144,8 +188,8 @@ impl std::error::Error for HeaderProtectionError {}
 /// [`SAMPLE_LEN`] bytes whatever length the key reports. Fails with [`HeaderProtectionError`],
 /// leaving the packet unchanged, when `pn_offset` is 0, when the packet is too short for the
 /// sample, or when the key returns an error.
-pub fn protect_header(
-    key: &dyn HeaderProtectionKey,
+pub fn protect_header<K: HeaderProtectionKey + ?Sized>(
+    key: &K,
     packet: &mut [u8],
     pn_offset: usize,
 ) -> Result<(), HeaderProtectionError> {
@@ -161,8 +205,8 @@ pub fn protect_header(
 /// does not pass it. The sample is [`SAMPLE_LEN`] bytes, as in [`protect_header`]. Fails with
 /// [`HeaderProtectionError`], leaving the packet unchanged, when `pn_offset` is 0, when the packet
 /// is too short for the sample, or when the key returns an error.
-pub fn unprotect_header(
-    key: &dyn HeaderProtectionKey,
+pub fn unprotect_header<K: HeaderProtectionKey + ?Sized>(
+    key: &K,
     packet: &mut [u8],
     pn_offset: usize,
 ) -> Result<usize, HeaderProtectionError> {
@@ -383,5 +427,35 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The text of each refusal is that of the rustls error that rustls's trait returns for it.
+    #[test]
+    fn header_keys_refuse_with_their_own_errors() {
+        let key = AeadHeaderKey::new(&AES_128_GCM, &[1; 16]).unwrap();
+        // A long header whose first byte gives a 4-byte packet number.
+        let mut first = 0xc3;
+        let cases = [
+            (
+                key.encrypt_in_place(&[5; SAMPLE_LEN], &mut first, &mut [0; 5]),
+                HeaderKeyError::PacketNumberTooLong,
+                "packet number field too long",
+            ),
+            (
+                key.decrypt_in_place(&[5; SAMPLE_LEN - 1], &mut first, &mut [0; 4]),
+                HeaderKeyError::SampleLength,
+                "header protection sample length",
+            ),
+            (
+                key.encrypt_in_place(&[5; SAMPLE_LEN], &mut first, &mut [0; 2]),
+                HeaderKeyError::PacketNumberTruncated,
+                "packet number field truncated",
+            ),
+        ];
+        for (refused, error, text) in cases {
+            assert_eq!(refused, Err(error), "{text}");
+            assert_eq!(error.to_string(), text);
+        }
+        assert_eq!(first, 0xc3, "a refused header is left as it was");
     }
 }

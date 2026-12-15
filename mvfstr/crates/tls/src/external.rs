@@ -32,10 +32,10 @@ use mvfstr_crypto::TrafficSecret;
 use mvfstr_wire::Side;
 use mvfstr_wire::TransportErrorCode;
 use mvfstr_wire::Version;
-use rustls::AlertDescription;
-use rustls::PeerMisbehaved;
 
 use crate::app_token::Verdict;
+use crate::failure::AlertDescription;
+use crate::failure::PeerMisbehaved;
 use crate::session::ClientHello;
 use crate::session::CryptoOutput;
 use crate::session::KeyChange;
@@ -483,7 +483,7 @@ impl ExternalSession {
         match parse_client_hello(&self.partial_hello) {
             ClientHello::Partial => return Ok(()),
             ClientHello::Whole(body) if !has_transport_parameters(self.version, body) => {
-                let alert = AlertDescription::MissingExtension;
+                let alert = AlertDescription::MISSING_EXTENSION;
                 return Err(self.refuse((alert, PeerMisbehaved::MissingQuicTransportParameters)));
             }
             ClientHello::Whole(body) if 4 + body.len() < received => {
@@ -811,7 +811,7 @@ fn host_read_level(level: Level, handshake_success: bool) -> Level {
 
 /// Returns the refusal of CRYPTO bytes that come after the last message at their level.
 fn unexpected_message() -> (AlertDescription, PeerMisbehaved) {
-    let alert = AlertDescription::UnexpectedMessage;
+    let alert = AlertDescription::UNEXPECTED_MESSAGE;
     (alert, PeerMisbehaved::KeyEpochWithPendingFragment)
 }
 

@@ -11,7 +11,12 @@
 //! rustls runs the TLS 1.3 key schedule with the negotiated suite's hash, then hands each
 //! traffic secret's key and IV to the suite's `quic` algorithm. With the suites here, every
 //! Handshake and 1-RTT key (key updates included) is an mvfstr key.
+//!
+//! mvfstr's keys implement rustls's `PacketKey` and `HeaderProtectionKey` here too, and rustls's
+//! key trait objects implement mvfstr's traits of the same names, so that a connection holds every
+//! key as a rustls key and uses it through mvfstr's traits.
 
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
@@ -29,8 +34,14 @@ use crate::algorithm::AES_256_GCM;
 use crate::algorithm::CHACHA20_POLY1305;
 use crate::algorithm::QuicAlgorithm;
 use crate::header::AeadHeaderKey;
+use crate::header::HeaderKeyError;
+use crate::header::HeaderProtectionKey;
 use crate::packet::AeadPacketKey;
 use crate::packet::NONCE_LEN;
+use crate::packet::PacketKey;
+use crate::packet::PacketKeyError;
+use crate::packet::TAG_LEN;
+use crate::packet::Tag;
 
 impl quic::Algorithm for QuicAlgorithm {
     // rustls derives keys of `aead_key_len()` bytes and IVs of `NONCE_LEN` bytes, so both
@@ -48,6 +59,219 @@ impl quic::Algorithm for QuicAlgorithm {
 
     fn aead_key_len(&self) -> usize {
         self.key_len()
+    }
+}
+
+impl quic::PacketKey for AeadPacketKey {
+    fn encrypt_in_place(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<quic::Tag, rustls::Error> {
+        let tag = PacketKey::encrypt_in_place(self, packet_number, header, payload);
+        Ok(quic::Tag::from(tag.map_err(rustls_error)?.as_ref()))
+    }
+
+    fn decrypt_in_place<'a>(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        payload: &'a mut [u8],
+    ) -> Result<&'a [u8], rustls::Error> {
+        PacketKey::decrypt_in_place(self, packet_number, header, payload).map_err(rustls_error)
+    }
+
+    fn tag_len(&self) -> usize {
+        PacketKey::tag_len(self)
+    }
+
+    fn confidentiality_limit(&self) -> u64 {
+        PacketKey::confidentiality_limit(self)
+    }
+
+    fn integrity_limit(&self) -> u64 {
+        PacketKey::integrity_limit(self)
+    }
+}
+
+/// Returns the rustls error for a packet key's failure.
+fn rustls_error(error: PacketKeyError) -> rustls::Error {
+    match error {
+        PacketKeyError::Encrypt => rustls::Error::EncryptError,
+        PacketKeyError::Decrypt => rustls::Error::DecryptError,
+    }
+}
+
+impl quic::HeaderProtectionKey for AeadHeaderKey {
+    fn encrypt_in_place(
+        &self,
+        sample: &[u8],
+        first: &mut u8,
+        packet_number: &mut [u8],
+    ) -> Result<(), rustls::Error> {
+        HeaderProtectionKey::encrypt_in_place(self, sample, first, packet_number)
+            .map_err(|error| rustls::Error::General(error.to_string()))
+    }
+
+    fn decrypt_in_place(
+        &self,
+        sample: &[u8],
+        first: &mut u8,
+        packet_number: &mut [u8],
+    ) -> Result<(), rustls::Error> {
+        HeaderProtectionKey::decrypt_in_place(self, sample, first, packet_number)
+            .map_err(|error| rustls::Error::General(error.to_string()))
+    }
+
+    fn sample_len(&self) -> usize {
+        HeaderProtectionKey::sample_len(self)
+    }
+}
+
+/// rustls's packet keys as mvfstr keys, which is how [`PacketKeys`](crate::PacketKeys) returns the
+/// keys it holds.
+impl PacketKey for dyn quic::PacketKey {
+    fn encrypt_in_place(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<Tag, PacketKeyError> {
+        let tag = quic::PacketKey::encrypt_in_place(self, packet_number, header, payload);
+        let tag = tag.map_err(|_| PacketKeyError::Encrypt)?;
+        let bytes = <[u8; TAG_LEN]>::try_from(tag.as_ref()).map_err(|_| PacketKeyError::Encrypt)?;
+        Ok(Tag::from(bytes))
+    }
+
+    fn decrypt_in_place<'a>(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        payload: &'a mut [u8],
+    ) -> Result<&'a [u8], PacketKeyError> {
+        let plain = quic::PacketKey::decrypt_in_place(self, packet_number, header, payload);
+        plain.map_err(|_| PacketKeyError::Decrypt)
+    }
+
+    fn tag_len(&self) -> usize {
+        quic::PacketKey::tag_len(self)
+    }
+
+    fn confidentiality_limit(&self) -> u64 {
+        quic::PacketKey::confidentiality_limit(self)
+    }
+
+    fn integrity_limit(&self) -> u64 {
+        quic::PacketKey::integrity_limit(self)
+    }
+}
+
+/// rustls's header-protection keys as mvfstr keys, as for packet keys.
+impl HeaderProtectionKey for dyn quic::HeaderProtectionKey {
+    fn encrypt_in_place(
+        &self,
+        sample: &[u8],
+        first: &mut u8,
+        packet_number: &mut [u8],
+    ) -> Result<(), HeaderKeyError> {
+        let masked =
+            quic::HeaderProtectionKey::encrypt_in_place(self, sample, first, packet_number);
+        masked.map_err(header_key_error)
+    }
+
+    fn decrypt_in_place(
+        &self,
+        sample: &[u8],
+        first: &mut u8,
+        packet_number: &mut [u8],
+    ) -> Result<(), HeaderKeyError> {
+        let unmasked =
+            quic::HeaderProtectionKey::decrypt_in_place(self, sample, first, packet_number);
+        unmasked.map_err(header_key_error)
+    }
+
+    fn sample_len(&self) -> usize {
+        quic::HeaderProtectionKey::sample_len(self)
+    }
+}
+
+/// Returns the mvfstr error for a rustls header-protection key's failure. A refusal of mvfstr's
+/// keys reaches rustls as its text and maps back; any other failure is `Refused`.
+fn header_key_error(error: rustls::Error) -> HeaderKeyError {
+    let rustls::Error::General(text) = error else {
+        return HeaderKeyError::Refused;
+    };
+    [
+        HeaderKeyError::PacketNumberTooLong,
+        HeaderKeyError::SampleLength,
+        HeaderKeyError::PacketNumberTruncated,
+    ]
+    .into_iter()
+    .find(|own| own.to_string() == text)
+    .unwrap_or(HeaderKeyError::Refused)
+}
+
+/// An mvfstr key behind a pointer, as a rustls key.
+pub(crate) struct MvfstrKey<P>(pub(crate) P);
+
+impl quic::PacketKey for MvfstrKey<Box<dyn PacketKey>> {
+    fn encrypt_in_place(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<quic::Tag, rustls::Error> {
+        let tag = self.0.encrypt_in_place(packet_number, header, payload);
+        Ok(quic::Tag::from(tag.map_err(rustls_error)?.as_ref()))
+    }
+
+    fn decrypt_in_place<'a>(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        payload: &'a mut [u8],
+    ) -> Result<&'a [u8], rustls::Error> {
+        let plain = self.0.decrypt_in_place(packet_number, header, payload);
+        plain.map_err(rustls_error)
+    }
+
+    fn tag_len(&self) -> usize {
+        self.0.tag_len()
+    }
+
+    fn confidentiality_limit(&self) -> u64 {
+        self.0.confidentiality_limit()
+    }
+
+    fn integrity_limit(&self) -> u64 {
+        self.0.integrity_limit()
+    }
+}
+
+impl quic::HeaderProtectionKey for MvfstrKey<Arc<dyn HeaderProtectionKey>> {
+    fn encrypt_in_place(
+        &self,
+        sample: &[u8],
+        first: &mut u8,
+        packet_number: &mut [u8],
+    ) -> Result<(), rustls::Error> {
+        let masked = self.0.encrypt_in_place(sample, first, packet_number);
+        masked.map_err(|error| rustls::Error::General(error.to_string()))
+    }
+
+    fn decrypt_in_place(
+        &self,
+        sample: &[u8],
+        first: &mut u8,
+        packet_number: &mut [u8],
+    ) -> Result<(), rustls::Error> {
+        let unmasked = self.0.decrypt_in_place(sample, first, packet_number);
+        unmasked.map_err(|error| rustls::Error::General(error.to_string()))
+    }
+
+    fn sample_len(&self) -> usize {
+        self.0.sample_len()
     }
 }
 
@@ -207,7 +431,7 @@ mod tests {
     use crate::testdata::unhex;
 
     /// Seals a short packet with `tx` and opens it with `rx`.
-    fn seal_open(tx: &dyn quic::PacketKey, rx: &dyn quic::PacketKey) -> Vec<u8> {
+    fn seal_open(tx: &(impl PacketKey + ?Sized), rx: &(impl PacketKey + ?Sized)) -> Vec<u8> {
         let header = [0x41, 0xaa, 0xbb];
         let mut packet = b"mvfstr payload".to_vec();
         let tag = tx.encrypt_in_place(7, &header, &mut packet).unwrap();
@@ -248,6 +472,81 @@ mod tests {
             .decrypt_in_place(&[5; 16], &mut first, &mut pn)
             .unwrap();
         assert_eq!((first, pn), (0xc3, [0, 0, 0, 2]));
+    }
+
+    #[test]
+    fn mvfstr_keys_return_rustls_errors_through_rustls_traits() {
+        let suite = rustls_suite::TLS13_AES_128_GCM_SHA256.tls13().unwrap();
+        let keys = quic::Keys::initial(
+            quic::Version::V1,
+            suite,
+            &AES_128_GCM,
+            &RFC9001_DCID,
+            rustls::Side::Client,
+        );
+        let general = |text: &str| Err(rustls::Error::General(text.into()));
+        // A long header whose first byte gives a 4-byte packet number.
+        let mut first = 0xc3;
+        let header = &keys.local.header;
+        let too_long = header.encrypt_in_place(&[5; 16], &mut first, &mut [0; 5]);
+        assert_eq!(too_long, general("packet number field too long"));
+        let short_sample = header.decrypt_in_place(&[5; 15], &mut first, &mut [0; 4]);
+        assert_eq!(short_sample, general("header protection sample length"));
+        let truncated = header.encrypt_in_place(&[5; 16], &mut first, &mut [0; 2]);
+        assert_eq!(truncated, general("packet number field truncated"));
+        assert_eq!(first, 0xc3, "a refused header is left as it was");
+
+        let mut packet = b"mvfstr payload".to_vec();
+        let packet_key = &keys.local.packet;
+        let tag = packet_key
+            .encrypt_in_place(7, &[0x41], &mut packet)
+            .unwrap();
+        packet.extend_from_slice(tag.as_ref());
+        let opened = packet_key.decrypt_in_place(8, &[0x41], &mut packet);
+        assert_eq!(opened, Err(rustls::Error::DecryptError));
+    }
+
+    /// Keys held as rustls keys keep the refusals of mvfstr's header key, however they came in. A
+    /// key of rustls's own ring suite refuses with `Refused`.
+    #[test]
+    fn held_keys_keep_the_refusals_of_mvfstr_header_keys() {
+        let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .unwrap();
+        let built = |alg: &'static dyn quic::Algorithm| {
+            let keys = quic::Keys::initial(
+                quic::Version::V1,
+                suite,
+                alg,
+                &RFC9001_DCID,
+                rustls::Side::Client,
+            );
+            PacketKeys::from_rustls(keys.local).unwrap()
+        };
+        let packet = AeadPacketKey::new(&AES_128_GCM, &[1; 16], [2; NONCE_LEN]).unwrap();
+        let header = AeadHeaderKey::new(&AES_128_GCM, &[3; 16]).unwrap();
+        let held = [
+            PacketKeys::from_secret(&AES_128_GCM, &[4; SHA256_LEN]),
+            built(&AES_128_GCM),
+            PacketKeys::new(Box::new(packet), Box::new(header)),
+        ];
+        for keys in held {
+            let header = keys.header();
+            // A long header whose first byte gives a 4-byte packet number.
+            let mut first = 0xc3;
+            let too_long = header.encrypt_in_place(&[5; 16], &mut first, &mut [0; 5]);
+            assert_eq!(too_long, Err(HeaderKeyError::PacketNumberTooLong));
+            let short_sample = header.decrypt_in_place(&[5; 15], &mut first, &mut [0; 4]);
+            assert_eq!(short_sample, Err(HeaderKeyError::SampleLength));
+            let truncated = header.encrypt_in_place(&[5; 16], &mut first, &mut [0; 2]);
+            assert_eq!(truncated, Err(HeaderKeyError::PacketNumberTruncated));
+        }
+
+        let rustls_own = built(suite.quic.unwrap());
+        let refused = rustls_own
+            .header()
+            .decrypt_in_place(&[5; 15], &mut 0xc3, &mut [0; 4]);
+        assert_eq!(refused, Err(HeaderKeyError::Refused));
     }
 
     #[test]

@@ -18,10 +18,7 @@ use mvfstr_crypto::UnsupportedKeyError;
 use mvfstr_wire::Side;
 use mvfstr_wire::TransportErrorCode;
 use mvfstr_wire::Version;
-use rustls::AlertDescription;
 use rustls::ClientConfig;
-use rustls::HandshakeType;
-use rustls::PeerMisbehaved;
 use rustls::ServerConfig;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::ServerName;
@@ -32,6 +29,10 @@ use crate::external::ExternalSession;
 use crate::external::HandshakeSummary;
 use crate::external::TlsInput;
 use crate::external::TlsStep;
+use crate::failure::AlertDescription;
+use crate::failure::HandshakeType;
+use crate::failure::PeerMisbehaved;
+use crate::failure::TlsFailure;
 
 /// An encryption level that carries CRYPTO frames. 0-RTT packets do not carry them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -92,17 +93,17 @@ pub enum TlsError {
     /// A QUIC version that mvfstr does not map to a rustls QUIC version.
     UnsupportedVersion(Version),
     /// rustls refused to create the session with this config.
-    Config(rustls::Error),
+    Config(TlsFailure),
     /// TLS failed with a fatal alert, and the connection closes with CRYPTO_ERROR 0x0100 + alert,
     /// as RFC 9001 requires.
     Alert {
         /// The alert TLS raised, or decode_error for a message rustls refused without one.
         alert: AlertDescription,
         /// What went wrong.
-        error: rustls::Error,
+        error: TlsFailure,
     },
     /// TLS failed without an alert, and not on a malformed message.
-    Failed(rustls::Error),
+    Failed(TlsFailure),
     /// CRYPTO bytes at a level TLS is not reading. TLS did not consume them, so bytes for a later
     /// level can be offered again once TLS reaches it.
     WrongLevel {
@@ -221,7 +222,7 @@ pub(crate) fn has_transport_parameters(version: Version, body: &[u8]) -> bool {
 pub(crate) fn refusal(alert: AlertDescription, why: PeerMisbehaved) -> TlsError {
     TlsError::Alert {
         alert,
-        error: why.into(),
+        error: TlsFailure::PeerMisbehaved(why),
     }
 }
 
@@ -263,24 +264,24 @@ impl PostHandshake {
             }
             let kind = HandshakeType::from(byte);
             match (side, kind) {
-                (Side::Client, HandshakeType::NewSessionTicket) => {}
-                (Side::Client, HandshakeType::CertificateRequest) => {
+                (Side::Client, HandshakeType::NEW_SESSION_TICKET) => {}
+                (Side::Client, HandshakeType::CERTIFICATE_REQUEST) => {
                     return Err(TlsError::PostHandshakeAuth);
                 }
-                (_, HandshakeType::KeyUpdate) => {
+                (_, HandshakeType::KEY_UPDATE) => {
                     let why = PeerMisbehaved::KeyUpdateReceivedInQuicConnection;
-                    return Err(refusal(AlertDescription::UnexpectedMessage, why));
+                    return Err(refusal(AlertDescription::UNEXPECTED_MESSAGE, why));
                 }
                 _ => {
-                    let expect_types = match side {
-                        Side::Client => vec![HandshakeType::NewSessionTicket],
-                        Side::Server => Vec::new(),
+                    let expected = match side {
+                        Side::Client => Some(HandshakeType::NEW_SESSION_TICKET),
+                        Side::Server => None,
                     };
                     return Err(TlsError::Alert {
-                        alert: AlertDescription::UnexpectedMessage,
-                        error: rustls::Error::InappropriateHandshakeMessage {
-                            expect_types,
-                            got_type: kind,
+                        alert: AlertDescription::UNEXPECTED_MESSAGE,
+                        error: TlsFailure::UnexpectedHandshakeMessage {
+                            got: kind,
+                            expected,
                         },
                     });
                 }
@@ -290,13 +291,22 @@ impl PostHandshake {
     }
 }
 
+/// Refuses a QUIC version other than v1, MVFST and their aliases.
+fn check_version(version: Version) -> Result<(), TlsError> {
+    match version.unaliased() {
+        Version::V1 | Version::MVFST => Ok(()),
+        _ => Err(TlsError::UnsupportedVersion(version)),
+    }
+}
+
 /// Returns the rustls QUIC version for a QUIC version: `V1` for v1, `V1Draft` (transport
 /// parameters in extension 0xffa5) for MVFST, and that of the aliased version for an alias.
 pub(crate) fn rustls_version(version: Version) -> Result<quic::Version, TlsError> {
-    match version.unaliased() {
-        Version::V1 => Ok(quic::Version::V1),
-        Version::MVFST => Ok(quic::Version::V1Draft),
-        _ => Err(TlsError::UnsupportedVersion(version)),
+    check_version(version)?;
+    if version.unaliased() == Version::MVFST {
+        Ok(quic::Version::V1Draft)
+    } else {
+        Ok(quic::Version::V1)
     }
 }
 
@@ -385,7 +395,7 @@ impl TlsSession {
     ) -> Result<TlsSession, TlsError> {
         let quic_version = rustls_version(version)?;
         let conn = quic::ClientConnection::new(config, quic_version, server_name, transport_params)
-            .map_err(TlsError::Config)?;
+            .map_err(|error| TlsError::Config(error.into()))?;
         Ok(TlsSession::Rustls(RustlsSession::new(conn.into(), version)))
     }
 
@@ -431,7 +441,7 @@ impl TlsSession {
         transport_params: Vec<u8>,
         peer: IpAddr,
     ) -> Result<TlsSession, TlsError> {
-        rustls_version(version)?;
+        check_version(version)?;
         Ok(TlsSession::External(ExternalSession::new(
             Side::Server,
             version,
@@ -448,7 +458,7 @@ impl TlsSession {
         server_name: &str,
         transport_params: Vec<u8>,
     ) -> Result<TlsSession, TlsError> {
-        rustls_version(version)?;
+        check_version(version)?;
         Ok(TlsSession::External(ExternalSession::new(
             Side::Client,
             version,
@@ -737,7 +747,7 @@ impl RustlsSession {
         let quic_version = rustls_version(version)?;
         let early_possible = allows_early_data(&config);
         let conn = quic::ServerConnection::new(config, quic_version, transport_params)
-            .map_err(TlsError::Config)?;
+            .map_err(|error| TlsError::Config(error.into()))?;
         let mut session = RustlsSession::new(conn.into(), version);
         session.early_possible = early_possible;
         Ok(session)
@@ -801,7 +811,7 @@ impl RustlsSession {
     /// join to the next level's data.
     fn read_client_hello(&mut self, data: &[u8]) -> Result<(), TlsError> {
         if self.hello_unanswered && !data.is_empty() {
-            let alert = AlertDescription::UnexpectedMessage;
+            let alert = AlertDescription::UNEXPECTED_MESSAGE;
             self.alert = Some(alert);
             return Err(refusal(alert, PeerMisbehaved::KeyEpochWithPendingFragment));
         }
@@ -827,7 +837,7 @@ impl RustlsSession {
     /// server choosing by ALPN.
     fn check_client_hello(&mut self, body: &[u8]) -> Result<(), TlsError> {
         if !has_transport_parameters(self.version, body) {
-            let alert = AlertDescription::MissingExtension;
+            let alert = AlertDescription::MISSING_EXTENSION;
             self.alert = Some(alert);
             return Err(refusal(
                 alert,
@@ -847,7 +857,7 @@ impl RustlsSession {
                 quic_version,
                 choice.transport_params,
             )
-            .map_err(TlsError::Config)?;
+            .map_err(|error| TlsError::Config(error.into()))?;
             self.state = RustlsState::Running(Box::new(conn.into()));
         }
         Ok(())
@@ -856,16 +866,18 @@ impl RustlsSession {
     /// Classifies a rustls failure by the alert TLS raised for it.
     fn failure(&mut self, error: rustls::Error) -> TlsError {
         if let Some(alert) = self.conn().and_then(quic::Connection::alert) {
+            let (alert, error) = (alert.into(), error.into());
             return TlsError::Alert { alert, error };
         }
         // rustls refuses a handshake message longer than it can buffer without raising an alert;
         // for every other message it cannot decode it raises decode_error.
         if let rustls::Error::InvalidMessage(_) = error {
-            let alert = AlertDescription::DecodeError;
+            let alert = AlertDescription::DECODE_ERROR;
             self.alert = Some(alert);
+            let error = error.into();
             return TlsError::Alert { alert, error };
         }
-        TlsError::Failed(error)
+        TlsError::Failed(error.into())
     }
 
     fn write_crypto(&mut self, buf: &mut Vec<u8>) -> Result<Option<CryptoOutput>, TlsError> {
@@ -974,6 +986,7 @@ impl RustlsSession {
     fn alert(&self) -> Option<TransportErrorCode> {
         self.conn()
             .and_then(quic::Connection::alert)
+            .map(AlertDescription::from)
             .or(self.alert)
             .map(|alert| TransportErrorCode::crypto(u8::from(alert)))
     }
@@ -1211,5 +1224,86 @@ mod tests {
         let len_at = short_extension.len() - 4;
         short_extension[len_at] = 9;
         assert_eq!(extensions(&short_extension, ALPN), None);
+    }
+
+    /// The text and the CRYPTO_ERROR of a refusal the session makes itself, whichever arm it is
+    /// on: those of rustls's error for the same refusal.
+    #[test]
+    fn refusals_after_the_handshake_keep_their_codes_and_text() {
+        let unexpected = TransportErrorCode::crypto(10).into_inner();
+        let key_update =
+            "TLS alert UnexpectedMessage: peer misbehaved: KeyUpdateReceivedInQuicConnection";
+        let got = "TLS alert UnexpectedMessage: received unexpected handshake message: got";
+        let cases: [(Side, &[u8], u64, String); 6] = [
+            (
+                Side::Client,
+                &[24, 0, 0, 1, 0],
+                unexpected,
+                key_update.into(),
+            ),
+            (
+                Side::Server,
+                &[24, 0, 0, 1, 0],
+                unexpected,
+                key_update.into(),
+            ),
+            (
+                Side::Client,
+                &[20, 0, 0, 0],
+                unexpected,
+                format!("{got} Finished when expecting NewSessionTicket"),
+            ),
+            (
+                Side::Client,
+                &[7, 0, 0, 0],
+                unexpected,
+                format!("{got} HandshakeType(0x7) when expecting NewSessionTicket"),
+            ),
+            (
+                Side::Server,
+                &[4, 0, 0, 0],
+                unexpected,
+                format!("{got} NewSessionTicket when expecting "),
+            ),
+            (
+                Side::Client,
+                &[13, 0, 0, 0],
+                TransportErrorCode::PROTOCOL_VIOLATION.into_inner(),
+                "a CertificateRequest after the handshake".into(),
+            ),
+        ];
+        for (side, message, code, text) in cases {
+            let error = PostHandshake::default().read(side, message).unwrap_err();
+            assert_eq!(error.transport_error_code().into_inner(), code, "{text}");
+            assert_eq!(error.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn an_external_servers_refusals_of_a_client_hello_keep_their_codes_and_text() {
+        let without_parameters = client_hello(&[(43, &[2, 3, 4])]);
+        let mut with_more = client_hello(&[(0x39, &[])]);
+        with_more.push(0);
+        let cases = [
+            (
+                without_parameters,
+                109,
+                "TLS alert MissingExtension: peer misbehaved: MissingQuicTransportParameters",
+            ),
+            (
+                with_more,
+                10,
+                "TLS alert UnexpectedMessage: peer misbehaved: KeyEpochWithPendingFragment",
+            ),
+        ];
+        for (hello, alert, text) in cases {
+            let peer = IpAddr::from([127, 0, 0, 1]);
+            let mut session = TlsSession::external_server(Version::V1, Vec::new(), peer).unwrap();
+            let error = session.read_crypto(Level::Initial, &hello).unwrap_err();
+            let code = TransportErrorCode::crypto(alert);
+            assert_eq!(error.transport_error_code(), code, "{text}");
+            assert_eq!(error.to_string(), text);
+            assert_eq!(session.alert(), Some(code), "{text}");
+        }
     }
 }

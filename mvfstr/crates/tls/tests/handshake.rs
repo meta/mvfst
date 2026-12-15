@@ -20,6 +20,7 @@ use mvfstr_crypto::CHACHA20_POLY1305;
 use mvfstr_crypto::InlineSealer;
 use mvfstr_crypto::KeySet;
 use mvfstr_crypto::KeyUpdater;
+use mvfstr_crypto::PacketKey;
 use mvfstr_crypto::PacketKeys;
 use mvfstr_crypto::SHA256_LEN;
 use mvfstr_crypto::SealJob;
@@ -27,6 +28,7 @@ use mvfstr_crypto::Sealer;
 use mvfstr_crypto::SlotId;
 use mvfstr_crypto::initial_keys;
 use mvfstr_crypto::unprotect_header;
+use mvfstr_tls::AlertDescription;
 use mvfstr_tls::KeyChange;
 use mvfstr_tls::Level;
 use mvfstr_tls::ManualTimeProvider;
@@ -45,9 +47,8 @@ use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::pki_types::ServerName;
 use rustls::pki_types::UnixTime;
+use rustls::quic;
 use rustls::quic::Algorithm;
-use rustls::quic::HeaderProtectionKey;
-use rustls::quic::PacketKey;
 use rustls::quic::Tag;
 
 /// 2026-09-21, the Unix time the tests run at.
@@ -369,7 +370,7 @@ fn a_client_refuses_encrypted_extensions_with_the_transport_parameters_of_anothe
             matches!(
                 error,
                 TlsError::Alert {
-                    alert: rustls::AlertDescription::UnsupportedExtension,
+                    alert: AlertDescription::UNSUPPORTED_EXTENSION,
                     ..
                 }
             ),
@@ -575,7 +576,7 @@ impl SecretLog {
 }
 
 /// Seals a fixed payload with `key` and returns it, tag included.
-fn sealed(key: &dyn PacketKey) -> Vec<u8> {
+fn sealed(key: &(impl PacketKey + ?Sized)) -> Vec<u8> {
     let mut payload = [0x42u8; 32];
     let tag = key.encrypt_in_place(5, &short_header(true, 5), &mut payload);
     [&payload[..], tag.unwrap().as_ref()].concat()
@@ -648,7 +649,7 @@ fn a_server_without_the_clients_protocol_fails_with_crypto_error_0x0178() {
         matches!(
             error,
             TlsError::Alert {
-                alert: rustls::AlertDescription::NoApplicationProtocol,
+                alert: AlertDescription::NO_APPLICATION_PROTOCOL,
                 ..
             }
         ),
@@ -888,7 +889,7 @@ fn a_handshake_message_too_long_to_buffer_fails_with_decode_error() {
         matches!(
             error,
             TlsError::Alert {
-                alert: rustls::AlertDescription::DecodeError,
+                alert: AlertDescription::DECODE_ERROR,
                 ..
             }
         ),
@@ -902,9 +903,9 @@ fn a_handshake_message_too_long_to_buffer_fails_with_decode_error() {
 }
 
 /// A packet key that reports a 12-byte AEAD tag and otherwise seals and opens as the key it wraps.
-struct TwelveByteTag(Box<dyn PacketKey>);
+struct TwelveByteTag(Box<dyn quic::PacketKey>);
 
-impl PacketKey for TwelveByteTag {
+impl quic::PacketKey for TwelveByteTag {
     fn encrypt_in_place(
         &self,
         packet_number: u64,
@@ -957,7 +958,7 @@ impl TwelveByteTags {
 }
 
 impl Algorithm for TwelveByteTags {
-    fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn PacketKey> {
+    fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn quic::PacketKey> {
         let packet = AES_128_GCM.packet_key(key, iv);
         if self
             .twelve_byte
@@ -968,7 +969,7 @@ impl Algorithm for TwelveByteTags {
         packet
     }
 
-    fn header_protection_key(&self, key: AeadKey) -> Box<dyn HeaderProtectionKey> {
+    fn header_protection_key(&self, key: AeadKey) -> Box<dyn quic::HeaderProtectionKey> {
         AES_128_GCM.header_protection_key(key)
     }
 
