@@ -2254,7 +2254,10 @@ fn version_negotiation(
 /// Returns what went wrong in a failure to create a TLS session.
 fn tls_failure(error: TlsError) -> TlsFailure {
     match error {
-        TlsError::Config(error) | TlsError::Alert { error, .. } | TlsError::Failed(error) => error,
+        TlsError::Config(error)
+        | TlsError::Alert { error, .. }
+        | TlsError::Failed(error)
+        | TlsError::ProtocolViolation(error) => error,
         TlsError::UnsupportedVersion(_)
         | TlsError::WrongLevel { .. }
         | TlsError::LeftUnread { .. }

@@ -1626,7 +1626,10 @@ impl<P: Prioritizer> Connection<P> {
                         frame_type: Some(frame_type(FrameKind::Crypto)),
                         reason: "TLS handshake failed",
                     };
-                    if let TlsError::Alert { error, .. } | TlsError::Failed(error) = e {
+                    if let TlsError::Alert { error, .. }
+                    | TlsError::Failed(error)
+                    | TlsError::ProtocolViolation(error) = e
+                    {
                         self.local_tls_error = Some(Box::new(error));
                     }
                     return Err(error);

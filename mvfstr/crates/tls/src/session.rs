@@ -104,6 +104,9 @@ pub enum TlsError {
     },
     /// TLS failed without an alert, and not on a malformed message.
     Failed(TlsFailure),
+    /// rustls refused a ticket whose max_early_data_size is any value other than 0xffffffff, which
+    /// RFC 9001 makes a PROTOCOL_VIOLATION, and the connection closes with that error.
+    ProtocolViolation(TlsFailure),
     /// CRYPTO bytes at a level TLS is not reading. TLS did not consume them, so bytes for a later
     /// level can be offered again once TLS reaches it.
     WrongLevel {
@@ -156,6 +159,7 @@ impl TlsError {
             Self::WrongLevel { .. }
             | Self::LeftUnread { .. }
             | Self::PostHandshakeAuth
+            | Self::ProtocolViolation(_)
             | Self::HostProtocolViolation => TransportErrorCode::PROTOCOL_VIOLATION,
             Self::BufferExceeded { .. } => TransportErrorCode::CRYPTO_BUFFER_EXCEEDED,
             Self::UnsupportedVersion(_)
@@ -175,6 +179,7 @@ impl fmt::Display for TlsError {
             Self::Config(error) => write!(f, "rustls refused the config: {error}"),
             Self::Alert { alert, error } => write!(f, "TLS alert {alert:?}: {error}"),
             Self::Failed(error) => write!(f, "TLS failed: {error}"),
+            Self::ProtocolViolation(error) => write!(f, "TLS protocol violation: {error}"),
             Self::WrongLevel { level, expected } => {
                 write!(f, "CRYPTO data at {level:?} while TLS reads {expected:?}")
             }
@@ -201,7 +206,10 @@ impl fmt::Display for TlsError {
 impl std::error::Error for TlsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Config(error) | Self::Alert { error, .. } | Self::Failed(error) => Some(error),
+            Self::Config(error)
+            | Self::Alert { error, .. }
+            | Self::Failed(error)
+            | Self::ProtocolViolation(error) => Some(error),
             Self::UnsupportedKeys(error) => Some(error),
             Self::UnsupportedVersion(_)
             | Self::WrongLevel { .. }
@@ -883,6 +891,10 @@ impl RustlsSession {
             let error = error.into();
             return TlsError::Alert { alert, error };
         }
+        let why = rustls::PeerMisbehaved::InvalidMaxEarlyDataSize;
+        if error == rustls::Error::PeerMisbehaved(why) {
+            return TlsError::ProtocolViolation(error.into());
+        }
         TlsError::Failed(error.into())
     }
 
@@ -1311,5 +1323,55 @@ mod tests {
             assert_eq!(error.to_string(), text);
             assert_eq!(session.alert(), Some(code), "{text}");
         }
+    }
+
+    /// Builds a NewSessionTicket message whose early_data extension holds `max_early_data_size`.
+    fn ticket_with_early_data(max_early_data_size: u32) -> Vec<u8> {
+        // ticket_lifetime and ticket_age_add, a one-byte ticket_nonce and a four-byte ticket.
+        let mut body = [3600u32.to_be_bytes(), 7u32.to_be_bytes()].concat();
+        body.extend([1, 0, 0, 4, 1, 2, 3, 4]);
+        // The extensions: early_data (42) alone.
+        body.extend([0, 8, 0, 42, 0, 4]);
+        body.extend(max_early_data_size.to_be_bytes());
+        let len = u32::try_from(body.len()).unwrap().to_be_bytes();
+        [&[4], &len[1..], &body].concat()
+    }
+
+    #[test]
+    fn a_rustls_client_fails_with_protocol_violation_on_a_ticket_with_a_forbidden_early_data_size()
+    {
+        let cert = Cert::new();
+        let config = server_config(&cert, &[b"h3"], &[&X25519]);
+        let read_ticket = |max_early_data_size| {
+            let mut client = Peer::rustls_client(Version::V1, &[b"h3"]);
+            let mut server = Peer::rustls_server(config.clone(), Version::V1);
+            run(&mut client, &mut server).unwrap();
+            assert!(client.tls.is_handshake_complete());
+            let ticket = ticket_with_early_data(max_early_data_size);
+            let read = client.tls.read_crypto(Level::OneRtt, &ticket);
+            (read, client.tls.alert())
+        };
+
+        // RFC 9001 allows only 0xffffffff in a QUIC ticket, and rustls refuses any other value,
+        // 0 included, without an alert.
+        for max_early_data_size in [0x4000, 0] {
+            let (read, alert) = read_ticket(max_early_data_size);
+            let error = read.unwrap_err();
+            assert_eq!(
+                error.transport_error_code(),
+                TransportErrorCode::PROTOCOL_VIOLATION,
+                "{max_early_data_size:#x}: {error}"
+            );
+            let source = std::error::Error::source(&error).map(ToString::to_string);
+            assert_eq!(
+                source.as_deref(),
+                Some("peer misbehaved: InvalidMaxEarlyDataSize"),
+                "{max_early_data_size:#x}"
+            );
+            assert_eq!(alert, None, "{max_early_data_size:#x}");
+        }
+
+        let (read, alert) = read_ticket(0xffff_ffff);
+        assert!(read.is_ok() && alert.is_none(), "{read:?}");
     }
 }

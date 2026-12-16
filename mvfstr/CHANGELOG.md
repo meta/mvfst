@@ -24,6 +24,11 @@ Notable changes to mvfstr are recorded here. The format follows
   `TlsError::HostProtocolViolation`, and the connection closes with
   PROTOCOL_VIOLATION. Exhaustive matches on `TlsError` need a new arm, and code
   that builds a `TlsStep` without `..Default::default()` needs the new field.
+- `TlsError::ProtocolViolation`, with which a session on rustls fails when rustls
+  refuses a session ticket whose max_early_data_size is any value other than
+  0xffffffff. The connection closes with PROTOCOL_VIOLATION, as RFC 9001
+  requires, where it closed with INTERNAL_ERROR. Exhaustive matches on
+  `TlsError` need a new arm.
 
 ### Changed
 
