@@ -1452,6 +1452,112 @@ TEST_F(SharedWriteBatchTest, StartWriteDropsBytesOfFailedWrite) {
   evb_.loopOnce();
 }
 
+TEST_F(SharedWriteBatchTest, RetriesUnsentMessagesBeforeNewerOnes) {
+  writeMessage(0, 100, 'a');
+  writeMessage(1, 100, 'b');
+  writeMessage(2, 100, 'c');
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .WillOnce(Return(1))
+      .WillOnce(SetErrnoAndReturn(EAGAIN, -1));
+  batch_.flush();
+  // The copy leaves the shared buffer free for the next write.
+  EXPECT_EQ(bufAccessor_.length(), 0);
+  EXPECT_FALSE(batch_.empty());
+  writeMessage(0, 100, 'd');
+
+  InSequence sequence;
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .WillOnce(Invoke([&](folly::Range<quic::SocketAddress const*> addrs,
+                           iovec* iov,
+                           size_t*,
+                           size_t count,
+                           const QuicAsyncUDPSocket::WriteOptions*) {
+        EXPECT_EQ(count, 2);
+        EXPECT_EQ(addrs[0], peers_[1]);
+        EXPECT_EQ(bytes(iov[0]), std::string(100, 'b'));
+        EXPECT_EQ(bytes(iov[1]), std::string(100, 'c'));
+        return 2;
+      }));
+  EXPECT_CALL(sock_, writeGSO(_, _, _, _))
+      .WillOnce(Invoke([&](const quic::SocketAddress&,
+                           const struct iovec* iov,
+                           size_t,
+                           QuicAsyncUDPSocket::WriteOptions) {
+        EXPECT_EQ(bytes(iov[0]), std::string(100, 'd'));
+        return 100;
+      }));
+  for (auto& client : clients_) {
+    EXPECT_CALL(client, onSharedWriteError(_)).Times(0);
+  }
+  batch_.flush();
+  EXPECT_TRUE(batch_.empty());
+  evb_.loopOnce();
+}
+
+TEST_F(SharedWriteBatchTest, LoopCallbackRetriesALoneMessage) {
+  writeMessage(0, 100, 'a');
+  EXPECT_CALL(sock_, writeGSO(_, _, _, _))
+      .WillOnce(SetErrnoAndReturn(EWOULDBLOCK, -1))
+      .WillOnce(Invoke([&](const quic::SocketAddress& addr,
+                           const struct iovec* iov,
+                           size_t,
+                           QuicAsyncUDPSocket::WriteOptions) {
+        EXPECT_EQ(addr, peers_[0]);
+        EXPECT_EQ(bytes(iov[0]), std::string(100, 'a'));
+        return 100;
+      }));
+  EXPECT_CALL(clients_[0], onSharedWriteError(_)).Times(0);
+  // The end-of-pass flush meets a full socket buffer, and the next pass is
+  // the retry's chance to write.
+  evb_.loopOnce();
+  EXPECT_FALSE(batch_.empty());
+  evb_.loopOnce();
+  EXPECT_TRUE(batch_.empty());
+}
+
+TEST_F(SharedWriteBatchTest, RetryThatPartlySucceedsErrorsTheRest) {
+  writeMessage(0, 100, 'a');
+  writeMessage(1, 100, 'b');
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .WillOnce(SetErrnoAndReturn(EAGAIN, -1))
+      .WillOnce(Return(1))
+      .WillOnce(SetErrnoAndReturn(EAGAIN, -1));
+  batch_.flush();
+  EXPECT_CALL(clients_[0], onSharedWriteError(_)).Times(0);
+  EXPECT_CALL(clients_[1], onSharedWriteError(EAGAIN));
+  evb_.loopOnce();
+  EXPECT_TRUE(batch_.empty());
+}
+
+TEST_F(SharedWriteBatchTest, OneRetryThenNewerWritesProceed) {
+  writeMessage(0, 100, 'a');
+  writeMessage(1, 100, 'b');
+  EXPECT_CALL(sock_, writemGSO(_, _, _, _, _))
+      .Times(2)
+      .WillRepeatedly(SetErrnoAndReturn(EAGAIN, -1));
+  batch_.flush();
+  // A connection that goes away before the retry hears nothing.
+  batch_.forget(&clients_[0]);
+  writeMessage(2, 100, 'c');
+  // The retry meets a full socket buffer again and gives up. The newer
+  // message still gets its attempt, then its retry from the loop callback.
+  EXPECT_CALL(sock_, writeGSO(_, _, _, _))
+      .WillOnce(SetErrnoAndReturn(EAGAIN, -1))
+      .WillOnce(Invoke([&](const quic::SocketAddress&,
+                           const struct iovec* iov,
+                           size_t,
+                           QuicAsyncUDPSocket::WriteOptions) {
+        EXPECT_EQ(bytes(iov[0]), std::string(100, 'c'));
+        return 100;
+      }));
+  batch_.flush();
+  EXPECT_CALL(clients_[0], onSharedWriteError(_)).Times(0);
+  EXPECT_CALL(clients_[1], onSharedWriteError(EAGAIN));
+  EXPECT_CALL(clients_[2], onSharedWriteError(_)).Times(0);
+  evb_.loopOnce();
+  EXPECT_TRUE(batch_.empty());
+}
+
 TEST_F(SharedWriteBatchTest, FactorySkipsDeferralForSocketCmsgs) {
   conns_[0]->socketCmsgsState.socketHasCmsgs = true;
   auto writer = BatchWriterFactory::makeBatchWriter(

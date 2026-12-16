@@ -15,6 +15,7 @@
 #include <quic/common/udpsocket/QuicAsyncUDPSocket.h>
 #include <quic/state/StateData.h>
 
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -156,9 +157,11 @@ class SharedWriteBatchClient {
 // Sends the GSO batches that the connections sharing one write buffer add
 // during an event loop pass, with as few sendmmsg calls as possible. The
 // messages go out at the end of the pass, or earlier when the batch is full or
-// the buffer runs out of room. folly's sendmmsg carries a GSO segment size per
-// message only where FOLLY_HAVE_MSG_ERRQUEUE is defined; elsewhere a message
-// of several packets would leave as one datagram.
+// the buffer runs out of room. A batch that a full socket buffer refuses gets
+// one retry from its own buffer on the next flush, so that connections can
+// keep using the shared one. folly's sendmmsg carries a GSO segment size per
+// message only where FOLLY_HAVE_MSG_ERRQUEUE is defined; elsewhere a message of
+// several packets would leave as one datagram.
 class SharedWriteBatch : public QuicEventBaseLoopCallback,
                          public std::enable_shared_from_this<SharedWriteBatch> {
  public:
@@ -182,15 +185,16 @@ class SharedWriteBatch : public QuicEventBaseLoopCallback,
   // are dropped. The pending messages go out if a packet would not fit.
   void startWrite(size_t packetLen);
 
-  // Sends the pending messages. Bytes after the last message belong to a batch
-  // that is still being built, and move to the front of the buffer.
+  // Retries what the last flush could not send, then sends the pending
+  // messages. Bytes after the last message belong to a batch that is still
+  // being built, and move to the front of the buffer.
   void flush();
 
   // client's pending messages still go out, but their errors are dropped.
   void forget(SharedWriteBatchClient* client);
 
   [[nodiscard]] bool empty() const {
-    return iovecs_.empty();
+    return pending_.empty() && retry_.empty();
   }
 
   // Messages handed to the socket so far.
@@ -208,14 +212,44 @@ class SharedWriteBatch : public QuicEventBaseLoopCallback,
   static constexpr size_t kMaxBytes = 64 * 1024;
 
  private:
+  // One entry per message, in the layout writemGSO takes.
+  struct Messages {
+    [[nodiscard]] bool empty() const {
+      return iovecs.empty();
+    }
+
+    [[nodiscard]] size_t size() const {
+      return iovecs.size();
+    }
+
+    void clear() {
+      clients.clear();
+      peers.clear();
+      iovecs.clear();
+      options.clear();
+    }
+
+    std::vector<SharedWriteBatchClient*> clients;
+    std::vector<quic::SocketAddress> peers;
+    std::vector<iovec> iovecs;
+    std::vector<QuicAsyncUDPSocket::WriteOptions> options;
+  };
+
+  // The return value is the first message that a full socket buffer refused,
+  // or the message count when every message went out or failed for good.
+  size_t sendMessages(Messages& messages);
+  void sendRetry();
+  void saveRetry(size_t next);
+  void queueErrors(const Messages& messages, size_t first, int err);
+  void clearPending();
+
   QuicAsyncUDPSocket& sock_;
   BufAccessor& bufAccessor_;
   QuicEventBase& evb_;
-  // One entry per message, in the layout writemGSO takes.
-  std::vector<SharedWriteBatchClient*> clients_;
-  std::vector<quic::SocketAddress> peers_;
-  std::vector<iovec> iovecs_;
-  std::vector<QuicAsyncUDPSocket::WriteOptions> options_;
+  Messages pending_;
+  // The one batch waiting for its retry. Its bytes are a copy.
+  Messages retry_;
+  std::vector<uint8_t> retryBytes_;
   // Each message is one iovec.
   std::vector<size_t> iovecCounts_;
   size_t pendingBytes_{0};

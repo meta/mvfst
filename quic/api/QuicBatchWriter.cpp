@@ -9,6 +9,7 @@
 #include <quic/common/MvfstLogging.h>
 
 #include <cerrno>
+#include <cstring>
 
 namespace quic {
 // BatchWriter
@@ -138,14 +139,14 @@ void SharedWriteBatch::add(
     const uint8_t* data,
     size_t len,
     int gsoSize) {
-  clients_.push_back(client);
-  peers_.push_back(peer);
-  iovecs_.push_back(iovec{const_cast<uint8_t*>(data), len});
-  options_.emplace_back(gsoSize, false /* zerocopyVal */);
+  pending_.clients.push_back(client);
+  pending_.peers.push_back(peer);
+  pending_.iovecs.push_back(iovec{const_cast<uint8_t*>(data), len});
+  pending_.options.emplace_back(gsoSize, false /* zerocopyVal */);
   pendingBytes_ += len;
   // A large GSO batch already spreads its send over many packets, and gains
   // nothing from waiting.
-  if (iovecs_.size() >= kMaxMessages || pendingBytes_ >= kMaxBytes ||
+  if (pending_.size() >= kMaxMessages || pendingBytes_ >= kMaxBytes ||
       len >= kMaxBytes / 2) {
     flush();
   }
@@ -158,56 +159,109 @@ void SharedWriteBatch::add(
 }
 
 void SharedWriteBatch::startWrite(size_t packetLen) {
-  const auto* pendingEnd = iovecs_.empty()
+  const auto* pendingEnd = pending_.empty()
       ? bufAccessor_.data()
-      : static_cast<const uint8_t*>(iovecs_.back().iov_base) +
-          iovecs_.back().iov_len;
+      : static_cast<const uint8_t*>(pending_.iovecs.back().iov_base) +
+          pending_.iovecs.back().iov_len;
   bufAccessor_.trimEnd(bufAccessor_.tail() - pendingEnd);
   if (bufAccessor_.tailroom() < packetLen) {
     flush();
   }
 }
 
-void SharedWriteBatch::flush() {
-  const size_t count = iovecs_.size();
-  if (count == 0) {
-    return;
-  }
-  messagesSent_ += count;
+size_t SharedWriteBatch::sendMessages(Messages& messages) {
+  const size_t count = messages.size();
+  size_t next = 0;
   if (iovecCounts_.size() < count) {
     iovecCounts_.resize(count, 1);
   }
-  size_t next = 0;
   // A lone message, such as a full GSO batch, costs less with sendmsg.
   if (count == 1) {
-    if (sock_.writeGSO(peers_[0], iovecs_.data(), 1, options_[0]) < 0 &&
-        clients_[0]) {
-      errors_.emplace_back(clients_[0], errno);
+    if (sock_.writeGSO(
+            messages.peers[0], messages.iovecs.data(), 1, messages.options[0]) <
+        0) {
+      const int err = errno;
+      if (err == EAGAIN || err == EWOULDBLOCK) {
+        return 0;
+      }
+      if (messages.clients[0]) {
+        errors_.emplace_back(messages.clients[0], err);
+      }
     }
-    next = 1;
+    return 1;
   }
   while (next < count) {
     const int sent = sock_.writemGSO(
-        AddressRange(peers_.data() + next, count - next),
-        iovecs_.data() + next,
+        AddressRange(messages.peers.data() + next, count - next),
+        messages.iovecs.data() + next,
         iovecCounts_.data() + next,
         count - next,
-        options_.data() + next);
+        messages.options.data() + next);
     if (sent > 0) {
       next += sent;
       continue;
     }
+    const int err = errno;
+    if (err == EAGAIN || err == EWOULDBLOCK) {
+      return next;
+    }
     // sendmmsg fails only when its first message does. The message counts as
     // sent, as it would after a failed sendmsg, and the rest still go out.
-    if (clients_[next]) {
-      errors_.emplace_back(clients_[next], errno);
+    if (messages.clients[next]) {
+      errors_.emplace_back(messages.clients[next], err);
     }
     ++next;
   }
+  return next;
+}
 
+void SharedWriteBatch::sendRetry() {
+  if (retry_.empty()) {
+    return;
+  }
+  const size_t next = sendMessages(retry_);
+  if (next < retry_.size()) {
+    queueErrors(retry_, next, EAGAIN);
+  }
+  retry_.clear();
+  retryBytes_.clear();
+}
+
+void SharedWriteBatch::saveRetry(size_t next) {
+  MVDCHECK(retry_.empty());
+  size_t bytes = 0;
+  for (size_t i = next; i < pending_.size(); ++i) {
+    bytes += pending_.iovecs[i].iov_len;
+  }
+  retryBytes_.resize(bytes);
+  size_t offset = 0;
+  for (size_t i = next; i < pending_.size(); ++i) {
+    const auto& vec = pending_.iovecs[i];
+    std::memcpy(retryBytes_.data() + offset, vec.iov_base, vec.iov_len);
+    retry_.clients.push_back(pending_.clients[i]);
+    retry_.peers.push_back(pending_.peers[i]);
+    retry_.iovecs.push_back(iovec{retryBytes_.data() + offset, vec.iov_len});
+    retry_.options.push_back(pending_.options[i]);
+    offset += vec.iov_len;
+  }
+}
+
+void SharedWriteBatch::queueErrors(
+    const Messages& messages,
+    size_t first,
+    int err) {
+  for (size_t i = first; i < messages.size(); ++i) {
+    if (messages.clients[i]) {
+      errors_.emplace_back(messages.clients[i], err);
+    }
+  }
+}
+
+void SharedWriteBatch::clearPending() {
   auto& buf = bufAccessor_.buf();
-  const auto* lastEnd = static_cast<const uint8_t*>(iovecs_.back().iov_base) +
-      iovecs_.back().iov_len;
+  const auto* lastEnd =
+      static_cast<const uint8_t*>(pending_.iovecs.back().iov_base) +
+      pending_.iovecs.back().iov_len;
   MVCHECK(lastEnd >= buf->data() && lastEnd <= buf->tail());
   if (lastEnd == buf->tail()) {
     buf->clear();
@@ -216,17 +270,29 @@ void SharedWriteBatch::flush() {
     buf->trimStart(consumed);
     buf->retreat(consumed);
   }
-  clients_.clear();
-  peers_.clear();
-  iovecs_.clear();
-  options_.clear();
+  pending_.clear();
   pendingBytes_ = 0;
 }
 
+void SharedWriteBatch::flush() {
+  sendRetry();
+  if (pending_.empty()) {
+    return;
+  }
+  messagesSent_ += pending_.size();
+  const size_t next = sendMessages(pending_);
+  if (next < pending_.size()) {
+    saveRetry(next);
+  }
+  clearPending();
+}
+
 void SharedWriteBatch::forget(SharedWriteBatchClient* client) {
-  for (auto& messageClient : clients_) {
-    if (messageClient == client) {
-      messageClient = nullptr;
+  for (auto* messages : {&pending_, &retry_}) {
+    for (auto& messageClient : messages->clients) {
+      if (messageClient == client) {
+        messageClient = nullptr;
+      }
     }
   }
   for (auto& error : errors_) {
@@ -244,6 +310,12 @@ void SharedWriteBatch::runLoopCallback() noexcept {
   // No connection is writing now, so anything left in the buffer is the
   // remains of a write loop that failed.
   bufAccessor_.clear();
+  if (!retry_.empty()) {
+    // Nothing else would schedule the retry when the worker goes quiet. The
+    // next iteration is its next chance to write. Scheduling before the error
+    // callbacks matters, because they can shut the worker down.
+    evb_.runInLoop(this);
+  }
   // A client that closes here sends the batch, which can add errors, and can
   // forget clients, so each step reads the list again.
   for (size_t i = 0; i < errors_.size(); ++i) {
