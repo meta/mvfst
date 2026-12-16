@@ -27,6 +27,7 @@
 #include <quic/common/SocketUtil.h>
 #include <quic/congestion_control/Bbr.h>
 #include <quic/congestion_control/Copa.h>
+#include <quic/fizz/handshake/FizzCryptoFactory.h>
 #include <quic/fizz/handshake/FizzRetryIntegrityTagGenerator.h>
 #include <quic/logging/oops_logger/OopsLogger.h>
 #include <quic/server/AcceptObserver.h>
@@ -365,7 +366,8 @@ bool QuicServerWorker::maybeSendVersionNegotiationPacketOrDrop(
   }
   isInitial =
       isInitial && invariant.version != QuicVersion::VERSION_NEGOTIATION;
-  if (isInitial && rejectNewConnections_(client)) {
+  if (isInitial && !transportSettings_.rejectWithConnectionRefused &&
+      rejectNewConnections_(client)) {
     QUIC_STATS(statsCallback_, onNewConnectionAttemptRejected);
     VersionNegotiationPacketBuilder builder(
         invariant.dstConnId,
@@ -1178,6 +1180,17 @@ void QuicServerWorker::dispatchPacketData(
     return;
   }
 
+  if (transportSettings_.rejectWithConnectionRefused &&
+      rejectNewConnections_(client)) {
+    QUIC_STATS(statsCallback_, onNewConnectionAttemptRejected);
+    sendConnectionRefusedPacket(
+        client,
+        quicVersion.value(),
+        dstConnId,
+        maybeSrcConnId.value_or(ConnectionId::createZeroLength()));
+    return;
+  }
+
   // If there is a token present, decrypt it (could be either a retry
   // token or a new token)
   const Buf* buf = networkData.getPackets().front().buf.front();
@@ -1430,6 +1443,76 @@ void QuicServerWorker::sendRetryPacket(
 
   socket_->write(client, retryData);
   QUIC_STATS(statsCallback_, onWrite, retryDataLen);
+  QUIC_STATS(statsCallback_, onPacketSent);
+}
+
+void QuicServerWorker::sendConnectionRefusedPacket(
+    const quic::SocketAddress& client,
+    QuicVersion version,
+    const ConnectionId& dstConnId,
+    const ConnectionId& srcConnId) {
+  FizzCryptoFactory cryptoFactory;
+  auto aead = cryptoFactory.getServerInitialCipher(dstConnId, version);
+  auto headerCipher =
+      cryptoFactory.makeServerInitialHeaderCipher(dstConnId, version);
+  if (!aead.has_value() || !headerCipher.has_value()) {
+    MVLOG_ERROR << "Failed to make Initial ciphers to refuse a connection";
+    return;
+  }
+
+  constexpr PacketNum kPacketNum = 0;
+  BufAccessor bufAccessor(kDefaultUDPSendPacketLen);
+  InplaceQuicPacketBuilder builder(
+      bufAccessor,
+      kDefaultUDPSendPacketLen,
+      LongHeader(
+          LongHeader::Types::Initial,
+          dstConnId, /* src conn id */
+          srcConnId, /* dst conn id */
+          kPacketNum,
+          version),
+      0 /* largestAckedPacketNum */);
+  if (!builder.encodePacketHeader().has_value()) {
+    MVLOG_ERROR << "Failed to encode the header to refuse a connection";
+    return;
+  }
+  builder.accountForCipherOverhead((*aead)->getCipherOverhead());
+  auto written = writeFrame(
+      ConnectionCloseFrame(
+          QuicErrorCode(TransportErrorCode::SERVER_BUSY), std::string()),
+      builder);
+  if (!written.has_value() || *written == 0) {
+    MVLOG_ERROR << "Failed to write the frame to refuse a connection";
+    return;
+  }
+
+  auto packet = std::move(builder).buildPacket();
+  auto body =
+      (*aead)->inplaceEncrypt(packet.body.clone(), &packet.header, kPacketNum);
+  if (!body.has_value()) {
+    MVLOG_ERROR << "Failed to encrypt the packet to refuse a connection";
+    return;
+  }
+  (*body)->coalesce();
+  if (!encryptPacketHeader(
+           HeaderForm::Long,
+           packet.header.writableData(),
+           packet.header.length(),
+           (*body)->data(),
+           (*body)->length(),
+           **headerCipher)
+           .has_value()) {
+    MVLOG_ERROR << "Failed to protect the header to refuse a connection";
+    return;
+  }
+  auto packetBuf = packet.header.clone();
+  packetBuf->appendToChain(std::move(*body));
+  auto packetLen = packetBuf->computeChainDataLength();
+
+  MVVLOG(4) << "Refusing new connection from client=" << client;
+  socket_->write(client, packetBuf);
+  QUIC_STATS(statsCallback_, onWrite, packetLen);
+  QUIC_STATS(statsCallback_, onPacketProcessed);
   QUIC_STATS(statsCallback_, onPacketSent);
 }
 
