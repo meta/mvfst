@@ -2261,6 +2261,7 @@ fn tls_failure(error: TlsError) -> TlsFailure {
         | TlsError::BufferExceeded { .. }
         | TlsError::PostHandshakeAuth
         | TlsError::HostAlert(_)
+        | TlsError::HostProtocolViolation
         | TlsError::NotPending
         | TlsError::InvalidStep
         | TlsError::UnsupportedKeys(_) => TlsFailure::General(error.to_string()),

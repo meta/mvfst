@@ -187,8 +187,7 @@ impl Hosted {
     }
 
     /// Returns the alert for a rustls failure: the one rustls raised, decode_error for a message
-    /// it refused without one (as the rustls backend reports it), and internal_error otherwise,
-    /// since a step carries a failure only as an alert.
+    /// it refused without one (as the rustls backend reports it), and internal_error otherwise.
     fn alert_for(&self, error: &rustls::Error) -> AlertDescription {
         match (self.conn.alert(), error) {
             (Some(alert), _) => alert,

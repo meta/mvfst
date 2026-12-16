@@ -130,6 +130,9 @@ pub enum TlsError {
     /// The TLS host of an External session failed the handshake with this fatal alert, and the
     /// connection closes with CRYPTO_ERROR 0x0100 + alert.
     HostAlert(u8),
+    /// The TLS host of an External session failed the handshake on a peer error that RFC 9001
+    /// makes a PROTOCOL_VIOLATION, and the connection closes with that error.
+    HostProtocolViolation,
     /// A [`TlsStep`] was delivered to a session that was not waiting for one: a session on rustls,
     /// or one whose host does not hold an input. The session did not change.
     NotPending,
@@ -150,9 +153,10 @@ impl TlsError {
         match self {
             Self::Alert { alert, .. } => TransportErrorCode::crypto(u8::from(*alert)),
             Self::HostAlert(alert) => TransportErrorCode::crypto(*alert),
-            Self::WrongLevel { .. } | Self::LeftUnread { .. } | Self::PostHandshakeAuth => {
-                TransportErrorCode::PROTOCOL_VIOLATION
-            }
+            Self::WrongLevel { .. }
+            | Self::LeftUnread { .. }
+            | Self::PostHandshakeAuth
+            | Self::HostProtocolViolation => TransportErrorCode::PROTOCOL_VIOLATION,
             Self::BufferExceeded { .. } => TransportErrorCode::CRYPTO_BUFFER_EXCEEDED,
             Self::UnsupportedVersion(_)
             | Self::Config(_)
@@ -182,6 +186,7 @@ impl fmt::Display for TlsError {
             }
             Self::PostHandshakeAuth => f.write_str("a CertificateRequest after the handshake"),
             Self::HostAlert(alert) => write!(f, "the TLS host raised alert {alert}"),
+            Self::HostProtocolViolation => f.write_str("the TLS host raised a PROTOCOL_VIOLATION"),
             Self::NotPending => {
                 f.write_str("a TLS step was delivered while the session waits for none")
             }
@@ -204,6 +209,7 @@ impl std::error::Error for TlsError {
             | Self::BufferExceeded { .. }
             | Self::PostHandshakeAuth
             | Self::HostAlert(_)
+            | Self::HostProtocolViolation
             | Self::NotPending
             | Self::InvalidStep => None,
         }

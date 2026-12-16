@@ -188,6 +188,9 @@ pub struct TlsStep {
     pub handshake_success: bool,
     /// The fatal alert the handshake failed with.
     pub alert: Option<u8>,
+    /// The handshake failed on a peer error that RFC 9001 makes a PROTOCOL_VIOLATION, such as a
+    /// ticket whose max_early_data_size is not 0xffffffff.
+    pub protocol_violation: bool,
     /// What the handshake negotiated, for logging and counters.
     pub summary: Option<Box<HandshakeSummary>>,
     /// A server host's verdict on the app token of a resumed ticket, when it checked one.
@@ -630,6 +633,9 @@ impl ExternalSession {
         if let Some(alert) = step.alert {
             self.alert = Some(alert);
             return Err(TlsError::HostAlert(alert));
+        }
+        if step.protocol_violation {
+            return Err(TlsError::HostProtocolViolation);
         }
         if self.side == Side::Client && !self.client_step_fits(&step, first) {
             return Err(TlsError::InvalidStep);
@@ -1795,6 +1801,22 @@ mod tests {
         tls.deliver(TlsStep::default()).unwrap();
         hand_server_bytes(&mut tls);
         tls
+    }
+
+    #[test]
+    fn a_hosts_protocol_violation_fails_an_external_session_with_protocol_violation() {
+        let mut tls = client_past_its_first_flight();
+        let step = TlsStep {
+            protocol_violation: true,
+            ..TlsStep::default()
+        };
+        let error = tls.deliver(step).unwrap_err();
+        assert!(matches!(error, TlsError::HostProtocolViolation), "{error}");
+        assert_eq!(
+            error.transport_error_code(),
+            TransportErrorCode::PROTOCOL_VIOLATION
+        );
+        assert_eq!(tls.alert(), None, "the session did not fail with an alert");
     }
 
     #[test]

@@ -18,6 +18,12 @@ Notable changes to mvfstr are recorded here. The format follows
   needs the new field. A client step that brings either later, or that first
   reports early data accepted after the server's transport parameters, fails
   with `TlsError::InvalidStep`.
+- `TlsStep::protocol_violation`, with which a TLS host fails the handshake on a
+  peer error that RFC 9001 makes a PROTOCOL_VIOLATION, such as a ticket whose
+  max_early_data_size is not 0xffffffff. The session fails with the new
+  `TlsError::HostProtocolViolation`, and the connection closes with
+  PROTOCOL_VIOLATION. Exhaustive matches on `TlsError` need a new arm, and code
+  that builds a `TlsStep` without `..Default::default()` needs the new field.
 
 ### Changed
 
