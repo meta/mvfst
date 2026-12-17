@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::mem;
+use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::net::UdpSocket;
@@ -315,6 +316,35 @@ fn open<S: QuicSession, B: Backend>(
     .expect("the connection starts")
 }
 
+/// Like [`open`], with `local` as the connection's source address.
+fn open_from<S: QuicSession, B: Backend>(
+    local: Option<IpAddr>,
+    addr: SocketAddr,
+    config: Arc<ClientConfig>,
+    session: S,
+) -> ConnHandle {
+    with_backend_handle::<S, B, _>(|handle| {
+        handle.connect_from(
+            local,
+            addr,
+            ServerName::try_from("localhost").expect("a DNS name"),
+            config,
+            ConnOptions::default(),
+            session,
+        )
+    })
+    .expect("the connection starts")
+}
+
+/// Returns whether the namespace permits nonlocal IPv4 binds. A sysctl that cannot be read counts
+/// as off, so the exact assertion still runs.
+fn nonlocal_binds_allowed() -> bool {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_nonlocal_bind")
+        .ok()
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        .is_some_and(|value| value != 0)
+}
+
 /// A server worker and a client worker with matching configs, whose drivers run on backend `B`.
 struct Harness<B: Backend = MmsgBackend> {
     server: ManagedWorker,
@@ -438,6 +468,26 @@ where
             .submit(move |worker| {
                 ensure_client::<S, B>(worker, endpoint, socket, limits);
                 let _ = tx.send(open::<S, B>(addr, config, options, make()));
+            })
+            .expect("the client worker takes commands");
+        rx.recv_timeout(WAIT).expect("the connection starts")
+    }
+
+    /// Like [`connect`](Self::connect), with `local` as the connection's source address.
+    fn connect_from<S: QuicSession>(
+        &self,
+        local: Option<IpAddr>,
+        addr: SocketAddr,
+        make: impl FnOnce() -> S + Send + 'static,
+    ) -> ConnHandle {
+        let (tx, rx) = mpsc::channel();
+        let (endpoint, config) = (self.endpoint.clone(), self.client_config.clone());
+        let (limits, socket) = (self.limits, self.options.clone());
+        self.client
+            .handle()
+            .submit(move |worker| {
+                ensure_client::<S, B>(worker, endpoint, socket, limits);
+                let _ = tx.send(open_from::<S, B>(local, addr, config, make()));
             })
             .expect("the client worker takes commands");
         rx.recv_timeout(WAIT).expect("the connection starts")
@@ -1458,6 +1508,202 @@ fn a_client_and_a_server_on_two_workers_complete_a_handshake() {
         ],
     );
     harness.shutdown();
+}
+
+/// Runs the bound-source scenario on `harness`. Refused attempts do not leave a connection
+/// behind, and then connections to the server's IPv4 address and to its mapped form, with and
+/// without a source, each complete a handshake. The server reports the address of each connection
+/// it accepts, so the test can hold the client's snapshot against what the server read off the
+/// wire.
+fn bound_source_connections<B: Backend>(harness: Harness<B>)
+where
+    B::Options: Clone + Send,
+{
+    let (tx, rx) = mpsc::channel();
+    let server_reports = tx.clone();
+    let addr = harness.serve(move || {
+        App::new(move |info| {
+            let _ = server_reports.send(Report::AcceptedOn(0, info.remote));
+            Ok(Recorder {
+                name: "server",
+                reports: server_reports.clone(),
+            })
+        })
+    });
+    assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    // A multicast source, an address the host does not have where the namespace refuses one, and
+    // a mapped unspecified remote, all before any connection. The socket opens before the slab
+    // reserves a slot, and the remote is canonical before either runs, so the attempts do not
+    // leave a slot behind.
+    let (answer_tx, answer_rx) = mpsc::channel();
+    let (endpoint, config) = (harness.endpoint.clone(), harness.client_config.clone());
+    let (limits, socket) = (harness.limits, harness.options.clone());
+    let refused_reports = tx.clone();
+    harness
+        .client
+        .handle()
+        .submit(move |worker| {
+            ensure_client::<Recorder, B>(worker, endpoint, socket, limits);
+            let attempt = |local: IpAddr| {
+                let failed = with_backend_handle::<Recorder, B, _>(|handle| {
+                    handle.connect_from(
+                        Some(local),
+                        addr,
+                        ServerName::try_from("localhost").expect("a DNS name"),
+                        config.clone(),
+                        ConnOptions::default(),
+                        Recorder {
+                            name: "doomed",
+                            reports: refused_reports.clone(),
+                        },
+                    )
+                });
+                match failed {
+                    Err(DriverConnectError::Io(error)) => (error.kind(), error.to_string()),
+                    other => panic!("{local} did not fail on its socket: {other:?}"),
+                }
+            };
+            let multicast = attempt(IpAddr::V4(Ipv4Addr::new(239, 1, 1, 1)));
+            // Only the nonlocal attempt is guarded. A successful one in a permitting namespace
+            // would create a live connection and poison everything below, and accepting success
+            // would also accept a socket that had not bound the address.
+            let nonlocal =
+                (!nonlocal_binds_allowed()).then(|| attempt(IpAddr::from([192, 0, 2, 1])));
+            // A mapped unspecified remote is unspecified only once it is canonical, so this
+            // pins canonicalization ahead of the invalid-remote check.
+            let failed = with_backend_handle::<Recorder, B, _>(|handle| {
+                handle.connect(
+                    SocketAddr::from((Ipv4Addr::UNSPECIFIED.to_ipv6_mapped(), 443)),
+                    ServerName::try_from("localhost").expect("a DNS name"),
+                    config.clone(),
+                    ConnOptions::default(),
+                    Recorder {
+                        name: "doomed",
+                        reports: refused_reports.clone(),
+                    },
+                )
+            });
+            let invalid = match failed {
+                Err(DriverConnectError::Endpoint(ConnectError::InvalidRemoteAddress(remote))) => {
+                    remote
+                }
+                other => panic!("a mapped unspecified remote was not refused: {other:?}"),
+            };
+            let slots = with_backend_handle::<Recorder, B, _>(|handle| handle.slots());
+            let _ = answer_tx.send((multicast, nonlocal, invalid, slots));
+        })
+        .expect("the client worker takes commands");
+    let (multicast, nonlocal, invalid, slots) = answer_rx
+        .recv_timeout(WAIT)
+        .expect("the attempts return to their caller");
+    assert_eq!(multicast.0, io::ErrorKind::InvalidInput);
+    let multicast_error = format!(
+        "local address 239.1.1.1 cannot be the source of a connection to {addr}: it is multicast"
+    );
+    assert_eq!(multicast.1, multicast_error);
+    if let Some(nonlocal) = nonlocal {
+        assert_eq!(nonlocal.0, io::ErrorKind::AddrNotAvailable, "{nonlocal:?}");
+    }
+    assert_eq!(
+        invalid,
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 443)),
+        "the error names the canonical remote"
+    );
+    assert_eq!(slots, 0, "a refused attempt does not reserve a slot");
+
+    let mut accepted = Vec::new();
+    let mut await_connection = |rx: &mpsc::Receiver<Report>| {
+        let others = await_reports(
+            rx,
+            vec![
+                Report::Event("client", ConnEvent::Connected),
+                Report::Event("server", ConnEvent::Connected),
+            ],
+        );
+        accepted.extend(others.into_iter().filter_map(|report| match report {
+            Report::AcceptedOn(_, from) => Some(from),
+            _ => None,
+        }));
+    };
+    let recorder = |tx: mpsc::Sender<Report>| {
+        move || Recorder {
+            name: "client",
+            reports: tx,
+        }
+    };
+    // Routing to 127.0.0.1 picks 127.0.0.1, so only the bind puts a connection on 127.0.0.2.
+    // The plain connect and a connect without a source follow on the same driver.
+    let source = IpAddr::from([127, 0, 0, 2]);
+    let bound = harness.connect_from(Some(source), addr, recorder(tx.clone()));
+    await_connection(&rx);
+    let plain = harness.connect(addr, recorder(tx.clone()));
+    await_connection(&rx);
+    let without = harness.connect_from(None, addr, recorder(tx.clone()));
+    await_connection(&rx);
+    // The same server in mapped form, bound and then plain. Received senders arrive in IPv4, so
+    // only a finished handshake proves that the socket, the remote the protocol checks replies
+    // against, and the canonical sender all name one address; a backend that fixed its socket
+    // alone would leave both handshakes hanging.
+    let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), addr.port()));
+    let bound_mapped = harness.connect_from(Some(source), mapped, recorder(tx.clone()));
+    await_connection(&rx);
+    let plain_mapped = harness.connect(mapped, recorder(tx));
+    await_connection(&rx);
+    let _conns = [bound, plain, without, bound_mapped, plain_mapped];
+
+    let (snapshot_tx, snapshot_rx) = mpsc::channel();
+    harness
+        .client
+        .handle()
+        .submit(move |_| {
+            let mut snapshots = Vec::new();
+            with_backend_handle::<Recorder, B, _>(|handle| handle.connection_stats(&mut snapshots));
+            let _ = snapshot_tx.send(snapshots);
+        })
+        .expect("the client worker takes commands");
+    let snapshots = snapshot_rx.recv_timeout(WAIT).expect("the worker answers");
+    assert_eq!(snapshots.len(), 5, "{snapshots:?}");
+    let locals: Vec<SocketAddr> = snapshots
+        .iter()
+        .map(|snapshot| snapshot.local.expect("the socket has a local address"))
+        .collect();
+    assert_eq!(
+        locals.iter().map(|local| local.ip()).collect::<Vec<_>>(),
+        [source, addr.ip(), addr.ip(), source, addr.ip()],
+        "bound, routed twice, and then bound and routed again to the mapped remote"
+    );
+    assert!(locals.iter().all(|local| local.port() != 0), "{locals:?}");
+    assert_eq!(
+        locals.iter().collect::<BTreeSet<_>>().len(),
+        locals.len(),
+        "each connection has its own port: {locals:?}"
+    );
+    assert!(
+        snapshots.iter().all(|snapshot| snapshot.remote == addr),
+        "every snapshot names the remote in IPv4: {snapshots:?}"
+    );
+    assert_eq!(
+        accepted, locals,
+        "the server accepted each connection from the address its snapshot reports"
+    );
+    harness.shutdown();
+}
+
+#[test]
+fn a_connection_from_a_bound_source_reaches_the_server_from_that_address() {
+    bound_source_connections(Harness::new());
+}
+
+#[test]
+fn a_gated_client_socket_binds_the_source_it_is_given() {
+    // The gated backend is the Linux backend behind a valve, so it forwards the source instead
+    // of leaving the driver to refuse it.
+    let valves = Arc::new(Valves::default());
+    bound_source_connections(Harness::<Gated>::with_options(GatedOptions {
+        mmsg: mmsg_options(),
+        valves,
+    }));
 }
 
 #[test]

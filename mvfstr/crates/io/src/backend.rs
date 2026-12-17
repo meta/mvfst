@@ -8,6 +8,7 @@
 //! The backend traits and transmit capabilities.
 
 use std::io;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::task::Context;
 use std::task::Poll;
@@ -322,6 +323,35 @@ pub trait Backend: TxBackend + RxBackend + Sized + 'static {
     /// Opens a backend on a socket connected to `remote`, for one client connection. Runs on the
     /// worker's thread.
     fn connect(remote: SocketAddr, options: &Self::Options) -> io::Result<Self>;
+
+    /// Opens a backend on a socket connected to `remote`, for one client connection, as
+    /// [`connect`](Self::connect) does. With `local`, the socket is bound to that address on an
+    /// ephemeral port before it connects. An IPv4-mapped IPv6 address counts as its IPv4 address:
+    /// the Linux backends canonicalize both addresses here and `remote` in `connect`, while the
+    /// defaulted method does not transform `remote` for another backend used directly.
+    ///
+    /// A backend that binds a source refuses a `local` that is unspecified or multicast or is the
+    /// broadcast address, and one that is not in the canonical remote's family, with
+    /// `InvalidInput` before it opens a socket. The kernel ordinarily refuses an address the host
+    /// does not have with `AddrNotAvailable` at the bind, but a namespace can permit nonlocal
+    /// binds, so success does not prove that the host owns the address. A link-local IPv6 `local`
+    /// fails at the bind, since it does not carry a scope. Runs on the worker's thread.
+    ///
+    /// The default calls [`connect`](Self::connect) for `None` and returns `Unsupported` for
+    /// `Some`, so a backend that does not bind a source address does not send from another one.
+    fn connect_from(
+        local: Option<IpAddr>,
+        remote: SocketAddr,
+        options: &Self::Options,
+    ) -> io::Result<Self> {
+        match local {
+            None => Self::connect(remote, options),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this backend does not bind a client source address",
+            )),
+        }
+    }
 
     /// Returns the local address the socket is bound to.
     fn local_addr(&self) -> io::Result<SocketAddr>;

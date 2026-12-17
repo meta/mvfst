@@ -11,7 +11,9 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::net::IpAddr;
 use std::net::Ipv4Addr;
+use std::net::Ipv6Addr;
 use std::net::SocketAddr;
 use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
@@ -62,6 +64,15 @@ const POLLS: usize = 8;
 
 fn v4(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
+/// Returns whether the namespace permits nonlocal IPv4 binds. A sysctl that cannot be read counts
+/// as off, so the exact assertion still runs.
+fn nonlocal_binds_allowed() -> bool {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_nonlocal_bind")
+        .ok()
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        .is_some_and(|value| value != 0)
 }
 
 fn options(host: &ManualHost) -> HostOptions<ManualHost> {
@@ -389,6 +400,67 @@ fn a_loopback_pair_talks_under_a_manual_host_without_a_tokio_runtime() {
             }
         )]
     );
+}
+
+#[test]
+fn a_client_bound_to_a_source_address_sends_and_receives_on_it() {
+    let host = ManualHost::new().unwrap();
+    let mut server = HostBackend::bind(v4(0), &options(&host)).expect("server");
+    let server_addr = server.local_addr().unwrap();
+    // Routing to 127.0.0.1 picks 127.0.0.1, so a datagram from 127.0.0.2 shows the bind.
+    let source = IpAddr::from([127, 0, 0, 2]);
+    let mut client =
+        HostBackend::connect_from(Some(source), server_addr, &options(&host)).expect("client");
+    let client_addr = client.local_addr().unwrap();
+    assert_eq!(client_addr.ip(), source);
+    assert_ne!(client_addr.port(), 0);
+
+    let hello = segments(1, 1200, 1200);
+    send_run(&mut client, conn(1), &hello, meta(server_addr, &hello, 0));
+    assert_eq!(client.flush(Instant::now()).datagrams, 1);
+    let got = recv_batch(&host, &mut server);
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].0.src, &got[0].1), (client_addr, &hello[0]));
+
+    let reply = segments(1, 100, 100);
+    send_run(&mut server, conn(2), &reply, meta(client_addr, &reply, 0));
+    assert_eq!(server.flush(Instant::now()).datagrams, 1);
+    let got = recv_batch(&host, &mut client);
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].0.src, got[0].0.dst_ip), (server_addr, Some(source)));
+    assert_eq!(got[0].1, reply[0]);
+
+    // The same checks apply here as on the tokio backend, since both open the socket the same
+    // way, and without a source the call is the plain connect.
+    let plain = HostBackend::connect_from(None, server_addr, &options(&host))
+        .expect("a client without a source");
+    assert_eq!(plain.local_addr().unwrap().ip(), server_addr.ip());
+    for local in [
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(239, 1, 1, 1)),
+    ] {
+        let refused = HostBackend::connect_from(Some(local), server_addr, &options(&host))
+            .err()
+            .unwrap_or_else(|| panic!("{local} opens"));
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "{local}: {refused}"
+        );
+    }
+    // Only this case depends on the namespace, so only it is guarded. Where the sysctl is off the
+    // error stays exact, since accepting success would also accept an unbound socket.
+    if !nonlocal_binds_allowed() {
+        let local = IpAddr::from([192, 0, 2, 1]);
+        let refused = HostBackend::connect_from(Some(local), server_addr, &options(&host))
+            .err()
+            .unwrap_or_else(|| panic!("{local} opens"));
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::AddrNotAvailable,
+            "{local}: {refused}"
+        );
+    }
 }
 
 #[test]

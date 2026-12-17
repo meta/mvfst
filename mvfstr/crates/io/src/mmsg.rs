@@ -10,6 +10,7 @@
 use std::future::Future;
 use std::future::poll_fn;
 use std::io;
+use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
@@ -59,11 +60,12 @@ pub struct MmsgOptions {
     /// The largest datagram the backend sends, and the size of each transmit slot. Default
     /// 1,500 bytes, which holds mvfstr's default 1,452-byte packets.
     pub max_datagram: u16,
-    /// Transmit slots in the pool. Default 512. A socket opened by [`Backend::connect`] carries one
-    /// connection, so it takes at most the larger of two counts: `max_unsent` in 1,200-byte
-    /// datagrams, rounded up, plus `urgent_slots`; or two calls of `tx_batch` messages. That is
-    /// 128 at the defaults. Smaller datagrams packed into GSO runs can use up those slots before
-    /// `max_unsent`, and the backend then flushes on its own.
+    /// Transmit slots in the pool. Default 512. A socket opened through [`Backend::connect`] or
+    /// [`Backend::connect_from`] carries one connection, so it takes at most the larger of two
+    /// counts: `max_unsent` in 1,200-byte datagrams, rounded up, plus `urgent_slots`; or two
+    /// calls of `tx_batch` messages. That is 128 at the defaults. Smaller datagrams packed into
+    /// GSO runs can use up those slots before `max_unsent`, and the backend then flushes on its
+    /// own.
     pub tx_slots: u32,
     /// Messages per `sendmmsg` call; the backend flushes on its own when this many runs are
     /// queued. 1 to 1,024. Default 64.
@@ -85,8 +87,8 @@ pub struct MmsgOptions {
     /// Kernel release: the socket gets SO_TXTIME on CLOCK_MONOTONIC, opening the backend fails if
     /// the kernel refuses it, every run with a [`Release::At`](mvfstr_proto::Release::At) carries
     /// its release as an SCM_TXTIME stamp, and the backend reports
-    /// [`ReleaseSupport::Kernel`](crate::ReleaseSupport::Kernel). Sockets opened by
-    /// [`Backend::connect`] never set it.
+    /// [`ReleaseSupport::Kernel`](crate::ReleaseSupport::Kernel). A socket opened through
+    /// [`Backend::connect`] or [`Backend::connect_from`] never sets it.
     ///
     /// The operator must make sure that an fq qdisc honours the stamps on the sending device: the
     /// setsockopt also succeeds where the qdisc ignores them, and built-ahead datagrams then leave
@@ -117,7 +119,8 @@ pub struct MmsgOptions {
     /// drains them, as does a send that fails with one. Each such error also sets the socket's
     /// pending error, which the next send or receive returns once, so on a socket shared by many
     /// connections one ICMP error, a forged one included, fails one send of whichever connection
-    /// comes next. Sockets opened by [`Backend::connect`] never set it. Default off.
+    /// comes next. A socket opened through [`Backend::connect`] or [`Backend::connect_from`]
+    /// never sets it. Default off.
     pub recv_errors: bool,
     /// Sends a run of datagrams as UDP GSO sends where the kernel supports them. Off, the backend
     /// sends every datagram as a message of its own and reports a
@@ -452,19 +455,72 @@ pub(crate) fn ready(
     Ok((tx.with_error_queue(socket::queues_errors(socket)), rx))
 }
 
-/// Opens the socket of a client connection to `remote`, on an ephemeral port, and returns it with
-/// the options to open its backend with.
+/// Returns `remote` with an IPv4-mapped IPv6 address replaced by its IPv4 address, on the same
+/// port, as received senders are canonicalized. It does not change any other address.
+fn canonical_remote(remote: SocketAddr) -> SocketAddr {
+    match remote {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::from((v4, v6.port())),
+            None => remote,
+        },
+        SocketAddr::V4(_) => remote,
+    }
+}
+
+/// Returns `local` as the source address of a client connection to `remote`, in canonical form,
+/// or the `InvalidInput` that names both addresses and why `local` cannot be that source. The
+/// transmit half's [`bound_source`] defines which addresses count. An address the host does not
+/// have passes here and is left to the bind.
+fn client_source(local: IpAddr, remote: SocketAddr) -> io::Result<IpAddr> {
+    let local = local.to_canonical();
+    let invalid = |reason| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "local address {local} cannot be the source of a connection to {remote}: {reason}"
+            ),
+        )
+    };
+    // `bound_source` refuses only these three, so the last arm is the broadcast address.
+    let Some(local) = bound_source(SocketAddr::new(local, 0)) else {
+        return Err(invalid(if local.is_unspecified() {
+            "it is unspecified"
+        } else if local.is_multicast() {
+            "it is multicast"
+        } else {
+            "it is the broadcast address"
+        }));
+    };
+    if local.is_ipv6() != remote.is_ipv6() {
+        // The kernel's own error for a connect across families does not name either address.
+        return Err(invalid("the addresses are in different families"));
+    }
+    Ok(local)
+}
+
+/// Opens the socket of a client connection to `remote`, bound to `local` when given and otherwise
+/// to the unspecified address of the canonical remote's family, on an ephemeral port. Returns it
+/// with the options to open its backend with.
 pub(crate) fn open_connected(
+    local: Option<IpAddr>,
     remote: SocketAddr,
     options: &MmsgOptions,
 ) -> io::Result<(Socket, MmsgOptions)> {
-    let local = match remote {
-        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    let remote = canonical_remote(remote);
+    // A refused source does not cost a socket, so the checks run before the socket opens.
+    let local = local
+        .map(|local| client_source(local, remote))
+        .transpose()?;
+    let bound = match local {
+        Some(local) => SocketAddr::new(local, 0),
+        None if remote.is_ipv6() => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        None => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
     };
-    // An ephemeral port is never shared.
+    // An ephemeral port is never shared. A bound source is in the remote's family, so that socket
+    // does not also carry the other family.
     let socket_options = SocketOptions {
         reuse_port: false,
+        dual_stack: options.socket.dual_stack && local.is_none(),
         ..options.socket.clone()
     };
     let one_connection = (options.max_unsent.div_ceil(1_200) + u32::from(options.urgent_slots))
@@ -477,7 +533,7 @@ pub(crate) fn open_connected(
         recv_errors: false,
         ..options.clone()
     };
-    Ok((socket::open(local, Some(remote), &socket_options)?, options))
+    Ok((socket::open(bound, Some(remote), &socket_options)?, options))
 }
 
 impl Backend for MmsgBackend {
@@ -488,7 +544,15 @@ impl Backend for MmsgBackend {
     }
 
     fn connect(remote: SocketAddr, options: &MmsgOptions) -> io::Result<Self> {
-        let (socket, options) = open_connected(remote, options)?;
+        Self::connect_from(None, remote, options)
+    }
+
+    fn connect_from(
+        local: Option<IpAddr>,
+        remote: SocketAddr,
+        options: &MmsgOptions,
+    ) -> io::Result<Self> {
+        let (socket, options) = open_connected(local, remote, options)?;
         Self::from_socket(socket, &options)
     }
 
@@ -1248,7 +1312,7 @@ mod tests {
         // max_unsent's 131,072 bytes round up to 110 datagrams of 1,200 bytes. With the 4 urgent
         // slots that is 114, below two calls of 64 messages, so the socket takes 128 slots. Every
         // other option stays the caller's.
-        let (_, options) = open_connected(remote, &defaults).unwrap();
+        let (_, options) = open_connected(None, remote, &defaults).unwrap();
         assert_eq!(
             options,
             MmsgOptions {
@@ -1346,7 +1410,7 @@ mod tests {
             ),
         ];
         for (asked, slots) in cases {
-            let (_, options) = open_connected(remote, &asked).unwrap();
+            let (_, options) = open_connected(None, remote, &asked).unwrap();
             assert_eq!(
                 options,
                 MmsgOptions {
@@ -1433,5 +1497,252 @@ mod tests {
             let len = peer.recv(&mut buf).unwrap();
             assert_eq!(&buf[..len], &[id; 100], "datagram {id} arrives on its own");
         }
+    }
+
+    #[test]
+    fn a_client_source_that_cannot_send_to_the_remote_is_refused() {
+        let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 443));
+        let mapped = |ip: Ipv4Addr| IpAddr::V6(ip.to_ipv6_mapped());
+        // Each local address with a remote it cannot be the source for, and why not. The mapped
+        // cases count as their IPv4 addresses, so a mapped loopback does not reach an IPv6
+        // remote and a mapped unspecified, multicast or broadcast address keeps its class.
+        let cases = [
+            (
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                v4,
+                "the addresses are in different families",
+            ),
+            (
+                IpAddr::from([127, 0, 0, 2]),
+                v6,
+                "the addresses are in different families",
+            ),
+            (
+                mapped(Ipv4Addr::new(127, 0, 0, 2)),
+                v6,
+                "the addresses are in different families",
+            ),
+            (IpAddr::V4(Ipv4Addr::UNSPECIFIED), v4, "it is unspecified"),
+            (IpAddr::V6(Ipv6Addr::UNSPECIFIED), v6, "it is unspecified"),
+            (mapped(Ipv4Addr::UNSPECIFIED), v4, "it is unspecified"),
+            (
+                IpAddr::V4(Ipv4Addr::new(239, 1, 1, 1)),
+                v4,
+                "it is multicast",
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)),
+                v6,
+                "it is multicast",
+            ),
+            (mapped(Ipv4Addr::new(239, 1, 1, 1)), v4, "it is multicast"),
+            (
+                IpAddr::V4(Ipv4Addr::BROADCAST),
+                v4,
+                "it is the broadcast address",
+            ),
+            (
+                mapped(Ipv4Addr::BROADCAST),
+                v4,
+                "it is the broadcast address",
+            ),
+        ];
+        for (local, remote, reason) in cases {
+            let error = open_connected(Some(local), remote, &MmsgOptions::default())
+                .err()
+                .unwrap_or_else(|| panic!("{local} to {remote} opens"));
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidInput,
+                "{local} to {remote}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "local address {} cannot be the source of a connection to {remote}: {reason}",
+                    local.to_canonical()
+                ),
+                "{local} to {remote}"
+            );
+        }
+        // A mapped remote is canonical by the time the source is checked, so a native IPv6 source
+        // gets the same refusal, naming the IPv4 remote, rather than a kernel error from a
+        // v6-only socket.
+        let mapped_remote = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 443));
+        let error = open_connected(
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            mapped_remote,
+            &MmsgOptions::default(),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("::1 to {mapped_remote} opens"));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "local address ::1 cannot be the source of a connection to 127.0.0.1:443: the \
+             addresses are in different families"
+        );
+    }
+
+    #[test]
+    fn canonicalizing_a_remote_changes_only_a_mapped_address() {
+        use std::net::SocketAddrV6;
+
+        let mapped = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped(), 443));
+        assert_eq!(
+            canonical_remote(mapped),
+            SocketAddr::from(([127, 0, 0, 1], 443))
+        );
+        // A link-local remote keeps the scope that a rebuild from its IP and port would drop.
+        let native = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            443,
+            0,
+            7,
+        ));
+        assert_eq!(canonical_remote(native), native);
+        let v4 = SocketAddr::from(([192, 0, 2, 1], 443));
+        assert_eq!(canonical_remote(v4), v4);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_connected_socket_binds_the_source_it_is_given_on_an_ephemeral_port() {
+        let server4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let remote4 = server4.local_addr().unwrap();
+        let server6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let remote6 = server6.local_addr().unwrap();
+        let defaults = MmsgOptions::default();
+        assert!(defaults.socket.reuse_port && defaults.socket.dual_stack);
+        let addr = |socket: &Socket| socket.local_addr().unwrap().as_socket().unwrap();
+
+        // Routing to 127.0.0.1 picks 127.0.0.1, so 127.0.0.2 shows the bind. A mapped source
+        // binds an IPv4 socket, and a second connection from the same source gets its own port.
+        let source = IpAddr::from([127, 0, 0, 2]);
+        let asked = MmsgOptions {
+            txtime: true,
+            recv_errors: true,
+            ..defaults.clone()
+        };
+        let (bound, options) = open_connected(Some(source), remote4, &asked).unwrap();
+        assert_eq!(addr(&bound).ip(), source);
+        assert_ne!(addr(&bound).port(), 0, "an ephemeral port");
+        assert!(!bound.reuse_port().unwrap(), "a port of its own");
+        assert_eq!(
+            (options.tx_slots, options.txtime, options.recv_errors),
+            (128, false, false),
+            "a client socket keeps the settings of one connection"
+        );
+        let mapped = IpAddr::V6(Ipv4Addr::new(127, 0, 0, 2).to_ipv6_mapped());
+        let (second, _) = open_connected(Some(mapped), remote4, &defaults).unwrap();
+        assert_eq!(addr(&second).ip(), source, "the mapped source, in IPv4");
+        assert!(addr(&second).is_ipv4());
+        assert_ne!(addr(&second).port(), addr(&bound).port());
+
+        // A bound IPv6 source carries IPv6 only, even with `dual_stack` set in the options.
+        // Without a source, the socket keeps the options as they were and routing picks its
+        // address.
+        let (bound6, _) =
+            open_connected(Some(Ipv6Addr::LOCALHOST.into()), remote6, &defaults).unwrap();
+        assert_eq!(addr(&bound6).ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert_ne!(addr(&bound6).port(), 0);
+        assert!(
+            bound6.only_v6().unwrap(),
+            "a bound source does not carry IPv4"
+        );
+        assert!(!bound6.reuse_port().unwrap());
+        let (plain6, _) = open_connected(None, remote6, &defaults).unwrap();
+        assert_eq!(addr(&plain6).ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert!(!plain6.only_v6().unwrap(), "dual-stack stays on");
+        let (plain4, _) = open_connected(None, remote4, &defaults).unwrap();
+        assert_eq!(addr(&plain4).ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(addr(&plain4).port(), 0);
+        assert!(!plain4.reuse_port().unwrap());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_mapped_remote_gives_an_ipv4_socket_with_or_without_a_source() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let remote = server.local_addr().unwrap();
+        let mapped_remote = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), remote.port()));
+        let addr = |socket: &Socket| socket.local_addr().unwrap().as_socket().unwrap();
+        let peer = |socket: &Socket| socket.peer_addr().unwrap().as_socket().unwrap();
+        let source = IpAddr::from([127, 0, 0, 2]);
+
+        // With a native source, with a mapped source, and without one, the remote is canonical
+        // before the socket opens, so every socket is an IPv4 socket connected to the IPv4 remote.
+        let (bound, _) =
+            open_connected(Some(source), mapped_remote, &MmsgOptions::default()).unwrap();
+        assert_eq!((addr(&bound).ip(), peer(&bound)), (source, remote));
+        assert_ne!(addr(&bound).port(), 0, "an ephemeral port");
+        let mapped_source = IpAddr::V6(Ipv4Addr::new(127, 0, 0, 2).to_ipv6_mapped());
+        let (mapped, _) =
+            open_connected(Some(mapped_source), mapped_remote, &MmsgOptions::default()).unwrap();
+        assert_eq!((addr(&mapped).ip(), peer(&mapped)), (source, remote));
+        let (plain, _) = open_connected(None, mapped_remote, &MmsgOptions::default()).unwrap();
+        assert_eq!(
+            (addr(&plain).ip(), peer(&plain)),
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), remote),
+            "without a source the family changes too, and routing picks the address"
+        );
+    }
+
+    /// Returns whether the namespace permits nonlocal binds for the family `sysctl` names. A
+    /// sysctl that cannot be read counts as off, so the exact assertion still runs.
+    fn nonlocal_binds_allowed(sysctl: &str) -> bool {
+        std::fs::read_to_string(sysctl)
+            .ok()
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .is_some_and(|value| value != 0)
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_client_source_the_host_does_not_have_fails_at_the_bind() {
+        // Each family is guarded on its own: a namespace that permits nonlocal binds for one
+        // family skips only that case, and a case that runs still expects the exact error, since
+        // accepting success would also accept a socket that had not bound the address.
+        for (local, remote, sysctl) in [
+            (
+                IpAddr::from([192, 0, 2, 1]),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+                "/proc/sys/net/ipv4/ip_nonlocal_bind",
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 443)),
+                "/proc/sys/net/ipv6/ip_nonlocal_bind",
+            ),
+        ] {
+            if nonlocal_binds_allowed(sysctl) {
+                continue;
+            }
+            let error = open_connected(Some(local), remote, &MmsgOptions::default())
+                .err()
+                .unwrap_or_else(|| panic!("{local} to {remote} opens"));
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::AddrNotAvailable,
+                "{local} to {remote}: {error}"
+            );
+        }
+        // A link-local source passes the checks, since it is unicast and in the remote's family,
+        // and the kernel then refuses the bind: `IpAddr` does not carry the scope the address
+        // needs. The kernel's EINVAL reads as `InvalidInput`, the kind the checks use as well, so
+        // the raw OS error is what shows the refusal came from the bind rather than the checks.
+        // The case runs without a sysctl guard, because the bind refuses an unscoped link-local
+        // address even where nonlocal binds are permitted.
+        let link_local = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+        let error = open_connected(
+            Some(link_local),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 443)),
+            &MmsgOptions::default(),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{link_local} opens"));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL), "{error}");
     }
 }

@@ -26,6 +26,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::io;
 use std::mem;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
@@ -418,8 +419,16 @@ impl<H: IoHost + Clone> Backend for HostBackend<H> {
     }
 
     fn connect(remote: SocketAddr, options: &HostOptions<H>) -> io::Result<Self> {
+        Self::connect_from(None, remote, options)
+    }
+
+    fn connect_from(
+        local: Option<IpAddr>,
+        remote: SocketAddr,
+        options: &HostOptions<H>,
+    ) -> io::Result<Self> {
         let host = options.host.clone().ok_or_else(no_host)?;
-        let (socket, mmsg) = open_connected(remote, &options.mmsg)?;
+        let (socket, mmsg) = open_connected(local, remote, &options.mmsg)?;
         Self::from_socket(socket, host, &mmsg)
     }
 

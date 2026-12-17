@@ -23,6 +23,7 @@ use std::future::Future;
 use std::io;
 use std::io::Write;
 use std::mem;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
 use std::num::NonZeroU32;
@@ -1213,6 +1214,19 @@ fn draw_at_start(random: &dyn SecureRandom) {
     let _ = random.fill(&mut [0; 32]);
 }
 
+/// Returns `remote` with an IPv4-mapped IPv6 address replaced by its IPv4 address, on the same
+/// port. It does not change any other address. The Linux backends report a mapped sender in
+/// IPv4, and the protocol checks replies against the stored remote exactly.
+fn canonical_remote(remote: SocketAddr) -> SocketAddr {
+    match remote {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::from((v4, v6.port())),
+            None => remote,
+        },
+        SocketAddr::V4(_) => remote,
+    }
+}
+
 impl<A: QuicApplication, B: Backend> Core<A, B> {
     pub(crate) fn new(
         worker: &WorkerContext,
@@ -2059,10 +2073,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         self.server.as_ref().map(Server::caps)
     }
 
-    /// Opens a client connection on its own connected socket. A connect that fails drops
-    /// `session` under a guard, as a failed server attempt does.
+    /// Opens a client connection on its own connected socket, bound to `local` when given. A
+    /// connect that fails drops `session` under a guard, as a failed server attempt does.
     pub(crate) fn connect(
         &self,
+        local: Option<IpAddr>,
         remote: SocketAddr,
         server_name: ServerName<'static>,
         config: Arc<ClientConfig>,
@@ -2075,7 +2090,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             .unwrap_or_else(|| config.transport());
         let paces = transport.pacing();
         let controller = transport.congestion_control();
-        match self.create_client(remote, server_name, &config, options) {
+        match self.create_client(local, remote, server_name, &config, options) {
             Ok((key, conn, socket)) => {
                 self.stats.borrow_mut().new_connection(controller);
                 let hosted = matches!(config.tls(), ClientTls::External);
@@ -2094,11 +2109,14 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// Creates a client connection, and its socket, under a key the slab has reserved for it.
     fn create_client(
         &self,
+        local: Option<IpAddr>,
         remote: SocketAddr,
         server_name: ServerName<'static>,
         config: &Arc<ClientConfig>,
         options: ConnOptions,
     ) -> Result<(ConnKey, Connection, B), DriverConnectError> {
+        // Before the check below, so a mapped unspecified address is unspecified by then.
+        let remote = canonical_remote(remote);
         if remote.ip().is_unspecified() || remote.port() == 0 {
             return Err(mvfstr_proto::ConnectError::InvalidRemoteAddress(remote).into());
         }
@@ -2113,7 +2131,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 "the endpoint driver is shutting down",
             )));
         }
-        let socket = B::connect(remote, &self.options)?;
+        // The socket opens first, so a refused source does not reserve a slot.
+        let socket = B::connect_from(local, remote, &self.options)?;
         let key = self.slab.borrow_mut().reserve();
         let mut rng = SecureRng(config.tls().secure_random());
         let mut inputs = Inputs {
@@ -5821,6 +5840,29 @@ mod tests {
     /// The bytes an [`Entry`] holds besides its connection and its session, in a build without
     /// debug assertions. Both of those are inline, and the test subtracts their sizes.
     const ENTRY_OWN: usize = 232;
+
+    #[test]
+    fn canonicalizing_a_remote_changes_only_a_mapped_address() {
+        use std::net::Ipv4Addr;
+        use std::net::Ipv6Addr;
+        use std::net::SocketAddrV6;
+
+        let mapped = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped(), 443));
+        assert_eq!(
+            canonical_remote(mapped),
+            SocketAddr::from(([127, 0, 0, 1], 443))
+        );
+        // A link-local remote keeps the scope that a rebuild from its IP and port would drop.
+        let native = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            443,
+            0,
+            7,
+        ));
+        assert_eq!(canonical_remote(native), native);
+        let v4 = SocketAddr::from(([192, 0, 2, 1], 443));
+        assert_eq!(canonical_remote(v4), v4);
+    }
 
     #[test]
     fn an_entry_keeps_the_own_socket_wakers_in_the_socket_box() {

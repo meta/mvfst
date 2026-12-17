@@ -1908,6 +1908,126 @@ fn a_connected_client_backend_talks_only_to_its_server() {
 }
 
 #[test]
+fn a_client_bound_to_a_source_address_sends_and_receives_on_it() {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let mut server = MmsgBackend::bind(v4(0), &MmsgOptions::default()).expect("server");
+    let server_addr = server.local_addr().unwrap();
+    // Routing to 127.0.0.1 picks 127.0.0.1, so a datagram from 127.0.0.2 shows the bind, and
+    // the reply has to reach that address for the client to read it.
+    let source = IpAddr::from([127, 0, 0, 2]);
+    let mut client = MmsgBackend::connect_from(Some(source), server_addr, &MmsgOptions::default())
+        .expect("client");
+    let client_addr = client.local_addr().unwrap();
+    assert_eq!(client_addr.ip(), source);
+    assert_ne!(client_addr.port(), 0);
+
+    let hello = segments(3, 1200, 200);
+    send_run(&mut client, conn(19), &hello, meta(server_addr, &hello, 0));
+    assert_eq!(client.flush(Instant::now()).datagrams, 3);
+    let got = recv_batch(&rt, &mut server);
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0].0.src, client_addr,
+        "the server reads the bound source"
+    );
+    assert_eq!(got[0].1, hello.concat());
+
+    let reply = vec![vec![0x5a; 40]];
+    send_run(&mut server, conn(20), &reply, meta(client_addr, &reply, 0));
+    server.flush(Instant::now());
+    let got = recv_batch(&rt, &mut client);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0.src, server_addr);
+    assert_eq!(
+        got[0].0.dst_ip,
+        Some(source),
+        "the reply came to the source"
+    );
+    assert_eq!(got[0].1, reply.concat());
+
+    // Without a source the call is the plain connect, down to the address routing picks.
+    let plain = MmsgBackend::connect_from(None, server_addr, &MmsgOptions::default())
+        .expect("a client without a source");
+    assert_eq!(plain.local_addr().unwrap().ip(), server_addr.ip());
+    let refused = MmsgBackend::connect_from(
+        Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        server_addr,
+        &MmsgOptions::default(),
+    )
+    .err()
+    .expect("an IPv6 source for an IPv4 server");
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+
+    // A mapped remote gives this direct caller an IPv4 socket too, and traffic runs over it in
+    // both directions rather than the local address being the whole proof. Datagrams name the
+    // IPv4 remote, which is the address the socket connected to.
+    let mapped_remote =
+        SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), server_addr.port()));
+    let mut mapped_client =
+        MmsgBackend::connect_from(Some(source), mapped_remote, &MmsgOptions::default())
+            .expect("a client to a mapped remote");
+    let mapped_addr = mapped_client.local_addr().unwrap();
+    assert_eq!(mapped_addr.ip(), source);
+    send_run(
+        &mut mapped_client,
+        conn(21),
+        &hello,
+        meta(server_addr, &hello, 0),
+    );
+    assert_eq!(mapped_client.flush(Instant::now()).datagrams, 3);
+    let got = recv_batch(&rt, &mut server);
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].0.src, &got[0].1), (mapped_addr, &hello.concat()));
+    send_run(&mut server, conn(22), &reply, meta(mapped_addr, &reply, 0));
+    server.flush(Instant::now());
+    let got = recv_batch(&rt, &mut mapped_client);
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (got[0].0.src, got[0].0.dst_ip, &got[0].1),
+        (server_addr, Some(source), &reply.concat())
+    );
+
+    // The IPv6 pair carries data too, on a socket that carries IPv6 only. Loopback has one IPv6
+    // address, so this shows the pair works rather than which address routing would have picked.
+    let loop6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+    let mut server6 = MmsgBackend::bind(loop6, &MmsgOptions::default()).expect("an IPv6 server");
+    let server6_addr = server6.local_addr().unwrap();
+    let mut client6 = MmsgBackend::connect_from(
+        Some(Ipv6Addr::LOCALHOST.into()),
+        server6_addr,
+        &MmsgOptions::default(),
+    )
+    .expect("an IPv6 client on ::1");
+    let client6_addr = client6.local_addr().unwrap();
+    assert_eq!(client6_addr.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+    send_run(
+        &mut client6,
+        conn(19),
+        &hello,
+        meta(server6_addr, &hello, 0),
+    );
+    assert_eq!(client6.flush(Instant::now()).datagrams, 3);
+    let got = recv_batch(&rt, &mut server6);
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].0.src, &got[0].1), (client6_addr, &hello.concat()));
+    send_run(
+        &mut server6,
+        conn(20),
+        &reply,
+        meta(client6_addr, &reply, 0),
+    );
+    server6.flush(Instant::now());
+    let got = recv_batch(&rt, &mut client6);
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (got[0].0.src, got[0].0.dst_ip),
+        (server6_addr, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)))
+    );
+    assert_eq!(got[0].1, reply.concat());
+}
+
+#[test]
 fn datagrams_larger_than_a_receive_buffer_are_discarded() {
     let rt = runtime();
     let _guard = rt.enter();

@@ -43,7 +43,9 @@ pub struct SocketOptions {
     /// address and the kernel spreads flows across them. Default on.
     pub reuse_port: bool,
     /// Lets a socket bound to an IPv6 address also carry IPv4 (IPV6_V6ONLY=0). Ignored for IPv4
-    /// addresses. Default on.
+    /// addresses. A client socket bound to a source address
+    /// ([`Backend::connect_from`](crate::Backend::connect_from)) does not use it, since that
+    /// source is in the remote's family. Default on.
     pub dual_stack: bool,
     /// SO_RCVBUF in bytes; `None` leaves the kernel default. Default `None`, as in mvfst's tperf.
     pub recv_buffer: Option<usize>,

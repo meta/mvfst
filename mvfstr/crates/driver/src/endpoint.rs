@@ -13,6 +13,7 @@ use std::fmt;
 use std::future::poll_fn;
 use std::io;
 use std::marker::PhantomData;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
 use std::num::NonZeroU32;
@@ -451,13 +452,41 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
     }
 
     /// Opens a client connection to `remote` with `session` as its application state, on its own
-    /// connected UDP socket from [`Backend::connect`]. Fails with [`io::ErrorKind::NotConnected`]
-    /// once the driver has stopped or started a quiesce, and with [`io::ErrorKind::Other`] if
-    /// creating the connection panicked, in TLS or the application's TLS config. Such a panic is
-    /// contained, and so is one in the `Drop` of a failed call's session, even after the driver
-    /// has stopped; while the driver runs, each is counted in [`EndpointStats::contained_panics`].
+    /// connected UDP socket, as [`connect_from`](Self::connect_from) with `None` does.
     pub fn connect(
         &self,
+        remote: SocketAddr,
+        server_name: ServerName<'static>,
+        config: Arc<ClientConfig>,
+        options: ConnOptions,
+        session: A::Session,
+    ) -> Result<ConnHandle, DriverConnectError> {
+        self.connect_from(None, remote, server_name, config, options, session)
+    }
+
+    /// Opens a client connection to `remote` with `session` as its application state, on its own
+    /// connected UDP socket from [`Backend::connect_from`]. An IPv4-mapped IPv6 `remote` becomes
+    /// its IPv4 address before the driver checks or uses it, so a mapped unspecified address is
+    /// refused and snapshots name the IPv4 address. A remote with nonzero IPv6 flowinfo, or with
+    /// a nonzero scope on an address that is not link-local, is not supported, since Linux does
+    /// not report either back on replies and the protocol checks them against the exact remote.
+    ///
+    /// With `local`, that socket is bound to the address on an ephemeral port before it connects,
+    /// under the backend's source checks. The kernel ordinarily refuses an address the host does
+    /// not have with [`io::ErrorKind::AddrNotAvailable`] at the bind, but a namespace can
+    /// permit nonlocal binds, so success does not prove that the host owns the address. With
+    /// `None`, the Linux backends let routing pick the source. A backend that does not bind a
+    /// source returns [`io::ErrorKind::Unsupported`] for `Some`.
+    ///
+    /// The socket opens before the driver creates protocol state, so a refused source does not
+    /// leave a connection behind. Fails with [`io::ErrorKind::NotConnected`] once the driver has
+    /// stopped or started a quiesce, and with [`io::ErrorKind::Other`] if creating the connection
+    /// panicked, in TLS or the application's TLS config. Such a panic is contained, and so is one
+    /// in the `Drop` of a failed call's session, even after the driver has stopped; while the
+    /// driver runs, each is counted in [`EndpointStats::contained_panics`].
+    pub fn connect_from(
+        &self,
+        local: Option<IpAddr>,
         remote: SocketAddr,
         server_name: ServerName<'static>,
         config: Arc<ClientConfig>,
@@ -474,7 +503,7 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
                 "the endpoint driver has stopped",
             )));
         };
-        core.connect(remote, server_name, config, options, session)
+        core.connect(local, remote, server_name, config, options, session)
     }
 
     /// Replaces the source ports the driver's endpoint refuses, as
@@ -840,8 +869,8 @@ impl From<ConfigError> for DriverError {
     }
 }
 
-/// Why [`EndpointHandle::connect`] failed. The driver does not keep a socket or connection from
-/// the attempt.
+/// Why [`EndpointHandle::connect`] or [`EndpointHandle::connect_from`] failed. The driver does
+/// not keep a socket or connection from the attempt.
 #[derive(Debug)]
 pub enum DriverConnectError {
     /// Opening the connection's UDP socket failed, the driver has stopped or is quiescing
@@ -903,6 +932,8 @@ mod tests {
     use crate::lab::Lab;
     use crate::lab::MemBackend;
     use crate::lab::MemOptions;
+    use crate::lab::nth_socket;
+    use crate::test_support::configs;
 
     #[test]
     fn connect_errors_keep_their_cause() {
@@ -1116,6 +1147,66 @@ mod tests {
         assert!(
             !EndpointPools::ptr_eq(&own.pools().expect("it runs"), &shared),
             "a driver given no pools has its own"
+        );
+    }
+
+    #[test]
+    fn a_backend_that_does_not_bind_a_source_refuses_one_without_keeping_a_connection() {
+        // The lab network hands out its own addresses and its backend does not override
+        // `connect_from`, so it stands for a backend that cannot bind a source.
+        let lab = Lab::new();
+        let (client, _, endpoint) = configs();
+        let options = MemOptions {
+            net: Some(lab.net.clone()),
+            ..MemOptions::default()
+        };
+        let driver = EndpointDriver::<NoApp, MemBackend>::builder(endpoint, NoApp)
+            .backend_options(options)
+            .host_timers(Lab::timers())
+            .spawn(lab.ctx())
+            .expect("the driver starts");
+        let remote = SocketAddr::from(([127, 0, 0, 1], 443));
+        let name = || ServerName::try_from("localhost").expect("a DNS name");
+
+        let failed = driver.connect_from(
+            Some(IpAddr::from([127, 0, 0, 2])),
+            remote,
+            name(),
+            client.clone(),
+            ConnOptions::default(),
+            NoSession,
+        );
+        let Err(DriverConnectError::Io(error)) = failed else {
+            panic!("a source address is refused: {failed:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            error.to_string().contains("source address"),
+            "the error names what the backend does not do: {error}"
+        );
+        assert_eq!(
+            driver.slots(),
+            0,
+            "the socket opens first, so a refused source does not reserve a slot"
+        );
+        // Without a source the default is the plain connect, which the lab serves.
+        let _conn = driver
+            .connect_from(
+                None,
+                remote,
+                name(),
+                client,
+                ConnOptions::default(),
+                NoSession,
+            )
+            .expect("a connection without a source");
+        assert_eq!(driver.slots(), 1);
+        let mut snapshots = Vec::new();
+        driver.connection_stats(&mut snapshots);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(
+            (snapshots[0].local, snapshots[0].remote),
+            (Some(nth_socket(0)), remote)
         );
     }
 

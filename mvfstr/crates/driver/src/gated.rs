@@ -13,6 +13,7 @@
 
 use std::io;
 use std::mem;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -555,8 +556,16 @@ impl Backend for Gated {
     }
 
     fn connect(remote: SocketAddr, options: &GatedOptions) -> io::Result<Self> {
+        Self::connect_from(None, remote, options)
+    }
+
+    fn connect_from(
+        local: Option<IpAddr>,
+        remote: SocketAddr,
+        options: &GatedOptions,
+    ) -> io::Result<Self> {
         Ok(Self {
-            inner: <MmsgBackend as Backend>::connect(remote, &options.mmsg)?,
+            inner: <MmsgBackend as Backend>::connect_from(local, remote, &options.mmsg)?,
             valves: Arc::clone(&options.valves),
             server: false,
             failed: false,
