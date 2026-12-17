@@ -95,6 +95,7 @@ pub(crate) const A4_RETRY: &str = concat!(
 );
 
 /// A self-signed Ed25519 certificate for "localhost", valid from 2000 to 9999, as DER.
+#[cfg(feature = "rustls")]
 pub(crate) const TEST_CERT: &str = concat!(
     "3082011d3081d0a003020102020101300506032b657030143112301006035504",
     "030c096c6f63616c686f73743020170d3030303130313030303030305a180f39",
@@ -109,6 +110,7 @@ pub(crate) const TEST_CERT: &str = concat!(
 );
 
 /// The PKCS #8 private key of [`TEST_CERT`], as DER.
+#[cfg(feature = "rustls")]
 pub(crate) const TEST_KEY: &str = concat!(
     "302e020100300506032b6570042204205980a26cd54d1602b1fdd7fe390030e4",
     "c596b6fdf5ce83c1188b0791e5be36aa",

@@ -830,7 +830,7 @@ impl fmt::Debug for ExternalSession {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use std::sync::Arc;
 

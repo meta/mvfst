@@ -20,66 +20,66 @@
 //! draining periods, key discard and path validation), the methods that close the connection
 //! (RFC 9000), connection ID issuance and the key update policy.
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod accessor_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod ack_tests;
 mod buffered;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod cc_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod client_auth_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod client_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod counter_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod datagram_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod deadline_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod early_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod horizon_tests;
 mod key_update;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod manage_tests;
 mod params;
 mod path;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod publish_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod rate_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod receive_timestamp_tests;
 mod recv;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod reset_at_tests;
 #[cfg(feature = "ack-samples")]
 mod sample;
 mod send;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod share_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 #[expect(
     clippy::single_range_in_vec_init,
     reason = "a one-element array of ranges is an ACK frame with one range"
 )]
 mod stream_tap_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod stream_tests;
 mod streams;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 #[expect(
     clippy::single_range_in_vec_init,
     reason = "a one-element array of ranges is an ACK frame with one range"
 )]
 mod tap_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tls_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod token_tests;
 
 use std::cell::Cell;
@@ -119,8 +119,8 @@ use mvfstr_wire::Version;
 pub use params::RawTransportParams;
 pub use params::RawTransportParamsIter;
 use path::AltPath;
-use rustls::pki_types::CertificateDer;
-use rustls::pki_types::ServerName;
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::ServerName;
 
 use crate::AlpnPolicy;
 use crate::AmplificationCredit;
@@ -342,6 +342,7 @@ struct Handshake {
     peer_params: Option<PeerParams>,
     /// What a handshake on rustls negotiated, taken when it completes: a server's rustls state is
     /// freed then.
+    #[cfg(feature = "rustls")]
     tls_info: Option<TlsInfo>,
 }
 
@@ -608,6 +609,7 @@ impl<P: Prioritizer> Connection<P> {
         params: Vec<u8>,
     ) -> Result<Self, TlsError> {
         let session = match tls {
+            #[cfg(feature = "rustls")]
             ClientTls::Rustls(tls) => {
                 TlsSession::client(tls.clone(), setup.version, server_name, params)?
             }
@@ -622,6 +624,7 @@ impl<P: Prioritizer> Connection<P> {
         if let Err(error) = conn.drain_tls() {
             conn.close_on_error(now, error);
         }
+        #[cfg(feature = "rustls")]
         conn.start_rustls_early_data();
         Ok(conn)
     }
@@ -632,7 +635,7 @@ impl<P: Prioritizer> Connection<P> {
     pub(crate) fn server(
         setup: ConnSetup,
         tls: &ServerTls,
-        without_alpn: Option<Arc<rustls::ServerConfig>>,
+        #[cfg(feature = "rustls")] without_alpn: Option<Arc<rustls::ServerConfig>>,
     ) -> Result<Self, TlsError> {
         let mut setup = setup.with_capped_horizon();
         let (address_validated, tokens) = (setup.address_validated, setup.tokens.take());
@@ -649,17 +652,18 @@ impl<P: Prioritizer> Connection<P> {
             },
         );
         let params = params::encode_server_params(&setup.transport, setup.version, params);
-        let session = match (tls, without_alpn) {
-            (ServerTls::Rustls(tls), Some(without_alpn)) => TlsSession::server_choosing_by_alpn(
-                tls.clone(),
-                without_alpn,
-                setup.version,
-                params,
-            )?,
-            (ServerTls::Rustls(tls), None) => {
-                TlsSession::server(tls.clone(), setup.version, params)?
-            }
-            (ServerTls::External, _) => {
+        let session = match tls {
+            #[cfg(feature = "rustls")]
+            ServerTls::Rustls(tls) => match without_alpn {
+                Some(without_alpn) => TlsSession::server_choosing_by_alpn(
+                    tls.clone(),
+                    without_alpn,
+                    setup.version,
+                    params,
+                )?,
+                None => TlsSession::server(tls.clone(), setup.version, params)?,
+            },
+            ServerTls::External => {
                 TlsSession::external_server(setup.version, params, setup.remote.ip())?
             }
         };
@@ -1342,6 +1346,7 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Returns what the TLS handshake negotiated once it is complete, if it ran on rustls.
+    #[cfg(feature = "rustls")]
     pub fn tls_info(&self) -> Option<TlsInfo> {
         self.handshake.tls_info
     }
@@ -1465,7 +1470,7 @@ impl<P: Prioritizer> Connection<P> {
     /// verified it, and through the rest of the connection; on a resumed connection, the chain is
     /// the one verified when the session was first established. A client has the server's chain. A
     /// server has the client's when it is configured to request client certificates
-    /// ([`mvfstr_tls::server_config_with_client_auth`]) and the client presented one; a client that
+    /// (`mvfstr_tls::server_config_with_client_auth`) and the client presented one; a client that
     /// did not present one leaves it `None`. A connection whose handshake runs on a
     /// [`TlsHost`](mvfstr_tls::TlsHost) returns `None`.
     pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
@@ -2039,6 +2044,7 @@ impl<P: Prioritizer> Connection<P> {
 
     /// For a client on rustls resuming a session that allows early data, takes the 0-RTT keys and
     /// the remembered parameters from rustls.
+    #[cfg(feature = "rustls")]
     fn start_rustls_early_data(&mut self) {
         let Some(tls) = self.tls.rustls() else {
             return;
@@ -2578,6 +2584,7 @@ impl<P: Prioritizer> fmt::Debug for PullReady<'_, P> {
 }
 
 /// What the TLS handshake of a connection negotiated.
+#[cfg(feature = "rustls")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TlsInfo {
     /// The key exchange group; `None` on a resumption without a key exchange.
@@ -2588,6 +2595,7 @@ pub struct TlsInfo {
     pub suite: Option<rustls::CipherSuite>,
 }
 
+#[cfg(feature = "rustls")]
 impl TlsInfo {
     /// Returns what a rustls connection negotiated.
     fn of(tls: &rustls::quic::Connection) -> TlsInfo {

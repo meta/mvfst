@@ -83,7 +83,7 @@ thread_local! {
 }
 
 /// Returns the labels expanded on this thread since the last call, in order.
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 pub(crate) fn take_labels() -> Vec<String> {
     LABELS.with(|labels| labels.take())
 }
@@ -99,7 +99,7 @@ fn record_label(label: &[u8]) {
 fn record_label(_label: &[u8]) {}
 
 /// Returns how many HMAC keys HKDF-Expand built on this thread since the last call.
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 pub(crate) fn take_hmac_keys() -> usize {
     HMAC_KEYS.with(|keys| keys.replace(0))
 }

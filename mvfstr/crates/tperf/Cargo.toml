@@ -27,11 +27,11 @@ path = "src/main.rs"
 [dependencies]
 ferroxygen_runtime = { version = "0.2.0", git = "https://github.com/facebookincubator/roxygen.git", branch = "main" }
 libc = "0.2.191"
-mvfstr_crypto = { version = "0.1.0", path = "../crypto", default-features = false }
+mvfstr_crypto = { version = "0.1.0", path = "../crypto", features = ["rustls"], default-features = false }
 mvfstr_driver = { version = "0.1.0", path = "../driver", default-features = false }
 mvfstr_io = { version = "0.1.0", path = "../io", default-features = false }
-mvfstr_proto = { version = "0.1.0", path = "../proto", default-features = false }
-mvfstr_tls = { version = "0.1.0", path = "../tls", default-features = false }
+mvfstr_proto = { version = "0.1.0", path = "../proto", features = ["rustls"], default-features = false }
+mvfstr_tls = { version = "0.1.0", path = "../tls", features = ["rustls"], default-features = false }
 rcgen = "0.14.12"
 rustls = { version = "0.23.48", features = ["std"], default-features = false }
 

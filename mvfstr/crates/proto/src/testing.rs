@@ -25,8 +25,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use rustls::pki_types::ServerName;
-use rustls::pki_types::UnixTime;
+use rustls_pki_types::ServerName;
+use rustls_pki_types::UnixTime;
 
 use crate::ClientConfig;
 use crate::ClockEpoch;
@@ -1079,7 +1079,7 @@ pub fn forge_one_rtt<P: Prioritizer>(sender: &Connection<P>, ahead: u64, frames:
 }
 
 /// Configs for tests: a self-signed certificate, rustls configs, and pair configs.
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 pub(crate) mod fixtures {
     use std::sync::Arc;
     use std::time::Duration;

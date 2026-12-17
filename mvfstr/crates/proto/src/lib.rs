@@ -20,6 +20,14 @@
 //! forbids the clock calls, and a dependency test keeps runtime and socket crates out of the
 //! crate's dependency tree.
 //!
+//! The `rustls` feature, on by default, lets a handshake run on rustls inside the connection: the
+//! `Rustls` arms of [`ServerTls`] and [`ClientTls`]. Without it every handshake runs on a
+//! [`TlsHost`] outside the connection, and the crate does not depend on rustls: the rustls configs
+//! and their checks, the server's config for MVFST ClientHellos without ALPN, its 0-RTT
+//! acceptance, rustls 0-RTT on a client, `TlsInfo`, `ConfigError::Tls`, and
+//! `ServerTls::secure_random` and `ClientTls::secure_random` are compiled out. The caller's
+//! [`Random`] can take its bytes from mvfstr_crypto's `SystemRandom` instead.
+//!
 //! The building blocks (`recovery`, `cc`, `pacer`, `flow_control` and the stream buffers, map,
 //! state machines and scheduler) are public modules that can be tested on their own; the
 //! connection-level API is re-exported at the crate root.
@@ -45,6 +53,9 @@
 //! | [`testing`] | deterministic in-memory pair harness |
 
 #![forbid(unsafe_code)]
+// Most unit tests run pairs on rustls and are compiled out without it, leaving the test-only
+// helpers they call unused.
+#![cfg_attr(all(test, not(feature = "rustls")), allow(dead_code))]
 
 pub mod cc;
 pub mod config;
@@ -105,6 +116,7 @@ pub use connection::Readiness;
 pub use connection::ResetCodes;
 pub use connection::ThrottleBucket;
 pub use connection::TlsDeliverError;
+#[cfg(feature = "rustls")]
 pub use connection::TlsInfo;
 pub use datagram::DatagramError;
 pub use datagram::DatagramStats;

@@ -1799,7 +1799,7 @@ pub(super) mod padding_reads {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use std::net::SocketAddr;
 

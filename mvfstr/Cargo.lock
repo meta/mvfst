@@ -320,6 +320,7 @@ dependencies = [
  "mvfstr_wire",
  "rcgen",
  "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -331,6 +332,7 @@ dependencies = [
  "mvfstr_wire",
  "rcgen",
  "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]

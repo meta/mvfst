@@ -5,7 +5,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! In-memory handshakes between client and server `TlsSession`s.
+//! In-memory handshakes between client and server `TlsSession`s on rustls, so only with the
+//! `rustls` feature.
+
+#![cfg(feature = "rustls")]
 
 use std::ops::Range;
 use std::sync::Arc;

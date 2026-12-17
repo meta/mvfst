@@ -18,6 +18,10 @@
 //! round `r` of "the server spends the window, the client consumes it", the limit is `(r + 1)`
 //! windows. Every raise in these tests is 1,000 to 3,000 bytes, below the 16 KiB low-water mark
 //! of `Writable`.
+//!
+//! The pair runs its handshake on rustls, so the tests build only with the `rustls` feature.
+
+#![cfg(feature = "rustls")]
 
 use std::sync::Arc;
 use std::time::Duration;

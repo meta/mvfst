@@ -237,7 +237,7 @@ impl std::fmt::Debug for KeyPhases {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use std::net::SocketAddr;
     use std::sync::Arc;

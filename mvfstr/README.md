@@ -103,15 +103,19 @@ as here for the application above:
 
 ```toml
 [dependencies]
-mvfstr_crypto = { version = "0.1", default-features = false, features = ["ring"] }
+mvfstr_crypto = { version = "0.1", default-features = false, features = ["ring", "rustls"] }
 mvfstr_driver = { version = "0.1", default-features = false, features = ["ring"] }
 mvfstr_io = { version = "0.1", default-features = false, features = ["ring"] }
-mvfstr_proto = { version = "0.1", default-features = false, features = ["ring"] }
-mvfstr_tls = { version = "0.1", default-features = false, features = ["ring"] }
+mvfstr_proto = { version = "0.1", default-features = false, features = ["ring", "rustls"] }
+mvfstr_tls = { version = "0.1", default-features = false, features = ["ring", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 ```
 
 Take rustls without its default features too, because they turn on aws-lc-rs.
+The `rustls` feature of `mvfstr_crypto`, `mvfstr_tls` and `mvfstr_proto`, on
+by default, holds everything that runs on rustls. A program whose handshakes
+all run on its own TLS stack, through a `TlsHost`, can leave it off, and then
+does not depend on rustls. `mvfstr_driver` and `mvfstr_io` turn it on.
 
 mvfstr uses aws-lc-rs whenever its feature is on, even if `ring` is on too,
 and a build with only `ring` on does not compile aws-lc-rs. A build with

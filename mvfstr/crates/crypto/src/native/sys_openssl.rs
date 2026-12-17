@@ -17,6 +17,7 @@
 //!   folly read the same queue.
 
 use std::ffi::c_int;
+#[cfg(feature = "rustls")]
 use std::ffi::c_long;
 use std::ffi::c_uint;
 use std::ffi::c_void;
@@ -27,11 +28,15 @@ use openssl_sys as ffi;
 use super::AeadAlg;
 use super::HashAlg;
 use super::HeaderAlg;
+#[cfg(feature = "rustls")]
 use super::KxGroupId;
+#[cfg(feature = "rustls")]
 use super::SigHash;
+#[cfg(feature = "rustls")]
 use super::SigKind;
 
 /// OpenSSL's `X509_PUBKEY`, which openssl-sys does not declare.
+#[cfg(feature = "rustls")]
 #[repr(C)]
 struct X509Pubkey {
     _opaque: [u8; 0],
@@ -41,12 +46,14 @@ struct X509Pubkey {
 // 1.1.1 and 3.x. Together they give a certificate's own SubjectPublicKeyInfo encoding;
 // `X509_get_pubkey` plus `i2d_PUBKEY` would decode the key and re-encode it, which fails on keys
 // OpenSSL cannot decode and can rewrite the AlgorithmIdentifier.
+#[cfg(feature = "rustls")]
 unsafe extern "C" {
     fn X509_get_X509_PUBKEY(x: *const ffi::X509) -> *mut X509Pubkey;
     fn i2d_X509_PUBKEY(a: *const X509Pubkey, out: *mut *mut u8) -> c_int;
 }
 
 /// `RSA_PSS_SALTLEN_DIGEST`, the same in OpenSSL 1.1.1 and 3.x; openssl-sys does not define it.
+#[cfg(feature = "rustls")]
 const RSA_PSS_SALTLEN_DIGEST: c_int = -1;
 
 /// The tag length of the AEADs.
@@ -92,6 +99,7 @@ fn checked<T>(result: Option<T>) -> Option<T> {
 
 /// Returns the value of an OpenSSL call that fails only when OpenSSL cannot allocate memory.
 /// Panics if the call failed: a Rust program aborts when it runs out of memory too.
+#[cfg(feature = "rustls")]
 fn allocated<T>(result: Option<T>, what: &str) -> T {
     match result {
         Some(value) => value,
@@ -380,14 +388,17 @@ fn message_digest(alg: HashAlg) -> *const ffi::EVP_MD {
 }
 
 /// An incremental SHA-256 or SHA-384.
+#[cfg(feature = "rustls")]
 pub(crate) struct Hash {
     ctx: Owned<ffi::EVP_MD_CTX>,
     alg: HashAlg,
 }
 
 // SAFETY: as for `AeadKey`, the context is reachable only through this value's owner.
+#[cfg(feature = "rustls")]
 unsafe impl Send for Hash {}
 
+#[cfg(feature = "rustls")]
 impl Hash {
     /// Starts a hash of `alg`.
     pub(crate) fn new(alg: HashAlg) -> Self {
@@ -487,20 +498,25 @@ fn hmac_inner(alg: HashAlg, key: &[u8], parts: &[&[u8]], out: &mut [u8]) -> Opti
 }
 
 /// The length of an X25519 key or shared secret, and of a P-256 shared secret.
+#[cfg(feature = "rustls")]
 const KX_SECRET_LEN: usize = 32;
 
 /// The length of an uncompressed P-256 point.
+#[cfg(feature = "rustls")]
 const P256_POINT_LEN: usize = 65;
 
 /// An ephemeral key exchange key.
+#[cfg(feature = "rustls")]
 pub(crate) struct KxKey {
     pkey: Owned<ffi::EVP_PKEY>,
     group: KxGroupId,
 }
 
 // SAFETY: as for `AeadKey`, the key is reachable only through this value's owner.
+#[cfg(feature = "rustls")]
 unsafe impl Send for KxKey {}
 
+#[cfg(feature = "rustls")]
 impl KxKey {
     /// Generates a fresh key pair in `group`, with its public value: 32 bytes for X25519, an
     /// uncompressed point for P-256.
@@ -551,6 +567,7 @@ impl KxKey {
     }
 }
 
+#[cfg(feature = "rustls")]
 fn generate_x25519() -> Option<(KxKey, Vec<u8>)> {
     // SAFETY: allocates a key generation context for X25519, or returns NULL.
     let ctx = unsafe { ffi::EVP_PKEY_CTX_new_id(ffi::EVP_PKEY_X25519, ptr::null_mut()) };
@@ -572,6 +589,7 @@ fn generate_x25519() -> Option<(KxKey, Vec<u8>)> {
     Some((key, public.to_vec()))
 }
 
+#[cfg(feature = "rustls")]
 fn x25519_public(pkey: &Owned<ffi::EVP_PKEY>) -> Option<[u8; KX_SECRET_LEN]> {
     let mut public = [0u8; KX_SECRET_LEN];
     let mut len = public.len();
@@ -581,6 +599,7 @@ fn x25519_public(pkey: &Owned<ffi::EVP_PKEY>) -> Option<[u8; KX_SECRET_LEN]> {
     (ok && len == KX_SECRET_LEN).then_some(public)
 }
 
+#[cfg(feature = "rustls")]
 fn x25519_peer(peer: &[u8]) -> Option<Owned<ffi::EVP_PKEY>> {
     if peer.len() != KX_SECRET_LEN {
         return None;
@@ -598,6 +617,7 @@ fn x25519_peer(peer: &[u8]) -> Option<Owned<ffi::EVP_PKEY>> {
 }
 
 /// Returns a new key on P-256.
+#[cfg(feature = "rustls")]
 fn p256_key() -> Option<Owned<ffi::EC_KEY>> {
     // SAFETY: allocates a key on the named curve, or returns NULL.
     let ec = unsafe { ffi::EC_KEY_new_by_curve_name(ffi::NID_X9_62_prime256v1) };
@@ -605,6 +625,7 @@ fn p256_key() -> Option<Owned<ffi::EC_KEY>> {
 }
 
 /// Returns an `EVP_PKEY` that holds its own reference to `ec`.
+#[cfg(feature = "rustls")]
 fn wrap_ec_key(ec: &Owned<ffi::EC_KEY>) -> Option<Owned<ffi::EVP_PKEY>> {
     // SAFETY: allocates an empty key, or returns NULL.
     let pkey = Owned::new(unsafe { ffi::EVP_PKEY_new() }, ffi::EVP_PKEY_free)?;
@@ -613,6 +634,7 @@ fn wrap_ec_key(ec: &Owned<ffi::EC_KEY>) -> Option<Owned<ffi::EVP_PKEY>> {
     ok.then_some(pkey)
 }
 
+#[cfg(feature = "rustls")]
 fn generate_p256() -> Option<(KxKey, Vec<u8>)> {
     let ec = p256_key()?;
     // SAFETY: `ec` is a live key on P-256.
@@ -643,6 +665,7 @@ fn generate_p256() -> Option<(KxKey, Vec<u8>)> {
     Some((key, public))
 }
 
+#[cfg(feature = "rustls")]
 fn p256_peer(peer: &[u8]) -> Option<Owned<ffi::EVP_PKEY>> {
     // RFC 8446 allows only uncompressed points in TLS 1.3 key shares.
     if peer.len() != P256_POINT_LEN || peer[0] != 0x04 {
@@ -666,6 +689,7 @@ fn p256_peer(peer: &[u8]) -> Option<Owned<ffi::EVP_PKEY>> {
 }
 
 /// Returns the 32-byte shared secret of `ours` with `peer`.
+#[cfg(feature = "rustls")]
 fn derive(ours: &Owned<ffi::EVP_PKEY>, peer: &Owned<ffi::EVP_PKEY>) -> Option<Vec<u8>> {
     // SAFETY: `ours` is live; the context takes its own reference to it.
     let ctx = Owned::new(
@@ -694,6 +718,7 @@ fn derive(ours: &Owned<ffi::EVP_PKEY>, peer: &Owned<ffi::EVP_PKEY>) -> Option<Ve
 /// 8192 bits (counted in whole bytes at the low end, as ring does), an odd public exponent from 3
 /// to 2^33 - 1, PSS with a salt as long as the hash and MGF1 over it, and the curve that `kind`
 /// names.
+#[cfg(feature = "rustls")]
 pub(crate) fn verify(
     kind: SigKind,
     hash: SigHash,
@@ -704,6 +729,7 @@ pub(crate) fn verify(
     checked(verify_inner(kind, hash, spki_der, msg, sig)).is_some()
 }
 
+#[cfg(feature = "rustls")]
 fn verify_inner(
     kind: SigKind,
     hash: SigHash,
@@ -781,6 +807,7 @@ fn verify_inner(
 }
 
 /// Parses the public key in a DER SubjectPublicKeyInfo, which must be the whole input.
+#[cfg(feature = "rustls")]
 fn public_key(spki_der: &[u8]) -> Option<Owned<ffi::EVP_PKEY>> {
     let len = c_long::try_from(spki_der.len()).ok()?;
     let mut next = spki_der.as_ptr();
@@ -794,6 +821,7 @@ fn public_key(spki_der: &[u8]) -> Option<Owned<ffi::EVP_PKEY>> {
 ///
 /// The openssl-sys wrappers name the operations with OpenSSL 1.1.1's bit values, which 3.x
 /// renumbered; an operation of -1 matches any operation in both.
+#[cfg(feature = "rustls")]
 fn rsa_control(pctx: *mut ffi::EVP_PKEY_CTX, cmd: c_int, p1: c_int, p2: *mut c_void) -> Option<()> {
     // SAFETY: `pctx` is the live key context of an RSA verification; the RSA controls used here
     // read `p2` only as a digest descriptor or ignore it.
@@ -802,6 +830,7 @@ fn rsa_control(pctx: *mut ffi::EVP_PKEY_CTX, cmd: c_int, p1: c_int, p2: *mut c_v
 }
 
 /// Checks that an RSA key is within ring's limits for these algorithms.
+#[cfg(feature = "rustls")]
 fn rsa_within_limits(pkey: &Owned<ffi::EVP_PKEY>) -> Option<()> {
     // SAFETY: `pkey` is live; this returns a new reference to its RSA key, or NULL if it does not
     // have one.
@@ -832,6 +861,7 @@ fn rsa_within_limits(pkey: &Owned<ffi::EVP_PKEY>) -> Option<()> {
 }
 
 /// Checks that an EC key is on the curve `nid`.
+#[cfg(feature = "rustls")]
 fn curve_is(pkey: &Owned<ffi::EVP_PKEY>, nid: c_int) -> Option<()> {
     // SAFETY: `pkey` is live; this returns a new reference to its EC key, or NULL if it does not
     // have one.
@@ -851,10 +881,12 @@ fn curve_is(pkey: &Owned<ffi::EVP_PKEY>, nid: c_int) -> Option<()> {
 
 /// Returns the DER SubjectPublicKeyInfo of the DER certificate `cert_der`, as the certificate
 /// encodes it, or `None` unless OpenSSL parses the whole input as one certificate.
+#[cfg(feature = "rustls")]
 pub(crate) fn cert_spki(cert_der: &[u8]) -> Option<Vec<u8>> {
     checked(cert_spki_inner(cert_der))
 }
 
+#[cfg(feature = "rustls")]
 fn cert_spki_inner(cert_der: &[u8]) -> Option<Vec<u8>> {
     let len = c_long::try_from(cert_der.len()).ok()?;
     let mut next = cert_der.as_ptr();
@@ -888,7 +920,7 @@ pub(crate) fn fill_random(dest: &mut [u8]) -> bool {
     checked(filled.then_some(())).is_some()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use rustls::pki_types::alg_id;
 

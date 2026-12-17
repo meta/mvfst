@@ -91,7 +91,7 @@ impl<L: KeyType> Okm<'_, L> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
     use rustls::crypto::tls13::OkmBlock;

@@ -13,7 +13,6 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -22,7 +21,9 @@ use mvfstr_wire::ConnectionId;
 use mvfstr_wire::ReceiveTimestampParameters;
 use mvfstr_wire::VarInt;
 use mvfstr_wire::Version;
+#[cfg(feature = "rustls")]
 use rustls::crypto::SecureRandom;
+#[cfg(feature = "rustls")]
 use rustls::pki_types::ServerName;
 
 use crate::cid::CidLayout;
@@ -32,6 +33,7 @@ use crate::token::TokenCipher;
 
 /// Why a builder refused its values.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// A value is outside the range RFC 9000 or the field allows.
     OutOfRange {
@@ -54,11 +56,12 @@ pub enum ConfigError {
     AlpnRequiredWithoutProtocols,
     /// The rustls config enables early data; 0-RTT is not supported.
     EarlyDataUnsupported,
-    /// [`ServerConfigBuilder::accept_early_data`] with a rustls config that issues stateless
+    /// `ServerConfigBuilder::accept_early_data` with a rustls config that issues stateless
     /// session tickets, under which rustls never accepts early data.
     EarlyDataWithStatelessTickets,
     /// rustls refuses to create a QUIC connection with the config, for example because it does
     /// not enable TLS 1.3.
+    #[cfg(feature = "rustls")]
     Tls(rustls::Error),
 }
 
@@ -79,6 +82,7 @@ impl fmt::Display for ConfigError {
             Self::EarlyDataWithStatelessTickets => f.write_str(
                 "0-RTT needs stateful session tickets, but the TLS config issues stateless ones",
             ),
+            #[cfg(feature = "rustls")]
             Self::Tls(error) => write!(f, "rustls refuses the config for QUIC: {error}"),
         }
     }
@@ -87,6 +91,7 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Tls(error) => Some(error),
             _ => None,
         }
@@ -1671,12 +1676,15 @@ pub const SUPPORTED_VERSIONS: [Version; 5] = [
     Version::MVFST_ALIAS,
 ];
 
-/// Where the connections of a server run their TLS handshakes.
+/// Where the connections of a server run their TLS handshakes. Without the `rustls` feature, only
+/// on a TLS host.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum ServerTls {
     /// On rustls, inside each connection, with this config, which supplies certificates, cipher
     /// suites, key exchange groups, ALPN protocols and whether clients are asked for a
     /// certificate.
+    #[cfg(feature = "rustls")]
     Rustls(Arc<rustls::ServerConfig>),
     /// On a [`TlsHost`](mvfstr_tls::TlsHost) outside the connection, which the caller drives
     /// through [`Connection::tls_input`](crate::Connection::tls_input) and
@@ -1696,6 +1704,7 @@ pub enum ServerTls {
     External,
 }
 
+#[cfg(feature = "rustls")]
 impl ServerTls {
     /// Returns the rustls config of a server whose handshakes run on rustls, or `None` for an
     /// External server.
@@ -1707,25 +1716,21 @@ impl ServerTls {
     }
 
     /// Returns a random source for the caller's [`Random`](crate::Random): the rustls config's
-    /// crypto provider's, or for an External server that of mvfstr_crypto's default provider.
+    /// crypto provider's, or for an External server mvfstr_crypto's
+    /// [`SystemRandom`](mvfstr_crypto::SystemRandom), which does not build a rustls provider.
     pub fn secure_random(&self) -> &'static dyn SecureRandom {
         match self {
             Self::Rustls(tls) => tls.crypto_provider().secure_random,
-            Self::External => default_secure_random(),
+            Self::External => &mvfstr_crypto::SystemRandom,
         }
     }
 }
 
+#[cfg(feature = "rustls")]
 impl From<Arc<rustls::ServerConfig>> for ServerTls {
     fn from(tls: Arc<rustls::ServerConfig>) -> Self {
         Self::Rustls(tls)
     }
-}
-
-/// Returns the random source of mvfstr_crypto's default provider, built once.
-fn default_secure_random() -> &'static dyn SecureRandom {
-    static RANDOM: OnceLock<&'static dyn SecureRandom> = OnceLock::new();
-    *RANDOM.get_or_init(|| mvfstr_crypto::default_provider().secure_random)
 }
 
 /// Settings for accepting connections.
@@ -1737,6 +1742,7 @@ pub struct ServerConfig {
     transport: Arc<TransportConfig>,
     versions: Vec<Version>,
     alpn: AlpnPolicy,
+    #[cfg(feature = "rustls")]
     mvfst_tls: Option<Arc<rustls::ServerConfig>>,
 }
 
@@ -1752,8 +1758,10 @@ impl ServerConfig {
                 transport: Arc::new(TransportConfig::default()),
                 versions: vec![Version::V1],
                 alpn: AlpnPolicy::Required,
+                #[cfg(feature = "rustls")]
                 mvfst_tls: None,
             },
+            #[cfg(feature = "rustls")]
             accept_early_data: false,
         }
     }
@@ -1784,6 +1792,7 @@ impl ServerConfig {
     /// config](ServerConfigBuilder::mvfst_tls) and [`AlpnPolicy::AllowMissing`] for a connection
     /// of MVFST or its alias when that config is set, and otherwise `None` and
     /// [`alpn`](Self::alpn).
+    #[cfg(feature = "rustls")]
     pub fn tls_without_alpn(
         &self,
         version: Version,
@@ -1818,6 +1827,7 @@ impl ServerConfig {
 #[derive(Clone, Debug)]
 pub struct ServerConfigBuilder {
     config: ServerConfig,
+    #[cfg(feature = "rustls")]
     accept_early_data: bool,
 }
 
@@ -1851,6 +1861,7 @@ impl ServerConfigBuilder {
     /// ClientHello. By default these connections use the main config. [`build`](Self::build)
     /// refuses it for a [`ServerTls::External`] server, whose host answers such ClientHellos
     /// itself.
+    #[cfg(feature = "rustls")]
     pub fn mvfst_tls(mut self, tls: Arc<rustls::ServerConfig>) -> Self {
         self.config.mvfst_tls = Some(tls);
         self
@@ -1869,6 +1880,7 @@ impl ServerConfigBuilder {
     /// the extension, which the tickets do not carry either. Early data is limited only by flow
     /// control. Default false; the rustls config itself must not enable early data either way, and
     /// must keep its tickets in its session store rather than issue stateless ones.
+    #[cfg(feature = "rustls")]
     pub fn accept_early_data(mut self, accept: bool) -> Self {
         self.accept_early_data = accept;
         self
@@ -1876,15 +1888,26 @@ impl ServerConfigBuilder {
 
     /// Validates the settings and the parts of each rustls config QUIC depends on: a TLS 1.3
     /// cipher suite usable for QUIC, ALPN protocols when required, early data disabled, no
-    /// ticketer under [`accept_early_data`](Self::accept_early_data), and whatever else rustls
-    /// needs to create a QUIC connection, such as TLS 1.3 being enabled. The host of a
-    /// [`ServerTls::External`] server checks its own TLS settings.
+    /// ticketer under `accept_early_data`, and whatever else rustls needs to create a QUIC
+    /// connection, such as TLS 1.3 being enabled. The host of a [`ServerTls::External`] server
+    /// checks its own TLS settings.
     pub fn build(self) -> Result<Arc<ServerConfig>, ConfigError> {
         let c = &self.config;
         check_versions(&c.versions)?;
         if !c.versions.contains(&Version::V1) {
             return Err(ConfigError::Version1Required);
         }
+        #[cfg(feature = "rustls")]
+        let config = self.check_rustls()?;
+        #[cfg(not(feature = "rustls"))]
+        let config = self.config;
+        Ok(Arc::new(config))
+    }
+
+    /// Checks the rustls configs, and lets the main one accept 0-RTT if asked to.
+    #[cfg(feature = "rustls")]
+    fn check_rustls(self) -> Result<ServerConfig, ConfigError> {
+        let c = &self.config;
         if let ServerTls::Rustls(tls) = &c.tls {
             check_server_tls(tls, c.alpn)?;
             if self.accept_early_data && tls.ticketer.enabled() {
@@ -1906,11 +1929,12 @@ impl ServerConfigBuilder {
             config.tls_without_early_data = Some(config.tls.clone());
             config.tls = ServerTls::Rustls(Arc::new(tls));
         }
-        Ok(Arc::new(config))
+        Ok(config)
     }
 }
 
 /// Checks a rustls server config as [`ServerConfigBuilder::build`] describes.
+#[cfg(feature = "rustls")]
 fn check_server_tls(tls: &Arc<rustls::ServerConfig>, alpn: AlpnPolicy) -> Result<(), ConfigError> {
     check_tls(
         tls.crypto_provider(),
@@ -1926,12 +1950,15 @@ fn check_server_tls(tls: &Arc<rustls::ServerConfig>, alpn: AlpnPolicy) -> Result
     Ok(())
 }
 
-/// Where the connections of a client run their TLS handshakes.
+/// Where the connections of a client run their TLS handshakes. Without the `rustls` feature, only
+/// on a TLS host.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum ClientTls {
     /// On rustls, inside each connection, with this config, which supplies the certificate
     /// verifier, cipher suites, key exchange groups, the ALPN protocols to offer and any
     /// certificate to present when the server asks for one.
+    #[cfg(feature = "rustls")]
     Rustls(Arc<rustls::ClientConfig>),
     /// On a [`TlsHost`](mvfstr_tls::TlsHost) outside the connection, which the caller drives
     /// through [`Connection::tls_input`](crate::Connection::tls_input) and
@@ -1946,6 +1973,7 @@ pub enum ClientTls {
     External,
 }
 
+#[cfg(feature = "rustls")]
 impl ClientTls {
     /// Returns the rustls config of a client whose handshakes run on rustls, or `None` for an
     /// External client.
@@ -1957,15 +1985,17 @@ impl ClientTls {
     }
 
     /// Returns a random source for the caller's [`Random`](crate::Random): the rustls config's
-    /// crypto provider's, or for an External client that of mvfstr_crypto's default provider.
+    /// crypto provider's, or for an External client mvfstr_crypto's
+    /// [`SystemRandom`](mvfstr_crypto::SystemRandom), which does not build a rustls provider.
     pub fn secure_random(&self) -> &'static dyn SecureRandom {
         match self {
             Self::Rustls(tls) => tls.crypto_provider().secure_random,
-            Self::External => default_secure_random(),
+            Self::External => &mvfstr_crypto::SystemRandom,
         }
     }
 }
 
+#[cfg(feature = "rustls")]
 impl From<Arc<rustls::ClientConfig>> for ClientTls {
     fn from(tls: Arc<rustls::ClientConfig>) -> Self {
         Self::Rustls(tls)
@@ -2051,6 +2081,7 @@ impl ClientConfigBuilder {
     pub fn build(self) -> Result<Arc<ClientConfig>, ConfigError> {
         let c = &self.config;
         check_versions(&c.versions)?;
+        #[cfg(feature = "rustls")]
         if let ClientTls::Rustls(tls) = &c.tls {
             check_client_tls(tls, c.alpn)?;
         }
@@ -2059,6 +2090,7 @@ impl ClientConfigBuilder {
 }
 
 /// Checks a rustls client config as [`ClientConfigBuilder::build`] describes.
+#[cfg(feature = "rustls")]
 fn check_client_tls(tls: &Arc<rustls::ClientConfig>, alpn: AlpnPolicy) -> Result<(), ConfigError> {
     check_tls(tls.crypto_provider(), &tls.alpn_protocols, alpn, false)?;
     // As for the server, creating a QUIC connection is the check. A client connection writes its
@@ -2102,6 +2134,7 @@ fn check_versions(versions: &[Version]) -> Result<(), ConfigError> {
 }
 
 /// Checks the parts of a rustls config QUIC depends on.
+#[cfg(feature = "rustls")]
 fn check_tls(
     provider: &rustls::crypto::CryptoProvider,
     alpn_protocols: &[Vec<u8>],
@@ -2131,7 +2164,7 @@ fn varint_field(value: u64, field: &'static str) -> Result<(), ConfigError> {
         .map_err(|_| ConfigError::OutOfRange { field })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
@@ -3232,6 +3265,23 @@ mod tests {
             .mvfst_tls(Arc::new(server_tls(&[])))
             .build();
         assert_eq!(mvfst.unwrap_err(), out_of_range("mvfst_tls"));
+    }
+
+    #[test]
+    fn external_configs_draw_random_bytes_from_mvfstr_crypto_not_a_rustls_provider() {
+        let ours = format!("{:?}", mvfstr_crypto::SystemRandom);
+        for random in [
+            ServerTls::External.secure_random(),
+            ClientTls::External.secure_random(),
+        ] {
+            assert_eq!(format!("{random:?}"), ours);
+            let mut bytes = [0; 32];
+            random.fill(&mut bytes).unwrap();
+            assert_ne!(
+                bytes, [0; 32],
+                "32 random bytes are all zero with odds of 2^-256"
+            );
+        }
     }
 
     #[test]

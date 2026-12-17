@@ -5,8 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! The crypto library behind packet protection, header protection, HKDF and the rustls
-//! provider: aws-lc-rs when the `aws-lc-rs` feature is on, else ring when `ring` is on, else
+//! The crypto library behind packet protection, header protection, HKDF, random bytes and the
+//! rustls provider: aws-lc-rs when the `aws-lc-rs` feature is on, else ring when `ring` is on, else
 //! mvfstr's own binding to the OpenSSL libcrypto an app already links (`crate::native`) when
 //! `openssl` is on.
 //!
@@ -20,21 +20,37 @@ compile_error!("mvfstr_crypto needs the `aws-lc-rs`, `ring` or `openssl` feature
 use aws_lc_rs as library;
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring as library;
+#[cfg(feature = "rustls")]
 use rustls::CipherSuite;
-#[cfg(feature = "aws-lc-rs")]
+#[cfg(all(feature = "aws-lc-rs", feature = "rustls"))]
 use rustls::crypto::aws_lc_rs as provider;
-#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+#[cfg(all(feature = "ring", not(feature = "aws-lc-rs"), feature = "rustls"))]
 use rustls::crypto::ring as provider;
 
 pub(crate) use self::library::aead;
 pub(crate) use self::library::digest;
 pub(crate) use self::library::hkdf;
 pub(crate) use self::library::hmac;
+#[cfg(feature = "rustls")]
 pub(crate) use self::provider::cipher_suite;
 #[cfg(all(feature = "openssl", not(any(feature = "aws-lc-rs", feature = "ring"))))]
 use crate::native as library;
-#[cfg(all(feature = "openssl", not(any(feature = "aws-lc-rs", feature = "ring"))))]
+#[cfg(all(
+    feature = "openssl",
+    not(any(feature = "aws-lc-rs", feature = "ring")),
+    feature = "rustls"
+))]
 use crate::native::provider;
+#[cfg(all(feature = "openssl", not(any(feature = "aws-lc-rs", feature = "ring"))))]
+pub(crate) use crate::native::sys::fill_random;
+
+/// Fills `dest` from the library's system random number generator. Returns false if it failed.
+#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+pub(crate) fn fill_random(dest: &mut [u8]) -> bool {
+    use self::library::rand::SecureRandom;
+
+    self::library::rand::SystemRandom::new().fill(dest).is_ok()
+}
 
 /// Returns the default rustls `CryptoProvider` of the library that protects packets: aws-lc-rs
 /// when the `aws-lc-rs` feature is on, as it is by default, even if another is on too, ring when
@@ -49,6 +65,7 @@ use crate::native::provider;
 /// others do not have it. The cipher suites of the aws-lc-rs and ring providers are rustls's own,
 /// which [`with_quic_suites`](crate::with_quic_suites) replaces with suites carrying mvfstr's
 /// packet protection; the OpenSSL provider's suites already carry it.
+#[cfg(feature = "rustls")]
 pub fn default_provider() -> rustls::crypto::CryptoProvider {
     #[warn(warnings)]
     let mut provider = provider::default_provider();
@@ -58,7 +75,7 @@ pub fn default_provider() -> rustls::crypto::CryptoProvider {
     provider
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use rustls::CipherSuite;
     use rustls::NamedGroup;

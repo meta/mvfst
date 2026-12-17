@@ -10,9 +10,9 @@
 //!
 //! `aead`, `digest`, `hkdf` and `hmac` have ring's shape for exactly the part of ring's API the
 //! rest of the crate uses, so `crate::backend` re-exports them in place of ring's modules.
-//! `provider` is a rustls `CryptoProvider` on the same binding. All of them are safe Rust over
-//! `sys`, the only module that calls the library: `sys_openssl` under `openssl`, over the raw
-//! functions of openssl-sys.
+//! `provider`, with the `rustls` feature, is a rustls `CryptoProvider` on the same binding. All of
+//! them are safe Rust over `sys`, the only module that calls the library: `sys_openssl` under
+//! `openssl`, over the raw functions of openssl-sys.
 //!
 //! The enums here name the algorithms that callers request from `sys`; every library binding
 //! takes the same enums.
@@ -21,6 +21,7 @@ pub(crate) mod aead;
 pub(crate) mod digest;
 pub(crate) mod hkdf;
 pub(crate) mod hmac;
+#[cfg(feature = "rustls")]
 pub(crate) mod provider;
 pub(crate) mod sys_openssl;
 
@@ -80,6 +81,7 @@ impl HashAlg {
 }
 
 /// A key exchange group.
+#[cfg(feature = "rustls")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KxGroupId {
     X25519,
@@ -87,6 +89,7 @@ pub(crate) enum KxGroupId {
 }
 
 /// The kind of public key a signature is checked with, which fixes the curve or the padding.
+#[cfg(feature = "rustls")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SigKind {
     EcP256,
@@ -97,6 +100,7 @@ pub(crate) enum SigKind {
 }
 
 /// The hash a signature is made over; `None` for Ed25519, which takes the message itself.
+#[cfg(feature = "rustls")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SigHash {
     Sha256,
@@ -110,7 +114,7 @@ pub(crate) enum SigHash {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Unspecified;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use super::sys;
     use crate::testdata::unhex;

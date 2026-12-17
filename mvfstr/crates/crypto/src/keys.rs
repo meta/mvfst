@@ -10,6 +10,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+#[cfg(feature = "rustls")]
 use rustls::quic;
 
 use crate::algorithm::MAX_KEY_LEN;
@@ -25,7 +26,20 @@ use crate::packet::PacketKey;
 use crate::packet::TAG_LEN;
 use crate::secrets::SecretHash;
 use crate::secrets::TrafficSecret;
+#[cfg(feature = "rustls")]
 use crate::suite::MvfstrKey;
+
+/// How keys are held: as rustls's key trait objects with the `rustls` feature, which mvfstr's keys
+/// implement too, so that a key rustls built is held as it came, without another allocation or
+/// dynamic call. Without the feature, as mvfstr's.
+#[cfg(feature = "rustls")]
+type HeldPacketKey = dyn quic::PacketKey;
+#[cfg(feature = "rustls")]
+type HeldHeaderKey = dyn quic::HeaderProtectionKey;
+#[cfg(not(feature = "rustls"))]
+type HeldPacketKey = dyn PacketKey;
+#[cfg(not(feature = "rustls"))]
+type HeldHeaderKey = dyn HeaderProtectionKey;
 
 /// The AEAD key, IV and header-protection key derived from one traffic secret with the labels
 /// "quic key", "quic iv" and "quic hp" (RFC 9001).
@@ -120,12 +134,10 @@ impl std::error::Error for UnsupportedKeyError {}
 ///
 /// The header-protection key is shared, because a key update replaces only the packet key.
 /// Sealing and header protection use the 16-byte tag and sample of every QUIC v1 cipher suite, not
-/// the lengths the keys report; [`from_rustls`](Self::from_rustls) refuses keys that report others.
+/// the lengths the keys report; `from_rustls` refuses keys that report others.
 pub struct PacketKeys {
-    // Held as rustls keys, which mvfstr's keys are too, so that a key rustls built is held as it
-    // came, without another allocation or dynamic call.
-    packet: Box<dyn quic::PacketKey>,
-    header: Arc<dyn quic::HeaderProtectionKey>,
+    packet: Box<HeldPacketKey>,
+    header: Arc<HeldHeaderKey>,
 }
 
 impl PacketKeys {
@@ -140,10 +152,10 @@ impl PacketKeys {
         packet: Box<dyn PacketKey>,
         header: Arc<dyn HeaderProtectionKey>,
     ) -> PacketKeys {
-        PacketKeys {
-            packet: Box::new(MvfstrKey(packet)),
-            header: Arc::new(MvfstrKey(header)),
-        }
+        #[cfg(feature = "rustls")]
+        let (packet, header): (Box<HeldPacketKey>, Arc<HeldHeaderKey>) =
+            (Box::new(MvfstrKey(packet)), Arc::new(MvfstrKey(header)));
+        PacketKeys { packet, header }
     }
 
     /// Derives the keys of `alg` from a SHA-256 traffic secret with HKDF-SHA256 (RFC 9001).
@@ -175,6 +187,7 @@ impl PacketKeys {
     /// Takes over the keys rustls built for one direction of one encryption level. Fails with
     /// [`UnsupportedKeyError`] when the AEAD tag or the header-protection sample of the keys is
     /// not 16 bytes.
+    #[cfg(feature = "rustls")]
     pub fn from_rustls(
         keys: rustls::quic::DirectionalKeys,
     ) -> Result<PacketKeys, UnsupportedKeyError> {
@@ -247,6 +260,7 @@ pub struct KeySet {
 impl KeySet {
     /// Takes over the keys rustls built for one encryption level. Fails as
     /// [`PacketKeys::from_rustls`] does for either direction.
+    #[cfg(feature = "rustls")]
     pub fn from_rustls(keys: rustls::quic::Keys) -> Result<KeySet, UnsupportedKeyError> {
         Ok(KeySet {
             local: PacketKeys::from_rustls(keys.local)?,
@@ -284,13 +298,14 @@ pub struct KeyUpdater {
     // Boxed because the secrets are about 200 bytes and every key change from TLS would otherwise
     // be as large as the 1-RTT one, which carries the updater.
     secrets: Box<UpdateSecrets>,
-    local_header: Arc<dyn quic::HeaderProtectionKey>,
-    remote_header: Arc<dyn quic::HeaderProtectionKey>,
+    local_header: Arc<HeldHeaderKey>,
+    remote_header: Arc<HeldHeaderKey>,
 }
 
 /// The secrets a [`KeyUpdater`] advances.
 enum UpdateSecrets {
     /// rustls's secrets, which are already those of the next key phase.
+    #[cfg(feature = "rustls")]
     Rustls(rustls::quic::Secrets),
     /// The raw secrets of the current key phase and the algorithm of their keys.
     Raw {
@@ -303,6 +318,7 @@ enum UpdateSecrets {
 impl KeyUpdater {
     /// Wraps the secrets of rustls's 1-RTT key change; `current` is the key set that came with
     /// them.
+    #[cfg(feature = "rustls")]
     pub fn new(secrets: rustls::quic::Secrets, current: &KeySet) -> KeyUpdater {
         KeyUpdater::with_secrets(UpdateSecrets::Rustls(secrets), current)
     }
@@ -341,6 +357,7 @@ impl KeyUpdater {
     /// write keys with them; for raw secrets, [`next_local`](Self::next_local) derives those.
     pub fn next_remote(&mut self) -> (PacketKeys, Option<PacketKeys>) {
         match &mut *self.secrets {
+            #[cfg(feature = "rustls")]
             UpdateSecrets::Rustls(secrets) => {
                 let next = secrets.next_packet_keys();
                 (
@@ -361,6 +378,7 @@ impl KeyUpdater {
     /// and leaves them as they were.
     pub fn next_local(&mut self) -> Option<PacketKeys> {
         match &mut *self.secrets {
+            #[cfg(feature = "rustls")]
             UpdateSecrets::Rustls(_) => None,
             UpdateSecrets::Raw { alg, local, .. } => {
                 *local = local.next();
@@ -374,17 +392,14 @@ impl KeyUpdater {
 }
 
 /// Builds the packet key of a later key phase from its raw traffic secret.
-fn update_packet_key(alg: &QuicAlgorithm, secret: &TrafficSecret) -> Box<dyn quic::PacketKey> {
+fn update_packet_key(alg: &QuicAlgorithm, secret: &TrafficSecret) -> Box<HeldPacketKey> {
     let labels = LabelExpander::new(secret.hash(), secret.as_bytes());
     let material = KeyMaterial::expand_packet(alg, &labels);
     Box::new(aead_packet_key(alg, &material))
 }
 
 /// Pairs the packet key of a later key phase with the header-protection key of the first.
-fn updated_keys(
-    packet: Box<dyn quic::PacketKey>,
-    header: &Arc<dyn quic::HeaderProtectionKey>,
-) -> PacketKeys {
+fn updated_keys(packet: Box<HeldPacketKey>, header: &Arc<HeldHeaderKey>) -> PacketKeys {
     let keys = PacketKeys {
         packet,
         header: header.clone(),
@@ -402,7 +417,7 @@ impl fmt::Debug for KeyUpdater {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;

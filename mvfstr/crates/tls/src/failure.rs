@@ -42,6 +42,7 @@ impl From<AlertDescription> for u8 {
     }
 }
 
+#[cfg(feature = "rustls")]
 impl From<rustls::AlertDescription> for AlertDescription {
     fn from(alert: rustls::AlertDescription) -> Self {
         AlertDescription(u8::from(alert))
@@ -175,6 +176,7 @@ pub enum TlsFailure {
     /// failure of its own.
     General(String),
     /// A failure rustls reported.
+    #[cfg(feature = "rustls")]
     Rustls(rustls::Error),
 }
 
@@ -190,6 +192,7 @@ impl fmt::Display for TlsFailure {
                 )
             }
             Self::General(text) => write!(f, "unexpected error: {text}"),
+            #[cfg(feature = "rustls")]
             Self::Rustls(error) => error.fmt(f),
         }
     }
@@ -197,13 +200,14 @@ impl fmt::Display for TlsFailure {
 
 impl std::error::Error for TlsFailure {}
 
+#[cfg(feature = "rustls")]
 impl From<rustls::Error> for TlsFailure {
     fn from(error: rustls::Error) -> Self {
         Self::Rustls(error)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use super::*;
 

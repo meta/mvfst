@@ -76,8 +76,8 @@ use mvfstr_wire::VarInt;
 use mvfstr_wire::Version;
 use mvfstr_wire::encode_retry;
 use mvfstr_wire::encode_version_negotiation;
-use rustls::pki_types::ServerName;
-use rustls::pki_types::UnixTime;
+use rustls_pki_types::ServerName;
+use rustls_pki_types::UnixTime;
 
 use crate::ClientConfig;
 use crate::ConnOptions;
@@ -1024,9 +1024,9 @@ pub const MVFST_INVALID: Version = Version(0xface_b00f);
 pub(crate) const HEALTH_CHECK_ANSWER: &[u8] = b"OK";
 
 /// The hasher of the route map; tests count the IDs it hashes.
-#[cfg(not(test))]
+#[cfg(not(all(test, feature = "rustls")))]
 type RouteHasher = std::collections::hash_map::RandomState;
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 type RouteHasher = tests::CountingHasher;
 
 /// How many random connection IDs to draw for one sequence number before giving up: for the
@@ -1850,7 +1850,10 @@ impl<P: Prioritizer> Endpoint<P> {
         };
         let mut rng_seed = [0; 32];
         cx.rng.fill(&mut rng_seed);
+        #[cfg(feature = "rustls")]
         let (without_alpn, alpn) = config.tls_without_alpn(incoming.version);
+        #[cfg(not(feature = "rustls"))]
+        let alpn = config.alpn();
         let transport = options
             .transport
             .unwrap_or_else(|| config.transport().clone());
@@ -1880,8 +1883,11 @@ impl<P: Prioritizer> Endpoint<P> {
                 (Arc::clone(cipher), unix_now)
             }),
         };
-        let mut conn = Connection::server(setup, tls, without_alpn.cloned())
-            .map_err(|e| AcceptError::Tls(tls_failure(e)))?;
+        #[cfg(feature = "rustls")]
+        let conn = Connection::server(setup, tls, without_alpn.cloned());
+        #[cfg(not(feature = "rustls"))]
+        let conn = Connection::server(setup, tls);
+        let mut conn = conn.map_err(|e| AcceptError::Tls(tls_failure(e)))?;
         let meta = incoming.meta;
         let mut datagram = incoming.datagram;
         // No mask can be set before the connection exists, so the first datagram writes no record.
@@ -2277,7 +2283,7 @@ impl<P: Prioritizer> fmt::Debug for Endpoint<P> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use std::net::Ipv4Addr;
 

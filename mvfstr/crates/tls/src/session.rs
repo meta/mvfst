@@ -9,6 +9,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
+#[cfg(feature = "rustls")]
 use std::sync::Arc;
 
 use mvfstr_crypto::KeySet;
@@ -18,11 +19,15 @@ use mvfstr_crypto::UnsupportedKeyError;
 use mvfstr_wire::Side;
 use mvfstr_wire::TransportErrorCode;
 use mvfstr_wire::Version;
+#[cfg(feature = "rustls")]
 use rustls::ClientConfig;
+#[cfg(feature = "rustls")]
 use rustls::ServerConfig;
-use rustls::pki_types::CertificateDer;
+#[cfg(feature = "rustls")]
 use rustls::pki_types::ServerName;
+#[cfg(feature = "rustls")]
 use rustls::quic;
+use rustls_pki_types::CertificateDer;
 
 use crate::app_token::Verdict;
 use crate::external::ExternalSession;
@@ -47,6 +52,7 @@ pub enum Level {
 
 impl Level {
     /// The packet number space of the packets at this level.
+    #[cfg(feature = "rustls")]
     fn space(self) -> quic::Space {
         match self {
             Self::Initial => quic::Space::Initial,
@@ -315,6 +321,7 @@ fn check_version(version: Version) -> Result<(), TlsError> {
 
 /// Returns the rustls QUIC version for a QUIC version: `V1` for v1, `V1Draft` (transport
 /// parameters in extension 0xffa5) for MVFST, and that of the aliased version for an alias.
+#[cfg(feature = "rustls")]
 pub(crate) fn rustls_version(version: Version) -> Result<quic::Version, TlsError> {
     check_version(version)?;
     if version.unaliased() == Version::MVFST {
@@ -336,6 +343,7 @@ fn transport_parameters_extension(version: Version) -> u16 {
 
 /// Returns whether a rustls server on `config` can accept early data: rustls accepts it only on
 /// a session resumed from the config's store, so never while the config's ticketer is enabled.
+#[cfg(feature = "rustls")]
 fn allows_early_data(config: &ServerConfig) -> bool {
     config.max_early_data_size > 0 && !config.ticketer.enabled()
 }
@@ -349,14 +357,17 @@ fn allows_early_data(config: &ServerConfig) -> bool {
 ///
 /// Both arms are boxed: a connection holds its session inline, and the rustls state machine is
 /// over a kilobyte.
+#[non_exhaustive]
 pub enum TlsSession {
     /// rustls runs the handshake inside the session.
+    #[cfg(feature = "rustls")]
     Rustls(Box<RustlsSession>),
     /// A TLS stack outside the session runs the handshake.
     External(Box<ExternalSession>),
 }
 
 /// The state of a [`TlsSession`] whose handshake runs on rustls's QUIC state machine.
+#[cfg(feature = "rustls")]
 pub struct RustlsSession {
     state: RustlsState,
     side: Side,
@@ -382,6 +393,7 @@ pub struct RustlsSession {
 }
 
 /// The rustls connection, which [`TlsSession::finish`] replaces with what it negotiated.
+#[cfg(feature = "rustls")]
 enum RustlsState {
     Running(Box<quic::Connection>),
     Finished {
@@ -394,6 +406,7 @@ enum RustlsState {
 
 /// What a server that chooses its config by the ClientHello's ALPN extension holds until the
 /// ClientHello has arrived.
+#[cfg(feature = "rustls")]
 struct AlpnChoice {
     without_alpn: Arc<ServerConfig>,
     transport_params: Vec<u8>,
@@ -401,6 +414,7 @@ struct AlpnChoice {
 
 impl TlsSession {
     /// Starts a client handshake on rustls. The ClientHello is ready to drain at once.
+    #[cfg(feature = "rustls")]
     pub fn client(
         config: Arc<ClientConfig>,
         version: Version,
@@ -414,6 +428,7 @@ impl TlsSession {
     }
 
     /// Starts a server handshake on rustls, which waits for the ClientHello.
+    #[cfg(feature = "rustls")]
     pub fn server(
         config: Arc<ServerConfig>,
         version: Version,
@@ -433,6 +448,7 @@ impl TlsSession {
     /// protocols, and one that offers protocols when the list is empty, so a server that takes both
     /// kinds needs one config of each. The session holds the Initial CRYPTO bytes back until the
     /// whole ClientHello has arrived, then gives them to the config that matches it.
+    #[cfg(feature = "rustls")]
     pub fn server_choosing_by_alpn(
         config: Arc<ServerConfig>,
         without_alpn: Arc<ServerConfig>,
@@ -488,6 +504,7 @@ impl TlsSession {
     /// another ready, and on rustls.
     pub fn tls_input(&mut self) -> Option<TlsInput<'_>> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(_) => None,
             Self::External(session) => session.tls_input(),
         }
@@ -497,6 +514,7 @@ impl TlsSession {
     /// it out.
     pub fn has_tls_input(&self) -> bool {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(_) => false,
             Self::External(session) => session.has_input(),
         }
@@ -507,6 +525,7 @@ impl TlsSession {
     /// waiting for a step refuses it with [`TlsError::NotPending`].
     pub fn deliver(&mut self, step: TlsStep) -> Result<(), TlsError> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(_) => Err(TlsError::NotPending),
             Self::External(session) => session.deliver(step),
         }
@@ -516,6 +535,7 @@ impl TlsSession {
     /// delivered.
     pub fn is_pending(&self) -> bool {
         match self {
+            #[cfg(feature = "rustls")]
             TlsSession::Rustls(_) => false,
             TlsSession::External(session) => session.is_pending(),
         }
@@ -527,6 +547,7 @@ impl TlsSession {
     /// is outstanding, for a client, and on rustls, which sends its tickets by itself.
     pub fn request_ticket(&mut self, app_token: Vec<u8>) {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(_) => {}
             Self::External(session) => session.request_ticket(app_token),
         }
@@ -540,6 +561,7 @@ impl TlsSession {
     /// are still refused.
     pub fn finish(&mut self) {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.finish(),
             Self::External(session) => session.finish(),
         }
@@ -548,6 +570,7 @@ impl TlsSession {
     /// Returns this endpoint's role.
     pub fn side(&self) -> Side {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.side(),
             Self::External(session) => session.side(),
         }
@@ -556,6 +579,7 @@ impl TlsSession {
     /// Returns the QUIC version the session was created for.
     pub fn version(&self) -> Version {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.version,
             Self::External(session) => session.version(),
         }
@@ -568,6 +592,7 @@ impl TlsSession {
     /// completes the handshake.
     pub fn read_level(&self) -> Level {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.read_level(),
             Self::External(session) => session.read_level(),
         }
@@ -576,6 +601,7 @@ impl TlsSession {
     /// Returns the level of the CRYPTO bytes TLS writes next.
     pub fn write_level(&self) -> Level {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.write_level,
             Self::External(session) => session.write_level(),
         }
@@ -586,8 +612,8 @@ impl TlsSession {
     ///
     /// A server keeps each ClientHello until all of it has arrived, and refuses one without the
     /// transport parameters extension of its version with missing_extension, as RFC 9001 requires.
-    /// rustls does not check this: it accepts either codepoint for any version. A server
-    /// [choosing its config by ALPN](Self::server_choosing_by_alpn) then picks the config.
+    /// rustls does not check this: it accepts either codepoint for any version. A server session
+    /// from `server_choosing_by_alpn` then picks the config.
     /// Bytes that follow a ClientHello before its answer is drained with
     /// [`write_crypto`](Self::write_crypto) are refused with unexpected_message, as rustls
     /// refuses them when they come with the ClientHello. At 1-RTT only a client reads messages,
@@ -597,6 +623,7 @@ impl TlsSession {
     /// consumed, and refuses more with [`TlsError::BufferExceeded`].
     pub fn read_crypto(&mut self, level: Level, data: &[u8]) -> Result<(), TlsError> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.read_crypto(level, data),
             Self::External(session) => session.read_crypto(level, data),
         }
@@ -610,6 +637,7 @@ impl TlsSession {
     /// and on every call after that; the connection must then close.
     pub fn write_crypto(&mut self, buf: &mut Vec<u8>) -> Result<Option<CryptoOutput>, TlsError> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.write_crypto(buf),
             Self::External(session) => Ok(session.write_crypto(buf)),
         }
@@ -621,6 +649,7 @@ impl TlsSession {
     /// them once a delivered [`TlsStep`] carries them.
     pub fn peer_transport_params(&self) -> Option<&[u8]> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.peer_transport_params(),
             Self::External(session) => session.peer_transport_params(),
         }
@@ -632,6 +661,7 @@ impl TlsSession {
     /// arrive.
     pub fn resumed_transport_params(&self) -> Option<&[u8]> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(_) => None,
             Self::External(session) => session.resumed_transport_params(),
         }
@@ -641,6 +671,7 @@ impl TlsSession {
     /// negotiated one.
     pub fn alpn(&self) -> Option<&[u8]> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.alpn(),
             Self::External(session) => session.alpn(),
         }
@@ -654,6 +685,7 @@ impl TlsSession {
     /// returns `None`: its host does not report the chain.
     pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.peer_certificates(),
             Self::External(_) => None,
         }
@@ -663,6 +695,7 @@ impl TlsSession {
     /// that is, drained it with [`write_crypto`](Self::write_crypto), and verified the peer's.
     pub fn is_handshake_complete(&self) -> bool {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.is_handshake_complete(),
             Self::External(session) => session.is_handshake_complete(),
         }
@@ -672,6 +705,7 @@ impl TlsSession {
     /// keys, or by the server a client sent it to.
     pub fn is_early_data_accepted(&self) -> bool {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.is_early_data_accepted(),
             Self::External(session) => session.is_early_data_accepted(),
         }
@@ -682,6 +716,7 @@ impl TlsSession {
     /// [`write_crypto`](Self::write_crypto) before its Handshake keys if it accepts.
     pub fn may_accept_early_data(&self) -> bool {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.early_possible,
             Self::External(session) => session.side() == Side::Server,
         }
@@ -690,6 +725,7 @@ impl TlsSession {
     /// Returns what the host of an External session reported the handshake negotiated.
     pub fn handshake_summary(&self) -> Option<&HandshakeSummary> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(_) => None,
             Self::External(session) => session.handshake_summary(),
         }
@@ -698,6 +734,7 @@ impl TlsSession {
     /// Returns the verdict of an External server's host on the app token of a resumed ticket.
     pub fn app_token_verdict(&self) -> Option<&Verdict> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(_) => None,
             Self::External(session) => session.app_token_verdict(),
         }
@@ -707,6 +744,7 @@ impl TlsSession {
     /// [`finish`](Self::finish); `None` on rustls and once finished.
     pub fn local_transport_params(&self) -> Option<&[u8]> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(_) => None,
             Self::External(session) => session.local_transport_params(),
         }
@@ -715,6 +753,7 @@ impl TlsSession {
     /// Returns the CRYPTO_ERROR for the fatal alert TLS failed with, if any.
     pub fn alert(&self) -> Option<TransportErrorCode> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.alert(),
             Self::External(session) => session.alert(),
         }
@@ -723,14 +762,17 @@ impl TlsSession {
     /// Returns the rustls connection of a session on rustls until [`finish`](Self::finish) frees
     /// it, for what this wrapper does not expose (negotiated suite and key exchange group,
     /// exporters).
+    #[cfg(feature = "rustls")]
     pub fn rustls(&self) -> Option<&quic::Connection> {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.conn(),
             Self::External(_) => None,
         }
     }
 }
 
+#[cfg(feature = "rustls")]
 impl RustlsSession {
     fn new(conn: quic::Connection, version: Version) -> Box<RustlsSession> {
         let side = match conn {
@@ -1026,12 +1068,14 @@ impl RustlsSession {
 impl fmt::Debug for TlsSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "rustls")]
             Self::Rustls(session) => session.fmt(f),
             Self::External(session) => session.fmt(f),
         }
     }
 }
 
+#[cfg(feature = "rustls")]
 impl fmt::Debug for RustlsSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RustlsSession")
@@ -1055,6 +1099,7 @@ pub(crate) fn alert_of(error: &TlsError) -> Option<AlertDescription> {
 const MAX_CLIENT_HELLO: usize = 0xffff;
 
 /// The ALPN extension (RFC 7301).
+#[cfg(feature = "rustls")]
 const ALPN: u16 = 16;
 
 /// What the bytes at the start of a server's Initial CRYPTO data hold (RFC 8446).
@@ -1115,7 +1160,7 @@ fn tls_vector(bytes: &[u8], len_bytes: usize) -> Option<(&[u8], &[u8])> {
     rest.split_at_checked(len)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use super::*;
     use crate::testing::fixtures::*;

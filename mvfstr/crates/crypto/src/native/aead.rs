@@ -36,6 +36,7 @@ impl Algorithm {
     }
 
     /// Returns which AEAD this is.
+    #[cfg(feature = "rustls")]
     pub(super) fn id(&self) -> AeadAlg {
         self.id
     }
@@ -224,7 +225,7 @@ pub(crate) mod quic {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "rustls"))]
     mod tests {
         use rustls::crypto::cipher::AeadKey;
         use rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384;

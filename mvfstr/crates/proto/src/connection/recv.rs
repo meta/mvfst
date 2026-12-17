@@ -70,6 +70,7 @@ use crate::RecvSummary;
 use crate::RxDatagram;
 use crate::RxMeta;
 use crate::RxTime;
+#[cfg(feature = "rustls")]
 use crate::TlsInfo;
 use crate::cc::AckEvent;
 use crate::cc::AckPart;
@@ -1871,7 +1872,10 @@ impl<P: Prioritizer> Connection<P> {
             ));
         }
         self.handshake.complete = true;
-        self.handshake.tls_info = self.tls.rustls().map(TlsInfo::of);
+        #[cfg(feature = "rustls")]
+        {
+            self.handshake.tls_info = self.tls.rustls().map(TlsInfo::of);
+        }
         self.push_event(ConnEvent::Connected);
         self.issue_cids();
         if self.side == Side::Server {

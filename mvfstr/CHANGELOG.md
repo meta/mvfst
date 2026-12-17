@@ -29,6 +29,16 @@ Notable changes to mvfstr are recorded here. The format follows
   0xffffffff. The connection closes with PROTOCOL_VIOLATION, as RFC 9001
   requires, where it closed with INTERNAL_ERROR. Exhaustive matches on
   `TlsError` need a new arm.
+- A `rustls` feature in mvfstr-crypto, mvfstr-tls and mvfstr-proto, on by
+  default. Without it the three crates do not depend on rustls, and every
+  handshake runs on a `TlsHost`: the `Rustls` arms of `TlsSession`,
+  `ServerTls` and `ClientTls`, the rustls config helpers, `TlsInfo`,
+  `ConfigError::Tls`, `TlsFailure::Rustls`, `ServerTls::secure_random`,
+  `ClientTls::secure_random` and mvfstr-crypto's bridge to rustls are left
+  out. A crate that turns default features off and uses them turns on
+  `rustls`. mvfstr-driver and mvfstr-io turn it on.
+- `mvfstr_crypto::SystemRandom`, the random number generator of the library
+  that protects packets, with its `RandomError`.
 
 ### Changed
 
@@ -47,6 +57,16 @@ Notable changes to mvfstr are recorded here. The format follows
 - mvfstr-proto's `ConnectError::Tls`, `AcceptError::Tls` and
   `Connection::local_tls_error` carry a `TlsFailure`, which mvfstr-proto
   re-exports.
+- With the `rustls` feature, `ServerTls::secure_random` and
+  `ClientTls::secure_random` of an External config return `SystemRandom`
+  instead of the random source of `default_provider`, so they no longer build
+  a rustls provider.
+- mvfstr-tls and mvfstr-proto take `CertificateDer`, `ServerName` and
+  `UnixTime` from rustls-pki-types, a new dependency. They are the types rustls
+  re-exports, so callers on rustls do not change.
+- `TlsSession`, `ServerTls`, `ClientTls` and `ConfigError` are
+  `#[non_exhaustive]`, because the `rustls` feature adds a variant to each.
+  Matches on them outside their crate need a wildcard arm.
 
 ## 0.1.0
 

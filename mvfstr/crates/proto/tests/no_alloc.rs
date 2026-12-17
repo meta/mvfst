@@ -25,6 +25,10 @@
 //!
 //! Bulk send is counted under the version 2 connection ID layout too, where route misses that
 //! drop allocate nothing.
+//!
+//! The pairs run their handshakes on rustls, so the tests build only with the `rustls` feature.
+
+#![cfg(feature = "rustls")]
 
 use std::alloc::GlobalAlloc;
 use std::alloc::Layout;

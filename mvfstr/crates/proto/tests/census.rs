@@ -25,6 +25,10 @@
 //! allocates in C does not. When a connection drops, the thread keeps its send buffers' smallest
 //! containers of entries, emptied, for later streams, so the census does not count them either.
 //! The binary holds only these tests.
+//!
+//! The pairs run their handshakes on rustls, so the tests build only with the `rustls` feature.
+
+#![cfg(feature = "rustls")]
 
 use std::alloc::GlobalAlloc;
 use std::alloc::Layout;
