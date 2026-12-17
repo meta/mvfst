@@ -146,7 +146,7 @@ class FlipPacketNumberCipher : public PacketNumberCipher {
     return {};
   }
 
-  quic::Expected<HeaderProtectionMask, QuicError> mask(
+  [[nodiscard]] quic::Expected<HeaderProtectionMask, QuicError> mask(
       ByteRange sample) const override {
     HeaderProtectionMask result;
     for (size_t i = 0; i < result.size(); ++i) {
@@ -155,11 +155,11 @@ class FlipPacketNumberCipher : public PacketNumberCipher {
     return result;
   }
 
-  size_t keyLength() const override {
+  [[nodiscard]] size_t keyLength() const override {
     return 16;
   }
 
-  const BufPtr& getKey() const override {
+  [[nodiscard]] const BufPtr& getKey() const override {
     return key_;
   }
 
