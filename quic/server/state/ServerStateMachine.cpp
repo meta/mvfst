@@ -1288,6 +1288,15 @@ quic::Expected<void, QuicError> onServerReadDataFromOpen(
        !udpData.empty() && processedPackets < kMaxNumCoalescedPackets;
        processedPackets++) {
     size_t dataSize = udpData.chainLength();
+    // The SCONE flow indicator follows the last packet in a client datagram.
+    if (processedPackets > 0 && dataSize == kSconeFlowIndicatorSize &&
+        udpData.front()->length() == dataSize &&
+        udpData.front()->data()[0] == kSconeFlowIndicatorByte1 &&
+        udpData.front()->data()[1] == kSconeFlowIndicatorByte2) {
+      QUIC_STATS(conn.statsCallback, onSconeFlowIndicatorReceived);
+      udpData.move();
+      break;
+    }
     auto parsedPacket = conn.readCodec->parsePacket(udpData, conn.ackStates);
     size_t packetSize = dataSize - udpData.chainLength();
 

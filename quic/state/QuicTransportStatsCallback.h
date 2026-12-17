@@ -359,6 +359,8 @@ class QuicTransportStatsCallback {
 
   virtual void onSconePacketSent() = 0;
 
+  virtual void onSconeFlowIndicatorReceived() {}
+
   virtual void onAckReceiveTimestampsReceived(
       uint64_t /* count */,
       FrameType /* frameType */) {}

@@ -2889,29 +2889,34 @@ TEST_F(QuicUnencryptedServerTransportTest, QLogOriginalDstConnIdAfterRetry) {
   EXPECT_EQ(qLogger->dcid, originalDstConnId);
 }
 
+TEST_F(QuicUnencryptedServerTransportTest, InitialWithSconeFlowIndicator) {
+  auto initial = makeClientHello(QuicVersion::MVFST, "CHLO");
+  initial->appendToChain(folly::IOBuf::copyBuffer("\xc8\x13", 2));
+  EXPECT_CALL(*quicStats_, onSconeFlowIndicatorReceived());
+  EXPECT_CALL(*quicStats_, onPacketDropped(_)).Times(0);
+  EXPECT_CALL(*quicStats_, onPacketProcessed());
+  deliverData(std::move(initial));
+}
+
+TEST_F(QuicUnencryptedServerTransportTest, InitialWithMalformedTrailer) {
+  auto initial = makeClientHello(QuicVersion::MVFST, "CHLO");
+  initial->appendToChain(folly::IOBuf::copyBuffer("\xc8\x12", 2));
+  EXPECT_CALL(*quicStats_, onSconeFlowIndicatorReceived()).Times(0);
+  EXPECT_CALL(
+      *quicStats_,
+      onPacketDropped(
+          Eq(PacketDropReason(PacketDropReason::UNEXPECTED_NOTHING))));
+  EXPECT_CALL(*quicStats_, onPacketProcessed());
+  deliverData(std::move(initial));
+}
+
 TEST_F(QuicUnencryptedServerTransportTest, InitialWithTrailingRandomPadding) {
   // Simulate picoquic-style datagram padding: a valid Initial packet followed
   // by garbage bytes outside the QUIC packet but inside the UDP datagram.
   // The server must process the Initial successfully and not abandon the
   // connection when the trailing garbage bytes fail to parse as a coalesced
   // packet. See RFC 9000 Section 12.2.
-  auto chlo = folly::IOBuf::copyBuffer("CHLO");
-  auto nextPacketNum = clientNextInitialPacketNum++;
-  auto aead = getInitialCipher();
-  auto headerCipher = getInitialHeaderCipher();
-  ChainedByteRangeHead chloRch(chlo);
-  auto initialPacket = packetToBufCleartext(
-      createInitialCryptoPacket(
-          *clientConnectionId,
-          *initialDestinationConnectionId,
-          nextPacketNum,
-          QuicVersion::MVFST,
-          chloRch,
-          *aead,
-          0 /* largestAcked */),
-      *aead,
-      *headerCipher,
-      nextPacketNum);
+  auto initialPacket = makeClientHello(QuicVersion::MVFST, "CHLO");
 
   // Append padding bytes after the Initial packet. Use 0xcd as the first byte
   // (long header form bit set) to trigger the parseLongHeaderInvariant path,

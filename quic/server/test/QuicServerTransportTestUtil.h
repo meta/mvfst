@@ -397,12 +397,17 @@ class QuicServerTransportTestBase : public virtual testing::Test {
       bool writes = true,
       QuicVersion version = QuicVersion::MVFST,
       const std::string& msg = "CHLO") {
+    auto initialPacket = makeClientHello(version, msg);
+    deliverData(initialPacket->clone(), writes);
+  }
+
+  BufPtr makeClientHello(QuicVersion version, const std::string& msg) {
     auto chlo = folly::IOBuf::copyBuffer(msg);
     auto nextPacketNum = clientNextInitialPacketNum++;
     auto aead = getInitialCipher(version);
     auto headerCipher = getInitialHeaderCipher(version);
     ChainedByteRangeHead chloRch(chlo);
-    auto initialPacket = packetToBufCleartext(
+    return packetToBufCleartext(
         createInitialCryptoPacket(
             *clientConnectionId,
             *initialDestinationConnectionId,
@@ -414,7 +419,6 @@ class QuicServerTransportTestBase : public virtual testing::Test {
         *aead,
         *headerCipher,
         nextPacketNum);
-    deliverData(initialPacket->clone(), writes);
   }
 
   void recvClientFinished(
