@@ -585,6 +585,16 @@ class QuicServerWorker : public FollyAsyncUDPSocketAlias::ReadCallback,
       const ConnectionId& srcConnId);
 
   /**
+   * Answers a client's Initial with an Initial that carries CONNECTION_CLOSE
+   * with CONNECTION_REFUSED. Keeps no state.
+   */
+  void sendConnectionRefusedPacket(
+      const quic::SocketAddress& client,
+      QuicVersion version,
+      const ConnectionId& dstConnId,
+      const ConnectionId& srcConnId);
+
+  /**
    * Returns a Retry source connection id, encoded with this worker's routing
    * params when possible so the client's next Initial is routed back to this
    * worker.

@@ -351,6 +351,12 @@ struct TransportSettings {
       statelessResetTokenSecret;
   // retry token secret used for encryption/decryption
   Optional<std::array<uint8_t, kRetryTokenSecretLength>> retryTokenSecret;
+  // (Server only) How clients rejected by rejectNewConnections are answered.
+  // If true, only new connections are checked, and a rejected client gets a
+  // CONNECTION_CLOSE with CONNECTION_REFUSED (RFC 9000, section 5.2.2).
+  // If false, every Initial is checked, and the answer is a Version Negotiation
+  // packet with no usable version.
+  bool rejectWithConnectionRefused{false};
   // Default initial RTT
   std::chrono::microseconds initialRtt{kDefaultInitialRtt};
   // The active_connection_id_limit that is sent to the peer.

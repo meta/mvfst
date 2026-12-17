@@ -20,6 +20,7 @@
 #include <folly/io/async/AsyncTimeout.h>
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <limits>
@@ -191,6 +192,9 @@ class ServerTransportParameters : public testing::Test {
     quic::ServerOptions options;
     options.transportSettings = serverTs_;
     options.socketFactory = std::move(serverSocketFactory_);
+    if (rejectNewConnections_) {
+      options.rejectNewConnections = rejectNewConnections_;
+    }
     server_ = std::make_unique<quic::ThreadedQuicServer>(
         std::move(options),
         std::make_unique<QuicTransportFactory>(
@@ -229,13 +233,15 @@ class ServerTransportParameters : public testing::Test {
   }
 
   // create new quic client
-  std::shared_ptr<QuicClientTransport> createQuicClient() {
+  std::shared_ptr<QuicClientTransport> createQuicClient(
+      std::shared_ptr<fizz::client::FizzClientContext> clientCtx =
+          quic::test::createClientCtx()) {
     // server must be already started
     CHECK(server_)
         << "::startServer() must be invoked prior to ::createQuicClient()";
     auto fizzClientContext =
         FizzClientQuicHandshakeContext::Builder()
-            .setFizzClientContext(quic::test::createClientCtx())
+            .setFizzClientContext(std::move(clientCtx))
             .setCertificateVerifier(createTestCertificateVerifier())
             .build();
     auto client = std::make_shared<QuicClientTransport>(
@@ -271,6 +277,8 @@ class ServerTransportParameters : public testing::Test {
   TransportSettings serverTs_{};
   // The server's default socket factory when null.
   std::unique_ptr<QuicUDPSocketFactory> serverSocketFactory_;
+  // The server accepts every connection when empty.
+  std::function<bool(const quic::SocketAddress&)> rejectNewConnections_;
   folly::EventBase evb_;
   std::shared_ptr<FollyQuicEventBase> qEvb_;
   NiceMock<MockConnectionSetupCallback> clientSetupCb_;
@@ -532,6 +540,42 @@ TEST_F(ServerTransportParameters, BatchedWritesNeedListenerLikeSockets) {
  * will need to be modified when we begin sending a new transport parameter on
  * the wire by default.
  */
+TEST_F(ServerTransportParameters, RejectedClientSeesConnectionRefused) {
+  serverTs_.rejectWithConnectionRefused = true;
+  rejectNewConnections_ = [](const quic::SocketAddress&) { return true; };
+  startServer();
+  client_ = createQuicClient();
+
+  std::optional<QuicErrorCode> error;
+  EXPECT_CALL(clientSetupCb_, onConnectionSetupError(_))
+      .WillOnce([&](QuicError err) { error = err.code; });
+  client_->start(&clientSetupCb_, &clientConnCb_);
+  ASSERT_TRUE(waitUntil([&] { return error.has_value(); }));
+  // SERVER_BUSY is mvfst's name for CONNECTION_REFUSED (0x02).
+  EXPECT_EQ(*error, QuicErrorCode(TransportErrorCode::SERVER_BUSY));
+  EXPECT_EQ(serverCapture_->get(), nullptr);
+}
+
+// The ClientHello spans two Initials, and the server starts rejecting after the
+// first one.
+TEST_F(ServerTransportParameters, RejectKeepsConnectionInHandshake) {
+  serverTs_.rejectWithConnectionRefused = true;
+  std::atomic<int> checks{0};
+  rejectNewConnections_ = [&](const quic::SocketAddress&) {
+    return checks.fetch_add(1) > 0;
+  };
+  startServer();
+  auto clientCtx = quic::test::createClientCtx();
+  auto alpns = clientCtx->getSupportedAlpns();
+  for (char c = 'a'; c < 'i'; ++c) {
+    alpns.emplace_back(200, c);
+  }
+  clientCtx->setSupportedAlpns(std::move(alpns));
+  client_ = createQuicClient(std::move(clientCtx));
+  clientConnect();
+  EXPECT_EQ(checks.load(), 1);
+}
+
 TEST_F(ServerTransportParameters, InvariantlyAdvertisedParameters) {
   startServer();
 
