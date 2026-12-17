@@ -3423,9 +3423,11 @@ TEST_F(
 }
 
 TEST_F(QuicUnencryptedServerTransportTest, TestNoAckOnlyCryptoInitial) {
-  recvClientHello();
-
-  EXPECT_GE(serverWrites.size(), 1);
+  recvClientHello(false);
+  EXPECT_FALSE(getConn().handshakeWriteCipher);
+  EXPECT_FALSE(toWriteInitialAcks(getConn()));
+  loopForWrites();
+  ASSERT_EQ(serverWrites.size(), 1);
 
   AckStates ackStates;
 
@@ -3459,10 +3461,13 @@ TEST_F(QuicUnencryptedServerTransportTest, TestDuplicateCryptoInitialLogging) {
   server->setTransportSettings(transportSettings);
 
   recvClientHello();
+  serverWrites.clear();
   recvClientHello();
   recvClientHello();
 
-  EXPECT_GE(serverWrites.size(), 1);
+  // Retransmitted CRYPTO has new packet numbers but does not advance TLS.
+  EXPECT_EQ(serverWrites.size(), 2);
+  EXPECT_EQ(getConn().ackStates.initialAckState->largestAckScheduled, 2u);
   EXPECT_EQ(getConn().initialPacketsReceived, 3);
   EXPECT_EQ(getConn().uniqueInitialCryptoFramesReceived, 1);
 }

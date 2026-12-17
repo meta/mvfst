@@ -1509,6 +1509,8 @@ quic::Expected<WriteQuicDataResult, QuicError> writeCryptoAndAckDataToSocket(
   // Only get one chance to write probes.
   numProbePackets = 0;
   // Crypto data is written without aead protection.
+  const auto ackElicitingBeforeWrite =
+      connection.lossState.totalAckElicitingPacketsSent;
   auto writeResult = writeConnectionDataToSocket(
       sock,
       connection,
@@ -1533,8 +1535,13 @@ quic::Expected<WriteQuicDataResult, QuicError> writeCryptoAndAckDataToSocket(
   packetsWritten += writeResult->packetsWritten;
   bytesWritten += writeResult->bytesWritten;
 
+  // Probing after an ACK-only server Initial would send a padded PING.
   if (connection.transportSettings.immediatelyRetransmitInitialPackets &&
-      packetsWritten > 0 && packetsWritten < packetLimit) {
+      packetsWritten > 0 && packetsWritten < packetLimit &&
+      (connection.nodeType != QuicNodeType::Server ||
+       packetType != LongHeader::Types::Initial ||
+       connection.lossState.totalAckElicitingPacketsSent >
+           ackElicitingBeforeWrite)) {
     auto remainingLimit = packetLimit - packetsWritten;
     auto cloneResult = writeProbingDataToSocket(
         sock,

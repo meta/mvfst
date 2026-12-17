@@ -501,6 +501,53 @@ TEST_P(QuicPacketSchedulerTest, PaddingInitialPureAcks) {
   EXPECT_EQ(conn.udpSendPacketLen, packetLength);
 }
 
+TEST_F(QuicPacketSchedulerTest, ServerInitialAckPaddingDependsOnPing) {
+  QuicServerConnectionState conn(
+      FizzServerQuicHandshakeContext::Builder().build());
+  auto& ackState = *conn.ackStates.initialAckState;
+  ackState.acks.insert(10);
+  ackState.largestRecvdPacketTime = Clock::now();
+  auto scheduler = std::move(
+                       FrameScheduler::Builder(
+                           conn,
+                           EncryptionLevel::Initial,
+                           PacketNumberSpace::Initial,
+                           "AckAndPing")
+                           .ackFrames()
+                           .pingFrames())
+                       .build();
+  for (bool sendPing : {false, true}) {
+    SCOPED_TRACE(sendPing);
+    conn.pendingEvents.sendPing = sendPing;
+    LongHeader header(
+        LongHeader::Types::Initial,
+        getTestConnectionId(1),
+        getTestConnectionId(),
+        0,
+        QuicVersion::MVFST);
+    RegularQuicPacketBuilder builder(
+        conn.udpSendPacketLen, std::move(header), 0);
+    constexpr uint8_t tagSize = 16;
+    builder.accountForCipherOverhead(tagSize);
+    auto result = scheduler.scheduleFramesForPacket(
+        std::move(builder), conn.udpSendPacketLen - tagSize);
+    ASSERT_TRUE(result.has_value());
+    ASSERT_TRUE(result->packet);
+    const auto& packet = *result->packet;
+    const auto frames = decodeWireFrames(packet);
+    ASSERT_FALSE(frames.empty());
+    EXPECT_NE(frames.front().asReadAckFrame(), nullptr);
+    if (sendPing) {
+      ASSERT_GE(frames.size(), 2);
+      EXPECT_NE(frames[1].asPingFrame(), nullptr);
+      EXPECT_EQ(packetWireSize(packet) + tagSize, conn.udpSendPacketLen);
+    } else {
+      EXPECT_EQ(frames.size(), 1);
+      EXPECT_LT(packetWireSize(packet) + tagSize, kMinInitialPacketSize);
+    }
+  }
+}
+
 TEST_P(QuicPacketSchedulerTest, InitialPaddingDoesNotUseWrapper) {
   QuicClientConnectionState conn(
       FizzClientQuicHandshakeContext::Builder().build());

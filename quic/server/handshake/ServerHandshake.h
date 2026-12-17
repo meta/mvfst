@@ -202,6 +202,10 @@ class ServerHandshake : public Handshake {
    */
   bool isHandshakeDone();
 
+  bool isWaitingForData() const {
+    return waitForData_;
+  }
+
   /**
    * Returns the fizz server state.
    */

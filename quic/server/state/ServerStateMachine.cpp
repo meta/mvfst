@@ -1979,14 +1979,25 @@ quic::Expected<void, QuicError> onServerReadDataFromOpen(
       }
     }
 
+    // An Initial can fill a gap below the largest packet we already ACKed.
+    if (isQuicInitialPacket && pktHasCryptoData &&
+        ackState.largestAckScheduled &&
+        packetNum < *ackState.largestAckScheduled) {
+      ackState.largestAckScheduled.reset();
+    }
     auto data = readDataFromCryptoStream(
         *getCryptoStream(*conn.cryptoState, encryptionLevel));
+    bool deferInitialCryptoAck = false;
     if (data) {
       auto handshakeResult = conn.serverHandshakeLayer->doHandshake(
           std::move(data), encryptionLevel);
       if (handshakeResult.hasError()) {
         return quic::make_unexpected(handshakeResult.error());
       }
+      // Piggyback the ACK on an asynchronous TLS response. If TLS needs
+      // more input, the client needs an ACK to recover the missing bytes.
+      deferInitialCryptoAck =
+          isQuicInitialPacket && !conn.serverHandshakeLayer->isWaitingForData();
       auto handshakeStateResult = updateHandshakeState(conn);
       if (handshakeStateResult.hasError()) {
         QLOG(
@@ -2008,7 +2019,7 @@ quic::Expected<void, QuicError> onServerReadDataFromOpen(
         distanceFromExpectedPacketNum,
         pktHasRetransmittableData,
         pktHasCryptoData,
-        packetNumberSpace == PacketNumberSpace::Initial);
+        deferInitialCryptoAck);
     if (encryptionLevel == EncryptionLevel::Handshake &&
         conn.initialWriteCipher) {
       conn.initialWriteCipher.reset();

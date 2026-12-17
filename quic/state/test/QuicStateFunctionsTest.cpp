@@ -992,36 +992,22 @@ INSTANTIATE_TEST_SUITE_P(
         PacketNumberSpace::Handshake,
         PacketNumberSpace::AppData));
 
-class UpdateAckSendStateOnRecvPacketsInitCryptoTest
-    : public TestWithParam<PacketNumberSpace> {};
-
-TEST_P(
-    UpdateAckSendStateOnRecvPacketsInitCryptoTest,
-    UpdateAckSendStateOnRecvPacketsInitCrypto) {
-  // Crypto data leads to immediate ack unless init packet space.
+TEST_P(UpdateAckStateTest, ServerAcksCryptoImmediately) {
   QuicConnectionStateBase conn(QuicNodeType::Server);
-
-  auto pktNumSpace = GetParam();
-  bool isInitPktNumSpace = pktNumSpace == PacketNumberSpace::Initial;
-  // Server skips ack-only in Initial packet space
-  bool sendAck = !isInitPktNumSpace;
-
-  auto& ackState = getAckState(conn, pktNumSpace);
-  updateAckSendStateOnRecvPacket(
-      conn, ackState, false, true, true, isInitPktNumSpace);
-
-  EXPECT_EQ(
-      verifyToAckImmediatelyAndZeroPacketsReceived(conn, ackState), sendAck);
-  EXPECT_EQ(verifyToScheduleAckTimeout(conn), !sendAck);
+  auto& ackState = getAckState(conn, GetParam());
+  updateAckSendStateOnRecvPacket(conn, ackState, 0, true, true);
+  EXPECT_TRUE(verifyToAckImmediatelyAndZeroPacketsReceived(conn, ackState));
+  EXPECT_FALSE(verifyToScheduleAckTimeout(conn));
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    UpdateAckSendStateOnRecvPacketsInitCryptoTests,
-    UpdateAckSendStateOnRecvPacketsInitCryptoTest,
-    Values(
-        PacketNumberSpace::Initial,
-        PacketNumberSpace::Handshake,
-        PacketNumberSpace::AppData));
+TEST_F(UpdateAckStateTest, DeferInitialCryptoAckForPendingTlsResponse) {
+  QuicConnectionStateBase conn(QuicNodeType::Server);
+  auto& ackState = getAckState(conn, PacketNumberSpace::Initial);
+  updateAckSendStateOnRecvPacket(
+      conn, ackState, 0, true, true, /* deferInitialCryptoAck */ true);
+  EXPECT_FALSE(ackState.needsToSendAckImmediately);
+  EXPECT_TRUE(verifyToScheduleAckTimeout(conn));
+}
 
 class QuicStateFunctionsTest : public TestWithParam<PacketNumberSpace> {};
 

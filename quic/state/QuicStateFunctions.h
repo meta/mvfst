@@ -23,7 +23,7 @@ void updateAckSendStateOnRecvPacket(
     uint64_t distanceFromExpectedPacketNum,
     bool pktHasRetransmittableData,
     bool pktHasCryptoData,
-    bool initPktNumSpace = false);
+    bool deferInitialCryptoAck = false);
 
 void updateAckStateOnAckTimeout(QuicConnectionStateBase& conn);
 

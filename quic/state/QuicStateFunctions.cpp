@@ -113,7 +113,7 @@ void updateAckSendStateOnRecvPacket(
     uint64_t distanceFromExpectedPacketNum,
     bool pktHasRetransmittableData,
     bool pktHasCryptoData,
-    bool initPktNumSpace) {
+    bool deferInitialCryptoAck) {
   PROTO_OOPS_LOG_BUILDER_IF(
       conn.nodeType == QuicNodeType::Server && pktHasCryptoData &&
           !pktHasRetransmittableData,
@@ -136,10 +136,8 @@ void updateAckSendStateOnRecvPacket(
   bool exceedsReorderThreshold =
       distanceFromExpectedPacketNum > ackState.reorderThreshold;
   if (pktHasRetransmittableData) {
-    bool skipCryptoAck =
-        conn.nodeType == QuicNodeType::Server && initPktNumSpace;
-
-    if ((pktHasCryptoData && !skipCryptoAck) || exceedsReorderThreshold ||
+    if ((pktHasCryptoData && !deferInitialCryptoAck) ||
+        exceedsReorderThreshold ||
         ++ackState.numRxPacketsRecvd + ackState.numNonRxPacketsRecvd >=
             thresh) {
       MVVLOG(10)

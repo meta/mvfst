@@ -486,9 +486,9 @@ FrameScheduler::scheduleFramesForPacket(
       hasPathProbingFrame = true;
     }
   }
-  if (pingFrameScheduler_ && pingFrameScheduler_->hasPingFrame()) {
-    pingFrameScheduler_->writePing(wrapper);
-  }
+  const bool pingWritten = pingFrameScheduler_ &&
+      pingFrameScheduler_->hasPingFrame() &&
+      pingFrameScheduler_->writePing(wrapper);
 
   const auto hasStandaloneDatagramData = [&] {
     return datagramFrameScheduler_ &&
@@ -592,9 +592,12 @@ FrameScheduler::scheduleFramesForPacket(
   }
 
   if (packetBuilder.hasFramesPending()) {
-    if (initialPacket || hasPathProbingFrame) {
-      // This is the initial packet or a it has a path probing frame, we need to
-      // fill er up.
+    // Only CRYPTO and PING elicit ACKs in Initial packets. Clients pad
+    // every Initial, but servers only pad ack-eliciting Initials.
+    const bool padInitial = initialPacket &&
+        (conn_.nodeType == QuicNodeType::Client || cryptoDataWritten ||
+         pingWritten);
+    if (padInitial || hasPathProbingFrame) {
       writePaddingFrames(packetBuilder, packetBuilder.remainingSpaceInPkt());
     }
     if (shortHeader) {
