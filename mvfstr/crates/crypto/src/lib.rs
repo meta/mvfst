@@ -47,8 +47,10 @@
 //!
 //! A third backend, the `openssl` feature, runs everything on mvfstr's own binding to the OpenSSL
 //! libcrypto that an app already links, so that the build does not add a second library. It is
-//! used when `aws-lc-rs` and `ring` are both off. The Cargo manifest does not have the feature,
-//! and so far only the crate's own tests turn it on.
+//! used when `aws-lc-rs` and `ring` are both off. The Cargo manifest does not have the feature.
+//! Buck turns it on for the crate's OpenSSL tests and for Android and iOS builds that set the
+//! `rustls` constraint to `off`, where TLS runs on Fizz, except under Fizz's mnscrypto-only
+//! profile, which stays on `ring`.
 
 mod algorithm;
 mod backend;
