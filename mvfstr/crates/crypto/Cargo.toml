@@ -23,11 +23,11 @@ targets = ["x86_64-unknown-linux-gnu"]
 aws-lc-rs = { version = "1.20.0", features = ["aws-lc-sys"], optional = true, default-features = false }
 mvfstr_wire = { version = "0.1.0", path = "../wire" }
 ring = { version = "0.17.14", optional = true }
-rustls = { version = "0.23.48", features = ["std"], optional = true, default-features = false }
+rustls = { version = "0.23.49", features = ["std"], optional = true, default-features = false }
 
 [dev-dependencies]
 rcgen = { version = "0.14.12", features = ["x509-parser"] }
-rustls = { version = "0.23.48", features = ["ring", "std"], default-features = false }
+rustls = { version = "0.23.49", features = ["ring", "std"], default-features = false }
 
 [features]
 aws-lc-rs = ["dep:aws-lc-rs", "rustls?/aws-lc-rs", "rustls?/prefer-post-quantum"]

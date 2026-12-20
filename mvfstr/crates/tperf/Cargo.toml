@@ -33,7 +33,7 @@ mvfstr_io = { version = "0.1.0", path = "../io", default-features = false }
 mvfstr_proto = { version = "0.1.0", path = "../proto", features = ["rustls"], default-features = false }
 mvfstr_tls = { version = "0.1.0", path = "../tls", features = ["rustls"], default-features = false }
 rcgen = "0.14.12"
-rustls = { version = "0.23.48", features = ["std"], default-features = false }
+rustls = { version = "0.23.49", features = ["std"], default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["full", "test-util", "tracing"] }

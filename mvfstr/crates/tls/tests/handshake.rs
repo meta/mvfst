@@ -67,10 +67,17 @@ fn self_signed(name: &str) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'stat
     (vec![certified.cert.der().clone()], key.into())
 }
 
+/// Returns a server config with the provider's groups but P-384. A rustls server prefers P-384 to
+/// X25519 whatever the client's order, so with P-384 it would answer the ClientHello of
+/// `client_config`, which has no P-384 key share, with a HelloRetryRequest on providers without a
+/// post-quantum group.
 fn server_config(alpn: &[&[u8]]) -> Arc<rustls::ServerConfig> {
     let (chain, key) = self_signed("localhost");
     let time = Arc::new(ManualTimeProvider::new(unix(NOW)));
-    let provider = mvfstr_crypto::default_provider();
+    let mut provider = mvfstr_crypto::default_provider();
+    provider
+        .kx_groups
+        .retain(|group| group.name() != rustls::NamedGroup::secp384r1);
     Arc::new(mvfstr_tls::server_config(provider, time, chain, key, alpn).unwrap())
 }
 
@@ -982,7 +989,8 @@ impl Algorithm for TwelveByteTags {
 }
 
 /// Returns a server rustls config, built without mvfstr_tls's suite rewrite, that offers only
-/// TLS_AES_128_GCM_SHA256 with `quic` as the QUIC algorithm.
+/// TLS_AES_128_GCM_SHA256 with `quic` as the QUIC algorithm, and as `server_config` does, the
+/// provider's groups but P-384.
 fn twelve_byte_tag_server(quic: &'static TwelveByteTags) -> Arc<rustls::ServerConfig> {
     let base = &mvfstr_crypto::cipher_suite::TLS13_AES_128_GCM_SHA256;
     let suite = quic.suite.get_or_init(|| Tls13CipherSuite {
@@ -997,6 +1005,9 @@ fn twelve_byte_tag_server(quic: &'static TwelveByteTags) -> Arc<rustls::ServerCo
     });
     let mut provider = mvfstr_crypto::default_provider();
     provider.cipher_suites = vec![SupportedCipherSuite::Tls13(suite)];
+    provider
+        .kx_groups
+        .retain(|group| group.name() != rustls::NamedGroup::secp384r1);
     let (chain, key) = self_signed("localhost");
     let time = Arc::new(ManualTimeProvider::new(unix(NOW)));
     let mut config = rustls::ServerConfig::builder_with_details(Arc::new(provider), time)

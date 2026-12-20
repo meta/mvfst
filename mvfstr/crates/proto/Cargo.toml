@@ -25,12 +25,12 @@ ferroxygen_bufqueue = { version = "0.2.0", git = "https://github.com/facebookinc
 mvfstr_crypto = { version = "0.1.0", path = "../crypto", default-features = false }
 mvfstr_tls = { version = "0.1.0", path = "../tls", default-features = false }
 mvfstr_wire = { version = "0.1.0", path = "../wire" }
-rustls = { version = "0.23.48", features = ["std"], optional = true, default-features = false }
+rustls = { version = "0.23.49", features = ["std"], optional = true, default-features = false }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 
 [dev-dependencies]
 rcgen = "0.14.12"
-rustls = { version = "0.23.48", features = ["std", "tls12"], default-features = false }
+rustls = { version = "0.23.49", features = ["std", "tls12"], default-features = false }
 
 [features]
 aws-lc-rs = ["mvfstr_crypto/aws-lc-rs", "mvfstr_tls/aws-lc-rs"]
