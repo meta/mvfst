@@ -149,11 +149,11 @@ struct Start<'a> {
 }
 
 impl Hosted {
-    /// Feeds rustls the bytes and puts what it writes into `step`, with the secrets from `log`.
-    fn read(&mut self, log: &SecretLog, data: &[bytes::Bytes], step: &mut TlsStep) {
+    /// Feeds rustls the bytes received at `level` and puts what it writes into `step`, with the
+    /// secrets from `log`.
+    fn read(&mut self, log: &SecretLog, level: Level, data: &[bytes::Bytes], step: &mut TlsStep) {
         for chunk in data {
-            #[warn(warnings)]
-            if let Err(error) = self.conn.read_hs(chunk) {
+            if let Err(error) = self.conn.read_hs_in_space(chunk, level.space()) {
                 step.alert = Some(u8::from(self.alert_for(&error)));
                 return;
             }
@@ -372,8 +372,8 @@ impl TlsHost for RustlsHost {
                     step.alert = Some(u8::from(AlertDescription::InternalError));
                 }
             }
-            TlsInput::Crypto { data, .. } => match self.conns.get_mut(&conn) {
-                Some(hosted) => hosted.read(&self.log, data, &mut step),
+            TlsInput::Crypto { level, data } => match self.conns.get_mut(&conn) {
+                Some(hosted) => hosted.read(&self.log, level, data, &mut step),
                 None => step.alert = Some(u8::from(AlertDescription::InternalError)),
             },
             TlsInput::WriteTicket { .. } => {}

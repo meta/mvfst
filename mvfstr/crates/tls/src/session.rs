@@ -53,7 +53,7 @@ pub enum Level {
 impl Level {
     /// The packet number space of the packets at this level.
     #[cfg(feature = "rustls")]
-    fn space(self) -> quic::Space {
+    pub(crate) fn space(self) -> quic::Space {
         match self {
             Self::Initial => quic::Space::Initial,
             Self::Handshake => quic::Space::Handshake,
