@@ -3869,6 +3869,30 @@ fn a_long_header_of_another_version_is_dropped_as_an_invalid_packet_version() {
 }
 
 #[test]
+fn a_scone_packet_that_leads_a_datagram_is_dropped_as_an_invalid_packet_version() {
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = accepted(&Setup::default());
+    // A SCONE packet (draft-ietf-scone-protocol) with rate 127 and the connection's IDs.
+    let mut scone = vec![0xff, 0xef, 0x7d, 0xc0, 0xfd, 8];
+    scone.extend_from_slice(&client.remote_cid());
+    scone.push(8);
+    scone.extend_from_slice(&client.local_cid);
+    scone.resize(1200, 0);
+    let summary = deliver(&mut server, now, client_addr(), scone);
+    assert_eq!(
+        (
+            summary.packets,
+            summary.dropped(),
+            summary.dropped_for(PacketDrop::InvalidPacketVersion)
+        ),
+        (0, 1, 1)
+    );
+}
+
+#[test]
 fn a_packet_for_a_discarded_space_is_dropped_as_cipher_unavailable() {
     let (_, mut pair) = handshake(Setup::default().pair());
     let now = pair.now;

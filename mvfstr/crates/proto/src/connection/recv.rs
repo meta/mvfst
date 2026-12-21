@@ -423,7 +423,9 @@ impl<P: Prioritizer> Connection<P> {
         match Header::parse(data, self.local_cid.len()) {
             Ok(Header::Retry(_)) => PacketDrop::UnexpectedRetry,
             Ok(Header::VersionNegotiation(_)) => PacketDrop::InvalidPacketVn,
-            Ok(Header::UnsupportedVersion(_)) => PacketDrop::InvalidPacketVersion,
+            Ok(Header::UnsupportedVersion(_) | Header::Scone(_)) => {
+                PacketDrop::InvalidPacketVersion
+            }
             // A header that does not parse, or a connection ID longer than any.
             Ok(Header::Protected(_)) | Err(_) => {
                 if data.first().is_some_and(|first| first & 0x80 != 0) {

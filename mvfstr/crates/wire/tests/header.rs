@@ -5,7 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Packet header parsing and the Version Negotiation and Retry encoders (RFC 9000, RFC 8999).
+//! Packet header parsing and the Version Negotiation, Retry and SCONE encoders (RFC 9000, RFC 8999,
+//! draft-ietf-scone-protocol).
 
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::EncodeError;
@@ -15,9 +16,13 @@ use mvfstr_wire::PacketType;
 use mvfstr_wire::Packets;
 use mvfstr_wire::ProtectedHeader;
 use mvfstr_wire::RETRY_INTEGRITY_TAG_LEN;
+use mvfstr_wire::SCONE_NO_ADVICE;
+use mvfstr_wire::SconeHeader;
 use mvfstr_wire::Version;
 use mvfstr_wire::encode_retry;
+use mvfstr_wire::encode_scone;
 use mvfstr_wire::encode_version_negotiation;
+use mvfstr_wire::scone_len;
 
 fn hex(s: &str) -> Vec<u8> {
     let s: String = s.split_whitespace().collect();
@@ -432,4 +437,230 @@ fn encoders_reject_bad_requests_without_writing() {
         ),
         Ok(20)
     );
+}
+
+fn scone(datagram: &[u8]) -> SconeHeader<'_> {
+    match Header::parse(datagram, 8) {
+        Ok(Header::Scone(header)) => header,
+        other => panic!("expected a SCONE header, got {other:?}"),
+    }
+}
+
+/// A SCONE packet with rate 127, no advice, as a server sends it: the first byte carries the
+/// rate's six high bits and the top bit of the version its low bit. The connection IDs take 8 bytes
+/// each, so the packet is 23 bytes long.
+fn no_advice_scone() -> Vec<u8> {
+    hex("ff ef7dc0fd 08 d0d1d2d3d4d5d6d7 08 5c5d5e5f60616263")
+}
+
+#[test]
+fn parses_a_scone_packet_to_its_exact_length() {
+    let mut datagram = no_advice_scone();
+    datagram.extend_from_slice(&[0x40; 40]);
+    let header = scone(&datagram);
+    assert_eq!(header.rate(), 0x7f);
+    assert_eq!(header.version(), Version::SCONE_V2);
+    assert_eq!(header.dcid(), hex("d0d1d2d3d4d5d6d7"));
+    assert_eq!(header.scid(), hex("5c5d5e5f60616263"));
+    assert_eq!(header.packet_len(), 23);
+    let header = Header::parse(&datagram, 8).unwrap();
+    assert_eq!(header.packet_len(), 23);
+    assert_eq!(header.dcid(), hex("d0d1d2d3d4d5d6d7"));
+    assert_eq!(header.version(), Some(Version::SCONE_V2));
+}
+
+#[test]
+fn encodes_a_no_advice_scone_packet() {
+    assert_eq!(SCONE_NO_ADVICE, 0x7f);
+    let dcid = ConnectionId::new(&hex("d0d1d2d3d4d5d6d7")).unwrap();
+    let scid = ConnectionId::new(&hex("5c5d5e5f60616263")).unwrap();
+    let mut out = [0u8; 64];
+    assert_eq!(
+        encode_scone(&mut out, SCONE_NO_ADVICE, &dcid, &scid),
+        Ok(23)
+    );
+    assert_eq!(out[..23], no_advice_scone()[..]);
+    assert_eq!(out[23..], [0; 41]);
+}
+
+#[test]
+fn the_rate_signal_takes_six_bits_of_the_first_byte_and_the_top_bit_of_the_version() {
+    // (rate, first byte, version)
+    let cases = [
+        (0x00, 0xc0, 0x6f7d_c0fd_u32),
+        (0x01, 0xc0, 0xef7d_c0fd),
+        (0x10, 0xc8, 0x6f7d_c0fd),
+        (0x20, 0xd0, 0x6f7d_c0fd),
+        (0x2a, 0xd5, 0x6f7d_c0fd),
+        (0x30, 0xd8, 0x6f7d_c0fd),
+        (0x40, 0xe0, 0x6f7d_c0fd),
+        (0x41, 0xe0, 0xef7d_c0fd),
+        (0x7e, 0xff, 0x6f7d_c0fd),
+        (0x7f, 0xff, 0xef7d_c0fd),
+    ];
+    let dcid = ConnectionId::new(&[0xd1; 8]).unwrap();
+    let scid = ConnectionId::new(&[0x5c; 8]).unwrap();
+    for (rate, first, version) in cases {
+        let mut expected = vec![first];
+        expected.extend_from_slice(&version.to_be_bytes());
+        expected.push(8);
+        expected.extend_from_slice(&[0xd1; 8]);
+        expected.push(8);
+        expected.extend_from_slice(&[0x5c; 8]);
+        let mut out = [0u8; 23];
+        assert_eq!(
+            encode_scone(&mut out, rate, &dcid, &scid),
+            Ok(23),
+            "rate {rate:#x}"
+        );
+        assert_eq!(out[..], expected[..], "rate {rate:#x}");
+    }
+    // Only the low 7 bits of the rate are written, so a rate of 0xff goes out as 0x7f.
+    for rate in 0..=u8::MAX {
+        let (mut out, mut low) = ([0u8; 23], [0u8; 23]);
+        encode_scone(&mut out, rate, &dcid, &scid).unwrap();
+        encode_scone(&mut low, rate & 0x7f, &dcid, &scid).unwrap();
+        assert_eq!(out, low, "rate {rate:#x}");
+    }
+}
+
+#[test]
+fn every_rate_signal_round_trips() {
+    let dcid = ConnectionId::new(&[0xd1; 8]).unwrap();
+    let scid = ConnectionId::new(&[0x5c; 4]).unwrap();
+    for rate in 0..=0x7f {
+        let mut out = [0u8; 32];
+        assert_eq!(
+            encode_scone(&mut out, rate, &dcid, &scid),
+            Ok(19),
+            "rate {rate:#x}"
+        );
+        let header = scone(&out);
+        assert_eq!(header.rate(), rate);
+        let version = if rate & 1 == 0 {
+            Version::SCONE_V1
+        } else {
+            Version::SCONE_V2
+        };
+        assert_eq!(header.version(), version, "rate {rate:#x}");
+        assert_eq!(header.dcid(), [0xd1; 8]);
+        assert_eq!(header.scid(), [0x5c; 4]);
+        assert_eq!(header.packet_len(), 19);
+    }
+}
+
+#[test]
+fn scone_connection_ids_of_up_to_255_bytes_parse_to_the_exact_length() {
+    // Connection IDs longer than QUIC v1's 20 bytes parse too: the version-independent fields of
+    // RFC 8999 allow 255 bytes.
+    for (dcid_len, scid_len) in [
+        (0_u8, 0_u8),
+        (20, 20),
+        (21, 0),
+        (0, 21),
+        (21, 21),
+        (255, 0),
+        (0, 255),
+        (255, 255),
+    ] {
+        let (dcid_len, scid_len) = (usize::from(dcid_len), usize::from(scid_len));
+        let mut packet = vec![0xd5, 0x6f, 0x7d, 0xc0, 0xfd, dcid_len as u8];
+        packet.extend(std::iter::repeat_n(1, dcid_len));
+        packet.push(scid_len as u8);
+        packet.extend(std::iter::repeat_n(2, scid_len));
+        let len = packet.len();
+        assert_eq!(len, 7 + dcid_len + scid_len);
+        packet.extend_from_slice(&[0x40; 30]);
+        let header = scone(&packet);
+        assert_eq!(header.rate(), 0x2a);
+        assert_eq!(header.dcid(), vec![1; dcid_len]);
+        assert_eq!(header.scid(), vec![2; scid_len]);
+        assert_eq!(header.packet_len(), len, "{dcid_len} and {scid_len}");
+        assert_eq!(scone_len(dcid_len, scid_len), len);
+    }
+}
+
+#[test]
+fn a_scone_packet_parses_whatever_its_fixed_bit() {
+    let mut packet = no_advice_scone();
+    // The Fixed Bit clear and the rate's six high bits still set.
+    packet[0] = 0xbf;
+    let header = scone(&packet);
+    assert_eq!(header.rate(), 0x7f);
+    assert_eq!(header.packet_len(), 23);
+}
+
+#[test]
+fn a_truncated_scone_packet_is_unexpected_end() {
+    let packet = no_advice_scone();
+    assert_eq!(scone(&packet).packet_len(), packet.len());
+    for len in 0..packet.len() {
+        assert_eq!(
+            Header::parse(&packet[..len], 8),
+            Err(HeaderError::UnexpectedEnd),
+            "prefix {len}"
+        );
+    }
+}
+
+#[test]
+fn packets_walks_past_a_scone_packet_to_the_packet_after_it() {
+    let mut short = vec![0x40];
+    short.extend_from_slice(&hex("d0d1d2d3d4d5d6d7"));
+    short.resize(1 + 8 + 30, 0x5a);
+    let datagram = [no_advice_scone(), short].concat();
+    let packets: Vec<_> = Packets::new(&datagram, 8)
+        .map(|p| p.map(|(offset, header)| (offset, header.packet_len())))
+        .collect();
+    assert_eq!(packets, [Ok((0, 23)), Ok((23, 39))]);
+    let Some(Ok((_, Header::Scone(first)))) = Packets::new(&datagram, 8).next() else {
+        panic!("expected a SCONE packet first");
+    };
+    assert_eq!(first.rate(), 0x7f);
+    let Some(Ok((_, Header::Protected(second)))) = Packets::new(&datagram, 8).nth(1) else {
+        panic!("expected a short header second");
+    };
+    assert_eq!(second.ty(), PacketType::OneRtt);
+    assert_eq!(second.dcid(), hex("d0d1d2d3d4d5d6d7"));
+
+    let datagram = [no_advice_scone(), rfc9001_client_initial()].concat();
+    let packets: Vec<_> = Packets::new(&datagram, 8)
+        .map(|p| p.map(|(offset, header)| (offset, header.packet_len())))
+        .collect();
+    assert_eq!(packets, [Ok((0, 23)), Ok((23, 1200))]);
+}
+
+#[test]
+fn encode_scone_writes_nothing_into_a_buffer_too_short() {
+    let dcid = ConnectionId::new(&[0xd1; 8]).unwrap();
+    let scid = ConnectionId::new(&[0x5c; 8]).unwrap();
+    assert_eq!(scone_len(8, 8), 23);
+    let mut out = [0xaa_u8; 23];
+    assert_eq!(
+        encode_scone(&mut out[..22], 0x7f, &dcid, &scid),
+        Err(EncodeError::BufferTooShort)
+    );
+    assert_eq!(out, [0xaa; 23]);
+    assert_eq!(encode_scone(&mut out, 0x7f, &dcid, &scid), Ok(23));
+
+    // Without connection IDs a SCONE packet takes 7 bytes; with two of 20 bytes, 47.
+    assert_eq!(scone_len(0, 0), 7);
+    let mut out = [0xaa_u8; 7];
+    let empty = ConnectionId::EMPTY;
+    assert_eq!(
+        encode_scone(&mut out[..6], 0, &empty, &empty),
+        Err(EncodeError::BufferTooShort)
+    );
+    assert_eq!(out, [0xaa; 7]);
+    assert_eq!(encode_scone(&mut out, 0, &empty, &empty), Ok(7));
+    assert_eq!(out, [0xc0, 0x6f, 0x7d, 0xc0, 0xfd, 0, 0]);
+    assert_eq!(scone_len(20, 20), 47);
+    let longest = ConnectionId::new(&[3; 20]).unwrap();
+    let mut out = [0xaa_u8; 47];
+    assert_eq!(
+        encode_scone(&mut out[..46], 1, &longest, &longest),
+        Err(EncodeError::BufferTooShort)
+    );
+    assert_eq!(out, [0xaa; 47]);
+    assert_eq!(encode_scone(&mut out, 1, &longest, &longest), Ok(47));
 }

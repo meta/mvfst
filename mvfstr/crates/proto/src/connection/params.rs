@@ -34,6 +34,9 @@ const MAX_DATAGRAM_FRAME_SIZE: VarInt = VarInt::from_u32(0x20);
 /// reset_stream_at, the reliable stream reset extension's parameter, which decoding keeps too.
 const RESET_STREAM_AT: VarInt = VarInt::from_u32(0x1d);
 
+/// The id of scone_supported (draft-ietf-scone-protocol), which decoding keeps too.
+const SCONE_SUPPORTED: VarInt = VarInt::from_u32(0x219e);
+
 /// Returns max_ack_delay as advertised for an ACK timer of `delay` on a connection with build
 /// horizon `horizon`: whole milliseconds rounded up, so the ACK timer never runs past it. With a
 /// horizon, an ACK leaves up to the horizon after it is built, and the advertised value adds
@@ -165,8 +168,11 @@ const MAX_DRAFT_02_EXPONENT: u64 = 20;
 
 /// Decodes and checks the peer's parameters.
 pub(crate) fn peer_params(raw: &[u8], ids: PeerIds) -> Result<TransportParameters, ConnError> {
-    let params = TransportParameters::decode(raw, &[MAX_DATAGRAM_FRAME_SIZE, RESET_STREAM_AT])
-        .map_err(|e| invalid(e.code(), "malformed transport parameters"))?;
+    let params = TransportParameters::decode(
+        raw,
+        &[MAX_DATAGRAM_FRAME_SIZE, RESET_STREAM_AT, SCONE_SUPPORTED],
+    )
+    .map_err(|e| invalid(e.code(), "malformed transport parameters"))?;
     let error = |reason| invalid(TransportErrorCode::TRANSPORT_PARAMETER_ERROR, reason);
     match ids.side {
         Side::Server => {
@@ -236,6 +242,13 @@ pub(crate) fn max_datagram_frame_size(params: &TransportParameters) -> Result<u6
         Ok((size, len)) if len == value.len() => Ok(size.into_inner()),
         _ => Err(()),
     }
+}
+
+/// Returns whether `params` carry scone_supported (draft-ietf-scone-protocol), by which the peer
+/// tells that it takes SCONE packets. The draft gives it an empty value; as mvfst does, any value
+/// counts.
+pub(crate) fn scone_supported(params: &TransportParameters) -> bool {
+    params.extra.iter().any(|(id, _)| *id == SCONE_SUPPORTED)
 }
 
 /// Returns the parameters a client remembered with a session as 0-RTT uses them (RFC 9000):
@@ -1113,6 +1126,58 @@ mod tests {
         assert_eq!(error.code, TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
         params.extra = vec![(RESET_STREAM_AT, Bytes::new())];
         assert!(peer_params(&encode(&params), client_ids(Version::V1)).is_ok());
+    }
+
+    /// Returns the checked parameters of a client that sends `extra` after the RFC 9000 ones, as a
+    /// server reads them.
+    fn client_params_with(extra: Vec<(VarInt, Bytes)>) -> TransportParameters {
+        let ids = PeerIds {
+            side: Side::Server,
+            version: Version::V1,
+            initial_scid: cid(2),
+            original_dcid: cid(1),
+            retry_scid: None,
+        };
+        let mut client = local_params(
+            &TransportConfig::default(),
+            Duration::ZERO,
+            LocalIds {
+                initial_scid: cid(2),
+                original_dcid: None,
+                reset_token: None,
+                retry_scid: None,
+            },
+        );
+        client.extra = extra;
+        peer_params(&encode(&client), ids).unwrap()
+    }
+
+    #[test]
+    fn scone_supported_is_read_by_its_presence_whatever_its_value() {
+        let id = VarInt::from_u32(0x219e);
+        for value in [&[][..], &[0x01], &[0xff, 0x00, 0x7f]] {
+            let peer = client_params_with(vec![(id, Bytes::copy_from_slice(value))]);
+            assert!(scone_supported(&peer), "{value:?}");
+        }
+        // Among other parameters that RFC 9000 does not define.
+        let peer = client_params_with(vec![
+            (MAX_DATAGRAM_FRAME_SIZE, Bytes::from_static(&[0x05])),
+            (VarInt::from_u32(0x3a65dc), Bytes::from_static(&[0])),
+            (id, Bytes::new()),
+        ]);
+        assert!(scone_supported(&peer));
+        assert_eq!(max_datagram_frame_size(&peer), Ok(5));
+    }
+
+    #[test]
+    fn scone_supported_is_false_when_absent() {
+        assert!(!scone_supported(&client_params_with(Vec::new())));
+        let others = client_params_with(vec![
+            (MAX_DATAGRAM_FRAME_SIZE, Bytes::from_static(&[0x05])),
+            (VarInt::from_u32(0x219f), Bytes::new()),
+            (VarInt::from_u32(0x219d), Bytes::new()),
+        ]);
+        assert!(!scone_supported(&others));
     }
 
     #[test]

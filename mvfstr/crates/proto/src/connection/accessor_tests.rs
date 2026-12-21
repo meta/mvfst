@@ -8,6 +8,7 @@
 //! Tests of the read-only accessors over the pair harness: the latest RTT, the openable streams,
 //! the peer's transport parameters, the count of packets sent and the creation time.
 
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -303,6 +304,51 @@ fn the_peers_max_datagram_frame_size_is_the_value_it_sent() {
     assert_eq!(pair.server.conn().peer_max_datagram_frame_size(), 65_535);
     // The server does not send it, which means 0 (RFC 9221).
     assert_eq!(pair.client.conn().peer_max_datagram_frame_size(), 0);
+}
+
+/// Returns a transport config that lists scone_supported (draft-ietf-scone-protocol), with an empty
+/// value, among its extra transport parameters.
+fn advertising_scone() -> Arc<TransportConfig> {
+    TransportConfig::builder()
+        .extra_params(vec![(VarInt::from_u32(0x219e), Bytes::new())])
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn a_server_reports_scone_support_when_its_client_sends_scone_supported() {
+    let (_, pair) = handshake(
+        Setup {
+            client_transport: advertising_scone(),
+            ..Setup::default()
+        }
+        .pair(),
+    );
+    assert!(pair.server.conn().peer_scone_supported());
+    // The server does not send it.
+    assert!(!pair.client.conn().peer_scone_supported());
+}
+
+#[test]
+fn a_server_reports_no_scone_support_when_its_client_does_not_send_scone_supported() {
+    let (_, pair) = handshake(Setup::default().pair());
+    assert!(!pair.server.conn().peer_scone_supported());
+    assert!(!pair.client.conn().peer_scone_supported());
+}
+
+#[test]
+fn scone_support_is_not_reported_before_the_peers_transport_parameters_arrive() {
+    let (epoch, mut pair) = start(
+        Setup {
+            server_transport: advertising_scone(),
+            ..Setup::default()
+        }
+        .pair(),
+    );
+    assert!(!pair.client.conn().peer_scone_supported());
+    assert!(pair.handshake(epoch + LIMIT));
+    assert!(pair.client.conn().peer_scone_supported());
+    assert!(!pair.server.conn().peer_scone_supported());
 }
 
 #[test]

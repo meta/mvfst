@@ -1290,6 +1290,12 @@ impl<P: Prioritizer> Endpoint<P> {
                 }
                 self.negotiate(now, meta, datagram.len(), h.dcid(), h.scid())
             }
+            Header::Scone(h) => {
+                if let Some(refusal) = self.gate_initial(meta, datagram, &header) {
+                    return refusal;
+                }
+                self.negotiate(now, meta, datagram.len(), h.dcid(), h.scid())
+            }
             Header::Protected(h) if h.ty() == PacketType::OneRtt => {
                 self.short_miss(now, meta, datagram, h.dcid())
             }
@@ -1505,6 +1511,9 @@ impl<P: Prioritizer> Endpoint<P> {
             Header::UnsupportedVersion(h)
                 if datagram.first().is_some_and(|first| first & 0x30 == 0) =>
             {
+                (h.dcid(), h.scid())
+            }
+            Header::Scone(h) if datagram.first().is_some_and(|first| first & 0x30 == 0) => {
                 (h.dcid(), h.scid())
             }
             _ => return None,
@@ -2396,6 +2405,20 @@ mod tests {
     /// Returns a long-header packet of an unknown version, `len` bytes long.
     fn unknown_version(len: usize) -> Vec<u8> {
         let mut out = vec![0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8];
+        out.extend_from_slice(&[1; 8]);
+        out.push(8);
+        out.extend_from_slice(&[2; 8]);
+        out.resize(len, 0);
+        out
+    }
+
+    /// Returns a SCONE packet (draft-ietf-scone-protocol) with rate signal `rate` and 8-byte
+    /// connection IDs, padded to `len` bytes.
+    fn scone_packet(rate: u8, len: usize) -> Vec<u8> {
+        let version = 0x6f7d_c0fd_u32 | u32::from(rate & 1) << 31;
+        let mut out = vec![0xc0 | (rate >> 1 & 0x3f)];
+        out.extend_from_slice(&version.to_be_bytes());
+        out.push(8);
         out.extend_from_slice(&[1; 8]);
         out.push(8);
         out.extend_from_slice(&[2; 8]);
@@ -3998,6 +4021,24 @@ mod tests {
     }
 
     #[test]
+    fn a_scone_packet_for_an_unknown_connection_gets_version_negotiation_at_1200_bytes() {
+        let now = test_epoch();
+        let mut endpoint = server(&Setup::default());
+        let answer = reply(endpoint.route(now, &meta(now), &scone_packet(0x7f, 1200)));
+        assert_eq!(answer.kind(), StatelessKind::VersionNegotiation);
+        let Ok(Header::VersionNegotiation(vn)) = Header::parse(answer.datagram(), 8) else {
+            panic!("not a Version Negotiation packet");
+        };
+        assert_eq!(vn.dcid(), [2; 8]);
+        assert_eq!(vn.scid(), [1; 8]);
+        assert_eq!(vn.versions().collect::<Vec<_>>(), [Version::V1]);
+        assert!(matches!(
+            endpoint.route(now, &meta(now), &scone_packet(0x7f, 1199)),
+            Route::Drop(RxDropReason::UnsupportedVersion)
+        ));
+    }
+
+    #[test]
     fn mvfsts_experimental_versions_get_version_negotiation_listing_every_accepted_version() {
         let now = test_epoch();
         let accepted = [
@@ -4614,6 +4655,21 @@ mod tests {
         let answer = reply(endpoint.route(now, &meta(now), &not_initial));
         assert_eq!(negotiated(&answer), setup.pair().server.versions());
         assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_gate_is_asked_about_a_scone_packet_with_initial_type_bits_only() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let (mut endpoint, asked) = gated(&setup, true);
+        // Rate 0x10 leaves the type bits that are an Initial's in version 1.
+        let refusal = reply(endpoint.route(now, &meta(now), &scone_packet(0x10, 1200)));
+        assert_eq!(negotiated(&refusal), [MVFST_INVALID]);
+        assert_eq!(*asked.lock().unwrap(), [client_addr()]);
+        // Rate 0x7f sets them to a Retry's.
+        let answer = reply(endpoint.route(now, &meta(now), &scone_packet(0x7f, 1200)));
+        assert_eq!(negotiated(&answer), setup.pair().server.versions());
+        assert_eq!(asked.lock().unwrap().len(), 1);
     }
 
     #[test]

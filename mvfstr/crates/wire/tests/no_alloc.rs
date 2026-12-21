@@ -20,12 +20,15 @@ use mvfstr_wire::Frame;
 use mvfstr_wire::Frames;
 use mvfstr_wire::Header;
 use mvfstr_wire::HeaderSpec;
+use mvfstr_wire::PacketType;
 use mvfstr_wire::PacketWriter;
 use mvfstr_wire::Packets;
+use mvfstr_wire::SCONE_NO_ADVICE;
 use mvfstr_wire::StreamId;
 use mvfstr_wire::TimestampRules;
 use mvfstr_wire::VarInt;
 use mvfstr_wire::Version;
+use mvfstr_wire::encode_scone;
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -183,4 +186,39 @@ fn decoding_mvfsts_ack_forms_and_walking_their_timestamps_does_not_allocate() {
     }
     assert_eq!(ALLOCATIONS.with(Cell::get) - before, 0);
     assert!(seen > 20, "{seen}");
+}
+
+#[test]
+fn writing_and_parsing_a_scone_packet_does_not_allocate() {
+    let dcid = ConnectionId::new(&[0xd0; 8]).unwrap();
+    let scid = ConnectionId::new(&[0x5c; 8]).unwrap();
+    let mut slot = [0u8; 1200];
+    let before = ALLOCATIONS.with(Cell::get);
+
+    let scone_len = encode_scone(&mut slot, SCONE_NO_ADVICE, &dcid, &scid).unwrap();
+    let spec = HeaderSpec::OneRtt {
+        dcid,
+        spin: false,
+        key_phase: false,
+    };
+    let mut w = PacketWriter::new(&mut slot[scone_len..], spec, 7, 1, 16).unwrap();
+    w.frame(&Frame::Ping).unwrap();
+    let one_rtt_len = w.finish().len;
+    let mut seen = [None; 2];
+    for (packet, seen) in Packets::new(&slot[..scone_len + one_rtt_len], 8).zip(&mut seen) {
+        *seen = Some(match packet.unwrap() {
+            (offset, Header::Scone(header)) => (offset, header.rate(), None),
+            (offset, Header::Protected(header)) => (offset, 0, Some(header.ty())),
+            (_, other) => panic!("unexpected {other:?}"),
+        });
+    }
+
+    assert_eq!(ALLOCATIONS.with(Cell::get) - before, 0);
+    assert_eq!(
+        seen,
+        [
+            Some((0, 0x7f, None)),
+            Some((scone_len, 0, Some(PacketType::OneRtt)))
+        ]
+    );
 }

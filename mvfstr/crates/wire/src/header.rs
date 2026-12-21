@@ -14,7 +14,8 @@
 //! header-protection sample lies, and the caller removes the protection in place. Packets that
 //! carry frames are written in place by [`PacketWriter`](crate::PacketWriter);
 //! [`encode_version_negotiation`] and [`encode_retry`] write the two packet types that do not,
-//! which an endpoint sends as stateless replies.
+//! which an endpoint sends as stateless replies, and [`encode_scone`] writes a SCONE packet
+//! (draft-ietf-scone-protocol), which carries a rate signal and no frames.
 
 use std::fmt;
 use std::ops::Range;
@@ -56,6 +57,8 @@ pub enum Header<'a> {
     /// A long-header packet of an unsupported version. Only the version-independent fields of
     /// RFC 8999 are read, which is enough to answer with Version Negotiation.
     UnsupportedVersion(UnsupportedVersion<'a>),
+    /// A SCONE packet (draft-ietf-scone-protocol).
+    Scone(SconeHeader<'a>),
 }
 
 impl<'a> Header<'a> {
@@ -75,6 +78,7 @@ impl<'a> Header<'a> {
             Header::Retry(h) => h.packet_len,
             Header::VersionNegotiation(h) => h.packet_len,
             Header::UnsupportedVersion(h) => h.packet_len,
+            Header::Scone(h) => h.packet_len,
         }
     }
 
@@ -85,6 +89,7 @@ impl<'a> Header<'a> {
             Header::Retry(h) => h.dcid,
             Header::VersionNegotiation(h) => h.dcid,
             Header::UnsupportedVersion(h) => h.dcid,
+            Header::Scone(h) => h.dcid,
         }
     }
 
@@ -95,6 +100,7 @@ impl<'a> Header<'a> {
             Header::Retry(h) => Some(h.version),
             Header::VersionNegotiation(_) => Some(Version::NEGOTIATION),
             Header::UnsupportedVersion(h) => Some(h.version),
+            Header::Scone(h) => Some(h.version),
         }
     }
 }
@@ -165,6 +171,18 @@ fn parse_long(datagram: &[u8]) -> Result<Header<'_>, HeaderError> {
         }));
     }
     if !has_v1_layout(version) {
+        // A SCONE packet (draft-ietf-scone-protocol) ends after its Source Connection ID, and its
+        // rate signal is the six low bits of the first byte followed by the top bit of the
+        // version. As mvfst does, it parses whatever its Fixed Bit and with IDs over 20 bytes.
+        if version.is_scone() {
+            return Ok(Header::Scone(SconeHeader {
+                rate: (first & 0x3f) << 1 | (version.0 >> 31) as u8,
+                version,
+                dcid,
+                scid,
+                packet_len: r.pos(),
+            }));
+        }
         return Ok(Header::UnsupportedVersion(UnsupportedVersion {
             version,
             dcid,
@@ -233,8 +251,8 @@ impl From<UnexpectedEnd> for HeaderError {
 /// The coalesced packets of a datagram, each with its offset in the datagram.
 ///
 /// A malformed packet yields one error and ends the iteration, since the packets after it cannot
-/// be located. Long-header packets with a Length field may be followed by more packets; every
-/// other packet takes the rest of the datagram. Dropping later packets whose Destination
+/// be located. Long-header packets with a Length field and SCONE packets may be followed by more
+/// packets; every other packet takes the rest of the datagram. Dropping later packets whose Destination
 /// Connection ID differs from the first one's, as RFC 9000 recommends, is left to the caller.
 #[derive(Clone, Debug)]
 pub struct Packets<'a> {
@@ -446,6 +464,73 @@ impl<'a> UnsupportedVersion<'a> {
     }
 }
 
+/// A SCONE packet (draft-ietf-scone-protocol): a long header that carries a 7-bit rate signal
+/// and the two connection IDs, with no Length field, packet number or payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SconeHeader<'a> {
+    rate: u8,
+    version: Version,
+    dcid: &'a [u8],
+    scid: &'a [u8],
+    packet_len: usize,
+}
+
+impl<'a> SconeHeader<'a> {
+    /// Returns the rate signal, 0 to 127.
+    pub fn rate(&self) -> u8 {
+        self.rate
+    }
+
+    /// Returns the version: [`Version::SCONE_V1`] or [`Version::SCONE_V2`].
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// Returns the Destination Connection ID, up to 255 bytes.
+    pub fn dcid(&self) -> &'a [u8] {
+        self.dcid
+    }
+
+    /// Returns the Source Connection ID, up to 255 bytes.
+    pub fn scid(&self) -> &'a [u8] {
+        self.scid
+    }
+
+    /// Returns how many bytes of the datagram the packet occupies.
+    pub fn packet_len(&self) -> usize {
+        self.packet_len
+    }
+}
+
+/// The rate signal of a SCONE packet that gives no rate advice.
+pub const SCONE_NO_ADVICE: u8 = 0x7f;
+
+/// Returns the length of a SCONE packet with connection IDs of `dcid_len` and `scid_len` bytes.
+pub const fn scone_len(dcid_len: usize, scid_len: usize) -> usize {
+    7 + dcid_len + scid_len
+}
+
+/// Writes a SCONE packet with rate signal `rate` at the start of `out` and returns its length.
+/// draft-ietf-scone-protocol puts the six high bits of the rate in the low bits of the first byte
+/// and its low bit in the top bit of the version, so an odd rate goes out as
+/// [`Version::SCONE_V2`]. Only the low 7 bits of `rate` are used. On error `out` is unchanged.
+pub fn encode_scone(
+    out: &mut [u8],
+    rate: u8,
+    dcid: &ConnectionId,
+    scid: &ConnectionId,
+) -> Result<usize, EncodeError> {
+    let len = scone_len(dcid.len(), scid.len());
+    let out = out.get_mut(..len).ok_or(EncodeError::BufferTooShort)?;
+    let rate = rate & 0x7f;
+    let mut w = Writer::new(out);
+    w.put_u8(LONG_FORM | FIXED_BIT | rate >> 1);
+    w.put_u32(Version::SCONE_V1.0 | u32::from(rate & 1) << 31);
+    put_cid(&mut w, dcid);
+    put_cid(&mut w, scid);
+    Ok(len)
+}
+
 /// Writes a Version Negotiation packet at the start of `out` and returns its length.
 ///
 /// `dcid` and `scid` echo the Source and Destination Connection IDs of the packet that prompted
@@ -509,7 +594,7 @@ fn put_cid(w: &mut Writer<'_>, cid: &[u8]) {
     w.put_slice(cid);
 }
 
-/// Why a Version Negotiation or Retry packet could not be written.
+/// Why a Version Negotiation, Retry or SCONE packet could not be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncodeError {
     /// The output buffer is too short.

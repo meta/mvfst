@@ -1570,6 +1570,15 @@ impl<P: Prioritizer> Connection<P> {
             .is_some_and(|peer| params::reset_stream_at(&peer.decoded))
     }
 
+    /// Returns whether the peer sent scone_supported (draft-ietf-scone-protocol), with any value,
+    /// to tell that it takes SCONE packets; false until the peer's transport parameters arrive.
+    pub fn peer_scone_supported(&self) -> bool {
+        self.handshake
+            .peer_params
+            .as_ref()
+            .is_some_and(|peer| params::scone_supported(&peer.decoded))
+    }
+
     /// Returns the longest datagram [`send_datagram`](Self::send_datagram) takes now, or 0 while
     /// the peer does not take DATAGRAM frames with data (see [`DatagramError::Unsupported`]).
     pub fn max_datagram_size(&self) -> usize {
