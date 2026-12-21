@@ -35,12 +35,14 @@ use mvfstr_wire::Header;
 use mvfstr_wire::PacketType;
 use mvfstr_wire::ResetToken;
 use mvfstr_wire::RetryHeader;
+use mvfstr_wire::SconeHeader;
 use mvfstr_wire::Side;
 use mvfstr_wire::StreamId;
 use mvfstr_wire::TimestampRules;
 use mvfstr_wire::TransportErrorCode;
 use mvfstr_wire::TransportParameters;
 use mvfstr_wire::VarInt;
+use mvfstr_wire::Version;
 use mvfstr_wire::VersionNegotiation;
 use mvfstr_wire::decode_packet_number;
 
@@ -276,9 +278,13 @@ impl<P: Prioritizer> Connection<P> {
         let mut first_dcid = None;
         while offset < data.len() {
             let Some(info) = self.parse(&data[offset..]) else {
-                // A malformed or unexpected header ends the datagram.
-                summary.count_drop(self.parse_drop(&data[offset..]));
-                break;
+                match self.unparsed(&data[offset..], summary) {
+                    Some(skip) => {
+                        offset += skip;
+                        continue;
+                    }
+                    None => break,
+                }
             };
             let packet = &mut data[offset..offset + info.len];
             offset += info.len;
@@ -417,15 +423,18 @@ impl<P: Prioritizer> Connection<P> {
         })
     }
 
-    /// Returns why [`parse`](Self::parse) refused `data`, reading the header again.
+    /// Handles the packet at the front of `data` that [`parse`](Self::parse) refused, reading the
+    /// header again. Returns the length of a SCONE packet to skip, or `None` if the datagram ends
+    /// there; a malformed or unexpected header ends it, counted as dropped.
     #[cold]
-    fn parse_drop(&self, data: &[u8]) -> PacketDrop {
-        match Header::parse(data, self.local_cid.len()) {
+    fn unparsed(&self, data: &[u8], summary: &mut RecvSummary) -> Option<usize> {
+        let drop = match Header::parse(data, self.local_cid.len()) {
+            Ok(Header::Scone(h)) => return self.skip_scone(h, summary),
             Ok(Header::Retry(_)) => PacketDrop::UnexpectedRetry,
             Ok(Header::VersionNegotiation(_)) => PacketDrop::InvalidPacketVn,
-            Ok(Header::UnsupportedVersion(_) | Header::Scone(_)) => {
-                PacketDrop::InvalidPacketVersion
-            }
+            Ok(Header::UnsupportedVersion(_)) => PacketDrop::InvalidPacketVersion,
+            // A SCONE packet cut short counts once, as a long header that does not parse.
+            Err(_) if is_scone_start(data) => PacketDrop::ParseErrorLongHeader,
             // A header that does not parse, or a connection ID longer than any.
             Ok(Header::Protected(_)) | Err(_) => {
                 if data.first().is_some_and(|first| first & 0x80 != 0) {
@@ -433,6 +442,31 @@ impl<P: Prioritizer> Connection<P> {
                 } else {
                     PacketDrop::ParseErrorShortHeader
                 }
+            }
+        };
+        summary.count_drop(drop);
+        None
+    }
+
+    /// Handles a SCONE packet (draft-ietf-scone-protocol) in a datagram. As mvfst does, an open
+    /// connection skips it, without reading its rate signal or checking its connection IDs
+    /// against its own, and counts it as neither processed nor dropped, unless a connection ID
+    /// is over 20 bytes long: then it counts as a long header that does not parse. Returns its
+    /// length while the connection is open. A closing connection ends the datagram there without
+    /// a count or its CONNECTION_CLOSE again, and a draining one ends it counted as dropped.
+    fn skip_scone(&self, h: SconeHeader<'_>, summary: &mut RecvSummary) -> Option<usize> {
+        match self.state {
+            State::Open => {
+                if h.dcid().len() > ConnectionId::MAX_LEN || h.scid().len() > ConnectionId::MAX_LEN
+                {
+                    summary.count_drop(PacketDrop::ParseErrorLongHeader);
+                }
+                Some(h.packet_len())
+            }
+            State::Closing { .. } => None,
+            State::Draining { .. } | State::Drained => {
+                summary.count_drop(self.closed_drop());
+                None
             }
         }
     }
@@ -2048,6 +2082,17 @@ impl<P: Prioritizer> Connection<P> {
 #[inline(never)]
 fn ack_time(rx_time: RxTime, now: Instant) -> Instant {
     rx_time.instant().min(now)
+}
+
+/// Returns whether `data` starts with a long header of a SCONE version.
+fn is_scone_start(data: &[u8]) -> bool {
+    let Some((&first, rest)) = data.split_first() else {
+        return false;
+    };
+    first & 0x80 != 0
+        && rest
+            .first_chunk::<4>()
+            .is_some_and(|version| Version(u32::from_be_bytes(*version)).is_scone())
 }
 
 /// Returns the connection error for a TLS failure outside any frame, such as a TLS host's alert.

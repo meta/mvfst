@@ -57,6 +57,8 @@ mod recv;
 mod reset_at_tests;
 #[cfg(feature = "ack-samples")]
 mod sample;
+#[cfg(all(test, feature = "rustls"))]
+mod scone_tests;
 mod send;
 #[cfg(all(test, feature = "rustls"))]
 mod share_tests;
@@ -805,6 +807,9 @@ impl<P: Prioritizer> Connection<P> {
     /// protection, decrypts in place, discards duplicates, dispatches frames, and makes the
     /// once-per-batch ACK decision. `now` is the batch's processing time; each datagram's
     /// receive time comes from its [`RxMeta`](crate::RxMeta).
+    ///
+    /// A SCONE packet (draft-ietf-scone-protocol) is skipped, on either side: its rate signal is
+    /// not read, and its connection IDs are not checked against the connection's.
     ///
     /// With a mask set ([`set_tap_mask`](Self::set_tap_mask)), the connection writes its records
     /// into `tap`, as every entry point that takes one does.

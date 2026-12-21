@@ -70,6 +70,7 @@ use mvfstr_wire::HeaderSpec;
 use mvfstr_wire::PacketType;
 use mvfstr_wire::PacketWriter;
 use mvfstr_wire::ResetToken;
+use mvfstr_wire::SconeHeader;
 use mvfstr_wire::Side;
 use mvfstr_wire::TransportErrorCode;
 use mvfstr_wire::VarInt;
@@ -1084,7 +1085,11 @@ impl<P: Prioritizer> Endpoint<P> {
     }
 
     /// Decides where a received datagram goes, by the destination connection ID of its first
-    /// packet.
+    /// packet. A server routes a datagram led by a SCONE packet (draft-ietf-scone-protocol) by
+    /// the version 1 long header type bits of its first byte, without reading its rate signal,
+    /// and never negotiates a version for it. The only answer one gets is the new connection
+    /// gate's: as for any client Initial, a SCONE packet with an Initial's type bits from a client
+    /// the gate refuses is answered with Version Negotiation that lists only [`MVFST_INVALID`].
     pub fn route(&mut self, now: Instant, meta: &RxMeta, datagram: &[u8]) -> Route {
         let header = Header::parse(datagram, self.config.local_cid_len());
         // A short header has no version. mvfst asks the gate about long headers only, so a 1-RTT
@@ -1128,26 +1133,26 @@ impl<P: Prioritizer> Endpoint<P> {
     /// [`route`](Self::route) dropped as [`RxDropReason::UnknownConnection`], until an Initial for
     /// that ID creates its connection: [`accept`](Self::accept) then feeds it the ID's datagrams.
     /// The driver offers a datagram only once it has decided that it is this worker's. A server
-    /// endpoint takes 0-RTT long headers of the versions it serves; a client endpoint takes
-    /// nothing. As mvfst does, it keeps up to 20 datagrams for each of up to 20 IDs, in buffers
-    /// from its pool, drops a datagram past its ID's 20, and makes room for a new ID by evicting
-    /// the ID whose first datagram came first. Returns whether it took the datagram, kept or
-    /// dropped past the limit.
+    /// endpoint takes 0-RTT long headers of the versions it serves, and, as mvfst does, a SCONE
+    /// packet with version 1's 0-RTT type bits; a client endpoint takes nothing. As mvfst does,
+    /// it keeps up to 20 datagrams for each of up to 20 IDs, in buffers from its pool, drops a
+    /// datagram past its ID's 20, and makes room for a new ID by evicting the ID whose first
+    /// datagram came first. Returns whether it took the datagram, kept or dropped past the limit.
     pub fn buffer_early(&mut self, meta: &RxMeta, datagram: &[u8]) -> bool {
         let Some(server) = &self.server else {
             return false;
         };
-        let Ok(Header::Protected(header)) = Header::parse(datagram, self.config.local_cid_len())
-        else {
-            return false;
+        let dcid = match Header::parse(datagram, self.config.local_cid_len()) {
+            Ok(Header::Protected(h))
+                if h.ty() == PacketType::ZeroRtt
+                    && h.version().is_some_and(|v| server.versions().contains(&v)) =>
+            {
+                h.dcid()
+            }
+            Ok(Header::Scone(h)) if datagram[0] & 0x30 == 0x10 => h.dcid(),
+            _ => return false,
         };
-        let takes = header
-            .version()
-            .is_some_and(|version| server.versions().contains(&version));
-        if header.ty() != PacketType::ZeroRtt || !takes {
-            return false;
-        }
-        let Ok(dcid) = ConnectionId::new(header.dcid()) else {
+        let Ok(dcid) = ConnectionId::new(dcid) else {
             return false;
         };
         let kept = self.early.keep(dcid, meta, datagram, &self.pools.datagrams);
@@ -1207,6 +1212,11 @@ impl<P: Prioritizer> Endpoint<P> {
             // still takes it, as it checks the list only when its peer moves.
             if count_initials && !self.blocks_src_port(meta.src.port()) {
                 self.count_initial(datagram);
+            }
+            if let Header::Scone(h) = header
+                && let Some(drop) = self.scone_hit(datagram, *h)
+            {
+                return Route::Drop(drop);
             }
             // mvfst asks about each client Initial before it routes one, so the rest of a
             // ClientHello that arrives once the gate turns clients away is refused too.
@@ -1290,23 +1300,13 @@ impl<P: Prioritizer> Endpoint<P> {
                 }
                 self.negotiate(now, meta, datagram.len(), h.dcid(), h.scid())
             }
-            Header::Scone(h) => {
-                if let Some(refusal) = self.gate_initial(meta, datagram, &header) {
-                    return refusal;
-                }
-                self.negotiate(now, meta, datagram.len(), h.dcid(), h.scid())
-            }
+            Header::Scone(h) if self.server.is_some() => self.scone_miss(meta, datagram, h),
+            Header::Scone(_) => Route::Drop(RxDropReason::UnsupportedVersion),
             Header::Protected(h) if h.ty() == PacketType::OneRtt => {
                 self.short_miss(now, meta, datagram, h.dcid())
             }
             Header::Protected(h) if h.ty() == PacketType::ZeroRtt => {
-                if let Some(worker) = self.client_chosen_worker(h.dcid()) {
-                    return Route::OtherWorker(worker);
-                }
-                match self.chain_owner(h.dcid()) {
-                    Some(member) => Route::Predecessor(member),
-                    None => Route::Drop(RxDropReason::UnknownConnection),
-                }
+                self.client_chosen_miss(h.dcid())
             }
             // As mvfst does, a server drops it before it reads the connection ID.
             Header::VersionNegotiation(_) if self.server.is_some() => {
@@ -1337,6 +1337,58 @@ impl<P: Prioritizer> Endpoint<P> {
             Route::Drop(reason)
         } else {
             self.reset(now, meta, datagram, dcid, reason)
+        }
+    }
+
+    /// Returns why a server drops a datagram led by a SCONE packet (draft-ietf-scone-protocol) for
+    /// one of its connections, as mvfst's server does: a Source Connection ID over 20 bytes fails
+    /// the long header parse, and version 1's Initial type bits make it a client Initial, which
+    /// is dropped in a datagram under 1,200 bytes. A client endpoint leaves both to the connection.
+    fn scone_hit(&self, datagram: &[u8], h: SconeHeader<'_>) -> Option<RxDropReason> {
+        self.server.as_ref()?;
+        if h.scid().len() > ConnectionId::MAX_LEN {
+            return Some(RxDropReason::Malformed);
+        }
+        (datagram[0] & 0x30 == 0 && datagram.len() < usize::from(MIN_DATAGRAM))
+            .then_some(RxDropReason::ShortInitial)
+    }
+
+    /// Routes, on a server, a SCONE packet (draft-ietf-scone-protocol) that leads `datagram` and
+    /// whose connection ID routes to no connection. No version is negotiated for it. Only the new
+    /// connection gate answers one, if it has an Initial's type bits and comes from a client the
+    /// gate refuses, as for any client Initial. As mvfst's server does, it fails the long header
+    /// parse with a connection ID over 20 bytes, and otherwise routes as a version 1 packet with
+    /// its type bits would, except that one with an Initial's bits starts no connection, whatever
+    /// follows it.
+    fn scone_miss(&mut self, meta: &RxMeta, datagram: &[u8], h: SconeHeader<'_>) -> Route {
+        if h.dcid().len() > ConnectionId::MAX_LEN || h.scid().len() > ConnectionId::MAX_LEN {
+            return Route::Drop(RxDropReason::Malformed);
+        }
+        // Version 1's type bits: Initial, 0-RTT, then Handshake and Retry.
+        match datagram[0] & 0x30 {
+            0x00 => {
+                if let Some(refusal) = self.ask_gate(meta, datagram.len(), h.dcid(), h.scid()) {
+                    return refusal;
+                }
+                if datagram.len() < usize::from(MIN_DATAGRAM) {
+                    return Route::Drop(RxDropReason::ShortInitial);
+                }
+                self.client_chosen_miss(h.dcid())
+            }
+            0x10 => self.client_chosen_miss(h.dcid()),
+            _ => self.long_miss(h.dcid()),
+        }
+    }
+
+    /// Routes a long header whose connection ID `dcid`, one a client chose, routes to no
+    /// connection: to the other worker or the member of the chain that it names, or nowhere.
+    fn client_chosen_miss(&self, dcid: &[u8]) -> Route {
+        if let Some(worker) = self.client_chosen_worker(dcid) {
+            return Route::OtherWorker(worker);
+        }
+        match self.chain_owner(dcid) {
+            Some(member) => Route::Predecessor(member),
+            None => Route::Drop(RxDropReason::UnknownConnection),
         }
     }
 
@@ -2296,6 +2348,7 @@ impl<P: Prioritizer> fmt::Debug for Endpoint<P> {
 mod tests {
     use std::net::Ipv4Addr;
 
+    use mvfstr_wire::SCONE_NO_ADVICE;
     use mvfstr_wire::VarInt;
 
     use super::*;
@@ -2415,14 +2468,26 @@ mod tests {
     /// Returns a SCONE packet (draft-ietf-scone-protocol) with rate signal `rate` and 8-byte
     /// connection IDs, padded to `len` bytes.
     fn scone_packet(rate: u8, len: usize) -> Vec<u8> {
+        scone_padded(rate, &[1; 8], &[2; 8], len)
+    }
+
+    /// Returns a SCONE packet with rate signal `rate` from `scid` to `dcid`, connection IDs that
+    /// may be longer than any QUIC version allows.
+    fn scone_for(rate: u8, dcid: &[u8], scid: &[u8]) -> Vec<u8> {
         let version = 0x6f7d_c0fd_u32 | u32::from(rate & 1) << 31;
         let mut out = vec![0xc0 | (rate >> 1 & 0x3f)];
         out.extend_from_slice(&version.to_be_bytes());
-        out.push(8);
-        out.extend_from_slice(&[1; 8]);
-        out.push(8);
-        out.extend_from_slice(&[2; 8]);
-        out.resize(len, 0);
+        out.push(u8::try_from(dcid.len()).unwrap());
+        out.extend_from_slice(dcid);
+        out.push(u8::try_from(scid.len()).unwrap());
+        out.extend_from_slice(scid);
+        out
+    }
+
+    /// Returns [`scone_for`]'s packet followed by zeros up to `len` bytes, if it is shorter.
+    fn scone_padded(rate: u8, dcid: &[u8], scid: &[u8], len: usize) -> Vec<u8> {
+        let mut out = scone_for(rate, dcid, scid);
+        out.resize(out.len().max(len), 0);
         out
     }
 
@@ -4021,21 +4086,363 @@ mod tests {
     }
 
     #[test]
-    fn a_scone_packet_for_an_unknown_connection_gets_version_negotiation_at_1200_bytes() {
+    fn a_scone_packet_for_an_unknown_connection_gets_no_version_negotiation_at_any_size() {
         let now = test_epoch();
         let mut endpoint = server(&Setup::default());
-        let answer = reply(endpoint.route(now, &meta(now), &scone_packet(0x7f, 1200)));
-        assert_eq!(answer.kind(), StatelessKind::VersionNegotiation);
-        let Ok(Header::VersionNegotiation(vn)) = Header::parse(answer.datagram(), 8) else {
-            panic!("not a Version Negotiation packet");
-        };
-        assert_eq!(vn.dcid(), [2; 8]);
-        assert_eq!(vn.scid(), [1; 8]);
-        assert_eq!(vn.versions().collect::<Vec<_>>(), [Version::V1]);
-        assert!(matches!(
-            endpoint.route(now, &meta(now), &scone_packet(0x7f, 1199)),
-            Route::Drop(RxDropReason::UnsupportedVersion)
-        ));
+        for len in [1200, 100] {
+            let got = endpoint.route(now, &meta(now), &scone_packet(SCONE_NO_ADVICE, len));
+            assert!(
+                matches!(got, Route::Drop(RxDropReason::UnknownConnection)),
+                "{len} bytes: {got:?}"
+            );
+        }
+        assert_eq!(
+            endpoint.take_counters(),
+            EndpointCounters {
+                unknown_connection: 2,
+                ..EndpointCounters::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_scone_packet_with_initial_type_bits_for_an_unknown_connection_is_dropped_under_1200_bytes()
+    {
+        let now = test_epoch();
+        let mut endpoint = server(&Setup::default());
+        // Rate 0x10 leaves the type bits that are an Initial's in version 1.
+        let got = endpoint.route(now, &meta(now), &scone_packet(0x10, 1199));
+        assert!(
+            matches!(got, Route::Drop(RxDropReason::ShortInitial)),
+            "{got:?}"
+        );
+        assert_eq!(
+            endpoint.take_counters(),
+            EndpointCounters {
+                initials_unknown: 1,
+                short_initial: 1,
+                ..EndpointCounters::default()
+            }
+        );
+    }
+
+    /// Returns a server endpoint with a connection accepted under [`KEY`] and the connection ID
+    /// that the server chose for it, with its counters taken.
+    fn serving_one(setup: &Setup, now: Instant) -> (Endpoint, ConnectionId) {
+        let mut endpoint = server(setup);
+        let (_, initial) = client(setup, now);
+        let incoming = offer(&mut endpoint, now, &initial);
+        let conn = accept_as_key(&mut endpoint, setup, now, incoming).unwrap();
+        endpoint.take_counters();
+        (endpoint, conn.conn_ids().server.unwrap())
+    }
+
+    #[test]
+    fn a_scone_packet_with_initial_type_bits_for_a_connection_is_dropped_under_1200_bytes() {
+        let now = test_epoch();
+        let (mut endpoint, own) = serving_one(&Setup::default(), now);
+        let got = endpoint.route(now, &meta(now), &scone_padded(0x10, &own, &[2; 8], 100));
+        assert!(
+            matches!(got, Route::Drop(RxDropReason::ShortInitial)),
+            "{got:?}"
+        );
+        assert_eq!(
+            endpoint.take_counters(),
+            EndpointCounters {
+                initials_unknown: 1,
+                short_initial: 1,
+                ..EndpointCounters::default()
+            },
+            "a client Initial of an unknown version, dropped for its size"
+        );
+        let got = endpoint.route(now, &meta(now), &scone_padded(0x10, &own, &[2; 8], 1200));
+        assert!(matches!(got, Route::Existing(KEY)), "{got:?}");
+        assert_eq!(
+            endpoint.take_counters(),
+            EndpointCounters {
+                initials_unknown: 1,
+                ..EndpointCounters::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_scone_packet_for_a_connection_routes_to_it_with_the_packet_behind_it() {
+        let now = test_epoch();
+        let (mut endpoint, own) = serving_one(&Setup::default(), now);
+        let one_rtt = short_header(own[..].try_into().unwrap(), 60);
+        // Source connection IDs up to 20 bytes long route.
+        for scid_len in [8, 20] {
+            let datagram = [
+                scone_for(SCONE_NO_ADVICE, &own, &vec![2; scid_len]),
+                one_rtt.clone(),
+            ]
+            .concat();
+            let got = endpoint.route(now, &meta(now), &datagram);
+            assert!(matches!(got, Route::Existing(KEY)), "{scid_len}: {got:?}");
+        }
+        assert_eq!(endpoint.take_counters(), EndpointCounters::default());
+    }
+
+    #[test]
+    fn a_scone_packet_with_a_source_id_over_20_bytes_drops_its_datagram_for_a_connection() {
+        let now = test_epoch();
+        let (mut endpoint, own) = serving_one(&Setup::default(), now);
+        let one_rtt = short_header(own[..].try_into().unwrap(), 60);
+        let datagram = [scone_for(SCONE_NO_ADVICE, &own, &[2; 21]), one_rtt].concat();
+        let got = endpoint.route(now, &meta(now), &datagram);
+        assert!(
+            matches!(got, Route::Drop(RxDropReason::Malformed)),
+            "{got:?}"
+        );
+        assert_eq!(
+            endpoint.take_counters(),
+            EndpointCounters {
+                malformed: 1,
+                ..EndpointCounters::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_scone_packet_with_a_connection_id_over_20_bytes_that_misses_is_malformed() {
+        let now = test_epoch();
+        let mut endpoint = server(&Setup::default());
+        let mut routes = 0;
+        for rate in [0x10, 0x30, 0x40, SCONE_NO_ADVICE] {
+            for (dcid_len, scid_len) in [(21, 8), (8, 21), (255, 255)] {
+                for len in [1200, 100] {
+                    let datagram = scone_padded(rate, &vec![1; dcid_len], &vec![2; scid_len], len);
+                    let got = endpoint.route(now, &meta(now), &datagram);
+                    assert!(
+                        matches!(got, Route::Drop(RxDropReason::Malformed)),
+                        "rate {rate:#x}, IDs of {dcid_len} and {scid_len} bytes, {len}: {got:?}"
+                    );
+                    routes += 1;
+                }
+            }
+        }
+        assert_eq!(
+            endpoint.take_counters(),
+            EndpointCounters {
+                malformed: routes,
+                ..EndpointCounters::default()
+            }
+        );
+    }
+
+    /// Returns the Destination and Source Connection IDs of `initial`, a client's first Initial.
+    fn initial_cids(initial: &[u8]) -> (&[u8], &[u8]) {
+        let dcid_len = usize::from(initial[5]);
+        let scid_len = usize::from(initial[6 + dcid_len]);
+        let dcid = &initial[6..6 + dcid_len];
+        (dcid, &initial[7 + dcid_len..7 + dcid_len + scid_len])
+    }
+
+    #[test]
+    fn a_scone_packet_ahead_of_an_initial_for_an_unknown_connection_starts_no_connection() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let (_, initial) = client(&setup, now);
+        assert!(initial.len() >= 1200);
+        let (dcid, scid) = initial_cids(&initial);
+        // Rate 0x10 has an Initial's type bits, and the rate of no advice a Retry's.
+        for (rate, initials_unknown) in [(0x10, 1), (SCONE_NO_ADVICE, 0)] {
+            let mut endpoint = server(&setup);
+            let datagram = [scone_for(rate, dcid, scid), initial.clone()].concat();
+            let got = endpoint.route(now, &meta(now), &datagram);
+            assert!(
+                matches!(got, Route::Drop(RxDropReason::UnknownConnection)),
+                "{rate:#x}: {got:?}"
+            );
+            assert!(
+                !endpoint.buffer_early(&meta(now), &datagram),
+                "{rate:#x}: not kept as 0-RTT"
+            );
+            assert_eq!(
+                endpoint.take_counters(),
+                EndpointCounters {
+                    initials_unknown,
+                    unknown_connection: 1,
+                    ..EndpointCounters::default()
+                },
+                "{rate:#x}"
+            );
+            assert_eq!(endpoint.early_datagrams(), 0, "{rate:#x}");
+            let got = endpoint.route(now, &meta(now), &initial);
+            assert!(
+                matches!(got, Route::Accept(_)),
+                "{rate:#x}: the Initial alone still starts its connection: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scone_packet_with_0rtt_type_bits_is_kept_as_0rtt_and_skipped_by_the_new_connection() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let (_, initial) = client(&setup, now);
+        let (dcid, scid) = initial_cids(&initial);
+        // Both rates have the type bits that are 0-RTT's in version 1, in each SCONE version.
+        for rate in [0x30, 0x31] {
+            let mut endpoint = server(&setup);
+            let kept = [scone_for(rate, dcid, scid), zero_rtt_like(&initial)].concat();
+            let got = endpoint.route(now, &meta(now), &kept);
+            assert!(
+                matches!(got, Route::Drop(RxDropReason::UnknownConnection)),
+                "{rate:#x}: {got:?}"
+            );
+            assert!(endpoint.buffer_early(&meta(now), &kept), "{rate:#x}");
+            assert_eq!(
+                endpoint.take_counters(),
+                EndpointCounters {
+                    unknown_connection: 1,
+                    zero_rtt_buffered: 1,
+                    ..EndpointCounters::default()
+                },
+                "{rate:#x}"
+            );
+            let incoming = incoming(endpoint.route(now, &meta(now), &initial));
+            assert!(endpoint.holds_early(&incoming), "{rate:#x}");
+            let counters = accept_early(&mut endpoint, &setup, now, incoming, 1);
+            // The server takes no early data, so the 0-RTT packet behind the SCONE packet does
+            // not open, and the SCONE packet is not counted.
+            assert_eq!(
+                counters.accept_drops[PacketDrop::DecryptionError0Rtt.index()],
+                1,
+                "{rate:#x}"
+            );
+            assert_eq!(counters.accept_drops.iter().sum::<u32>(), 1, "{rate:#x}");
+            assert_eq!(endpoint.early_datagrams(), 0, "{rate:#x}");
+        }
+    }
+
+    #[test]
+    fn under_the_version_2_layout_a_scone_packet_that_misses_is_classified_as_a_handshake_packet() {
+        let now = test_epoch();
+        let none = EndpointCounters::default();
+        let [_, h1, h2, h3] = HOST.to_be_bytes();
+        let cases: [(&str, Vec<u8>, &str, EndpointCounters); 4] = [
+            (
+                "another worker",
+                v2_cid(HOST, 3, false).to_vec(),
+                "OtherWorker(1)",
+                EndpointCounters {
+                    other_worker: 1,
+                    ..none
+                },
+            ),
+            (
+                "a 3-byte ID",
+                vec![0x85, h1, h2],
+                "Drop(InvalidPacketCid)",
+                EndpointCounters {
+                    invalid_packet_cid: 1,
+                    ..none
+                },
+            ),
+            (
+                "version bits 0",
+                vec![0x05, h1, h2, h3, 0, 0, 1, 2],
+                "Drop(UnknownCidVersion)",
+                EndpointCounters {
+                    unknown_cid_version: 1,
+                    ..none
+                },
+            ),
+            (
+                "this worker and process",
+                v2_cid(HOST, 0, false).to_vec(),
+                "Drop(UnknownConnection)",
+                EndpointCounters {
+                    unknown_connection: 1,
+                    ..none
+                },
+            ),
+        ];
+        // Rate 0x40 has the type bits that are a Handshake's in version 1, and 0x7f a Retry's.
+        for rate in [0x40, SCONE_NO_ADVICE] {
+            for (case, dcid, route, counters) in &cases {
+                for len in [1200, 100] {
+                    let mut endpoint = v2_worker();
+                    let datagram = scone_padded(rate, dcid, &[2; 8], len);
+                    let got = endpoint.route(now, &meta(now), &datagram);
+                    assert_eq!(format!("{got:?}"), *route, "{rate:#x}, {case}, {len}");
+                    assert_eq!(
+                        endpoint.take_counters(),
+                        *counters,
+                        "{rate:#x}, {case}, {len}"
+                    );
+                }
+            }
+        }
+        let mut endpoint = v2_worker();
+        let cid = v2_cid(HOST, 0, false);
+        endpoint.set_cid_chain(Some(Box::new(Claims(ConnectionId::new(&cid).unwrap()))));
+        let got = endpoint.route(
+            now,
+            &meta(now),
+            &scone_padded(SCONE_NO_ADVICE, &cid, &[2; 8], 1200),
+        );
+        assert!(
+            matches!(got, Route::Predecessor(member) if member.get() == 7),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_scone_packet_with_initial_or_0rtt_type_bits_that_misses_is_steered_as_a_0rtt_packet() {
+        let now = test_epoch();
+        let other_host = 0x77_7777;
+        let cases = [
+            ("another worker", v2_cid(HOST, 1, false), "OtherWorker(1)"),
+            (
+                "another worker of the previous host",
+                v2_cid(PREV_HOST, 3, true),
+                "OtherWorker(1)",
+            ),
+            (
+                "another host",
+                v2_cid(other_host, 1, false),
+                "Drop(UnknownConnection)",
+            ),
+            (
+                "this worker",
+                v2_cid(HOST, 0, false),
+                "Drop(UnknownConnection)",
+            ),
+        ];
+        for rate in [0x10, 0x30] {
+            for (case, cid, expected) in cases {
+                let mut endpoint = v2_worker();
+                let datagram = scone_padded(rate, &cid, &[2; 8], 1200);
+                let got = endpoint.route(now, &meta(now), &datagram);
+                assert_eq!(format!("{got:?}"), expected, "{rate:#x}, {case}");
+            }
+            let mut endpoint = server(&Setup::default());
+            let cid = [9; 8];
+            endpoint.set_cid_chain(Some(Box::new(Claims(ConnectionId::new(&cid).unwrap()))));
+            let got = endpoint.route(now, &meta(now), &scone_padded(rate, &cid, &[2; 8], 1200));
+            assert!(
+                matches!(got, Route::Predecessor(member) if member.get() == 7),
+                "{rate:#x}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_endpoint_that_does_not_serve_drops_a_scone_packet_that_misses_as_an_unsupported_version()
+    {
+        let now = test_epoch();
+        let config = Setup::default().pair();
+        let mut endpoint = Endpoint::new(config.endpoint, None);
+        for rate in [0x10, 0x30, 0x40, SCONE_NO_ADVICE] {
+            let got = endpoint.route(now, &meta(now), &scone_packet(rate, 1200));
+            assert!(
+                matches!(got, Route::Drop(RxDropReason::UnsupportedVersion)),
+                "{rate:#x}: {got:?}"
+            );
+        }
     }
 
     #[test]
@@ -4666,10 +5073,21 @@ mod tests {
         let refusal = reply(endpoint.route(now, &meta(now), &scone_packet(0x10, 1200)));
         assert_eq!(negotiated(&refusal), [MVFST_INVALID]);
         assert_eq!(*asked.lock().unwrap(), [client_addr()]);
-        // Rate 0x7f sets them to a Retry's.
-        let answer = reply(endpoint.route(now, &meta(now), &scone_packet(0x7f, 1200)));
-        assert_eq!(negotiated(&answer), setup.pair().server.versions());
+        // Rate 0x7f sets them to a Retry's, so the packet misses as a Handshake packet does.
+        let got = endpoint.route(now, &meta(now), &scone_packet(0x7f, 1200));
+        assert!(
+            matches!(got, Route::Drop(RxDropReason::UnknownConnection)),
+            "{got:?}"
+        );
         assert_eq!(asked.lock().unwrap().len(), 1);
+        // A gate that lets the client in leaves the packet to miss as a 0-RTT packet does.
+        let (mut endpoint, asked) = gated(&setup, false);
+        let got = endpoint.route(now, &meta(now), &scone_packet(0x10, 1200));
+        assert!(
+            matches!(got, Route::Drop(RxDropReason::UnknownConnection)),
+            "{got:?}"
+        );
+        assert_eq!(*asked.lock().unwrap(), [client_addr()]);
     }
 
     #[test]
