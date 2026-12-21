@@ -39,22 +39,22 @@ class QuicSocketAddress {
   QuicSocketAddress(const sockaddr* addr, socklen_t len) noexcept;
 
   // Observers — all noexcept
-  sa_family_t getFamily() const noexcept;
-  uint16_t getPort() const noexcept;
+  [[nodiscard]] sa_family_t getFamily() const noexcept;
+  [[nodiscard]] uint16_t getPort() const noexcept;
   // folly parity: folly::SocketAddress returns `const IPAddress&`; we return by
   // value because the IPAddress is synthesized from storage_ on each call (this
   // type stores a sockaddr_storage, not a folly::IPAddress member).
-  folly::IPAddress getIPAddress() const noexcept;
-  bool isInitialized() const noexcept;
+  [[nodiscard]] folly::IPAddress getIPAddress() const noexcept;
+  [[nodiscard]] bool isInitialized() const noexcept;
   socklen_t getAddress(sockaddr_storage* dest) const noexcept;
   // folly parity: folly::SocketAddress returns sizeof(sockaddr_in) for
   // AF_UNSPEC; we intentionally return 0 (len_) for an uninitialized address.
-  socklen_t getActualSize() const noexcept;
+  [[nodiscard]] socklen_t getActualSize() const noexcept;
 
   // String formatting — allocates but does not throw logic errors
-  std::string describe() const;
-  std::string getAddressStr() const;
-  std::string getFullyQualified() const;
+  [[nodiscard]] std::string describe() const;
+  [[nodiscard]] std::string getAddressStr() const;
+  [[nodiscard]] std::string getFullyQualified() const;
 
   // Validated construction — explicit status, not swallowed failure
   static bool trySetFromSockaddr(
