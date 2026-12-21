@@ -36,7 +36,7 @@ rcgen = "0.14.12"
 rustls = { version = "0.23.49", features = ["std"], default-features = false }
 
 [dev-dependencies]
-tokio = { version = "1.54.2", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 
 [features]
 aws-lc-rs = ["mvfstr_crypto/aws-lc-rs", "mvfstr_driver/aws-lc-rs", "mvfstr_io/aws-lc-rs", "mvfstr_proto/aws-lc-rs", "mvfstr_tls/aws-lc-rs"]

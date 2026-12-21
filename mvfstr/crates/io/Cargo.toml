@@ -27,10 +27,10 @@ path = "tests/host.rs"
 libc = "0.2.192"
 mvfstr_proto = { version = "0.1.0", path = "../proto", features = ["rustls"], default-features = false }
 socket2 = { version = "0.6.7", features = ["all"] }
-tokio = { version = "1.54.2", features = ["net", "rt"] }
+tokio = { version = "1.55.0", features = ["net", "rt"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.2", features = ["net", "rt", "time"] }
+tokio = { version = "1.55.0", features = ["net", "rt", "time"] }
 
 [features]
 aws-lc-rs = ["mvfstr_proto/aws-lc-rs"]
