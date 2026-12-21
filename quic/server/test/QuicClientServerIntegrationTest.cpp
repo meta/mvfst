@@ -28,6 +28,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace testing;
@@ -229,13 +230,15 @@ class ServerTransportParameters : public testing::Test {
   }
 
   // create new quic client
-  std::shared_ptr<QuicClientTransport> createQuicClient() {
+  std::shared_ptr<QuicClientTransport> createQuicClient(
+      std::shared_ptr<fizz::client::FizzClientContext> context =
+          createClientCtx()) {
     // server must be already started
     CHECK(server_)
         << "::startServer() must be invoked prior to ::createQuicClient()";
     auto fizzClientContext =
         FizzClientQuicHandshakeContext::Builder()
-            .setFizzClientContext(quic::test::createClientCtx())
+            .setFizzClientContext(std::move(context))
             .setCertificateVerifier(createTestCertificateVerifier())
             .build();
     auto client = std::make_shared<QuicClientTransport>(
@@ -280,6 +283,24 @@ class ServerTransportParameters : public testing::Test {
   EndpointReadState clientReadState_;
   EndpointReadState serverReadState_;
 };
+
+TEST_F(ServerTransportParameters, RejectNewConnectionsDuringSplitClientHello) {
+  startServer();
+  server_->server().rejectNewConnections(
+      [accepted = false](const quic::SocketAddress&) mutable {
+        return std::exchange(accepted, true);
+      });
+
+  // The extra ALPN offers force the ClientHello to span two Initials.
+  auto context = createClientCtx();
+  std::vector<std::string> alpns{"quic_test"};
+  for (char c = 'a'; c <= 'f'; ++c) {
+    alpns.emplace_back(200, c);
+  }
+  context->setSupportedAlpns(std::move(alpns));
+  client_ = createQuicClient(std::move(context));
+  clientConnect();
+}
 
 struct UnifiedBufferEndpointConfig {
   bool clientUnified{false};

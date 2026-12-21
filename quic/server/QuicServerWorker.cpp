@@ -355,73 +355,41 @@ bool QuicServerWorker::maybeSendVersionNegotiationPacketOrDrop(
     bool isInitial,
     LongHeaderInvariant& invariant,
     size_t datagramLen) {
-  Optional<std::pair<VersionNegotiationPacket, BufPtr>>
-      versionNegotiationPacket;
   if (isInitial && datagramLen < kMinInitialPacketSize) {
     MVVLOG(3) << "Dropping initial packet due to invalid size";
     QUIC_STATS(
         statsCallback_, onPacketDropped, PacketDropReason::INVALID_PACKET_SIZE);
     return true;
   }
-  isInitial =
-      isInitial && invariant.version != QuicVersion::VERSION_NEGOTIATION;
-  if (isInitial && rejectNewConnections_(client)) {
-    QUIC_STATS(statsCallback_, onNewConnectionAttemptRejected);
-    VersionNegotiationPacketBuilder builder(
-        invariant.dstConnId,
-        invariant.srcConnId,
-        std::vector<QuicVersion>{QuicVersion::MVFST_INVALID});
-    versionNegotiationPacket.emplace(std::move(builder).buildPacket());
+  if (invariant.version == QuicVersion::SCONE_VERSION_1 ||
+      invariant.version == QuicVersion::SCONE_VERSION_2) {
+    return false;
   }
-  if (!versionNegotiationPacket) {
-    // SCONE packets should bypass version negotiation entirely
-    bool isSconePacket =
-        (invariant.version == QuicVersion::SCONE_VERSION_1 ||
-         invariant.version == QuicVersion::SCONE_VERSION_2);
-
-    bool negotiationNeeded = !isSconePacket &&
-        std::find(
-            supportedVersions_.begin(),
-            supportedVersions_.end(),
-            invariant.version) == supportedVersions_.end();
-
-    if (invariant.version == QuicVersion::MVFST_PRIMING &&
-        !isPrimingEnabled_()) {
-      negotiationNeeded = true;
-    }
-
-    if (negotiationNeeded && !isInitial) {
-      MVVLOG(3) << "Dropping non-initial packet due to invalid version";
-      QUIC_STATS(
-          statsCallback_,
-          onPacketDropped,
-          PacketDropReason::INVALID_PACKET_VERSION);
-      return true;
-    }
-    if (negotiationNeeded) {
-      VersionNegotiationPacketBuilder builder(
-          invariant.dstConnId, invariant.srcConnId, supportedVersions_);
-      versionNegotiationPacket =
-          quic::make_optional(std::move(builder).buildPacket());
-    }
+  const bool primingDisabled =
+      invariant.version == QuicVersion::MVFST_PRIMING && !isPrimingEnabled_();
+  if (!primingDisabled &&
+      std::ranges::find(supportedVersions_, invariant.version) !=
+          supportedVersions_.end()) {
+    return false;
   }
-  if (versionNegotiationPacket) {
-    MVVLOG(4) << "Version negotiation sent to client=" << client;
-    auto len = versionNegotiationPacket->second->computeChainDataLength();
-    QUIC_STATS(statsCallback_, onWrite, len);
-    QUIC_STATS(statsCallback_, onPacketProcessed);
-    QUIC_STATS(statsCallback_, onPacketSent);
-    socket_->write(client, versionNegotiationPacket->second);
+  if (!isInitial || invariant.version == QuicVersion::VERSION_NEGOTIATION) {
+    MVVLOG(3) << "Dropping non-initial packet due to invalid version";
+    QUIC_STATS(
+        statsCallback_,
+        onPacketDropped,
+        PacketDropReason::INVALID_PACKET_VERSION);
     return true;
   }
-  return false;
+  sendVersionNegotiationPacket(client, invariant, supportedVersions_);
+  return true;
 }
 
 void QuicServerWorker::sendVersionNegotiationPacket(
     const quic::SocketAddress& client,
-    LongHeaderInvariant& invariant) {
+    LongHeaderInvariant& invariant,
+    const std::vector<QuicVersion>& versions) {
   VersionNegotiationPacketBuilder builder(
-      invariant.dstConnId, invariant.srcConnId, supportedVersions_);
+      invariant.dstConnId, invariant.srcConnId, versions);
   auto versionNegotiationPacket = std::move(builder).buildPacket();
   MVVLOG(4) << "Version negotiation sent to client=" << client;
   auto len = versionNegotiationPacket.second->computeChainDataLength();
@@ -1178,6 +1146,25 @@ void QuicServerWorker::dispatchPacketData(
     return;
   }
 
+  bool reject;
+  try {
+    reject = rejectNewConnections_(client);
+  } catch (const std::exception& ex) {
+    MVVLOG(6) << "rejectNewConnections failed: " << ex.what();
+    packetDropReason = PacketDropReason::PARSE_ERROR_EXCEPTION;
+    return;
+  }
+  if (reject) {
+    QUIC_STATS(statsCallback_, onNewConnectionAttemptRejected);
+    LongHeaderInvariant inv{
+        quicVersion.value(),
+        maybeSrcConnId.value_or(ConnectionId::createZeroLength()),
+        dstConnId};
+    sendVersionNegotiationPacket(
+        client, inv, std::vector<QuicVersion>{QuicVersion::MVFST_INVALID});
+    return;
+  }
+
   // If there is a token present, decrypt it (could be either a retry
   // token or a new token)
   const Buf* buf = networkData.getPackets().front().buf.front();
@@ -1248,7 +1235,7 @@ void QuicServerWorker::dispatchPacketData(
     LongHeaderInvariant inv{
         QuicVersion::MVFST_INVALID, maybeSrcConnId.value(), dstConnId};
     packetDropReason = PacketDropReason::CANNOT_MAKE_TRANSPORT;
-    sendVersionNegotiationPacket(client, inv);
+    sendVersionNegotiationPacket(client, inv, supportedVersions_);
     return;
   }
   fwdNetworkDataToTransport(transport);

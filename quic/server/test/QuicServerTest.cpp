@@ -1126,6 +1126,54 @@ TEST_F(QuicServerWorkerTest, QuicShedTest) {
   EXPECT_EQ(versionPacket->destinationConnectionId, connId);
 }
 
+TEST_F(QuicServerWorkerTest, DropInitialWhenRejectNewConnectionsThrows) {
+  worker_->rejectNewConnections([](const quic::SocketAddress&) -> bool {
+    throw std::runtime_error("reject callback failed");
+  });
+  EXPECT_CALL(
+      *quicStats_,
+      onPacketDropped(
+          PacketDropReason(PacketDropReason::PARSE_ERROR_EXCEPTION)));
+  EXPECT_CALL(*quicStats_, onNewConnectionAttemptRejected()).Times(0);
+  EXPECT_CALL(*socketPtr_, write(_, _)).Times(0);
+  EXPECT_CALL(*factory_, _make(_, _, _)).Times(0);
+
+  auto connId = getTestConnectionId(hostId_);
+  worker_->dispatchPacketData(
+      kClientAddr,
+      RoutingData(HeaderForm::Long, true, false, connId, connId),
+      NetworkData(createData(kMinInitialPacketSize), Clock::now(), 0),
+      QuicVersion::MVFST);
+}
+
+TEST_F(QuicServerWorkerTest, RejectNewConnectionsSparesExistingConnection) {
+  auto connId = getTestConnectionId(hostId_);
+  createQuicConnection(kClientAddr, connId);
+  worker_->rejectNewConnections(
+      [](const quic::SocketAddress&) { return true; });
+
+  LongHeader header(
+      LongHeader::Types::Initial, connId, connId, 2, QuicVersion::MVFST);
+  RegularQuicPacketBuilder builder(
+      kDefaultUDPSendPacketLen, std::move(header), 0 /* largestAcked */);
+  ASSERT_FALSE(builder.encodePacketHeader().hasError());
+  while (builder.remainingSpaceInPkt() > 0) {
+    ASSERT_FALSE(writeFrame(PaddingFrame(), builder).hasError());
+  }
+  auto packet = packetToReceivedUdpPacket(std::move(builder).buildPacket());
+  packet.peerAddress = kClientAddr;
+
+  EXPECT_CALL(*quicStats_, onNewConnectionAttemptRejected()).Times(0);
+  EXPECT_CALL(*socketPtr_, write(_, _)).Times(0);
+  EXPECT_CALL(*transport_, onNetworkData(_, _)).Times(1);
+  worker_->handleNetworkData(packet);
+  eventbase_.loopIgnoreKeepAlive();
+
+  // From shutdownAllConnections:
+  EXPECT_CALL(*transport_, setRoutingCallback(nullptr)).Times(1);
+  EXPECT_CALL(*transport_, setTransportStatsCallback(nullptr)).Times(1);
+}
+
 TEST_F(QuicServerWorkerTest, BlockedSourcePort) {
   quic::SocketAddress blockedSrcPort("1.2.3.4", 443);
   worker_->setIsBlockListedSrcPort([](uint16_t port) { return port == 443; });
@@ -3937,8 +3985,8 @@ TEST_F(QuicServerTest, TestRejectNewConnections) {
   auto serverConnId =
       getTestConnectionId(serverHostId_, quic::ConnectionIdVersion::V2);
   auto buf = createData(kMinInitialPacketSize);
-  auto packet =
-      createInitialStream(clientConnId, serverConnId, id, *buf, MVFST1);
+  auto packet = createInitialStream(
+      clientConnId, serverConnId, id, *buf, QuicVersion::MVFST);
   auto data = std::move(packet);
   reader->getSocket().write(serverAddr, data->clone());
 

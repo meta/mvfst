@@ -294,7 +294,8 @@ class QuicServerWorker : public FollyAsyncUDPSocketAlias::ReadCallback,
   void setSupportedVersions(const std::vector<QuicVersion>& supportedVersions);
 
   /**
-   * If true, start to reject any new connection during handshake
+   * Calls the callback only for new connection attempts. Returning true
+   * rejects the attempt without interrupting handshakes already in progress.
    */
   void rejectNewConnections(
       std::function<bool(const quic::SocketAddress&)> rejectNewConnections);
@@ -605,7 +606,8 @@ class QuicServerWorker : public FollyAsyncUDPSocketAlias::ReadCallback,
 
   void sendVersionNegotiationPacket(
       const quic::SocketAddress& client,
-      LongHeaderInvariant& invariant);
+      LongHeaderInvariant& invariant,
+      const std::vector<QuicVersion>& versions);
 
   void recordRxDelay(
       const std::chrono::system_clock::time_point& currentTime,
