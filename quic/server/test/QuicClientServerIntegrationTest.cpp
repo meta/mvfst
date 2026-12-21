@@ -302,6 +302,21 @@ TEST_F(ServerTransportParameters, RejectNewConnectionsDuringSplitClientHello) {
   clientConnect();
 }
 
+TEST_F(ServerTransportParameters, ConnectionRefusedOnFirstInitial) {
+  serverTs_.sendConnectionRefusedOnReject = true;
+  startServer();
+  server_->server().rejectNewConnections(
+      [](const quic::SocketAddress&) { return true; });
+  client_ = createQuicClient();
+  std::optional<QuicError> error;
+  EXPECT_CALL(clientSetupCb_, onConnectionSetupError(_))
+      .WillOnce([&](QuicError reason) { error = std::move(reason); });
+  client_->start(&clientSetupCb_, &clientConnCb_);
+  ASSERT_TRUE(waitUntil([&] { return error.has_value(); }));
+  EXPECT_EQ(error->code, QuicErrorCode(TransportErrorCode::SERVER_BUSY));
+  EXPECT_EQ(serverCapture_->get(), nullptr);
+}
+
 struct UnifiedBufferEndpointConfig {
   bool clientUnified{false};
   bool serverUnified{false};

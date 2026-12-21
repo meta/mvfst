@@ -351,6 +351,9 @@ struct TransportSettings {
       statelessResetTokenSecret;
   // retry token secret used for encryption/decryption
   Optional<std::array<uint8_t, kRetryTokenSecretLength>> retryTokenSecret;
+  // When rejectNewConnections returns true, send CONNECTION_REFUSED.
+  // By default the server sends Version Negotiation with MVFST_INVALID.
+  bool sendConnectionRefusedOnReject{false};
   // Default initial RTT
   std::chrono::microseconds initialRtt{kDefaultInitialRtt};
   // The active_connection_id_limit that is sent to the peer.

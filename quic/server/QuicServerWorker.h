@@ -586,6 +586,16 @@ class QuicServerWorker : public FollyAsyncUDPSocketAlias::ReadCallback,
       const ConnectionId& srcConnId);
 
   /**
+   * RFC 9000 recommends sending CONNECTION_CLOSE with CONNECTION_REFUSED
+   * in an Initial when the server refuses a connection.
+   */
+  void sendConnectionRefusedPacket(
+      const quic::SocketAddress& client,
+      QuicVersion version,
+      const ConnectionId& dstConnId,
+      const ConnectionId& srcConnId);
+
+  /**
    * Returns a Retry source connection id, encoded with this worker's routing
    * params when possible so the client's next Initial is routed back to this
    * worker.

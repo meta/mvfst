@@ -4006,6 +4006,59 @@ TEST_F(QuicServerTest, TestRejectNewConnections) {
   EXPECT_EQ(versionPacket->versions.at(0), QuicVersion::MVFST_INVALID);
 }
 
+TEST_F(QuicServerTest, TestRejectNewConnectionsWithConnectionRefused) {
+  transportSettings_.sendConnectionRefusedOnReject = true;
+  createAndConfigureServer();
+  rejectNewConnections_ = [](const quic::SocketAddress&) { return true; };
+  auto* stats = new NiceMock<MockQuicStats>();
+  EXPECT_CALL(*stats, onNewConnectionAttemptRejected()).Times(1);
+  auto serverAddr = initializeServer({evbThread_.getEventBase()}, stats);
+
+  std::unique_ptr<UDPReader> reader = std::make_unique<UDPReader>();
+  reader->start(evbThread_.getEventBase(), quic::SocketAddress("::1", 0));
+  SCOPE_EXIT {
+    shutdownServer();
+    evbThread_.getEventBase()->runInEventBaseThreadAndWait(
+        [&] { reader->getSocket().close(); });
+  };
+
+  auto clientConnId = getTestConnectionId(clientHostId_);
+  auto serverConnId =
+      getTestConnectionId(serverHostId_, quic::ConnectionIdVersion::V2);
+  auto buf = createData(kMinInitialPacketSize);
+  auto packet = createInitialStream(
+      clientConnId, serverConnId, 1, *buf, QuicVersion::MVFST);
+  reader->getSocket().write(serverAddr, packet->clone());
+  auto serverData = reader->readOne().get(200ms);
+
+  FizzCryptoFactory cryptoFactory;
+  QuicReadCodec codec(QuicNodeType::Client);
+  codec.setClientConnectionId(clientConnId);
+  codec.setInitialReadCipher(
+      cryptoFactory.getServerInitialCipher(serverConnId, QuicVersion::MVFST)
+          .value());
+  codec.setInitialHeaderCipher(
+      cryptoFactory
+          .makeServerInitialHeaderCipher(serverConnId, QuicVersion::MVFST)
+          .value());
+  codec.setCodecParameters(
+      CodecParameters(kDefaultAckDelayExponent, QuicVersion::MVFST));
+  AckStates ackStates;
+  auto packetQueue = bufToQueue(std::move(serverData));
+  auto res = codec.parsePacket(packetQueue, ackStates);
+
+  auto* regularPacket = res.regularPacket();
+  ASSERT_NE(regularPacket, nullptr);
+  EXPECT_EQ(regularPacket->header.getHeaderForm(), HeaderForm::Long);
+  ASSERT_EQ(regularPacket->frames.size(), 1);
+  auto* closeFrame = regularPacket->frames[0].asConnectionCloseFrame();
+  ASSERT_NE(closeFrame, nullptr);
+  ASSERT_NE(closeFrame->errorCode.asTransportErrorCode(), nullptr);
+  EXPECT_EQ(
+      *closeFrame->errorCode.asTransportErrorCode(),
+      TransportErrorCode::SERVER_BUSY);
+}
+
 TEST_F(QuicServerTest, ServerOptionsBlockListedSrcPortDropsFirstPacket) {
   folly::Promise<uint16_t> blockedPortPromise;
   auto blockedPortFuture = blockedPortPromise.getFuture();
