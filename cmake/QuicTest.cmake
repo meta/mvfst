@@ -63,12 +63,12 @@ function(quic_add_test)
     "-Wno-sign-compare"
   )
 
-  gtest_add_tests(TARGET ${QUIC_TEST_TARGET}
+  # Older gtest_add_tests versions do not find wrapped test declarations.
+  gtest_discover_tests(${QUIC_TEST_TARGET}
     EXTRA_ARGS "${QUIC_TEST_EXTRA_ARGS}"
     WORKING_DIRECTORY ${QUIC_TEST_WORKING_DIRECTORY}
     TEST_PREFIX ${QUIC_TEST_PREFIX}
-    TEST_LIST QUIC_TEST_CASES
+    PROPERTIES TIMEOUT 120
+    DISCOVERY_TIMEOUT 60
   )
-
-  set_tests_properties(${QUIC_TEST_CASES} PROPERTIES TIMEOUT 120)
 endfunction()
