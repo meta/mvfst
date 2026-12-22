@@ -206,6 +206,17 @@ TEST_F(ClientStateMachineTest, KeepSconeDisabledDuringUndo) {
   EXPECT_FALSE(newConn->scone.has_value());
 }
 
+TEST_F(ClientStateMachineTest, PreserveReadCountDuringUndo) {
+  auto randomCid = ConnectionId::createRandom(8);
+  ASSERT_TRUE(randomCid.has_value());
+  client_->clientConnectionId = randomCid.value();
+  client_->readCount = 7;
+
+  auto newConn = undoAllClientStateForRetry(std::move(client_));
+
+  EXPECT_EQ(newConn->readCount, 7);
+}
+
 TEST_F(ClientStateMachineTest, PreserveObserverContainer) {
   auto socket = std::make_shared<MockQuicSocket>();
   const auto observerContainer =

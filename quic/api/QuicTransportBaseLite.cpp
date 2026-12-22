@@ -353,6 +353,7 @@ void QuicTransportBaseLite::onNetworkData(
     const quic::SocketAddress& localAddress,
     NetworkData&& networkData) noexcept {
   [[maybe_unused]] auto self = sharedGuard();
+  conn_->readCount++;
   SCOPE_EXIT {
     if (!conn_->transportSettings.networkDataPerSocketRead) {
       checkForClosedStream();
@@ -379,6 +380,7 @@ void QuicTransportBaseLite::onNetworkData(
         getSocketObserverContainer(),
         SocketObserverInterface::Events::udpPacketsReceivedEvents) {
       auto builder = SocketObserverInterface::UdpPacketsReceivedEvent::Builder()
+                         .setReadCount(conn_->readCount)
                          .setReceiveLoopTime(TimePoint::clock::now())
                          .setNumPacketsReceived(networkData.getPackets().size())
                          .setNumBytesReceived(networkData.getTotalData());

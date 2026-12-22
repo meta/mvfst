@@ -276,6 +276,10 @@ class SocketObserverInterface {
       explicit ReceivedUdpPacket(BuilderFields&& builderFields);
     };
 
+    // Count of the read, the onNetworkData() call, that reported the packets;
+    // see QuicConnectionStateBase::readCount.
+    const uint64_t readCount;
+
     // Receive loop timestamp.
     const TimePoint receiveLoopTime;
 
@@ -289,6 +293,7 @@ class SocketObserverInterface {
     std::vector<ReceivedUdpPacket> receivedPackets;
 
     struct BuilderFields {
+      Optional<uint64_t> maybeReadCount;
       Optional<TimePoint> maybeReceiveLoopTime;
       Optional<uint64_t> maybeNumPacketsReceived;
       Optional<uint64_t> maybeNumBytesReceived;
@@ -297,6 +302,8 @@ class SocketObserverInterface {
     };
 
     struct Builder : public BuilderFields {
+      // Without it, readCount is 0, which no read has.
+      Builder&& setReadCount(const uint64_t readCountIn);
       Builder&& setReceiveLoopTime(const TimePoint receiveLoopTimeIn);
       Builder&& setNumPacketsReceived(const uint64_t numPacketsReceivedIn);
       Builder&& setNumBytesReceived(const uint64_t numBytesReceivedIn);

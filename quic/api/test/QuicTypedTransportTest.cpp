@@ -6740,6 +6740,36 @@ TYPED_TEST(
 
 TYPED_TEST(
     QuicTypedTransportAfterStartTestForObservers,
+    UdpPacketsReceivedEventsReadCount) {
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::udpPacketsReceivedEvents);
+
+  auto transport = this->getTransport();
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs.get());
+
+  std::vector<uint64_t> readCounts;
+  EXPECT_CALL(*obs, udpPacketsReceived(transport, _))
+      .WillRepeatedly([&](auto, const auto& event) {
+        readCounts.push_back(event.readCount);
+      });
+
+  // each read gets the next count
+  const auto readCountBefore = this->getConn().readCount;
+  const auto streamId = this->getNextPeerBidirectionalStreamId();
+  this->deliverPacket(
+      this->buildPeerPacketWithStreamData(streamId, buildRandomInputData(10)));
+  this->deliverPacket(this->buildPeerPacketWithStreamDataAt(
+      streamId, buildRandomInputData(10), 10 /* offset */, false /* eof */));
+
+  EXPECT_THAT(
+      readCounts, ElementsAre(readCountBefore + 1, readCountBefore + 2));
+
+  this->destroyTransport();
+}
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
     UdpPacketsReceivedEventsSingle) {
   using Event = quic::SocketObserverInterface::UdpPacketsReceivedEvent;
   LegacyObserver::EventSet eventSet;

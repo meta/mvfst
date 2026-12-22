@@ -369,6 +369,13 @@ SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket::
           builderFields.maybePacketSoftwareRxTimestamp) {}
 
 SocketObserverInterface::UdpPacketsReceivedEvent::Builder&&
+SocketObserverInterface::UdpPacketsReceivedEvent::Builder::setReadCount(
+    const uint64_t readCountIn) {
+  maybeReadCount = readCountIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::UdpPacketsReceivedEvent::Builder&&
 SocketObserverInterface::UdpPacketsReceivedEvent::Builder::setReceiveLoopTime(
     const TimePoint receiveLoopTimeIn) {
   maybeReceiveLoopTime = receiveLoopTimeIn;
@@ -404,7 +411,8 @@ SocketObserverInterface::UdpPacketsReceivedEvent::Builder::build() && {
 SocketObserverInterface::UdpPacketsReceivedEvent::UdpPacketsReceivedEvent(
     SocketObserverInterface::UdpPacketsReceivedEvent::BuilderFields&&
         builderFields)
-    : receiveLoopTime([&]() {
+    : readCount(builderFields.maybeReadCount.value_or(0)),
+      receiveLoopTime([&]() {
         MVCHECK(builderFields.maybeReceiveLoopTime.has_value());
         return builderFields.maybeReceiveLoopTime.value();
       }()),

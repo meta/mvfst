@@ -724,6 +724,11 @@ struct QuicConnectionStateBase : public folly::DelayedDestruction {
   // in the Observers, to construct Write Blocks
   uint64_t writeCount{0};
 
+  // Monotonically increasing counter that is incremented each time there is a
+  // read on this socket (onNetworkData() is called). This is used to match
+  // the observer events of a read, and the reads they refer to.
+  uint64_t readCount{0};
+
   // Whether we successfully used 0-RTT keys in this connection.
   bool usedZeroRtt{false};
 

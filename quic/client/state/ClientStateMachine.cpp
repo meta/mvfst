@@ -121,6 +121,7 @@ std::unique_ptr<QuicClientConnectionState> undoAllClientStateForRetry(
   }
 
   newConn->lossState = conn->lossState;
+  newConn->readCount = conn->readCount;
   newConn->nodeType = conn->nodeType;
   newConn->streamManager = std::make_unique<QuicStreamManager>(
       *newConn,
