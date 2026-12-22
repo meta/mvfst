@@ -461,6 +461,9 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     /// Computations of a connection's deadline timer from its session's deadline and its own.
     #[cfg(test)]
     deadline_computations: Cell<u64>,
+    /// Calls of `Timers::set` that moved a live connection's deadline timer or pacing wake.
+    #[cfg(test)]
+    timer_sets: Cell<u64>,
 }
 
 /// Writes one line to stderr that names the driver, `site` and the message of the panic that
@@ -1371,6 +1374,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             record: RefCell::default(),
             #[cfg(test)]
             deadline_computations: Cell::new(0),
+            #[cfg(test)]
+            timer_sets: Cell::new(0),
         };
         // Without a server, each connect brings its own config, and the default provider's source
         // stands in for theirs.
@@ -1774,6 +1779,13 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             });
         }
         self.shared.wake_task();
+    }
+
+    /// Returns the calls of `Timers::set` that moved a live connection's deadline timer or pacing
+    /// wake.
+    #[cfg(test)]
+    pub(crate) fn timer_sets(&self) -> u64 {
+        self.timer_sets.get()
     }
 
     /// Resyncs the deadline timer of the connection in slot `index` at once, as a flush of the
@@ -5414,6 +5426,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         self.events.deadline_moved(how);
         if how != DeadlineMove::Unchanged {
             self.deadline_rearms.set(self.deadline_rearms.get() + 1);
+            #[cfg(test)]
+            self.timer_sets.set(self.timer_sets.get() + 1);
             self.sched
                 .borrow_mut()
                 .timers
@@ -5425,6 +5439,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     /// Moves the connection's pacing timer to `at`.
     fn set_pacing(&self, key: ConnKey, entry: &mut Entry<A::Session, B>, at: Option<Instant>) {
         if at != entry.pacing {
+            #[cfg(test)]
+            self.timer_sets.set(self.timer_sets.get() + 1);
             self.sched
                 .borrow_mut()
                 .timers

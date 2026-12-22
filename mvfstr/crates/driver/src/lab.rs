@@ -90,7 +90,7 @@ use crate::test_support::configs_with;
 /// The tick of the lab host's wheel.
 const TICK: Duration = Duration::from_millis(1);
 
-/// The one-way delay of every datagram.
+/// The one-way delay of every datagram, unless [`Net::set_delay`] sets another.
 pub(crate) const DELAY: Duration = Duration::from_millis(2);
 
 /// The most arrivals one receive takes, as the backends' batch.
@@ -230,7 +230,15 @@ struct NetState {
     log_clock: Cell<bool>,
     /// The calls to [`RxBackend::pause_reads`] on every socket.
     read_pauses: Cell<u32>,
+    /// The one-way delay of every datagram.
+    delay: Cell<Duration>,
+    /// What decides whether the network loses a datagram on its way, if anything does.
+    loss: RefCell<Option<LossRule>>,
 }
+
+/// Decides whether the network loses a datagram from the first address to the second, sent at
+/// the instant given.
+pub(crate) type LossRule = Box<dyn FnMut(SocketAddr, SocketAddr, Instant) -> bool>;
 
 /// The in-memory network and the test clock.
 #[derive(Clone)]
@@ -252,7 +260,20 @@ impl Net {
             held: RefCell::default(),
             log_clock: Cell::new(false),
             read_pauses: Cell::new(0),
+            delay: Cell::new(DELAY),
+            loss: RefCell::default(),
         }))
+    }
+
+    /// Sets the one-way delay of every datagram sent from now on.
+    pub(crate) fn set_delay(&self, delay: Duration) {
+        self.0.delay.set(delay);
+    }
+
+    /// Makes the network lose, silently, every datagram sent from now on for which `rule` returns
+    /// true; datagrams that [`hold`](Self::hold) keeps do not reach it.
+    pub(crate) fn lose_where(&self, rule: LossRule) {
+        *self.0.loss.borrow_mut() = Some(rule);
     }
 
     /// Returns the calls to [`RxBackend::pause_reads`] on every socket so far.
@@ -392,11 +413,18 @@ impl Net {
         }
     }
 
-    fn send(&self, dst: SocketAddr, arrival: Arrival) {
+    /// Sends `arrival` to the socket at `dst`, where it arrives after the one-way delay unless
+    /// the network holds or loses it.
+    pub(crate) fn send(&self, dst: SocketAddr, arrival: Arrival) {
         if let Some((held_dst, held)) = self.0.held.borrow_mut().as_mut()
             && *held_dst == dst
         {
             held.push(arrival);
+            return;
+        }
+        if let Some(rule) = self.0.loss.borrow_mut().as_mut()
+            && rule(arrival.src, dst, self.now())
+        {
             return;
         }
         let seq = self.0.sent.get();
@@ -404,7 +432,7 @@ impl Net {
         self.0
             .flights
             .borrow_mut()
-            .insert((self.now() + DELAY, seq), (dst, arrival));
+            .insert((self.now() + self.0.delay.get(), seq), (dst, arrival));
     }
 
     /// Delivers every datagram whose arrival time has come.
@@ -492,12 +520,16 @@ pub(crate) struct MemOptions {
     pub(crate) max_segments: Option<u16>,
     /// How the socket learns that it is readable.
     pub(crate) readiness: LabReadiness,
+    /// Whether the socket's work costs nothing on the test clock, as that of a peer on another
+    /// host.
+    pub(crate) free: bool,
 }
 
-/// A socket on the lab network. Its runs leave at its flush and arrive [`DELAY`] later, it takes
-/// up to 64 arrivals per receive, it sends up to 64 datagrams at once unless its options set
-/// another limit, and it is writable unless the test blocks it. Its send and receive calls pause
-/// the allocation census while they run, as the network's allocations are not the driver's.
+/// A socket on the lab network. Its runs leave at its flush and arrive the network's one-way
+/// delay later, [`DELAY`] unless [`Net::set_delay`] sets another, it takes up to 64 arrivals per
+/// receive, it sends up to 64 datagrams at once unless its options set another limit, and it is
+/// writable unless the test blocks it. Its send and receive calls pause the allocation census
+/// while they run, as the network's allocations are not the driver's.
 pub(crate) struct MemBackend {
     net: Net,
     addr: SocketAddr,
@@ -513,6 +545,8 @@ pub(crate) struct MemBackend {
     tx_samples: Reservoir,
     /// Datagrams that its receives reported cut short, for [`Backend::stats`].
     truncated: u64,
+    /// Whether its work costs nothing on the test clock.
+    free: bool,
 }
 
 impl MemBackend {
@@ -556,7 +590,15 @@ impl MemBackend {
             rx_samples: Reservoir::new(16),
             tx_samples: Reservoir::new(16),
             truncated: 0,
+            free: options.free,
         })
+    }
+
+    /// Moves the clock on by the cost `of` picks, unless the socket's work is free.
+    fn charge(&self, of: impl FnOnce(Costs) -> Duration) {
+        if !self.free {
+            self.net.charge(of(self.net.costs()));
+        }
     }
 }
 
@@ -631,7 +673,7 @@ impl TxBackend for MemBackend {
     fn sink(&mut self, conn: ConnKey) -> MemSink<'_> {
         #[cfg(counting_allocator)]
         let _paused = crate::lab_census::pause();
-        self.net.charge(self.net.costs().attempt);
+        self.charge(|costs| costs.attempt);
         self.net.log(NetEvent::Attempt(self.addr, conn));
         MemSink {
             backend: self,
@@ -692,7 +734,7 @@ impl TxBackend for MemBackend {
             }
             self.reports.push((conn, TxReport::Flushed { tx: meta.tx }));
         }
-        self.net.charge(self.net.costs().flush * datagrams);
+        self.charge(|costs| costs.flush * datagrams);
         self.net.0.flushes.borrow_mut().push(FlushRecord {
             addr: self.addr,
             began,
@@ -732,7 +774,7 @@ impl MemBackend {
     /// Makes a receive call: takes up to a batch of arrivals into the batch and returns their
     /// datagrams, or `None` if the inbox is empty.
     fn receive(&mut self) -> Option<usize> {
-        self.net.charge(self.net.costs().recv);
+        self.charge(|costs| costs.recv);
         self.batch.clear();
         let mut inbox = self.port.inbox.borrow_mut();
         let cut_short = self.port.cut_short.take();
@@ -779,7 +821,7 @@ impl MemBackend {
         if !self.port.fail_next_recv.take() {
             return None;
         }
-        self.net.charge(self.net.costs().recv);
+        self.charge(|costs| costs.recv);
         self.batch.clear();
         self.net.log(NetEvent::RecvFailed(self.addr));
         Some(io::Error::other("an injected receive error"))
@@ -851,7 +893,7 @@ impl RxBackend for MemBackend {
     fn buffers(&mut self) -> impl Iterator<Item = (&RxMeta, &mut [u8])> {
         #[cfg(counting_allocator)]
         let _paused = crate::lab_census::pause();
-        self.net.charge(self.net.costs().chunk);
+        self.charge(|costs| costs.chunk);
         self.net.log(NetEvent::Chunk(self.addr));
         self.batch
             .iter_mut()
@@ -984,6 +1026,9 @@ pub(crate) struct Lab {
     task_polls: Cell<usize>,
     /// Host polls of the sockets' readiness so far.
     io_polls: Cell<usize>,
+    /// The task whose polls are timed, and when each of them began and what it cost on the
+    /// test clock.
+    timed: RefCell<Option<(usize, Vec<(Instant, Duration)>)>>,
 }
 
 impl Lab {
@@ -1014,7 +1059,21 @@ impl Lab {
             io_every: Cell::new(None),
             task_polls: Cell::new(0),
             io_polls: Cell::new(0),
+            timed: RefCell::default(),
         }
+    }
+
+    /// Times every poll of `task` from now on: when it began and what it cost on the test clock.
+    pub(crate) fn time_polls(&self, task: usize) {
+        *self.timed.borrow_mut() = Some((task, Vec::new()));
+    }
+
+    /// Returns when each timed poll began and what it cost, in order.
+    pub(crate) fn poll_times(&self) -> Vec<(Instant, Duration)> {
+        self.timed
+            .borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |(_, times)| times.clone())
     }
 
     /// Makes the host poll the sockets' readiness every `polls` task polls, as well as whenever
@@ -1098,12 +1157,18 @@ impl Lab {
             return false;
         };
         let waker = Waker::from(wake);
+        let began = self.net.now();
         if future
             .as_mut()
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
         {
             self.exec.tasks.borrow_mut()[task] = Some(future);
+        }
+        if let Some((timed, times)) = self.timed.borrow_mut().as_mut()
+            && *timed == task
+        {
+            times.push((began, self.net.now() - began));
         }
         let polls = self.task_polls.get() + 1;
         self.task_polls.set(polls);
@@ -1248,6 +1313,26 @@ impl Lab {
                 _ => return,
             }
         }
+    }
+
+    /// Runs every task, moving the clock to each arrival and wheel wake up to `at`, then moves the
+    /// clock to `at`, unless the work charged has moved it past, and runs every task again.
+    pub(crate) fn run_to(&self, at: Instant) {
+        loop {
+            self.settle();
+            let next = self
+                .net
+                .next_flight()
+                .into_iter()
+                .chain(self.exec.wheel_at.get())
+                .min();
+            match next {
+                Some(next) if next <= at => self.advance_to(next),
+                _ => break,
+            }
+        }
+        self.advance_to(at);
+        self.settle();
     }
 }
 

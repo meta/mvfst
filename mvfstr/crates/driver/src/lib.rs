@@ -57,6 +57,8 @@ mod meter;
 #[cfg(test)]
 mod meter_tests;
 #[cfg(test)]
+mod overload_tests;
+#[cfg(test)]
 mod random_tests;
 #[cfg(test)]
 mod receive_tests;
