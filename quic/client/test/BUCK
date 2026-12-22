@@ -113,6 +113,7 @@ mvfst_cpp_test(
     ],
     deps = [
         "fbsource//xplat/folly:network_address",
+        "fbsource//xplat/quic/api/test:api_mocks",
         "fbsource//xplat/quic/api/test:mocks",
         "fbsource//xplat/quic/client:client_lite",
         "fbsource//xplat/quic/client/test:mocks",

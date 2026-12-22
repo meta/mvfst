@@ -7,6 +7,7 @@
 
 #include <folly/SocketAddress.h>
 #include <gtest/gtest.h>
+#include <quic/api/test/ApiMocks.h>
 #include <quic/api/test/Mocks.h>
 #include <quic/client/QuicClientTransportLite.h>
 #include <quic/client/test/Mocks.h>
@@ -769,6 +770,93 @@ TEST_F(
   // closeImpl already ran; prevent TearDown from calling closeNow on the
   // fixture's quicClient_ with a stale socket.
   quicClient_ = client;
+}
+
+TEST_F(
+    QuicClientTransportLiteMigrationTest,
+    ObserverNotifiedOnClientMigration) {
+  const auto initialPathId = quicClient_->getConn()->currentPathId;
+
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::connectionMigrationEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  quicClient_->addObserver(observer.get());
+
+  Optional<SocketObserverInterface::ConnectionMigrationEvent> capturedEvent;
+  EXPECT_CALL(*observer, connectionMigration(quicClient_.get(), _))
+      .WillOnce(
+          [&capturedEvent](
+              QuicSocketLite*,
+              const SocketObserverInterface::ConnectionMigrationEvent& event) {
+            capturedEvent.emplace(event);
+          });
+
+  quic::SocketAddress localAddr("::", 22334);
+  auto probeSock = createProbeSocketMock(localAddr);
+  auto* probeSockPtr = probeSock.get();
+  auto startRes = quicClient_->startPathProbe(std::move(probeSock), nullptr);
+  ASSERT_TRUE(startRes.has_value());
+  const auto pathId = startRes.value();
+  validatePath(pathId);
+
+  const auto before = Clock::now();
+  auto migRes = quicClient_->migrateConnection(pathId);
+  const auto after = Clock::now();
+  ASSERT_TRUE(migRes.has_value()) << migRes.error();
+  sockPtr_ = probeSockPtr;
+
+  ASSERT_TRUE(capturedEvent.has_value());
+  EXPECT_GE(capturedEvent->time, before);
+  EXPECT_LE(capturedEvent->time, after);
+  EXPECT_EQ(capturedEvent->oldPathId, initialPathId);
+  EXPECT_EQ(capturedEvent->newPathId, pathId);
+  EXPECT_TRUE(capturedEvent->isIntentional);
+  EXPECT_FALSE(capturedEvent->isNatRebinding);
+  EXPECT_FALSE(capturedEvent->isFallback);
+
+  quicClient_->removeObserver(observer.get());
+  qEvb_->loopOnce();
+}
+
+TEST_F(
+    QuicClientTransportLiteMigrationTest,
+    ObserverNotNotifiedWhenClientMigrationEventDisabled) {
+  LegacyObserver::EventSet eventSet;
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  quicClient_->addObserver(observer.get());
+
+  EXPECT_CALL(*observer, connectionMigration(_, _)).Times(0);
+
+  quic::SocketAddress localAddr("::", 22334);
+  auto probeSock = createProbeSocketMock(localAddr);
+  auto* probeSockPtr = probeSock.get();
+  auto startRes = quicClient_->startPathProbe(std::move(probeSock), nullptr);
+  ASSERT_TRUE(startRes.has_value());
+  const auto pathId = startRes.value();
+  validatePath(pathId);
+
+  auto migRes = quicClient_->migrateConnection(pathId);
+  ASSERT_TRUE(migRes.has_value()) << migRes.error();
+  sockPtr_ = probeSockPtr;
+
+  quicClient_->removeObserver(observer.get());
+  qEvb_->loopOnce();
+}
+
+TEST_F(
+    QuicClientTransportLiteMigrationTest,
+    ObserverNotNotifiedWhenClientMigrationFails) {
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::connectionMigrationEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  quicClient_->addObserver(observer.get());
+
+  EXPECT_CALL(*observer, connectionMigration(_, _)).Times(0);
+
+  auto migRes = quicClient_->migrateConnection(9999);
+  EXPECT_TRUE(migRes.hasError());
+
+  quicClient_->removeObserver(observer.get());
 }
 
 } // namespace quic::test

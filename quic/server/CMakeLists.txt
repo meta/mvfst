@@ -41,6 +41,7 @@ mvfst_add_library(mvfst_server_server
     mvfst_fizz_handshake
     mvfst_fizz_server_handshake
     mvfst_logging_oops_logger
+    mvfst_observer_socket_observer_macros
     mvfst_server_accept_observer
     mvfst_server_handshake_app_token
     mvfst_server_handshake_default_app_token_validator

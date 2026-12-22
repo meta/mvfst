@@ -76,6 +76,7 @@ mvfst_cpp_library(
         "fbsource//xplat/quic/fizz/handshake:fizz_handshake",
         "fbsource//xplat/quic/fizz/server/handshake:fizz_server_handshake",
         "fbsource//xplat/quic/logging/oops_logger:oops_logger",
+        "fbsource//xplat/quic/observer:socket_observer_macros",
         "fbsource//xplat/quic/server/handshake:app_token",
         "fbsource//xplat/quic/server/handshake:default_app_token_validator",
         "fbsource//xplat/quic/server/handshake:stateless_reset_generator",

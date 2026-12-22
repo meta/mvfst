@@ -13,6 +13,7 @@
 #include <quic/congestion_control/ServerCongestionControllerFactory.h>
 #include <quic/fizz/server/handshake/FizzServerQuicHandshakeContext.h>
 #include <quic/logging/oops_logger/OopsLogger.h>
+#include <quic/observer/SocketObserverMacros.h>
 #include <quic/server/QuicServerTransport.h>
 #include <quic/server/handshake/AppToken.h>
 #include <quic/server/handshake/DefaultAppTokenValidator.h>
@@ -1663,8 +1664,9 @@ void QuicServerTransport::onPathValidationResult(const PathInfo& pathInfo) {
         auto fallbackPath = conn_->pathManager->getPath(*conn_->fallbackPathId);
         conn_->fallbackPathId.reset();
         if (fallbackPath) {
-          auto switchPathRes =
-              conn_->pathManager->switchCurrentPath(fallbackPath->id);
+          const auto oldPathId = conn_->currentPathId;
+          const auto newPathId = fallbackPath->id;
+          auto switchPathRes = conn_->pathManager->switchCurrentPath(newPathId);
           if (switchPathRes.hasError()) {
             MVLOG_WARNING << "Failed to switch to fallback path: "
                           << switchPathRes.error();
@@ -1682,6 +1684,26 @@ void QuicServerTransport::onPathValidationResult(const PathInfo& pathInfo) {
             migrationReverted = true;
             // Schedule ping to confirm client is on fallback path
             conn_->pendingEvents.sendPing = true;
+
+            const auto observerContainer = getSocketObserverContainer();
+            SOCKET_OBSERVER_IF(
+                observerContainer,
+                SocketObserverInterface::Events::connectionMigrationEvents) {
+              const auto event =
+                  SocketObserverInterface::ConnectionMigrationEvent::Builder()
+                      .setTime(Clock::now())
+                      .setOldPathId(oldPathId)
+                      .setNewPathId(newPathId)
+                      .setIsIntentional(false)
+                      .setIsNatRebinding(false)
+                      .setIsFallback(true)
+                      .build();
+              observerContainer->invokeInterfaceMethod<
+                  SocketObserverInterface::Events::connectionMigrationEvents>(
+                  [&event](auto observer, auto observed) {
+                    observer->connectionMigration(observed, event);
+                  });
+            }
           }
         }
       }

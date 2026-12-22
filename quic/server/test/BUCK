@@ -112,6 +112,7 @@ fb_dirsync_cpp_unittest(
     supports_static_listing = False,
     deps = [
         "fbsource//xplat/quic:constants",
+        "fbsource//xplat/quic/api/test:api_mocks",
         "fbsource//xplat/quic/codec:pktbuilder",
         "fbsource//xplat/quic/logging:file_qlogger",
         "fbsource//xplat/quic/priority:http_priority_queue",

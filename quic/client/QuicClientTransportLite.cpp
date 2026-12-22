@@ -27,6 +27,7 @@
 #include <quic/logging/QLoggerConstants.h>
 #include <quic/logging/QLoggerMacros.h>
 #include <quic/loss/QuicLossFunctions.h>
+#include <quic/observer/SocketObserverMacros.h>
 #include <quic/state/AckHandlers.h>
 #include <quic/state/DatagramHandlers.h>
 #include <quic/state/QuicPacingFunctions.h>
@@ -2231,6 +2232,26 @@ quic::Expected<void, QuicError> QuicClientTransportLite::migrateConnection(
   QLOG(*conn_, addConnectionMigrationUpdate, true);
 
   QUIC_STATS(conn_->statsCallback, onConnectionMigration);
+
+  const auto observerContainer = getSocketObserverContainer();
+  SOCKET_OBSERVER_IF(
+      observerContainer,
+      SocketObserverInterface::Events::connectionMigrationEvents) {
+    const auto event =
+        SocketObserverInterface::ConnectionMigrationEvent::Builder()
+            .setTime(Clock::now())
+            .setOldPathId(oldPathId)
+            .setNewPathId(pathId)
+            .setIsIntentional(true)
+            .setIsNatRebinding(false)
+            .setIsFallback(false)
+            .build();
+    observerContainer->invokeInterfaceMethod<
+        SocketObserverInterface::Events::connectionMigrationEvents>(
+        [&event](auto observer, auto observed) {
+          observer->connectionMigration(observed, event);
+        });
+  }
 
   // Path validation can synchronously migrate from the read loop, which still
   // uses the previous path's socket until it unwinds.

@@ -8,6 +8,7 @@
 #include <quic/server/test/QuicServerTransportTestUtil.h>
 
 #include <quic/QuicConstants.h>
+#include <quic/api/test/ApiMocks.h>
 #include <quic/codec/QuicPacketBuilder.h>
 
 #include <quic/logging/FileQLogger.h>
@@ -2355,6 +2356,198 @@ TEST_P(
       newPeerIP);
   EXPECT_NE(stateIt, conn.tokenSourceAddresses.end())
       << "Connection state tokenSourceAddresses should also contain new address";
+}
+
+TEST_P(
+    QuicServerTransportAllowMigrationTest,
+    ObserverNotifiedOnIntentionalMigration) {
+  auto& conn = server->getNonConstConn();
+  ASSERT_GE(conn.selfConnectionIds.size(), 2u);
+  const auto initialPathId = conn.currentPathId;
+  const auto nextConnId = conn.selfConnectionIds[1].connId;
+
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::connectionMigrationEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  server->addObserver(observer.get());
+
+  Optional<SocketObserverInterface::ConnectionMigrationEvent> capturedEvent;
+  EXPECT_CALL(*observer, connectionMigration(server.get(), _))
+      .WillOnce(
+          [&capturedEvent](
+              QuicSocketLite*,
+              const SocketObserverInterface::ConnectionMigrationEvent& event) {
+            capturedEvent.emplace(event);
+          });
+
+  const auto before = Clock::now();
+  quic::SocketAddress newPeer("100.101.102.103", 23456);
+  auto data = IOBuf::copyBuffer("intentional migration");
+  auto packetData = packetToBuf(createStreamPacket(
+      *clientConnectionId,
+      nextConnId,
+      clientNextAppDataPacketNum++,
+      2,
+      *data,
+      0 /* cipherOverhead */,
+      0 /* largestAcked */));
+  deliverData(std::move(packetData), true, &newPeer);
+  const auto after = Clock::now();
+
+  auto newPath = conn.pathManager->getPath(server->getLocalAddress(), newPeer);
+  ASSERT_TRUE(newPath);
+  ASSERT_TRUE(capturedEvent.has_value());
+  EXPECT_GE(capturedEvent->time, before);
+  EXPECT_LE(capturedEvent->time, after);
+  EXPECT_EQ(capturedEvent->oldPathId, initialPathId);
+  EXPECT_EQ(capturedEvent->newPathId, newPath->id);
+  EXPECT_TRUE(capturedEvent->isIntentional);
+  EXPECT_FALSE(capturedEvent->isNatRebinding);
+  EXPECT_FALSE(capturedEvent->isFallback);
+
+  server->removeObserver(observer.get());
+}
+
+TEST_P(QuicServerTransportAllowMigrationTest, ObserverNotifiedOnNatRebinding) {
+  auto& conn = server->getNonConstConn();
+  const auto initialPathId = conn.currentPathId;
+
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::connectionMigrationEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  server->addObserver(observer.get());
+
+  Optional<SocketObserverInterface::ConnectionMigrationEvent> capturedEvent;
+  EXPECT_CALL(*observer, connectionMigration(server.get(), _))
+      .WillOnce(
+          [&capturedEvent](
+              QuicSocketLite*,
+              const SocketObserverInterface::ConnectionMigrationEvent& event) {
+            capturedEvent.emplace(event);
+          });
+
+  quic::SocketAddress newPeer(
+      clientAddr.getIPAddress(), clientAddr.getPort() + 1);
+  auto data = IOBuf::copyBuffer("nat rebinding");
+  auto packetData = packetToBuf(createStreamPacket(
+      *clientConnectionId,
+      *server->getConn().serverConnectionId,
+      clientNextAppDataPacketNum++,
+      2,
+      *data,
+      0 /* cipherOverhead */,
+      0 /* largestAcked */));
+  deliverData(std::move(packetData), true, &newPeer);
+
+  auto newPath = conn.pathManager->getPath(server->getLocalAddress(), newPeer);
+  ASSERT_TRUE(newPath);
+  ASSERT_TRUE(capturedEvent.has_value());
+  EXPECT_EQ(capturedEvent->oldPathId, initialPathId);
+  EXPECT_EQ(capturedEvent->newPathId, newPath->id);
+  EXPECT_FALSE(capturedEvent->isIntentional);
+  EXPECT_TRUE(capturedEvent->isNatRebinding);
+  EXPECT_FALSE(capturedEvent->isFallback);
+
+  server->removeObserver(observer.get());
+}
+
+TEST_P(
+    QuicServerTransportAllowMigrationTest,
+    ObserverNotifiedOnFallbackReversion) {
+  auto& conn = server->getNonConstConn();
+  const auto initialPathId = conn.currentPathId;
+
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::connectionMigrationEvents);
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  server->addObserver(observer.get());
+
+  std::vector<SocketObserverInterface::ConnectionMigrationEvent> capturedEvents;
+  EXPECT_CALL(*observer, connectionMigration(server.get(), _))
+      .Times(2)
+      .WillRepeatedly(
+          [&capturedEvents](
+              QuicSocketLite*,
+              const SocketObserverInterface::ConnectionMigrationEvent& event) {
+            capturedEvents.push_back(event);
+          });
+
+  quic::SocketAddress newPeer("100.101.102.103", 23456);
+  {
+    auto data = IOBuf::copyBuffer("migration data");
+    auto packetData = packetToBuf(createStreamPacket(
+        *clientConnectionId,
+        *server->getConn().serverConnectionId,
+        clientNextAppDataPacketNum++,
+        2,
+        *data,
+        0 /* cipherOverhead */,
+        0 /* largestAcked */));
+    deliverData(std::move(packetData), true, &newPeer);
+  }
+
+  auto newPath = conn.pathManager->getPath(server->getLocalAddress(), newPeer);
+  ASSERT_TRUE(newPath);
+  const auto migratedPathId = newPath->id;
+
+  // Expire path validation to force fallback reversion.
+  ASSERT_TRUE(server->pathValidationTimeout().isTimerCallbackScheduled());
+  server->pathValidationTimeout().cancelTimerCallback();
+  auto& nonConstNewPath =
+      quic::PathManagerTestAccessor::getNonConstPathInfo(conn, migratedPathId);
+  nonConstNewPath.pathResponseDeadline = Clock::now() - 1ms;
+  server->pathValidationTimeout().timeoutExpired();
+
+  EXPECT_EQ(conn.currentPathId, initialPathId);
+  ASSERT_EQ(capturedEvents.size(), 2u);
+  EXPECT_EQ(capturedEvents[0].oldPathId, initialPathId);
+  EXPECT_EQ(capturedEvents[0].newPathId, migratedPathId);
+  EXPECT_FALSE(capturedEvents[0].isIntentional);
+  EXPECT_FALSE(capturedEvents[0].isNatRebinding);
+  EXPECT_FALSE(capturedEvents[0].isFallback);
+
+  EXPECT_EQ(capturedEvents[1].oldPathId, migratedPathId);
+  EXPECT_EQ(capturedEvents[1].newPathId, initialPathId);
+  EXPECT_FALSE(capturedEvents[1].isIntentional);
+  EXPECT_FALSE(capturedEvents[1].isNatRebinding);
+  EXPECT_TRUE(capturedEvents[1].isFallback);
+
+  server->removeObserver(observer.get());
+}
+
+TEST_P(
+    QuicServerTransportAllowMigrationTest,
+    ObserverNotNotifiedWhenConnectionMigrationEventDisabled) {
+  auto& conn = server->getNonConstConn();
+
+  LegacyObserver::EventSet eventSet;
+  auto observer = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  server->addObserver(observer.get());
+
+  EXPECT_CALL(*observer, connectionMigration(_, _)).Times(0);
+
+  quic::SocketAddress newPeer("100.101.102.103", 23456);
+  auto data = IOBuf::copyBuffer("migration data");
+  auto packetData = packetToBuf(createStreamPacket(
+      *clientConnectionId,
+      *server->getConn().serverConnectionId,
+      clientNextAppDataPacketNum++,
+      2,
+      *data,
+      0 /* cipherOverhead */,
+      0 /* largestAcked */));
+  deliverData(std::move(packetData), true, &newPeer);
+
+  auto newPath = conn.pathManager->getPath(server->getLocalAddress(), newPeer);
+  ASSERT_TRUE(newPath);
+  ASSERT_TRUE(server->pathValidationTimeout().isTimerCallbackScheduled());
+  server->pathValidationTimeout().cancelTimerCallback();
+  auto& nonConstNewPath =
+      quic::PathManagerTestAccessor::getNonConstPathInfo(conn, newPath->id);
+  nonConstNewPath.pathResponseDeadline = Clock::now() - 1ms;
+  server->pathValidationTimeout().timeoutExpired();
+
+  server->removeObserver(observer.get());
 }
 
 } // namespace quic::test

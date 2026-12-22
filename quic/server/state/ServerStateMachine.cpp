@@ -19,6 +19,7 @@
 #include <quic/flowcontrol/QuicFlowController.h>
 #include <quic/handshake/TransportParameters.h>
 #include <quic/logging/QLoggerConstants.h>
+#include <quic/observer/SocketObserverMacros.h>
 #include <quic/priority/HTTPPriorityQueueWithBroker.h>
 #include <quic/state/ConnectionOopsFields.h>
 #include <quic/state/DatagramHandlers.h>
@@ -957,6 +958,7 @@ quic::Expected<void, QuicError> onConnectionMigration(
             << " (" << connPath->id << ") --> " << readPath->peerAddress << " ("
             << readPath->id << ")";
 
+  const auto oldPathId = conn.currentPathId;
   auto switchPathRes = conn.pathManager->switchCurrentPath(readPathId);
   if (switchPathRes.hasError()) {
     return quic::make_unexpected(switchPathRes.error());
@@ -989,6 +991,26 @@ quic::Expected<void, QuicError> onConnectionMigration(
       [](const auto& cidData) { return !cidData.inUse; });
   if (allCidsInUse) {
     conn.pathManager->maybeReapUnusedPaths(/*force=*/true);
+  }
+
+  const auto observerContainer = conn.getSocketObserverContainer();
+  SOCKET_OBSERVER_IF(
+      observerContainer,
+      SocketObserverInterface::Events::connectionMigrationEvents) {
+    const auto event =
+        SocketObserverInterface::ConnectionMigrationEvent::Builder()
+            .setTime(Clock::now())
+            .setOldPathId(oldPathId)
+            .setNewPathId(readPathId)
+            .setIsIntentional(isIntentional)
+            .setIsNatRebinding(isNATRebinding)
+            .setIsFallback(false)
+            .build();
+    observerContainer->invokeInterfaceMethod<
+        SocketObserverInterface::Events::connectionMigrationEvents>(
+        [&event](auto observer, auto observed) {
+          observer->connectionMigration(observed, event);
+        });
   }
   return {};
 }
