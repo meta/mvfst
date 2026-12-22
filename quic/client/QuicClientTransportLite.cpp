@@ -31,6 +31,7 @@
 #include <quic/state/AckHandlers.h>
 #include <quic/state/DatagramHandlers.h>
 #include <quic/state/QuicPacingFunctions.h>
+#include <quic/state/ReceivedPacketObserverFunctions.h>
 #include <quic/state/SimpleFrameFunctions.h>
 #include <quic/state/stream/StreamReceiveHandlers.h>
 #include <quic/state/stream/StreamSendHandlers.h>
@@ -256,7 +257,7 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacket(
 quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
     const quic::SocketAddress& localAddress,
     ReceivedUdpPacket& udpPacket,
-    [[maybe_unused]] ReadContext& readContext) {
+    ReadContext& readContext) {
   MVCHECK(udpPacket.peerAddress.has_value());
   const auto& peerAddress = *udpPacket.peerAddress;
   auto packetSize = udpPacket.buf.chainLength();
@@ -520,6 +521,13 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
     // spurious sender cloning the server's packets.
     QUIC_STATS(
         statsCallback_, onPacketDropped, PacketDropReason::PEER_ADDRESS_CHANGE);
+    maybeAddIgnoredPacket(
+        *conn_,
+        readContext,
+        packetNum,
+        pnSpace,
+        udpPacket,
+        PacketDropReason::PEER_ADDRESS_CHANGE);
     return {};
   }
 
@@ -552,6 +560,13 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
     QLOG(*conn_, addPacketDrop, packetSize, "DUPLICATE_PACKET");
     QUIC_STATS(
         statsCallback_, onPacketDropped, PacketDropReason::DUPLICATE_PACKET);
+    maybeAddIgnoredPacket(
+        *conn_,
+        readContext,
+        packetNum,
+        pnSpace,
+        udpPacket,
+        PacketDropReason::DUPLICATE_PACKET);
     return {};
   }
   uint64_t distanceFromExpectedPacketNum =
@@ -642,7 +657,12 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
     return {};
   };
 
+  auto maybePacketBuilder = maybeStartProcessedPacket(
+      *conn_, readContext, packetNum, pnSpace, udpPacket);
   for (auto& quicFrame : regularPacket.frames) {
+    if (maybePacketBuilder) {
+      recordReceivedFrame(*conn_, *maybePacketBuilder, quicFrame);
+    }
     switch (quicFrame.type()) {
       case QuicFrame::Type::ReadAckFrame: {
         MVVLOG(10) << "Client received ack frame in packet=" << packetNum << " "
@@ -687,6 +707,7 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
         if (!result.has_value()) {
           return quic::make_unexpected(result.error());
         }
+        result.value().ackFramePacketNum = packetNum;
         conn_->lastProcessedAckEvents.emplace_back(std::move(result.value()));
         break;
       }
@@ -841,6 +862,10 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
         // but send a NO_ERROR to the peer.
         conn_->peerConnectionError =
             QuicError(QuicErrorCode(connFrame.errorCode), std::move(errMsg));
+        // the peer closed the connection, so the rest of the packet is ignored
+        if (maybePacketBuilder) {
+          addProcessedPacket(readContext, std::move(*maybePacketBuilder));
+        }
         // We don't return an error here, as receiving a close triggers the
         // peer connection error path instead of the local error path.
         return {};
@@ -1126,6 +1151,9 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
     conn_->readCodec->setInitialReadCipher(nullptr);
     conn_->readCodec->setInitialHeaderCipher(nullptr);
     implicitAckCryptoStream(*conn_, EncryptionLevel::Initial);
+  }
+  if (maybePacketBuilder) {
+    addProcessedPacket(readContext, std::move(*maybePacketBuilder));
   }
 
   return {};

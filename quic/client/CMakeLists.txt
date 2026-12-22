@@ -40,6 +40,7 @@ mvfst_add_library(mvfst_client_client_lite
     mvfst_state_ack_handler
     mvfst_state_datagram_handler
     mvfst_state_pacing_functions
+    mvfst_state_received_packet_observer_functions
     mvfst_state_simple_frame_functions
     mvfst_state_stream
     Folly::folly_lang_checked_math
