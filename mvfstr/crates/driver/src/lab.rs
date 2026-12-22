@@ -1373,6 +1373,8 @@ pub(crate) struct Probe {
     pub(crate) visits: Cell<u64>,
     /// `poll_send` calls.
     pub(crate) sends: Cell<u64>,
+    /// The `poll_session` calls made before the first `poll_send` call.
+    pub(crate) visits_before_first_send: Cell<Option<u64>>,
     /// Streams to open in the next `poll_session`.
     open: Cell<usize>,
     /// Streams to open in the next callback that reads stream bytes, as a server answers a
@@ -1535,6 +1537,11 @@ impl QuicSession for Bulk {
         sink: &mut SendSink<'_>,
     ) -> Poll<()> {
         self.probe.sends.set(self.probe.sends.get() + 1);
+        if self.probe.visits_before_first_send.get().is_none() {
+            self.probe
+                .visits_before_first_send
+                .set(Some(self.probe.visits.get()));
+        }
         let Some(sent) = self.sent.get_mut(&id) else {
             return Poll::Pending;
         };

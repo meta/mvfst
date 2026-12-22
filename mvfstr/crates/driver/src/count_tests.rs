@@ -7,10 +7,12 @@
 
 //! Tests of the counts a driver keeps of its work per event: transmit attempts by what queued
 //! them and what they built, deadline timers served by the kind of timer due, moves of the
-//! deadline timer, and datagrams per receive call. A server driver and a client driver in the
-//! lab, on its test clock, where the server socket caches its readiness as a reactor does, so a
-//! test hands the server what it queued there with a host poll.
+//! deadline timer, datagrams per receive call, and the pull steps that find no stream waker fired,
+//! with the pull step that takes a fired one. A server driver and a client driver in the lab, on
+//! its test clock, where the server socket caches its readiness as a reactor does, so a test hands
+//! the server what it queued there with a host poll.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -43,6 +45,7 @@ use crate::lab::SERVER;
 use crate::lab::lab_configs;
 use crate::lab::nth_socket;
 use crate::turn::Mark;
+use crate::wake::STREAM_TAKE_LOCKS;
 
 type Handle = EndpointHandle<LabApp, MemBackend>;
 
@@ -609,6 +612,72 @@ fn a_duplicate_datagram_counts_an_empty_visit_that_a_receive_alone_queued() {
         (counted.empty_receive_visits, counted.empty_stream_takes),
         (1, 1),
         "the visit that the receive queued, which found no producer woken: {marks:?}"
+    );
+}
+
+#[test]
+fn pull_steps_with_no_stream_waker_fired_count_as_empty_takes_and_take_no_lock() {
+    const STEPS: u64 = 100;
+    let scene = Scene::new(Plan {
+        server: plain(),
+        server_len: 0,
+    });
+    let client = scene.connect(plain(), 0);
+    let server = scene.establish(&client);
+    let handle = server
+        .handle
+        .borrow()
+        .clone()
+        .expect("the server session is connected");
+    take(&scene.server);
+    let visits = server.visits.get();
+    STREAM_TAKE_LOCKS.with(|locks| locks.set(0));
+    // Each wake of the session queues one visit, whose pull step finds no stream waker fired.
+    for _ in 0..STEPS {
+        handle.wake().expect("the connection is open");
+        scene.poll_server_while_woken();
+    }
+    assert_eq!(server.visits.get() - visits, STEPS, "one visit per wake");
+    assert_eq!(
+        take(&scene.server).empty_stream_takes,
+        STEPS,
+        "every pull step counts as an empty take"
+    );
+    assert_eq!(
+        STREAM_TAKE_LOCKS.with(Cell::get),
+        0,
+        "pull steps took the lock on the list of fired stream wakers with none fired"
+    );
+}
+
+#[test]
+fn a_stream_waker_that_a_callback_fires_is_taken_by_the_pull_step_of_its_visit() {
+    let scene = Scene::new(Plan {
+        server: plain(),
+        server_len: 1000,
+    });
+    let client = scene.connect(plain(), 0);
+    let server = scene.establish(&client);
+    assert_eq!(server.visits_before_first_send.get(), None);
+    let visits = server.visits.get();
+    // The next visit's `poll_session` opens a stream and fires its waker on the driver's thread,
+    // before that visit's pull step. It also wakes the session again, so the visit after it polls
+    // the session before its pull step too.
+    server.poke(2);
+    server.open_streams(1);
+    scene.poll_server_while_woken();
+    assert_eq!(
+        server.visits.get() - visits,
+        2,
+        "two visits poll the session"
+    );
+    assert_eq!(
+        server
+            .visits_before_first_send
+            .get()
+            .map(|before| before - visits),
+        Some(1),
+        "the stream's producer is first polled in the visit whose callback fired its waker"
     );
 }
 

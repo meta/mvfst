@@ -106,6 +106,9 @@ pub(crate) struct ConnWake {
     queued: AtomicBool,
     bits: AtomicU8,
     closed: AtomicBool,
+    /// Whether `streams` may hold a waker: set under its lock after each push, and cleared under
+    /// it by each take and by `close`, so a take that finds it clear can skip the lock.
+    fired: AtomicBool,
     /// The stream wakers that fired since the last take, each once.
     streams: Mutex<Vec<Arc<StreamWake>>>,
     pending: Mutex<Option<Close>>,
@@ -119,6 +122,7 @@ impl ConnWake {
             queued: AtomicBool::new(false),
             bits: AtomicU8::new(0),
             closed: AtomicBool::new(false),
+            fired: AtomicBool::new(false),
             streams: Mutex::new(Vec::new()),
             pending: Mutex::new(None),
         })
@@ -165,7 +169,19 @@ impl ConnWake {
 
     /// Moves the streams whose wakers fired into `into`, once per waker.
     pub(crate) fn take_streams(&self, into: &mut Vec<StreamId>) {
-        for stream in lock(&self.streams).drain(..) {
+        // A waker sets `fired` under the lock after its push, then wakes the connection with
+        // `STREAM`. A call that finds the flag clear while a waker on another thread pushes
+        // leaves that waker to a later call: the `take` that collects its `STREAM` bit sees the
+        // flag. A push earlier on this thread is always seen, and the flag is cleared under the
+        // lock, so a push after the clear sets it again.
+        if !self.fired.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(test)]
+        STREAM_TAKE_LOCKS.with(|locks| locks.set(locks.get() + 1));
+        let mut streams = lock(&self.streams);
+        self.fired.store(false, Ordering::Relaxed);
+        for stream in streams.drain(..) {
             // Cleared under the lock: a wake after this queues the waker again, and one before
             // it is served by this take.
             stream.queued.store(false, Ordering::SeqCst);
@@ -207,7 +223,9 @@ impl ConnWake {
         self.closed.store(true, Ordering::SeqCst);
         *slot = None;
         drop(slot);
-        lock(&self.streams).clear();
+        let mut streams = lock(&self.streams);
+        streams.clear();
+        self.fired.store(false, Ordering::Relaxed);
     }
 }
 
@@ -223,6 +241,9 @@ impl fmt::Debug for ConnWake {
 thread_local! {
     /// The number of [`BitWake`]s built on this thread, in tests.
     pub(crate) static BIT_WAKES: Cell<u64> = const { Cell::new(0) };
+    /// The number of times [`ConnWake::take_streams`] took the lock on its list of fired stream
+    /// wakers on this thread, in tests.
+    pub(crate) static STREAM_TAKE_LOCKS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// A waker that sets bits on a connection.
@@ -260,6 +281,7 @@ impl StreamWake {
                 return;
             }
             streams.push(Arc::clone(self));
+            self.conn.fired.store(true, Ordering::Release);
         }
         self.conn.wake(STREAM);
     }
@@ -277,6 +299,7 @@ impl Wake for StreamWake {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
     use std::time::Instant;
@@ -400,6 +423,132 @@ mod tests {
             Arc::strong_count(&wake),
             1,
             "nothing but its owner keeps the connection's wake state alive"
+        );
+    }
+
+    #[test]
+    fn stream_wakers_fired_on_other_threads_during_pull_steps_are_each_taken_once() {
+        const THREADS: usize = 4;
+        const WAKERS: usize = 10_000;
+        const ROUNDS: usize = WAKERS / THREADS;
+        let shared = Arc::new(Shared::default());
+        let wake = ConnWake::new(Arc::clone(&shared), KEY);
+        let id = |n: usize| {
+            StreamId::from_varint(VarInt::from_u32(
+                4 * u32::try_from(n).expect("a small stream index"),
+            ))
+        };
+        // In each round, every thread fires one waker of its own, for the stream numbered
+        // `round * THREADS + thread`.
+        let start = Arc::new(Barrier::new(THREADS + 1));
+        let fired = Arc::new(AtomicUsize::new(0));
+        let firers: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let wakers: Vec<Waker> = (0..ROUNDS)
+                    .map(|round| wake.stream_waker(id(round * THREADS + thread)))
+                    .collect();
+                let (start, fired) = (Arc::clone(&start), Arc::clone(&fired));
+                std::thread::spawn(move || {
+                    for waker in wakers {
+                        start.wait();
+                        waker.wake();
+                        fired.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+
+        let mut taken = vec![0_u32; WAKERS];
+        let mut late = Vec::new();
+        let mut ready = Vec::new();
+        let mut ids = Vec::new();
+        for round in 0..ROUNDS {
+            start.wait();
+            // The driver's thread visits the connection while the round's wakers fire: the intake
+            // takes the bits of a queued connection, and the visit's pull step takes the fired
+            // stream wakers. In even rounds the connection is also visited for other reasons, as
+            // after a receive, so every visit runs a pull step.
+            let always = round.is_multiple_of(2);
+            while fired.load(Ordering::SeqCst) < (round + 1) * THREADS {
+                ready.clear();
+                shared.take_ready(&mut ready);
+                let queued = !ready.is_empty();
+                if queued {
+                    wake.take();
+                }
+                if queued || always {
+                    wake.take_streams(&mut ids);
+                }
+            }
+            // After the round's last fire, the connection is visited only while it is queued.
+            loop {
+                ready.clear();
+                shared.take_ready(&mut ready);
+                if ready.is_empty() {
+                    break;
+                }
+                wake.take();
+                wake.take_streams(&mut ids);
+            }
+            for id in ids.drain(..) {
+                taken[usize::try_from(id.index()).expect("a small stream index")] += 1;
+            }
+            late.extend((round * THREADS..(round + 1) * THREADS).filter(|&n| taken[n] == 0));
+        }
+        for firer in firers {
+            firer.join().expect("the firer finishes");
+        }
+        wake.take_streams(&mut ids);
+        for id in ids.drain(..) {
+            taken[usize::try_from(id.index()).expect("a small stream index")] += 1;
+        }
+
+        assert!(
+            late.is_empty(),
+            "{} of {WAKERS} fired streams were left after the pull steps their round's wakes \
+             queued, the first {:?}",
+            late.len(),
+            &late[..late.len().min(8)]
+        );
+        let wrong: Vec<(usize, u32)> = taken
+            .iter()
+            .enumerate()
+            .filter(|&(_, &times)| times != 1)
+            .map(|(n, &times)| (n, times))
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} of {WAKERS} fires were not taken exactly once, the first (stream, times) {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(8)]
+        );
+    }
+
+    #[test]
+    fn takes_on_a_closed_connection_skip_the_lock_for_wakers_fired_before_or_after_the_close() {
+        let wake = ConnWake::new(Arc::new(Shared::default()), KEY);
+        let mut streams = Vec::new();
+        STREAM_TAKE_LOCKS.with(|locks| locks.set(0));
+
+        wake.stream_waker(StreamId::from_varint(VarInt::from_u32(4)))
+            .wake();
+        wake.close();
+        wake.take_streams(&mut streams);
+        assert!(streams.is_empty(), "close empties the list");
+        assert_eq!(
+            STREAM_TAKE_LOCKS.with(Cell::get),
+            0,
+            "a take after close took the lock for a waker that fired before the close"
+        );
+
+        wake.stream_waker(StreamId::from_varint(VarInt::from_u32(8)))
+            .wake();
+        wake.take_streams(&mut streams);
+        assert!(streams.is_empty(), "a closed connection records no stream");
+        assert_eq!(
+            STREAM_TAKE_LOCKS.with(Cell::get),
+            0,
+            "a take after close took the lock for a waker that fired after the close"
         );
     }
 
