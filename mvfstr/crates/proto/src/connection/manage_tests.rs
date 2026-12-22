@@ -94,6 +94,7 @@ use crate::TransportConfig;
 use crate::TxLimits;
 use crate::TxOutcome;
 use crate::cc::Bbr3Config;
+use crate::cc::Bbr3Rules;
 use crate::cc::Cc;
 use crate::cc::CcConfig;
 use crate::cc::CongestionSignal;
@@ -2973,6 +2974,8 @@ fn a_bbr3_controller_rebuilt_on_a_move_to_a_new_ip_keeps_its_switches() {
         inflight_longterm_cap: false,
         short_term_model: true,
         pace_initial_window: false,
+        ack_aggregation_in_startup: false,
+        rules: Bbr3Rules::Mvfst,
     };
     let setup = Setup {
         server_transport: TransportConfig::builder()

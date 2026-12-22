@@ -134,8 +134,9 @@ impl Default for CubicConfig {
     }
 }
 
-/// BBR3 switches. Each default is draft-ietf-ccwg-bbr's behaviour; turning a switch off gives the
-/// behaviour of mvfst's matching setting.
+/// BBR3 switches and rules. Each default is draft-ietf-ccwg-bbr's behaviour; turning a switch off
+/// gives the behaviour of mvfst's matching setting, and [`Bbr3Rules::Mvfst`] selects mvfst's
+/// estimates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bbr3Config {
     /// The undo of a loss recovery episode whose losses all prove spurious. On by default, as in
@@ -153,6 +154,11 @@ pub struct Bbr3Config {
     /// sends the initial window unpaced and starts pacing at the first control update after it,
     /// as mvfst does by default.
     pub pace_initial_window: bool,
+    /// Add extra_acked to max_inflight in Startup too, as the draft does. Off adds it only once
+    /// the pipe is full, as mvfst does by default.
+    pub ack_aggregation_in_startup: bool,
+    /// Which estimates BBR3 uses. Default [`Bbr3Rules::Draft`].
+    pub rules: Bbr3Rules,
 }
 
 impl Default for Bbr3Config {
@@ -163,8 +169,25 @@ impl Default for Bbr3Config {
             inflight_longterm_cap: true,
             short_term_model: true,
             pace_initial_window: true,
+            ack_aggregation_in_startup: true,
+            rules: Bbr3Rules::Draft,
         }
     }
+}
+
+/// Which estimates BBR3 uses: the draft's or, for parity, mvfst's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Bbr3Rules {
+    /// The draft's.
+    #[default]
+    Draft,
+    /// The draft's except for the rules listed, each of which differs from the draft:
+    ///
+    /// - extra_acked is a three-sample windowed maximum (Kathleen Nichols' algorithm) that can
+    ///   forget a smaller sample within the window.
+    /// - max_bw is the same estimate over the current and the previous ProbeBW cycle, so it can
+    ///   forget the previous cycle's maximum.
+    Mvfst,
 }
 
 /// What a controller starts from besides its settings; a controller built for a new path

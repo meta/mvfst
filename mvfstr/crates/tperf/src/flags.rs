@@ -20,6 +20,7 @@ use mvfstr_proto::ConfigError;
 use mvfstr_proto::CongestionControl;
 use mvfstr_proto::LossRecoveryRules;
 use mvfstr_proto::cc::Bbr3Config;
+use mvfstr_proto::cc::Bbr3Rules;
 use mvfstr_proto::recovery::RecoveryConfig;
 use mvfstr_proto::tap;
 
@@ -736,17 +737,27 @@ fn positive<T: FromStr + Default + PartialEq>(value: &str) -> Option<T> {
     value.parse().ok().filter(|number| *number != T::default())
 }
 
-/// Sets the BBR3 switches `value` names, as `<name>=<bool>[,<name>=<bool>...]`, over `switches`.
+/// Sets the BBR3 switches `value` names, as `<name>=<value>[,<name>=<value>...]`, over
+/// `switches`. Each switch takes a boolean, and `rules` takes `draft` or `mvfst`.
 fn parse_bbr3_config(mut switches: Bbr3Config, value: &str) -> Option<Bbr3Config> {
     for pair in value.split(',') {
-        let (name, on) = pair.split_once('=')?;
-        let on = parse_bool(on)?;
+        let (name, value) = pair.split_once('=')?;
+        if name == "rules" {
+            switches.rules = match value {
+                "draft" => Bbr3Rules::Draft,
+                "mvfst" => Bbr3Rules::Mvfst,
+                _ => return None,
+            };
+            continue;
+        }
+        let on = parse_bool(value)?;
         match name {
             "spurious_undo" => switches.spurious_undo = on,
             "startup_loss_exit" => switches.startup_loss_exit = on,
             "inflight_longterm_cap" => switches.inflight_longterm_cap = on,
             "short_term_model" => switches.short_term_model = on,
             "pace_initial_window" => switches.pace_initial_window = on,
+            "ack_aggregation_in_startup" => switches.ack_aggregation_in_startup = on,
             _ => return None,
         }
     }
@@ -1470,6 +1481,52 @@ mod tests {
                 ..Bbr3Config::default()
             }
         );
+    }
+
+    #[test]
+    fn bbr3_config_names_ack_aggregation_in_startup_and_the_rules() {
+        let bbr3 = |value: &str| {
+            parse(&[
+                "--congestion=bbr3",
+                "--pacing",
+                &format!("--bbr3_config={value}"),
+            ])
+            .map(|flags| flags.bbr3)
+        };
+        assert_eq!(
+            bbr3("ack_aggregation_in_startup=false,rules=mvfst"),
+            Ok(Bbr3Config {
+                ack_aggregation_in_startup: false,
+                rules: Bbr3Rules::Mvfst,
+                ..Bbr3Config::default()
+            })
+        );
+        // The last value wins.
+        assert_eq!(
+            bbr3("rules=mvfst,rules=draft,ack_aggregation_in_startup=true"),
+            Ok(Bbr3Config::default())
+        );
+        assert_eq!(
+            bbr3("rules=draft,rules=mvfst").map(|b| b.rules),
+            Ok(Bbr3Rules::Mvfst)
+        );
+        for value in [
+            "rules=",
+            "rules=true",
+            "rules=Mvfst",
+            "rules=rfc",
+            "ack_aggregation_in_startup=mvfst",
+            "ack_aggregation_in_startup=maybe",
+        ] {
+            assert_eq!(
+                bbr3(value),
+                Err(FlagError::BadValue {
+                    flag: "bbr3_config".to_owned(),
+                    value: value.to_owned(),
+                }),
+                "{value}"
+            );
+        }
     }
 
     #[test]

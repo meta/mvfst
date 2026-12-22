@@ -13,6 +13,7 @@ use std::time::Instant;
 use super::*;
 use crate::cc::AckPart;
 use crate::cc::Bbr3Config;
+use crate::cc::Bbr3Rules;
 use crate::cc::Cc;
 use crate::cc::CcConfig;
 use crate::cc::CongestionSignal;
@@ -320,7 +321,7 @@ fn startup_raises_the_pacing_rate_to_2_77_bw_and_never_lowers_it() {
 fn startup_grows_cwnd_by_the_newly_acked_bytes_below_max_inflight_or_the_initial_window() {
     // A BDP of 2,400 bytes at 120 kB/s and 20 ms: max_inflight is the budget of three 2-MSS
     // send quanta, below cwnd, but C.delivered is still below InitialCwnd.
-    let mut sim = Sim::new();
+    let mut sim = Sim::start(extra_acked_once_the_pipe_is_full(), CcStart::default());
     sim.bw = 120_000;
     sim.send(10);
     sim.now += 20 * MS;
@@ -594,10 +595,33 @@ fn an_app_limited_sample_enters_max_bw_only_above_it() {
     assert_eq!(sim.bbr().bw, 900_000);
 }
 
+/// Returns the controller settings with extra_acked left out of max_inflight until the pipe is
+/// full.
+fn extra_acked_once_the_pipe_is_full() -> CcConfig {
+    CcConfig {
+        bbr3: Bbr3Config {
+            ack_aggregation_in_startup: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Returns the controller settings with `rules`.
+fn with_rules(rules: Bbr3Rules) -> CcConfig {
+    CcConfig {
+        bbr3: Bbr3Config {
+            rules,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 #[test]
 fn extra_acked_joins_max_inflight_once_the_pipe_is_full() {
     // A first ACK of 10 packets has all its bytes in excess of bw * interval.
-    let mut sim = Sim::new();
+    let mut sim = Sim::start(extra_acked_once_the_pipe_is_full(), CcStart::default());
     sim.bw = 1_000_000;
     sim.round(10, 20 * MS);
     assert_eq!(sim.bbr().extra_acked, 10 * MSS);
@@ -607,7 +631,7 @@ fn extra_acked_joins_max_inflight_once_the_pipe_is_full() {
     sim.round(1, 20 * MS);
     assert_eq!(sim.bbr().extra_acked, MSS);
     // Once the pipe is full, it joins max_inflight and lasts ten rounds.
-    let mut sim = Sim::new();
+    let mut sim = Sim::start(extra_acked_once_the_pipe_is_full(), CcStart::default());
     sim.to_probe_bw();
     sim.ack(20);
     let extra = sim.bbr().extra_acked;
@@ -653,6 +677,280 @@ fn a_bandwidth_cap_lowers_startups_pacing_rate_from_the_next_ack_and_lifting_it_
     sim.round(1, 10 * MS);
     assert_eq!(sim.bbr().state, State::Startup);
     assert_eq!(sim.rate(), 5_540_000);
+}
+
+#[test]
+fn extra_acked_joins_max_inflight_in_startup() {
+    // A first ACK of 10 packets has all its bytes in excess of bw * interval, and they join
+    // max_inflight, twice the 20,000-byte BDP, in Startup too.
+    for rules in [Bbr3Rules::Draft, Bbr3Rules::Mvfst] {
+        let mut sim = Sim::start(with_rules(rules), CcStart::default());
+        sim.bw = 1_000_000;
+        sim.round(10, 20 * MS);
+        assert_eq!(sim.bbr().state, State::Startup, "{rules:?}");
+        assert_eq!(sim.bbr().extra_acked, 10 * MSS, "{rules:?}");
+        assert_eq!(sim.bbr().max_inflight(), 40_000 + 10 * MSS, "{rules:?}");
+        // Under both rules, Startup's estimate keeps only the current round.
+        sim.round(1, 20 * MS);
+        assert_eq!(sim.bbr().state, State::Startup, "{rules:?}");
+        assert_eq!(sim.bbr().extra_acked, MSS, "{rules:?}");
+        assert_eq!(sim.bbr().max_inflight(), 40_000 + MSS, "{rules:?}");
+    }
+}
+
+#[test]
+fn the_controller_uses_the_extra_acked_estimate_its_rules_select() {
+    // Once the pipe is full, excesses of 100, 80, 40 and 50 datagrams at rounds r, r + 1, r + 9
+    // and r + 10. Both estimates span ten rounds, so at r + 9 both still hold the 100. At r + 10
+    // the draft's maximum still holds the 80, and the three-sample estimate, which never stored
+    // it, holds only the 50.
+    let extra_acked = |rules| {
+        let mut sim = Sim::start(with_rules(rules), CcStart::default());
+        sim.to_probe_bw();
+        let now = sim.now;
+        let bbr = sim.bbr_mut();
+        assert!(bbr.full_bw_reached);
+        // A window that does not cap the excess, and rounds far past those of the earlier samples.
+        bbr.window.cwnd = 1000 * MSS;
+        let r = bbr.round_count + 20;
+        [(100, r), (80, r + 1), (40, r + 9), (50, r + 10)].map(|(datagrams, round)| {
+            // With bw 0 and nothing counted, the interval restarts, so the excess is the ACK's
+            // bytes.
+            bbr.bw = 0;
+            bbr.extra_acked_delivered = 0;
+            bbr.round_count = round;
+            bbr.update_ack_aggregation(datagrams * MSS, now);
+            bbr.extra_acked / MSS
+        })
+    };
+    assert_eq!(extra_acked(Bbr3Rules::Draft), [100, 100, 100, 80]);
+    assert_eq!(extra_acked(Bbr3Rules::Mvfst), [100, 100, 100, 50]);
+}
+
+/// Runs `samples` of (value, time) through a [`WindowedMax`] of `window` and through an
+/// [`ExtraAckedFilter`] of `window + 1` rounds, the same window in rounds, and returns the best of
+/// each after every sample.
+fn windowed_and_exact(window: u64, samples: &[(u64, u64)]) -> (Vec<u64>, Vec<u64>) {
+    let mut windowed = WindowedMax::default();
+    windowed.set_window(window);
+    let mut exact = ExtraAckedFilter::default();
+    samples
+        .iter()
+        .map(|&(value, time)| {
+            windowed.update(value, time);
+            (windowed.best(), exact.update(value, time, window + 1))
+        })
+        .unzip()
+}
+
+#[test]
+fn the_three_sample_estimate_forgets_an_in_window_runner_up_that_the_exact_maximum_keeps() {
+    // The 80 at round 1 was never stored: it came within a quarter window of the best.
+    let (windowed, exact) = windowed_and_exact(9, &[(100, 0), (80, 1), (50, 10)]);
+    assert_eq!(windowed, [100, 100, 50]);
+    assert_eq!(exact, [100, 100, 80]);
+    // The quarter-window refresh stored the 90 at round 3 and the half-window refresh the 70 at
+    // round 8; the 80 at round 4 came between them and was never stored.
+    let samples = [(100, 0), (90, 3), (80, 4), (70, 8), (60, 10), (50, 13)];
+    let (windowed, exact) = windowed_and_exact(9, &samples);
+    assert_eq!(windowed, [100, 100, 100, 100, 90, 70]);
+    assert_eq!(exact, [100, 100, 100, 100, 90, 80]);
+}
+
+/// One update of a [`WindowedMax`]: its window, the sample as (value, time), and the estimates as
+/// (value, time) after it, best first.
+type Step = (u64, (u64, u64), [(u64, u64); 3]);
+
+#[test]
+fn the_windowed_max_follows_each_branch_of_the_three_sample_estimate() {
+    let traces: [(&str, &[Step]); 9] = [
+        // An empty filter resets to the sample.
+        ("an empty filter", &[(9, (30, 4), [(30, 4); 3])]),
+        // A sample equal to the best resets, so the best's time moves: 10 rounds after it the old
+        // best would have expired.
+        (
+            "a tie with the best",
+            &[
+                (9, (100, 0), [(100, 0); 3]),
+                (9, (100, 5), [(100, 5); 3]),
+                (9, (50, 10), [(100, 5), (50, 10), (50, 10)]),
+            ],
+        ),
+        // A sample at or above the second best replaces it and the third.
+        (
+            "a new second",
+            &[
+                (9, (100, 0), [(100, 0); 3]),
+                (9, (60, 3), [(100, 0), (60, 3), (60, 3)]),
+                (9, (80, 4), [(100, 0), (80, 4), (80, 4)]),
+            ],
+        ),
+        // A sample at or above only the third best replaces the third.
+        (
+            "a new third",
+            &[
+                (9, (100, 0), [(100, 0); 3]),
+                (9, (90, 3), [(100, 0), (90, 3), (90, 3)]),
+                (9, (70, 8), [(100, 0), (90, 3), (70, 8)]),
+                (9, (75, 9), [(100, 0), (90, 3), (75, 9)]),
+            ],
+        ),
+        // Once the best is older than the window, the second and third move up and the sample
+        // becomes the third.
+        (
+            "a best that expires",
+            &[
+                (9, (100, 0), [(100, 0); 3]),
+                (9, (80, 3), [(100, 0), (80, 3), (80, 3)]),
+                (9, (70, 8), [(100, 0), (80, 3), (70, 8)]),
+                (9, (60, 10), [(80, 3), (70, 8), (60, 10)]),
+            ],
+        ),
+        // When the second best has expired too, they move up once more.
+        (
+            "a best and second that expire",
+            &[
+                (9, (100, 0), [(100, 0); 3]),
+                (9, (80, 3), [(100, 0), (80, 3), (80, 3)]),
+                (9, (70, 8), [(100, 0), (80, 3), (70, 8)]),
+                (9, (50, 13), [(70, 8), (50, 13), (50, 13)]),
+            ],
+        ),
+        // More than a quarter window after a best that the second equals, the sample becomes the
+        // second and third: not at round 2 of a window of 9, but at round 3.
+        (
+            "the quarter refresh",
+            &[
+                (9, (100, 0), [(100, 0); 3]),
+                (9, (60, 2), [(100, 0); 3]),
+                (9, (60, 3), [(100, 0), (60, 3), (60, 3)]),
+                (9, (40, 10), [(60, 3), (60, 3), (40, 10)]),
+            ],
+        ),
+        // More than half a window after a second that the third equals, the sample becomes the
+        // third: not at 4 rounds after it, but at 5.
+        (
+            "the half refresh",
+            &[
+                (9, (100, 0), [(100, 0); 3]),
+                (9, (90, 3), [(100, 0), (90, 3), (90, 3)]),
+                (9, (70, 7), [(100, 0), (90, 3), (90, 3)]),
+                (9, (70, 8), [(100, 0), (90, 3), (70, 8)]),
+                (9, (50, 13), [(70, 8), (50, 13), (50, 13)]),
+            ],
+        ),
+        // A window of 0 keeps the largest sample of the current round only. Setting the window
+        // keeps the estimates: at a window of 9 the 20 of round 2 is still the best at round 5.
+        (
+            "a window of 0",
+            &[
+                (0, (50, 1), [(50, 1); 3]),
+                (0, (30, 1), [(50, 1); 3]),
+                (0, (70, 1), [(70, 1); 3]),
+                (0, (20, 2), [(20, 2); 3]),
+                (0, (10, 2), [(20, 2); 3]),
+                (9, (15, 5), [(20, 2), (15, 5), (15, 5)]),
+                (0, (10, 6), [(10, 6); 3]),
+            ],
+        ),
+    ];
+    // The first wrong step of each trace.
+    let wrong: Vec<String> = traces
+        .iter()
+        .filter_map(|(name, steps)| {
+            let mut filter = WindowedMax::default();
+            steps
+                .iter()
+                .enumerate()
+                .find_map(|(i, &(window, (value, time), want))| {
+                    filter.set_window(window);
+                    filter.update(value, time);
+                    let (got, best) = (filter.estimates, filter.best());
+                    (got != want || best != want[0].0)
+                        .then(|| format!("{name}, step {i}: {got:?} best {best}, want {want:?}"))
+                })
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn max_bw_filter_bounds_the_three_sample_estimate_at_a_window_of_one() {
+    // Nonzero rates over cycles that stay, advance by one or skip ahead, as ProbeBW's cycles and
+    // idle periods move them. The estimate holds at least the newest sample and only samples of
+    // the current and the previous cycle, so it is never above the two-cycle maximum, and it falls
+    // below it when it forgets that maximum.
+    let mut below = 0;
+    for seed in 1..=8 {
+        let mut rng = crate::testing::TestRng::new(seed);
+        let mut exact = MaxBwFilter::default();
+        let mut windowed = WindowedMax::default();
+        windowed.set_window(1);
+        let mut cycle = 0;
+        for i in 0..2_000 {
+            cycle += match rng.next_u64() % 8 {
+                0..=4 => 0,
+                5 | 6 => 1,
+                _ => 2 + rng.next_u64() % 3,
+            };
+            let bw = 1 + rng.next_u64() % 100;
+            exact.update(bw, cycle);
+            windowed.update(bw, cycle);
+            assert!(
+                (bw..=exact.best()).contains(&windowed.best()),
+                "seed {seed}, update {i}: {bw} at cycle {cycle}, {exact:?}, {windowed:?}"
+            );
+            below += usize::from(windowed.best() < exact.best());
+        }
+    }
+    assert!(
+        below > 0,
+        "the estimate always matched the two-cycle maximum"
+    );
+}
+
+#[test]
+fn the_three_sample_max_bw_estimate_can_forget_the_previous_cycles_maximum() {
+    // Cycle 2's 34 is stored as the third best, under cycle 1's 47. The 20 that follows in the
+    // same cycle comes more than a quarter window (0 cycles) after the second best, which equals
+    // the best, so it replaces the second and third. Once cycle 3 ages out cycle 1, the estimate
+    // holds the 20, where the two-slot maximum of cycles 2 and 3 is 34.
+    let samples = [(63, 0), (47, 1), (34, 2), (20, 2), (6, 3)];
+    let mut exact = MaxBwFilter::default();
+    let mut windowed = WindowedMax::default();
+    windowed.set_window(1);
+    let bests: Vec<(u64, u64)> = samples
+        .iter()
+        .map(|&(bw, cycle)| {
+            exact.update(bw, cycle);
+            windowed.update(bw, cycle);
+            (exact.best(), windowed.best())
+        })
+        .collect();
+    assert_eq!(bests, [(63, 63), (63, 63), (47, 47), (47, 47), (34, 20)]);
+    // The controller's max_bw: the two-slot filter by default, and the estimate under mvfst's
+    // rules.
+    let max_bw = |rules| {
+        let mut sim = Sim::start(with_rules(rules), CcStart::default());
+        let bbr = sim.bbr_mut();
+        for (bw, cycle) in samples {
+            bbr.cycle_count = cycle;
+            let rs = RateSample {
+                prior_delivered: 0,
+                delivered: MSS,
+                interval: MS,
+                delivery_rate: bw * 1000,
+                is_app_limited: false,
+                tx_in_flight: MSS,
+                lost: 0,
+                total_sent: MSS,
+            };
+            bbr.update_max_bw(Some(&rs), MSS);
+        }
+        bbr.max_bw()
+    };
+    assert_eq!(max_bw(Bbr3Rules::Draft), 34_000);
+    assert_eq!(max_bw(Bbr3Rules::Mvfst), 20_000);
 }
 
 #[test]

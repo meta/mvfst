@@ -24,6 +24,7 @@ use std::time::Instant;
 use super::AckOrLoss;
 use super::AckPart;
 use super::Bbr3Config;
+use super::Bbr3Rules;
 use super::CcStart;
 use super::SentEvent;
 use super::Window;
@@ -218,6 +219,119 @@ impl ExtraAckedFilter {
     }
 }
 
+/// The largest value over a window as a three-sample estimate, Kathleen Nichols' algorithm, which
+/// can forget a smaller sample within the window.
+#[derive(Clone, Copy, Debug, Default)]
+struct WindowedMax {
+    /// The age past which an estimate expires, in the unit of the samples' times.
+    window: u64,
+    /// (value, time) of the best, second and third estimates.
+    estimates: [(u64, u64); 3],
+}
+
+impl WindowedMax {
+    /// Sets the window; the estimates stay.
+    fn set_window(&mut self, window: u64) {
+        self.window = window;
+    }
+
+    /// Adds `value` at `time`, which never goes back.
+    fn update(&mut self, value: u64, time: u64) {
+        let sample = (value, time);
+        let window = self.window;
+        let age = |(_, at): (u64, u64)| time.saturating_sub(at);
+        let e = &mut self.estimates;
+        // An empty filter's best of 0 is at most any sample, so it resets too.
+        if value >= e[0].0 || age(e[2]) > window {
+            *e = [sample; 3];
+            return;
+        }
+        if value >= e[1].0 {
+            e[1] = sample;
+            e[2] = sample;
+        } else if value >= e[2].0 {
+            e[2] = sample;
+        }
+        if age(e[0]) > window {
+            // The best has expired: the second and third move up, and if the new best has expired
+            // too, they move up once more.
+            e[0] = e[1];
+            e[1] = e[2];
+            e[2] = sample;
+            if age(e[0]) > window {
+                e[0] = e[1];
+                e[1] = e[2];
+            }
+            return;
+        }
+        // A quarter window without a better sample takes the second best from the second quarter,
+        // and half a window the third best from the second half.
+        if e[1].0 == e[0].0 && age(e[1]) > window >> 2 {
+            e[1] = sample;
+            e[2] = sample;
+            return;
+        }
+        if e[2].0 == e[1].0 && age(e[2]) > window >> 1 {
+            e[2] = sample;
+        }
+    }
+
+    fn best(&self) -> u64 {
+        self.estimates[0].0
+    }
+}
+
+/// BBR.max_bw's estimator: the draft's two-cycle maximum, or the three-sample estimate over the
+/// same two cycles.
+#[derive(Clone, Copy, Debug)]
+enum MaxBwEstimator {
+    Exact(MaxBwFilter),
+    Windowed(WindowedMax),
+}
+
+impl MaxBwEstimator {
+    fn new(rules: Bbr3Rules) -> Self {
+        match rules {
+            Bbr3Rules::Draft => Self::Exact(MaxBwFilter::default()),
+            // The window counts the cycles before the current one.
+            Bbr3Rules::Mvfst => Self::Windowed(WindowedMax {
+                window: 1,
+                ..WindowedMax::default()
+            }),
+        }
+    }
+
+    fn update(&mut self, bw: u64, cycle: u64) {
+        match self {
+            Self::Exact(filter) => filter.update(bw, cycle),
+            Self::Windowed(filter) => filter.update(bw, cycle),
+        }
+    }
+
+    fn best(&self) -> u64 {
+        match self {
+            Self::Exact(filter) => filter.best(),
+            Self::Windowed(filter) => filter.best(),
+        }
+    }
+}
+
+/// BBR.extra_acked's estimator: the draft's windowed maximum, or the three-sample estimate.
+#[derive(Clone, Copy, Debug)]
+enum ExtraAckedEstimator {
+    Exact(ExtraAckedFilter),
+    Windowed(WindowedMax),
+}
+
+impl ExtraAckedEstimator {
+    fn new(rules: Bbr3Rules) -> Self {
+        match rules {
+            Bbr3Rules::Draft => Self::Exact(ExtraAckedFilter::default()),
+            Bbr3Rules::Mvfst => Self::Windowed(WindowedMax::default()),
+        }
+    }
+}
+
 /// The states of the BBR state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum State {
@@ -246,7 +360,7 @@ pub struct Bbr3 {
     pacing_gain: u64,
     /// C.cwnd_gain in hundredths.
     cwnd_gain: u64,
-    max_bw: MaxBwFilter,
+    max_bw: MaxBwEstimator,
     /// BBR.cycle_count, which ages max_bw.
     cycle_count: u64,
     /// BBR.bw in bytes per second.
@@ -306,7 +420,7 @@ pub struct Bbr3 {
     pacer_refresh: bool,
     /// BBR.extra_acked.
     extra_acked: u64,
-    extra_acked_filter: ExtraAckedFilter,
+    extra_acked_filter: ExtraAckedEstimator,
     extra_acked_interval_start: Option<Instant>,
     extra_acked_delivered: u64,
     prior_cwnd: u64,
@@ -340,7 +454,7 @@ impl Bbr3 {
             state: State::Startup,
             pacing_gain: STARTUP_PACING_GAIN,
             cwnd_gain: DEFAULT_CWND_GAIN,
-            max_bw: MaxBwFilter::default(),
+            max_bw: MaxBwEstimator::new(config.rules),
             cycle_count: 0,
             bw: 0,
             bw_cap: u64::MAX,
@@ -378,7 +492,7 @@ impl Bbr3 {
             pacing_ready: false,
             pacer_refresh: false,
             extra_acked: 0,
-            extra_acked_filter: ExtraAckedFilter::default(),
+            extra_acked_filter: ExtraAckedEstimator::new(config.rules),
             extra_acked_interval_start: None,
             extra_acked_delivered: 0,
             prior_cwnd: 0,
@@ -785,12 +899,26 @@ impl Bbr3 {
         }
         self.extra_acked_delivered += newly_acked;
         let extra = (self.extra_acked_delivered - expected).min(self.window.cwnd);
-        let len = if self.full_bw_reached {
-            EXTRA_ACKED_ROUNDS
-        } else {
-            1
+        self.extra_acked = match &mut self.extra_acked_filter {
+            ExtraAckedEstimator::Exact(filter) => {
+                let len = if self.full_bw_reached {
+                    EXTRA_ACKED_ROUNDS
+                } else {
+                    1
+                };
+                filter.update(extra, self.round_count, len)
+            }
+            ExtraAckedEstimator::Windowed(filter) => {
+                // This window counts the rounds before the current one.
+                filter.set_window(if self.full_bw_reached {
+                    EXTRA_ACKED_ROUNDS - 1
+                } else {
+                    0
+                });
+                filter.update(extra, self.round_count);
+                filter.best()
+            }
         };
-        self.extra_acked = self.extra_acked_filter.update(extra, self.round_count, len);
     }
 
     /// Counts rounds without bandwidth growth, the draft's CheckFullBWReached().
@@ -1332,11 +1460,11 @@ impl Bbr3 {
         self.quantization_budget(self.bdp_multiple(bw, hundredths))
     }
 
-    /// Returns max_inflight, the draft's UpdateMaxInflight(). As in mvfst, extra_acked joins only
-    /// once the pipe is full.
+    /// Returns max_inflight, the draft's UpdateMaxInflight(). As the draft does, extra_acked joins
+    /// in every state, unless configured to wait until the pipe is full.
     fn max_inflight(&self) -> u64 {
         let mut inflight_cap = self.bdp_multiple(self.bw, self.cwnd_gain);
-        if self.full_bw_reached {
+        if self.full_bw_reached || self.config.ack_aggregation_in_startup {
             inflight_cap += self.extra_acked;
         }
         self.quantization_budget(inflight_cap)
@@ -1388,6 +1516,12 @@ impl Bbr3 {
     #[cfg(test)]
     pub(crate) fn config(&self) -> Bbr3Config {
         self.config
+    }
+
+    /// Returns BBR.max_bw in bytes per second.
+    #[cfg(test)]
+    pub(crate) fn max_bw(&self) -> u64 {
+        self.max_bw.best()
     }
 
     /// Bounds cwnd again after a datagram size change, which may have left it below MinPipeCwnd

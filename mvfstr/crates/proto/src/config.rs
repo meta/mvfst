@@ -2218,6 +2218,7 @@ mod tests {
     use rustls::sign::CertifiedKey;
 
     use super::*;
+    use crate::cc::Bbr3Rules;
 
     fn out_of_range(field: &'static str) -> ConfigError {
         ConfigError::OutOfRange { field }
@@ -2916,12 +2917,16 @@ mod tests {
         assert!(switches.inflight_longterm_cap, "{switches:?}");
         assert!(switches.short_term_model, "{switches:?}");
         assert!(switches.pace_initial_window, "{switches:?}");
+        assert!(switches.ack_aggregation_in_startup, "{switches:?}");
+        assert_eq!(switches.rules, Bbr3Rules::Draft);
         let off = Bbr3Config {
             spurious_undo: false,
             startup_loss_exit: false,
             inflight_longterm_cap: false,
             short_term_model: false,
             pace_initial_window: false,
+            ack_aggregation_in_startup: false,
+            rules: Bbr3Rules::Mvfst,
         };
         let config = TransportConfig::builder().bbr3(off).build().unwrap();
         assert_eq!(config.bbr3(), off);

@@ -36,6 +36,7 @@ use super::tests::limits;
 use super::tests::open_own;
 use super::tests::server_addr;
 use super::tests::start;
+use crate::AckPolicy;
 use crate::AppCode;
 use crate::CongestionControl;
 use crate::CreditDue;
@@ -2195,6 +2196,81 @@ fn bbr3_fills_a_fixed_rate_link_within_a_few_round_trips_and_keeps_its_queue_sma
     assert!(
         average * 4 < u128::from(BDP),
         "an average queue of {average} bytes"
+    );
+}
+
+/// Runs a paced BBR3 client with `bbr3`'s switches over a 10 Mbit/s link of 40 ms round trip and
+/// an unbounded buffer, to a server that acknowledges only every 60 ms, until Startup ends. Returns
+/// the largest cwnd in Startup and max_bw when Startup ended.
+fn bbr3_startup_through_aggregated_acks(bbr3: Bbr3Config) -> (u64, u64) {
+    let client = config(|c| {
+        c.congestion_control(CongestionControl::Bbr3)
+            .pacing(true)
+            .bbr3(bbr3)
+    });
+    // The ACK timer is max_ack_delay less 1 ms, and the thresholds are never reached.
+    let server = config(|c| {
+        c.max_data(1 << 40)
+            .max_stream_data_uni(1 << 30)
+            .ack_policy(AckPolicy {
+                before_init: u16::MAX,
+                after_init: u16::MAX,
+                max_ack_delay: Duration::from_millis(61),
+                rtt_timer: false,
+                ..AckPolicy::default()
+            })
+    });
+    let mut config = Setup {
+        client_transport: client,
+        server_transport: server,
+        ..Setup::default()
+    }
+    .pair();
+    config.to_server.rate = Some(1_250_000);
+    config.to_server.delay = Duration::from_millis(20);
+    config.to_client.delay = Duration::from_millis(20);
+    let (_, mut pair) = handshake(config);
+    let start = pair.now;
+    let mut bulk = Bulk::start(&mut pair, 16 << 20);
+    let (mut largest, mut max_bw) = (0, None);
+    while max_bw.is_none() && pair.now < start + Duration::from_secs(10) {
+        let until = pair.now + Duration::from_millis(10);
+        bulk.run_with(&mut pair, until, |pair| {
+            let cc = &pair.client.conn().cc;
+            if cc.bbr3().state() == State::Startup {
+                largest = largest.max(cc.cwnd());
+            } else {
+                max_bw.get_or_insert(cc.bbr3().max_bw());
+            }
+        });
+    }
+    (largest, max_bw.expect("Startup ends within 10 s"))
+}
+
+#[test]
+fn bbr3_reaches_the_link_rate_in_startup_through_ack_aggregation() {
+    // With ACKs 60 ms apart on a 40 ms path, a sender needs more than twice the 50,000-byte BDP in
+    // flight to keep the link busy. extra_acked in Startup's max_inflight gives it that, so max_bw
+    // reaches the link rate before Startup ends.
+    const RATE: u64 = 1_250_000;
+    const BDP: u64 = RATE * 40 / 1000;
+    let (largest, max_bw) = bbr3_startup_through_aggregated_acks(Bbr3Config::default());
+    assert!(
+        largest > 2 * BDP,
+        "the largest Startup cwnd is {largest} bytes"
+    );
+    assert!(
+        max_bw * 100 >= RATE * 95,
+        "max_bw {max_bw} bytes per second"
+    );
+    // With extra_acked left out until the pipe is full, Startup's cwnd stays smaller.
+    let (without, _) = bbr3_startup_through_aggregated_acks(Bbr3Config {
+        ack_aggregation_in_startup: false,
+        ..Bbr3Config::default()
+    });
+    assert!(
+        without < largest,
+        "the largest Startup cwnd is {without} bytes without extra_acked and {largest} with it"
     );
 }
 

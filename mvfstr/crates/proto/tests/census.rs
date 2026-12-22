@@ -694,9 +694,9 @@ const BURST_CREDIT: u64 = 4 << 20;
 /// and the 256 entries that its emptied record and frame rings keep (14,336 bytes) in place of an
 /// idle server's smaller rings.
 const BURST_SERVER_CUBIC: usize = 20_994;
-/// The same with BBR3, plus its controller (920 bytes) and the 256 entries that its emptied send
+/// The same with BBR3, plus its controller (968 bytes) and the 256 entries that its emptied send
 /// snapshot ring and lost sample buffer keep (20,480 bytes).
-const BURST_SERVER_BBR3: usize = 42_394;
+const BURST_SERVER_BBR3: usize = 42_442;
 
 /// Runs (e) with `cc`, paced if it is BBR3, as BBR3 needs: on a pair connected as for (a), the
 /// server sends [`BURST`] bytes and the FIN on a unidirectional stream, the client reads them, and
