@@ -673,7 +673,7 @@ Optional<StreamOnlyPacket> FrameScheduler::writeStreamOnlyPacket(
     spaceLeft = remainingBytes - cipherOverhead -
         static_cast<uint32_t>(writer.getBytesWritten());
   }
-  const uint32_t bodyStart = static_cast<uint32_t>(writer.getBytesWritten());
+  const auto bodyStart = static_cast<uint32_t>(writer.getBytesWritten());
   const uint32_t frameSpace =
       spaceLeft > unwritableSpace ? spaceLeft - unwritableSpace : 0;
   const auto minBodySize = minPacketBodySize(packetNumEncoding->length);
