@@ -109,12 +109,14 @@ pub use connection::ConnCounters;
 pub use connection::ConnIds;
 pub use connection::ConnStats;
 pub use connection::Connection;
+pub use connection::DueTimers;
 pub use connection::PullReady;
 pub use connection::RawTransportParams;
 pub use connection::RawTransportParamsIter;
 pub use connection::Readiness;
 pub use connection::ResetCodes;
 pub use connection::ThrottleBucket;
+pub use connection::TimerKind;
 pub use connection::TlsDeliverError;
 #[cfg(feature = "rustls")]
 pub use connection::TlsInfo;

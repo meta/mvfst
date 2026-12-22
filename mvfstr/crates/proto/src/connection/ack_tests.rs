@@ -23,12 +23,15 @@ use super::tests::handshake;
 use super::tests::limits;
 use super::tests::open_own_one_rtt;
 use crate::AckPolicy;
+use crate::DropReason;
 use crate::Ecn;
 use crate::InlineSealer;
 use crate::RxDatagram;
 use crate::RxMeta;
 use crate::RxTime;
 use crate::TransportConfig;
+use crate::TxReport;
+use crate::TxSeqRange;
 use crate::receive::times_taken;
 use crate::recovery::Space;
 use crate::testing::Pair;
@@ -351,4 +354,84 @@ fn a_delayed_ack_falls_due_the_ack_timer_after_the_first_ack_eliciting_packet_ar
     rx.now += 2 * MS;
     rx.receive_arrived(rx.next_pn..=rx.next_pn, arrived);
     assert_eq!(rx.ack_deadline(), Some(arrived + 5 * MS));
+}
+
+/// Returns the server's datagrams of only an ACK frame since the last call, by what made the ACK
+/// due: at once, the threshold, the timer, and another reason.
+fn ack_only_by_trigger(rx: &mut Receiver) -> [u32; 4] {
+    let counters = rx.pair.server.conn_mut().take_counters();
+    [
+        counters.ack_only_immediate,
+        counters.ack_only_threshold,
+        counters.ack_only_timer,
+        counters.ack_only_other,
+    ]
+}
+
+#[test]
+fn an_ack_sent_alone_for_a_packet_after_a_gap_counts_as_due_at_once() {
+    let mut rx = Receiver::new(AckPolicy::default(), 10 * MS);
+    rx.receive(rx.next_pn..=rx.next_pn);
+    rx.acknowledge();
+    ack_only_by_trigger(&mut rx);
+    // One packet number is never received.
+    rx.next_pn += 1;
+    rx.receive(rx.next_pn..=rx.next_pn);
+    assert!(
+        rx.acks_now(),
+        "a packet after a gap is acknowledged at once"
+    );
+    assert_eq!(ack_only_by_trigger(&mut rx), [1, 0, 0, 0]);
+}
+
+#[test]
+fn an_ack_sent_alone_for_ten_ack_eliciting_packets_counts_as_due_at_the_threshold() {
+    let mut rx = Receiver::new(AckPolicy::default(), 10 * MS);
+    rx.receive(rx.next_pn..=rx.next_pn);
+    rx.acknowledge();
+    ack_only_by_trigger(&mut rx);
+    rx.receive(rx.next_pn..=rx.next_pn + 9);
+    assert!(rx.acks_now(), "ten packets make an ACK due");
+    assert_eq!(ack_only_by_trigger(&mut rx), [0, 1, 0, 0]);
+}
+
+#[test]
+fn an_ack_sent_alone_at_its_ack_timer_counts_as_due_at_the_timer() {
+    let mut rx = Receiver::new(AckPolicy::default(), 10 * MS);
+    ack_only_by_trigger(&mut rx);
+    rx.receive(rx.next_pn..=rx.next_pn);
+    assert!(!rx.acks_now(), "one packet leaves the ACK to the timer");
+    rx.acknowledge();
+    assert_eq!(ack_only_by_trigger(&mut rx), [0, 0, 1, 0]);
+}
+
+#[test]
+fn an_ack_sent_again_after_its_datagram_was_dropped_counts_as_due_for_another_reason() {
+    let mut rx = Receiver::new(AckPolicy::default(), 10 * MS);
+    rx.receive(rx.next_pn..=rx.next_pn);
+    rx.acknowledge();
+    ack_only_by_trigger(&mut rx);
+    rx.next_pn += 1;
+    rx.receive(rx.next_pn..=rx.next_pn);
+    let tx = rx.pair.server.conn().tx_seq;
+    assert!(
+        rx.acks_now(),
+        "a packet after a gap is acknowledged at once"
+    );
+    assert_eq!(ack_only_by_trigger(&mut rx), [1, 0, 0, 0]);
+    // The backend reports that the datagram never left, so the ACK goes again.
+    let now = rx.now;
+    rx.pair.server.conn_mut().on_tx_report(
+        now,
+        TxReport::Dropped {
+            tx: TxSeqRange {
+                start: tx,
+                end: tx + 1,
+            },
+            reason: DropReason::LocalQueue,
+        },
+        None,
+    );
+    assert!(rx.acks_now(), "the dropped ACK is sent again");
+    assert_eq!(ack_only_by_trigger(&mut rx), [0, 0, 0, 1]);
 }

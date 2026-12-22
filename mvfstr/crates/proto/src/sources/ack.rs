@@ -28,6 +28,7 @@ use crate::receive::RxTime;
 use crate::recovery::AckDue;
 use crate::recovery::ReceivedPackets;
 use crate::recovery::Space;
+use crate::recovery::received::AckTrigger;
 use crate::recovery::sent::SentFrame;
 use crate::transmit::admission::Class;
 
@@ -37,6 +38,8 @@ pub(crate) struct AckSource {
     received: ReceivedPackets,
     /// The decision of the last receive batch, or of an ACK deadline since.
     due: AckDue,
+    /// What made `due` [`AckDue::Now`], while it is.
+    trigger: AckTrigger,
     /// Whether an ACK is due again because a packet that carried one was dropped before it left.
     rearmed: bool,
     #[cfg(test)]
@@ -58,6 +61,7 @@ impl AckSource {
         Self {
             received: ReceivedPackets::new(space, max_ranges),
             due: AckDue::None,
+            trigger: AckTrigger::Other,
             rearmed: false,
             #[cfg(test)]
             log: AckLog::default(),
@@ -93,7 +97,7 @@ impl AckSource {
 
     /// Makes the ACK decision at the end of a receive batch.
     pub(crate) fn decide(&mut self, now: Instant, policy: &AckPolicy, delay: Duration) {
-        self.due = self.received.ack_due(now, policy, delay);
+        (self.due, self.trigger) = self.received.ack_due_by(now, policy, delay);
     }
 
     /// Returns when a delayed ACK becomes due, if one is waiting.
@@ -110,6 +114,16 @@ impl AckSource {
             && at <= now
         {
             self.due = AckDue::Now;
+            self.trigger = AckTrigger::Timer;
+        }
+    }
+
+    /// Returns what made the ACK this source sends due: the trigger of a due decision, and
+    /// [`AckTrigger::Other`] for an ACK sent again after a drop or one sent while not due.
+    pub(crate) fn trigger(&self) -> AckTrigger {
+        match self.due {
+            AckDue::Now => self.trigger,
+            AckDue::None | AckDue::Piggyback | AckDue::At(_) => AckTrigger::Other,
         }
     }
 

@@ -1082,12 +1082,65 @@ impl<P: Prioritizer> Connection<P> {
             .map(|(at, _)| at)
     }
 
+    /// Returns which kinds of timer [`on_deadline`](Self::on_deadline) would run at `now`, from
+    /// the timers [`next_deadline`](Self::next_deadline) reads, read once: a timer is due when
+    /// `now` has reached it. One is due exactly when `next_deadline` has passed; the loss detection
+    /// timer is due exactly when [`loss_deadline`](Self::loss_deadline) has, and the others exactly
+    /// when [`next_deadline_except_loss`](Self::next_deadline_except_loss) has. The earliest due is
+    /// the one at `next_deadline`.
+    pub fn due_timers(&self, now: Instant) -> DueTimers {
+        let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
+        let timers = match self.state {
+            State::Closing { deadline, .. } | State::Draining { deadline } => {
+                DueTimers::at(now, None, None, Some(deadline))
+            }
+            State::Drained => DueTimers::default(),
+            State::Open => {
+                let loss = self
+                    .recovery
+                    .loss_detection_timer(self.amplification_blocked())
+                    .map(|(at, _)| at);
+                let mut ack = None;
+                for space in &self.sources.ack {
+                    ack = earliest(ack, space.deadline());
+                }
+                let mut other = None;
+                for at in [
+                    self.idle_deadline(),
+                    self.key_phases.as_ref().and_then(KeyPhases::discard_at),
+                    self.early.as_ref().and_then(|early| early.discard_at),
+                    self.path_deadline(),
+                    self.keepalive_deadline(),
+                ] {
+                    other = earliest(other, at);
+                }
+                DueTimers::at(now, loss, ack, other)
+            }
+        };
+        debug_assert_eq!(
+            (
+                timers.any(),
+                timers.loss,
+                timers.ack || timers.other,
+                timers.earliest == Some(TimerKind::Loss)
+            ),
+            (
+                due(self.next_deadline()),
+                due(self.loss_deadline()),
+                due(self.next_deadline_except_loss()),
+                due(self.next_deadline()) && self.loss_deadline() == self.next_deadline()
+            ),
+            "the due timers differ from the deadlines at {now:?}"
+        );
+        timers
+    }
+
     /// Runs every timer due at `now`:
     /// [`on_deadline_except_loss`](Self::on_deadline_except_loss), then
-    /// [`on_loss_deadline`](Self::on_loss_deadline).
-    pub fn on_deadline(&mut self, now: Instant, tap: Option<&mut TapBuf>) {
+    /// [`on_loss_deadline`](Self::on_loss_deadline). Returns what the loss step returns.
+    pub fn on_deadline(&mut self, now: Instant, tap: Option<&mut TapBuf>) -> bool {
         self.on_deadline_except_loss(now);
-        self.on_loss_deadline(now, tap);
+        self.on_loss_deadline(now, tap)
     }
 
     /// Runs every timer due at `now` but the loss detection timer, which a caller may then run
@@ -1144,11 +1197,13 @@ impl<P: Prioritizer> Connection<P> {
 
     /// Runs the loss detection timer if it is due at `now` (RFC 9002) and the connection is open:
     /// declares the packets past the time threshold lost, or makes probes due. The timer is read
-    /// again here, so an acknowledgment processed since it came due cancels or moves it.
-    pub fn on_loss_deadline(&mut self, now: Instant, tap: Option<&mut TapBuf>) {
+    /// again here, so an acknowledgment processed since it came due cancels or moves it. Returns
+    /// whether it declared losses or made probes due, which includes probes due when the limit
+    /// on probe timeouts then closes the connection.
+    pub fn on_loss_deadline(&mut self, now: Instant, tap: Option<&mut TapBuf>) -> bool {
         self.now = self.now.max(now);
         if self.state != State::Open {
-            return;
+            return false;
         }
         let amplification_blocked = self.amplification_blocked();
         let tap = self.tap.acks(tap);
@@ -1228,9 +1283,10 @@ impl<P: Prioritizer> Connection<P> {
                 initiator: Initiator::PtoLimit,
             });
             self.drained();
-            return;
+            return true;
         }
         self.refresh_pacing_rate();
+        !matches!(outcome, TimeoutOutcome::None)
     }
 
     /// Opens a stream in direction `dir` at place `order` in the wire order.
@@ -2789,6 +2845,71 @@ impl StatsCounts {
     }
 }
 
+/// The kinds of timer due at a time, from [`Connection::due_timers`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DueTimers {
+    /// The loss detection timer: a loss time or a probe timeout.
+    pub loss: bool,
+    /// The ACK timer of a packet number space.
+    pub ack: bool,
+    /// Another transport timer: the idle timeout, the keepalive, path validation, the discard of
+    /// old or early keys, or the end of the closing or draining period.
+    pub other: bool,
+    /// The kind of the earliest timer due, a tie going to the loss detection timer and then to
+    /// an ACK timer; `None` when none is due.
+    pub earliest: Option<TimerKind>,
+}
+
+impl DueTimers {
+    /// Returns whether any timer is due.
+    pub fn any(&self) -> bool {
+        self.loss || self.ack || self.other
+    }
+
+    /// Returns the timers due at `now` of the loss detection timer at `loss`, the earliest ACK
+    /// timer at `ack` and the earliest other timer at `other`.
+    fn at(
+        now: Instant,
+        loss: Option<Instant>,
+        ack: Option<Instant>,
+        other: Option<Instant>,
+    ) -> Self {
+        let mut timers = Self::default();
+        let mut first = None;
+        for (kind, at) in [
+            (TimerKind::Loss, loss),
+            (TimerKind::Ack, ack),
+            (TimerKind::Other, other),
+        ] {
+            let Some(at) = at.filter(|&at| at <= now) else {
+                continue;
+            };
+            match kind {
+                TimerKind::Loss => timers.loss = true,
+                TimerKind::Ack => timers.ack = true,
+                TimerKind::Other => timers.other = true,
+            }
+            if first.is_none_or(|first| at < first) {
+                first = Some(at);
+                timers.earliest = Some(kind);
+            }
+        }
+        timers
+    }
+}
+
+/// A kind of transport timer, as [`DueTimers::earliest`] names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerKind {
+    /// The loss detection timer.
+    Loss,
+    /// The ACK timer of a packet number space.
+    Ack,
+    /// Any other transport timer.
+    Other,
+}
+
 /// The events a connection counted since its last [`Connection::take_counters`], for the QUIC
 /// stats of mvfst: a field that feeds an mvfst stat names it. The fields described as not counted
 /// stay zero.
@@ -2911,6 +3032,23 @@ pub struct ConnCounters {
     pub datagram_send_dropped: u32,
     /// Received datagrams dropped unread from a full receive queue (`datagram_read_dropped`).
     pub datagram_recv_dropped: u32,
+    /// Full scans of every space and source for the start of a datagram.
+    pub full_scans: u32,
+    /// Datagrams sent with only an ACK frame, besides PADDING, whose ACK was due at once: an
+    /// Initial or Handshake packet, a CE mark, or a packet out of order or after a gap.
+    pub ack_only_immediate: u32,
+    /// Those whose ACK was due because enough ack-eliciting packets had arrived.
+    pub ack_only_threshold: u32,
+    /// Those whose ACK was due because its ACK timer had passed.
+    pub ack_only_timer: u32,
+    /// Those whose ACK was due for another reason, as an ACK sent again because the packet
+    /// carrying it was dropped before it left.
+    pub ack_only_other: u32,
+    /// Probe packets that carried only a PING, because no packet in flight had frames left to
+    /// send.
+    pub ping_only_probes: u32,
+    /// Received 1-RTT packets whose frames were only ACK and PADDING.
+    pub ack_only_received: u32,
 }
 
 /// Counts by application error code: up to [`CAPACITY`](Self::CAPACITY) codes in the order they

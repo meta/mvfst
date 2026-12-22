@@ -83,6 +83,7 @@ use mvfstr_proto::Stop;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
 use mvfstr_proto::TapBuf;
+use mvfstr_proto::TimerKind;
 use mvfstr_proto::TlsConnId;
 use mvfstr_proto::TlsHost;
 use mvfstr_proto::TlsPoll;
@@ -131,6 +132,11 @@ use crate::slab::Slab;
 use crate::stats::CloseCode;
 use crate::stats::Collector;
 use crate::stats::ConnMarks;
+use crate::stats::DeadlineMove;
+use crate::stats::DeadlineServe;
+use crate::stats::EventCounts;
+use crate::stats::LossStepCount;
+use crate::stats::Queued;
 use crate::stats::StatsDelta;
 use crate::steer::Member;
 use crate::steer::Steer;
@@ -374,6 +380,8 @@ pub(crate) struct Core<A: QuicApplication, B: Backend> {
     recv_batch_calls: Cell<u64>,
     receive_passes: Cell<u64>,
     deadline_rearms: Cell<u64>,
+    /// The QUIC stats' counts of work per event, which each take moves into the stats.
+    events: EventCounts,
     server_rx_batches: Cell<u64>,
     server_rx_datagrams: Cell<u64>,
     server_rx_probes: Cell<u64>,
@@ -723,11 +731,15 @@ struct Entry<S, B> {
     /// A receive, or one of the connection's own timers that ran, queued the pending transmit
     /// attempt.
     rx_or_timer: bool,
+    /// What queued the pending transmit attempt, for the stats.
+    tx_queued: Queued,
     /// The generation of the connection's transmit slot. A pacing serve bumps it, and a slot pushed
     /// with an older one is stale.
     slot_generation: u32,
     /// Queued for an application phase.
     app_queued: bool,
+    /// What queued the pending application visit, for the stats.
+    app_queued_by: Queued,
     /// `poll_session` is due.
     app_due: bool,
     /// `on_quiesce` is due.
@@ -1317,6 +1329,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             recv_batch_calls: Cell::new(0),
             receive_passes: Cell::new(0),
             deadline_rearms: Cell::new(0),
+            events: EventCounts::default(),
             server_rx_batches: Cell::new(0),
             server_rx_datagrams: Cell::new(0),
             server_rx_probes: Cell::new(0),
@@ -1744,6 +1757,35 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         self.shared.wake_task();
     }
 
+    /// Moves the deadline timer of the connection in slot `index` to `at` without looking at its
+    /// deadlines, as a timer left behind by a deadline that moved later is, and wakes the driver.
+    #[cfg(test)]
+    pub(crate) fn arm_deadline_at(&self, index: u32, at: Instant) {
+        let key = self.slab.borrow().key_at(index);
+        if let Some(key) = key {
+            self.with_entry(key, "test", |entry| {
+                self.sched.borrow_mut().timers.set(
+                    Kind::Deadline,
+                    key.index,
+                    entry.deadline,
+                    Some(at),
+                );
+                entry.deadline = Some(at);
+            });
+        }
+        self.shared.wake_task();
+    }
+
+    /// Resyncs the deadline timer of the connection in slot `index` at once, as a flush of the
+    /// resync list does.
+    #[cfg(test)]
+    pub(crate) fn resync_at(&self, index: u32) {
+        let key = self.slab.borrow().key_at(index);
+        if let Some(key) = key {
+            self.with_entry(key, "test", |entry| self.resync(key, entry));
+        }
+    }
+
     /// Wakes the driver without giving it any work, as a timer that fires with nothing due does.
     #[cfg(test)]
     pub(crate) fn wake_idle(&self) {
@@ -1966,6 +2008,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         );
         stats.fold_chain(self.chained_out.get(), self.chain_dropped.get());
         stats.fold_contained_panics(self.contained_panics.get());
+        stats.fold_events(&self.events);
     }
 
     /// Returns the QUIC stats, for the driver's handles.
@@ -2354,6 +2397,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     self.rx_owed.set(false);
                     self.bracket::<METERED>(MeteredPhase::Receive, || {
                         self.receive(cx);
+                        if self.stopped.get() && self.receive_left() {
+                            self.events.receive_cut_short();
+                        }
                         self.serve_held(now);
                     });
                 }
@@ -2871,24 +2917,42 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             if late {
                 entry.loss = LossStep::Free;
             }
-            if let Some(at) = entry.session_deadline.filter(|&at| at <= now) {
+            let session = entry.session_deadline.filter(|&at| at <= now);
+            if let Some(at) = session {
                 entry.served_deadline = Some(at);
                 entry.app_due = true;
                 self.queue_app(key, entry);
             }
-            if entry.conn.next_deadline().is_some_and(|at| at <= now) {
-                if !late && entry.conn.loss_deadline().is_some_and(|at| at <= now) {
-                    entry.rx_or_timer |= entry
-                        .conn
-                        .next_deadline_except_loss()
-                        .is_some_and(|at| at <= now);
+            let due = entry.conn.due_timers(now);
+            let kind = match due.earliest {
+                _ if late => DeadlineServe::LateLoss,
+                Some(TimerKind::Loss) => DeadlineServe::Loss,
+                Some(TimerKind::Ack) => DeadlineServe::Ack,
+                Some(TimerKind::Other) => DeadlineServe::Transport,
+                None if session.is_some() => DeadlineServe::Session,
+                None => DeadlineServe::Stale,
+            };
+            self.events.deadline_served(kind);
+            if due.any() {
+                let by = if !late && due.loss {
+                    let others = due.ack || due.other;
+                    entry.rx_or_timer |= others;
                     entry.conn.on_deadline_except_loss(now);
                     self.hold_loss(key, entry);
+                    if others {
+                        Queued::Timer
+                    } else {
+                        Queued::Nothing
+                    }
                 } else {
-                    entry.conn.on_deadline(now, Some(&mut self.tap_for(key)));
+                    let acted = entry.conn.on_deadline(now, Some(&mut self.tap_for(key)));
+                    if late && acted {
+                        self.events.loss_step(LossStepCount::LateActed);
+                    }
                     entry.rx_or_timer = true;
-                }
-                self.mark_dirty(key, entry);
+                    Queued::Timer
+                };
+                self.mark_dirty_by(key, entry, by);
                 self.queue_app(key, entry);
             }
             self.after_transport(key, entry);
@@ -2902,6 +2966,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             return;
         }
         entry.loss = LossStep::Held;
+        self.events.loss_step(LossStepCount::Held);
         let mut sched = self.sched.borrow_mut();
         sched.held.push(key);
         if entry.socket.is_some() {
@@ -2931,11 +2996,16 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 served += 1;
                 self.with_entry(key, "deadline", |entry| {
                     entry.loss = LossStep::Free;
-                    entry
+                    let acted = entry
                         .conn
                         .on_loss_deadline(now, Some(&mut self.tap_for(key)));
+                    self.events.loss_step(if acted {
+                        LossStepCount::HeldActed
+                    } else {
+                        LossStepCount::HeldIdle
+                    });
                     entry.rx_or_timer = true;
-                    self.mark_dirty(key, entry);
+                    self.mark_dirty_by(key, entry, Queued::Timer);
                     self.queue_app(key, entry);
                     self.after_transport(key, entry);
                 });
@@ -2947,6 +3017,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     // The deadline timer stays due until the next intake, through whatever else
                     // the turn changes, so it moves now rather than at the next flush.
                     entry.loss = LossStep::Late;
+                    self.events.loss_step(LossStepCount::LeftLate);
                     self.resync(key, entry);
                 } else {
                     entry.loss = LossStep::Free;
@@ -2976,7 +3047,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         };
         self.with_entry(key, "pacing", |entry| {
             entry.pacing = None;
-            self.mark_dirty(key, entry);
+            self.mark_dirty_by(key, entry, Queued::Timer);
         });
     }
 
@@ -3032,7 +3103,8 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             };
             let drained = self.with_entry(key, "session", |entry| {
                 entry.app_queued = false;
-                self.run_app(now, key, entry)
+                let by = mem::take(&mut entry.app_queued_by);
+                self.run_app(now, key, entry, by)
             });
             if drained == Some(true) {
                 self.free(key);
@@ -3041,8 +3113,15 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     }
 
     /// Delivers a connection's events and readiness edges, runs `poll_session` if due, and
-    /// polls its pull producers. Returns whether the session has received `Drained`.
-    fn run_app(&self, now: Instant, key: ConnKey, entry: &mut Entry<A::Session, B>) -> bool {
+    /// polls its pull producers. `by` is what queued the visit. Returns whether the session has
+    /// received `Drained`.
+    fn run_app(
+        &self,
+        now: Instant,
+        key: ConnKey,
+        entry: &mut Entry<A::Session, B>,
+        by: Queued,
+    ) -> bool {
         let mut dirty = false;
         let turn = self.turns.get();
         if entry.pull_turn != turn {
@@ -3055,6 +3134,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             wake,
             app_waker,
             app_queued,
+            app_queued_by,
             app_due,
             quiesce_due,
             stream_wakers,
@@ -3121,6 +3201,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         let mut ids = mem::take(&mut *self.pull_ids.borrow_mut());
         ids.clear();
         wake.take_streams(&mut ids);
+        if ids.is_empty() {
+            self.events.empty_stream_take();
+        }
         for &id in &ids {
             if let Ok(mut stream) = conn.stream(id) {
                 stream.wake_producer();
@@ -3252,6 +3335,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             let mut sched = self.sched.borrow_mut();
             if *pull_work == 0 {
                 *app_queued = true;
+                app_queued_by.note(Queued::Other);
                 sched.app_first.push(key);
             } else {
                 sched.app_next.push(key);
@@ -3278,6 +3362,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
         if !(handed || quiesced || due) && self.turn_polls.get() == polls_before {
             self.empty_app_visits.set(self.empty_app_visits.get() + 1);
+            if by == Queued::Receive {
+                self.events.empty_receive_visit();
+            }
         }
         self.stats
             .borrow_mut()
@@ -3474,6 +3561,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 ran = true;
                 entry.dirty = false;
                 let rx_or_timer = mem::take(&mut entry.rx_or_timer);
+                let queued = mem::take(&mut entry.tx_queued);
                 let mut at = at;
                 if let Some(bound) = hold_until
                     && let Some(server) = &self.server
@@ -3547,7 +3635,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 // Read once per attempt, off the per-packet path.
                 let sent = entry.conn.sent_packets() - sent_before;
                 self.sent_packets.set(self.sent_packets.get() + sent);
-                self.stats.borrow_mut().attempt(sent, &outcome, rx_or_timer);
+                self.stats
+                    .borrow_mut()
+                    .attempt(sent, &outcome, rx_or_timer, queued);
                 self.sent_datagrams
                     .set(self.sent_datagrams.get() + u64::from(outcome.datagrams));
                 if release {
@@ -3562,6 +3652,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                         requeues += 1;
                         spent += 1;
                         entry.dirty = true;
+                        entry.tx_queued = Queued::Other;
                         queue.push_back(Slot {
                             key,
                             generation: entry.slot_generation,
@@ -3826,6 +3917,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         let next = key.and_then(|key| {
             self.with_entry(key, "pacing", |entry| {
                 entry.pacing = None;
+                entry.tx_queued.note(Queued::Timer);
                 if entry.dirty {
                     // Retires the connection's slot wherever it waits.
                     entry.slot_generation = entry.slot_generation.wrapping_add(1);
@@ -3990,6 +4082,23 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 return;
             }
         }
+    }
+
+    /// Returns whether datagrams wait for a later receive phase: connections queued to read their
+    /// own sockets, the rest of the server socket's last batch, a connection attempt, and the
+    /// Initials and datagrams of other drivers not yet routed.
+    #[cold]
+    fn receive_left(&self) -> bool {
+        let sched = self.sched.borrow();
+        !sched.rx.is_empty()
+            || sched.rx_resume.is_some()
+            || sched.kept_accept.is_some()
+            || !sched.waiting.is_empty()
+            || !sched.forwarded.is_empty()
+            || self
+                .linked
+                .get()
+                .is_some_and(|linked| !linked.inbox.borrow().is_empty())
     }
 
     /// Receives from the server socket, then sends the stateless replies due.
@@ -4316,7 +4425,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             let summary = entry
                 .conn
                 .recv_batch(now, &mut [datagram], Some(&mut self.tap_for(key)));
-            self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
+            self.count_recv_batch(1);
             self.stats.borrow_mut().summary(&summary);
             self.after_receive(key, entry, summary.tls_due);
         });
@@ -4516,7 +4625,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                     entry
                         .conn
                         .recv_batch(now, &mut datagrams, Some(&mut self.tap_for(key)));
-                self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
+                self.count_recv_batch(datagrams.len());
                 self.stats.borrow_mut().summary(&summary);
                 self.after_receive(key, entry, summary.tls_due);
             });
@@ -4817,7 +4926,7 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             let summary = conn.recv_batch(now, &mut datagrams, Some(&mut self.tap_for(key)));
             let bytes = conn.recv_bytes() - before;
             tls_due = summary.tls_due;
-            self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
+            self.count_recv_batch(datagrams.len());
             let mut stats = self.stats.borrow_mut();
             stats.received(datagrams.len(), bytes);
             stats.summary(&summary);
@@ -4850,13 +4959,19 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
         }
     }
 
+    /// Counts a `recv_batch` call on a connection that took `datagrams` datagrams.
+    fn count_recv_batch(&self, datagrams: usize) {
+        self.recv_batch_calls.set(self.recv_batch_calls.get() + 1);
+        self.events.rx_batch(datagrams);
+    }
+
     /// Queues the work a receive batch makes. `tls_due` is whether the batch left the connection
     /// work for its TLS host.
     fn after_receive(&self, key: ConnKey, entry: &mut Entry<A::Session, B>, tls_due: bool) {
         self.receive_passes.set(self.receive_passes.get() + 1);
         entry.rx_or_timer = true;
-        self.mark_dirty(key, entry);
-        self.queue_app(key, entry);
+        self.mark_dirty_by(key, entry, Queued::Receive);
+        self.queue_app_by(key, entry, Queued::Receive);
         if tls_due {
             self.queue_tls(key, entry);
         }
@@ -5165,8 +5280,10 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             wake: Arc::clone(&wake),
             dirty: true,
             rx_or_timer: false,
+            tx_queued: Queued::Other,
             slot_generation: 0,
             app_queued: true,
+            app_queued_by: Queued::Other,
             app_due: true,
             quiesce_due: self.sched.borrow().quiesce.is_some(),
             tls_hosted: tls_queued,
@@ -5213,6 +5330,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     }
 
     fn mark_dirty(&self, key: ConnKey, entry: &mut Entry<A::Session, B>) {
+        self.mark_dirty_by(key, entry, Queued::Other);
+    }
+
+    /// Queues a transmit attempt of the connection, which `by` queued.
+    fn mark_dirty_by(&self, key: ConnKey, entry: &mut Entry<A::Session, B>, by: Queued) {
+        entry.tx_queued.note(by);
         if !entry.dirty {
             entry.dirty = true;
             self.sched.borrow_mut().dirty.push(Slot {
@@ -5223,6 +5346,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     }
 
     fn queue_app(&self, key: ConnKey, entry: &mut Entry<A::Session, B>) {
+        self.queue_app_by(key, entry, Queued::Other);
+    }
+
+    /// Queues an application visit of the connection, which `by` queued.
+    fn queue_app_by(&self, key: ConnKey, entry: &mut Entry<A::Session, B>, by: Queued) {
+        entry.app_queued_by.note(by);
         if !entry.app_queued {
             entry.app_queued = true;
             self.sched.borrow_mut().app.push_back(key);
@@ -5275,7 +5404,15 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                 .min(),
         };
         let at = own.into_iter().chain(entry.session_deadline).min();
-        if at != entry.deadline {
+        let how = match (entry.deadline, at) {
+            (Some(old), Some(new)) if new < old => DeadlineMove::Earlier,
+            (Some(old), Some(new)) if new > old => DeadlineMove::Later,
+            (Some(_), None) => DeadlineMove::Cleared,
+            (None, Some(_)) => DeadlineMove::Armed,
+            _ => DeadlineMove::Unchanged,
+        };
+        self.events.deadline_moved(how);
+        if how != DeadlineMove::Unchanged {
             self.deadline_rearms.set(self.deadline_rearms.get() + 1);
             self.sched
                 .borrow_mut()

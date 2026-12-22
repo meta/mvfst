@@ -4041,3 +4041,57 @@ fn under_a_work_budget_the_check_before_a_due_pacing_wake_reserves_for_the_serve
         "the three attempts before the wake left ten datagrams each queued on the server socket"
     );
 }
+
+#[test]
+fn a_full_batch_s_next_attempt_that_a_stop_carries_past_a_receive_counts_under_the_batch() {
+    let mut scene = Scene::new(ServerPlan {
+        budget: Some(WorkBudget::per_poll(SLICE)),
+        len: Some(10_000),
+        segments: 2,
+        ..ServerPlan::default()
+    });
+    scene.establish(1);
+    let take = || {
+        let mut delta = StatsDelta::default();
+        scene.server.take_stats(&mut delta);
+        delta.counters.tx_attempts
+    };
+    // A datagram of the client's, which the server takes now and again later as a duplicate,
+    // which hands its session nothing.
+    scene.lab.net.hold(SERVER);
+    scene.clients[0].open_streams(1);
+    scene.lab.settle_except(Some(scene.server_task));
+    let packet = scene.lab.net.take_held();
+    assert_eq!(packet.len(), 1, "the client's stream takes one datagram");
+    for arrival in packet.clone() {
+        scene.lab.net.inject(SERVER, arrival);
+    }
+    scene.poll_server();
+    // The stream's first attempt fills its batch and runs past the slice, so its next attempt,
+    // queued at once, finds the slice spent.
+    scene.lab.net.set_costs(Costs {
+        attempt: SLICE * 3 / 2,
+        ..Costs::default()
+    });
+    scene.servers()[0].open_streams(1);
+    take();
+    let first = scene.poll_server();
+    assert_eq!(attempted(&first), [0], "{first:?}");
+    assert_eq!(stop(&first), Some(Phase::FirstTransmit), "{first:?}");
+    assert_eq!(
+        take(),
+        [0, 0, 0, 0, 0, 0, 0, 0, 1],
+        "the application's attempt built a full batch: {first:?}"
+    );
+    // The duplicate reaches the connection before that next attempt runs.
+    for arrival in packet {
+        scene.lab.net.inject(SERVER, arrival);
+    }
+    let second = scene.poll_server();
+    assert_eq!(attempted(&second), [0], "{second:?}");
+    assert_eq!(
+        take(),
+        [0, 0, 0, 0, 0, 0, 0, 0, 1],
+        "the full batch queued the attempt before the receive did: {second:?}"
+    );
+}

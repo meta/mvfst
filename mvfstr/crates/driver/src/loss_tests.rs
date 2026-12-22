@@ -28,6 +28,7 @@ use rustls::pki_types::ServerName;
 
 use crate::EndpointDriver;
 use crate::EndpointHandle;
+use crate::StatsBlock;
 use crate::StatsDelta;
 use crate::UnitKind;
 use crate::WorkBudget;
@@ -136,6 +137,21 @@ fn counts(handle: &Handle) -> Counts {
     counts
 }
 
+/// Takes what the driver of `handle` counted since the last call, twice as [`counts`] does, and
+/// returns both takes.
+fn takes(handle: &Handle) -> [StatsBlock; 2] {
+    [(), ()].map(|()| {
+        let mut delta = StatsDelta::default();
+        handle.take_stats(&mut delta);
+        delta.counters
+    })
+}
+
+/// Returns the sums of `a` and `b`, element by element.
+fn sum<const N: usize>(a: [u64; N], b: [u64; N]) -> [u64; N] {
+    std::array::from_fn(|i| a[i] + b[i])
+}
+
 /// Returns the phases of the first turn in `marks`, in order.
 fn first_turn(marks: &[Mark]) -> Vec<Phase> {
     marks
@@ -196,6 +212,8 @@ struct Scene {
     client_config: Arc<ClientConfig>,
     /// The server sessions' probes, in accept order.
     accepted: Rc<RefCell<Vec<Rc<Probe>>>>,
+    /// The server's work budget.
+    budget: Option<WorkBudget>,
     lab: Lab,
 }
 
@@ -226,8 +244,8 @@ impl Scene {
         };
         let socket = MemBackend::bind(SERVER, &options).expect("the lab binds");
         let mut server = EndpointDriver::builder(Arc::clone(&endpoint), app);
-        if let Some(budget) = plan.budget {
-            server = server.work_budget(budget);
+        if let Some(budget) = &plan.budget {
+            server = server.work_budget(budget.clone());
         }
         let server = server
             .serve(socket, server_config)
@@ -256,6 +274,7 @@ impl Scene {
             client_task,
             client_config,
             accepted,
+            budget: plan.budget,
             lab,
         }
     }
@@ -797,5 +816,105 @@ fn a_probe_timeout_that_moves_later_after_a_stop_waits_for_the_acknowledgment_al
         counts(&scene.server).ptos,
         0,
         "the later PTO waited for the acknowledgment already queued: {first:?} {second:?} {third:?}"
+    );
+}
+
+#[test]
+fn a_loss_step_a_stop_leaves_to_the_next_intake_counts_as_held_left_late_and_acting() {
+    let (scene, first) = stopped_with_pto_due();
+    let second = scene.poll_server();
+    let [one, two] = takes(&scene.server);
+    assert_eq!(
+        one.conn.ptos + two.conn.ptos,
+        1,
+        "the next intake ran the loss step: {first:?} {second:?}"
+    );
+    // Held, held then acting, held then idle, left late, late then acting.
+    assert_eq!(
+        sum(one.loss_steps, two.loss_steps),
+        [1, 0, 0, 1, 1],
+        "{first:?} {second:?}"
+    );
+    // The first serve finds the loss detection timer due, and the second runs the late step.
+    assert_eq!(
+        sum(one.deadline_serves, two.deadline_serves),
+        [1, 0, 0, 0, 0, 1],
+        "{first:?} {second:?}"
+    );
+}
+
+#[test]
+fn a_held_loss_step_that_an_acknowledgment_already_queued_disarms_counts_as_held_and_idle() {
+    let scene = Scene::new(Plan::default());
+    let (_, rest, pto) = scene.handshake_to_pto();
+    let finished = scene.client_answer(&rest);
+    scene.advance_to(pto + LATE);
+    scene.queue_for_server(finished);
+    takes(&scene.server);
+    let marks = scene.poll_server();
+    let [one, two] = takes(&scene.server);
+    assert_eq!(
+        one.conn.ptos + two.conn.ptos,
+        0,
+        "the acknowledgment disarmed the PTO before it fired: {marks:?}"
+    );
+    assert_eq!(
+        sum(one.loss_steps, two.loss_steps),
+        [1, 0, 1, 0, 0],
+        "{marks:?}"
+    );
+    assert_eq!(
+        sum(one.deadline_serves, two.deadline_serves),
+        [1, 0, 0, 0, 0, 0],
+        "{marks:?}"
+    );
+}
+
+#[test]
+fn a_stop_in_the_receive_phase_counts_under_the_refused_chunk_and_as_a_receive_cut_short() {
+    let (scene, first) = stopped_with_pto_due();
+    let budget = scene.budget.as_ref().expect("the server has a work budget");
+    let stats = budget.stats();
+    assert_eq!(stats.stops, 1, "{first:?}");
+    let mut by_kind = [0; 11];
+    by_kind[UnitKind::ReceiveChunk.index()] = 1;
+    assert_eq!(
+        stats.stops_by_kind, by_kind,
+        "the stop refused the second chunk: {first:?}"
+    );
+    let [one, two] = takes(&scene.server);
+    assert_eq!(
+        one.receive_cut_short + two.receive_cut_short,
+        1,
+        "the stop left two chunks queued on the server socket: {first:?}"
+    );
+}
+
+#[test]
+fn a_held_loss_step_that_probes_counts_as_held_and_acting_and_its_probe_as_a_timer_attempt() {
+    let scene = Scene::new(Plan::default());
+    let (_, _, pto) = scene.handshake_to_pto();
+    scene.advance_to(pto + LATE);
+    scene.lab.poll_io();
+    takes(&scene.server);
+    let marks = scene.poll_server();
+    let [one, two] = takes(&scene.server);
+    assert_eq!(one.conn.ptos + two.conn.ptos, 1, "{marks:?}");
+    assert_eq!(
+        sum(one.loss_steps, two.loss_steps),
+        [1, 1, 0, 0, 0],
+        "{marks:?}"
+    );
+    assert_eq!(
+        sum(one.deadline_serves, two.deadline_serves),
+        [1, 0, 0, 0, 0, 0],
+        "{marks:?}"
+    );
+    let attempts = sum(one.tx_attempts, two.tx_attempts);
+    assert_eq!(
+        (&attempts[..3], attempts[3], attempts[4] + attempts[5]),
+        (&[0; 3][..], 0, 1),
+        "no receive queued an attempt, and the step's probe went in one that it queued: \
+         {attempts:?} {marks:?}"
     );
 }

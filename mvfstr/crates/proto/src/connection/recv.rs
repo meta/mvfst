@@ -889,6 +889,7 @@ impl<P: Prioritizer> Connection<P> {
             challenge: None,
         };
         let mut empty = true;
+        let mut acks = false;
         let mut frames = Frames::new(payload);
         loop {
             let start = frames.offset();
@@ -913,6 +914,7 @@ impl<P: Prioritizer> Connection<P> {
                 // (ServerStateMachine.cpp's notifyPingReceived).
                 Frame::Ping => self.push_event(ConnEvent::PingReceived),
                 Frame::Ack(ack) => {
+                    acks = true;
                     self.recv_ack(ack_time(rx_time, now), space, &ack, tap.as_deref_mut())?;
                 }
                 Frame::Crypto { offset, data } => self.recv_crypto(space, offset, data)?,
@@ -1115,6 +1117,11 @@ impl<P: Prioritizer> Connection<P> {
                 TransportErrorCode::PROTOCOL_VIOLATION,
                 "packet without frames",
             ));
+        }
+        // ACK, PADDING and CONNECTION_CLOSE are the frames that are not ack-eliciting, and a
+        // CONNECTION_CLOSE returns above.
+        if acks && !received.ack_eliciting && ty == PacketType::OneRtt {
+            bump(&mut self.counters.ack_only_received);
         }
         Ok(received)
     }

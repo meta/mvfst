@@ -16,16 +16,19 @@
 //! the streams the turn reaps after the acknowledgment that emptied them; and when it is freed or
 //! torn down. Any other touch marks the connection in a bit set if it may hold counts: with bytes
 //! in flight, without looking, since the acknowledgment that empties them harvests it; without
-//! bytes in flight, if it holds counts. A take harvests up to [`IDLE_HARVESTS`] of the marked
-//! connections that no touch has harvested since the take before, from the slot where the last
-//! take stopped. So a count reaches the next take if a harvest of its connection follows it before
-//! then. Otherwise it reaches the take after: the connection's first touch after the next take
-//! harvests it, and if no touch comes before the take after, that take does, or a later one while
-//! more than [`IDLE_HARVESTS`] connections wait, one take later for each [`IDLE_HARVESTS`] of them.
+//! bytes in flight, if it holds counts, as after any transmit attempt, which counts its scans, so
+//! a connection that goes quiet is marked by its last attempt. A take harvests up to
+//! [`IDLE_HARVESTS`] of the marked connections that no touch has harvested since the take before,
+//! from the slot where the last take stopped. So a count reaches the next take if a harvest of its
+//! connection follows it before then. Otherwise it reaches the take after: the connection's first
+//! touch after the next take harvests it, and if no touch comes before the take after, that take
+//! does, or a later one while more than [`IDLE_HARVESTS`] connections wait, one take later for each
+//! [`IDLE_HARVESTS`] of them.
 //! Each touch that transport work makes also writes the connection's smoothed RTT, bytes in
 //! flight and bandwidth estimate into a dense side array indexed by slot, which a take reads whole,
 //! 12 bytes a connection, for the samples.
 
+use std::cell::Cell;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -357,6 +360,20 @@ conn_totals! {
     /// Times the AckSample bit turned on after an ACK frame had newly acknowledged an
     /// ack-eliciting packet.
     tap_late_starts,
+    /// Full scans of every space and source for the start of a datagram.
+    full_scans,
+    /// Datagrams sent with only an ACK frame whose ACK was due at once.
+    ack_only_immediate,
+    /// Those whose ACK was due because enough ack-eliciting packets had arrived.
+    ack_only_threshold,
+    /// Those whose ACK was due because its ACK timer had passed.
+    ack_only_timer,
+    /// Those whose ACK was due for another reason.
+    ack_only_other,
+    /// Probe packets that carried only a PING.
+    ping_only_probes,
+    /// Received 1-RTT packets whose frames were only ACK and PADDING.
+    ack_only_received,
     ;
     /// The most steps an AckSample step log held.
     tap_step_log_high_water,
@@ -510,6 +527,43 @@ pub struct StatsBlock {
     pub congestion_controllers: [u64; 3],
     /// Pacing wakes served more than a tick of the host's wheel after they came due.
     pub pacer_lag: u64,
+    /// Transmit attempts by what queued them and what they built, at `cause * 3 + outcome`. The
+    /// causes: 0, a receive alone since the connection's last attempt; 1, a timer of the
+    /// connection that ran (its deadline, a held or late loss step, or a pacing wake), whatever
+    /// else queued the attempt; 2, anything else, as the application, the TLS host, the session's
+    /// deadline or a full batch's next attempt. A deadline served only to hold its loss step for
+    /// the end of the receive phase adds no cause: the attempt it queues counts under 2 if nothing
+    /// else queued it, and under 0 if only receives did, and the attempt that the step queues once
+    /// it runs counts under 1. The outcomes: 0, no datagram; 1, one; 2, more.
+    pub tx_attempts: [u64; 9],
+    /// Deadline timers served, by what was due: 0, the loss detection timer; 1, an ACK timer; 2,
+    /// another transport timer; 3, only the session's deadline; 4, nothing (a stale entry); 5, a
+    /// loss step that a stop left to the intake. A serve counts once: under 5 for such a step;
+    /// otherwise under the kind of the connection's earliest timer due, a tie going to 0 and then
+    /// to 1; otherwise under 3 or 4.
+    pub deadline_serves: [u64; 6],
+    /// Resyncs of a connection's deadline timer, by how it moved: earlier, later, cleared, armed,
+    /// and unchanged.
+    pub deadline_moves: [u64; 5],
+    /// Loss steps: held for the end of the receive phase; held and then declaring losses or
+    /// making probes due; held and then finding nothing to do; left to the next intake by a stop;
+    /// left so and then declaring losses or making probes due.
+    pub loss_steps: [u64; 5],
+    /// The `recv_batch` calls that [`EndpointStats::recv_batch_calls`] counts, by the datagrams
+    /// each took: 1 (or none), 2-3, 4-7, 8-15, 16-31, and 32 or more.
+    ///
+    /// [`EndpointStats::recv_batch_calls`]: crate::EndpointStats::recv_batch_calls
+    pub rx_batch_datagrams: [u64; 6],
+    /// Application visits that only a receive had queued and that handed the session nothing, as
+    /// the empty visits of [`EndpointStats::empty_app_visits`] do.
+    ///
+    /// [`EndpointStats::empty_app_visits`]: crate::EndpointStats::empty_app_visits
+    pub empty_receive_visits: u64,
+    /// Application visits that found no stream producer woken.
+    pub empty_stream_takes: u64,
+    /// Receive phases that a stop of the work budget ended while datagrams were still queued for
+    /// them.
+    pub receive_cut_short: u64,
     /// The connection IDs routed to the connections, by how many IDs were drawn for each, at
     /// index draws less one (`encoded_times_for_connection_id_creation`, one sample each).
     pub cid_draws: [u64; CID_ATTEMPTS],
@@ -577,6 +631,135 @@ const NO_BANDWIDTH: u32 = u32::MAX;
 /// The most connections a take harvests because no touch has, so that the take's cost stays
 /// bounded however many connections went idle with counts left; the rest wait for later takes.
 pub(crate) const IDLE_HARVESTS: usize = 32;
+
+/// What queued a connection's next transmit attempt, or its next application visit, since its
+/// last one, by rising precedence: a receive counts only alone, and a timer of the connection over
+/// anything else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Queued {
+    /// Nothing yet, as after the last one, or for a loss step held with nothing else of the
+    /// connection due.
+    #[default]
+    Nothing,
+    /// A receive.
+    Receive,
+    /// Anything else: the application, the TLS host, the session's deadline, a report, a socket
+    /// or a full batch.
+    Other,
+    /// A timer of the connection that ran: its deadline, a loss step held or left late, or a
+    /// pacing wake.
+    Timer,
+}
+
+impl Queued {
+    /// Notes that `by` queued the work too.
+    pub(crate) fn note(&mut self, by: Queued) {
+        *self = (*self).max(by);
+    }
+}
+
+/// The kind of timer a served deadline found due, at its index in
+/// [`StatsBlock::deadline_serves`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeadlineServe {
+    /// The loss detection timer.
+    Loss,
+    /// An ACK timer.
+    Ack,
+    /// Another transport timer.
+    Transport,
+    /// Only the session's deadline.
+    Session,
+    /// Nothing.
+    Stale,
+    /// A loss step that a stop left to the intake.
+    LateLoss,
+}
+
+/// How a resync moved a deadline timer, at its index in [`StatsBlock::deadline_moves`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeadlineMove {
+    /// To an earlier time.
+    Earlier,
+    /// To a later time.
+    Later,
+    /// From a time to none.
+    Cleared,
+    /// From none to a time.
+    Armed,
+    /// Nowhere.
+    Unchanged,
+}
+
+/// A loss step's turn, at its index in [`StatsBlock::loss_steps`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LossStepCount {
+    /// Held for the end of the receive phase.
+    Held,
+    /// A held step that declared losses or made probes due.
+    HeldActed,
+    /// A held step that found nothing to do.
+    HeldIdle,
+    /// A held step that a stop left to the next intake.
+    LeftLate,
+    /// A step left so that declared losses or made probes due.
+    LateActed,
+}
+
+/// The counts of the driver's work per event that live outside the block, each a cell add, so
+/// that counting borrows nothing; each take moves them into the block.
+#[derive(Debug, Default)]
+pub(crate) struct EventCounts {
+    deadline_serves: [Cell<u64>; 6],
+    deadline_moves: [Cell<u64>; 5],
+    loss_steps: [Cell<u64>; 5],
+    rx_batch_datagrams: [Cell<u64>; 6],
+    empty_receive_visits: Cell<u64>,
+    empty_stream_takes: Cell<u64>,
+    receive_cut_short: Cell<u64>,
+}
+
+/// Adds one to `cell`.
+fn bump(cell: &Cell<u64>) {
+    cell.set(cell.get() + 1);
+}
+
+impl EventCounts {
+    /// Counts a served deadline that found `kind` due.
+    pub(crate) fn deadline_served(&self, kind: DeadlineServe) {
+        bump(&self.deadline_serves[kind as usize]);
+    }
+
+    /// Counts a resync that moved a deadline timer as `how` says.
+    pub(crate) fn deadline_moved(&self, how: DeadlineMove) {
+        bump(&self.deadline_moves[how as usize]);
+    }
+
+    /// Counts a loss step's turn.
+    pub(crate) fn loss_step(&self, step: LossStepCount) {
+        bump(&self.loss_steps[step as usize]);
+    }
+
+    /// Counts a `recv_batch` call on a connection that took `datagrams` datagrams.
+    pub(crate) fn rx_batch(&self, datagrams: usize) {
+        bump(&self.rx_batch_datagrams[datagrams.max(1).ilog2().min(5) as usize]);
+    }
+
+    /// Counts an empty application visit that only a receive had queued.
+    pub(crate) fn empty_receive_visit(&self) {
+        bump(&self.empty_receive_visits);
+    }
+
+    /// Counts an application visit that found no stream producer woken.
+    pub(crate) fn empty_stream_take(&self) {
+        bump(&self.empty_stream_takes);
+    }
+
+    /// Counts a receive phase that a stop ended with datagrams still queued for it.
+    pub(crate) fn receive_cut_short(&self) {
+        bump(&self.receive_cut_short);
+    }
+}
 
 /// A free slot's entry.
 const FREE: Sample = Sample {
@@ -940,8 +1123,21 @@ impl Collector {
     /// the anti-amplification limit stopped it. `rx_or_timer` is whether a receive, or one of the
     /// connection's own timers that ran, queued the attempt. A full window counts when the attempt
     /// sent, and otherwise only for a receive or such a timer, not for application work, which
-    /// includes what the session does at its own deadline.
-    pub(crate) fn attempt(&mut self, packets: u64, outcome: &TxOutcome, rx_or_timer: bool) {
+    /// includes what the session does at its own deadline. `queued` is what queued the attempt,
+    /// which [`StatsBlock::tx_attempts`] counts it under with the datagrams it built.
+    pub(crate) fn attempt(
+        &mut self,
+        packets: u64,
+        outcome: &TxOutcome,
+        rx_or_timer: bool,
+        queued: Queued,
+    ) {
+        let cause = match queued {
+            Queued::Receive => 0,
+            Queued::Timer => 1,
+            Queued::Nothing | Queued::Other => 2,
+        };
+        self.block.tx_attempts[cause * 3 + usize::from(outcome.datagrams.min(2))] += 1;
         self.block.packets_sent += packets;
         self.block.bytes_sent += u64::from(outcome.bytes);
         self.tracked.packets += u64::from(outcome.tracked_packets);
@@ -1134,6 +1330,23 @@ impl Collector {
     pub(crate) fn fold_contained_panics(&mut self, contained_panics: u64) {
         self.block.contained_panics += contained_panics.saturating_sub(self.seen_contained_panics);
         self.seen_contained_panics = contained_panics;
+    }
+
+    /// Moves what `counts` counted since the last call into the block, and empties it.
+    pub(crate) fn fold_events(&mut self, counts: &EventCounts) {
+        let block = &mut self.block;
+        let add = |total: &mut [u64], cells: &[Cell<u64>]| {
+            for (total, cell) in total.iter_mut().zip(cells) {
+                *total += cell.take();
+            }
+        };
+        add(&mut block.deadline_serves, &counts.deadline_serves);
+        add(&mut block.deadline_moves, &counts.deadline_moves);
+        add(&mut block.loss_steps, &counts.loss_steps);
+        add(&mut block.rx_batch_datagrams, &counts.rx_batch_datagrams);
+        block.empty_receive_visits += counts.empty_receive_visits.take();
+        block.empty_stream_takes += counts.empty_stream_takes.take();
+        block.receive_cut_short += counts.receive_cut_short.take();
     }
 
     /// Hands the counts since the last take and the side array's samples to `delta`, and starts
@@ -1369,13 +1582,13 @@ mod tests {
             tracked_bytes: 1_150,
         };
         collector.received(3, 3_600);
-        collector.attempt(2, &outcome, false);
+        collector.attempt(2, &outcome, false, Queued::Other);
         let receive = collector.phase_totals(MeteredPhase::Receive);
         let transmit = collector.phase_totals(MeteredPhase::Transmit);
         // A take inside a phase, by a callback the phase makes.
         take(&mut collector);
         collector.received(2, 2_400);
-        collector.attempt(2, &outcome, false);
+        collector.attempt(2, &outcome, false, Queued::Other);
         assert_eq!(
             collector.phase_totals(MeteredPhase::Receive).since(receive),
             PhaseTotals {
@@ -1408,14 +1621,19 @@ mod tests {
             tracked_packets: 0,
             tracked_bytes: 0,
         };
-        collector.attempt(3, &outcome(Stop::Cwnd, false), false);
+        collector.attempt(3, &outcome(Stop::Cwnd, false), false, Queued::Other);
         assert_eq!(
             take(&mut collector).cwnd_blocked,
             0,
             "a stop on the window whose write check does not count, as on a closing connection"
         );
-        collector.attempt(3, &outcome(Stop::Idle, true), false);
-        collector.attempt(3, &outcome(Stop::Amplification, false), false);
+        collector.attempt(3, &outcome(Stop::Idle, true), false, Queued::Other);
+        collector.attempt(
+            3,
+            &outcome(Stop::Amplification, false),
+            false,
+            Queued::Other,
+        );
         let counters = take(&mut collector);
         assert_eq!(
             (counters.cwnd_blocked, counters.amplification_limited),
@@ -1438,19 +1656,19 @@ mod tests {
             tracked_packets: 0,
             tracked_bytes: 0,
         };
-        collector.attempt(1, &outcome(1, true), false);
-        collector.attempt(1, &outcome(1, true), true);
+        collector.attempt(1, &outcome(1, true), false, Queued::Other);
+        collector.attempt(1, &outcome(1, true), true, Queued::Other);
         assert_eq!(take(&mut collector).cwnd_blocked, 2, "after a write");
-        collector.attempt(0, &outcome(0, true), false);
+        collector.attempt(0, &outcome(0, true), false, Queued::Other);
         assert_eq!(take(&mut collector).cwnd_blocked, 0, "for the application");
-        collector.attempt(0, &outcome(0, true), true);
+        collector.attempt(0, &outcome(0, true), true, Queued::Other);
         assert_eq!(
             take(&mut collector).cwnd_blocked,
             1,
             "for a receive or a timer"
         );
-        collector.attempt(1, &outcome(1, false), true);
-        collector.attempt(0, &outcome(0, false), true);
+        collector.attempt(1, &outcome(1, false), true, Queued::Other);
+        collector.attempt(0, &outcome(0, false), true, Queued::Other);
         assert_eq!(take(&mut collector).cwnd_blocked, 0, "with the window open");
     }
 

@@ -37,6 +37,8 @@ mod chain;
 #[cfg(test)]
 mod chain_tests;
 mod conn;
+#[cfg(test)]
+mod count_tests;
 mod endpoint;
 #[cfg(test)]
 mod forward_tests;

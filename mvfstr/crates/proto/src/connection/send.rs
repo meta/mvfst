@@ -73,6 +73,7 @@ use super::Connection;
 use super::MIN_DATAGRAM;
 use super::State;
 use super::ThrottleBucket;
+use super::add;
 use super::bump;
 use crate::ClockEpoch;
 use crate::PathId;
@@ -89,7 +90,9 @@ use crate::TxSeqRange;
 use crate::cc::SentEvent;
 use crate::pacer::BYTE;
 use crate::recovery::SentFlags;
+use crate::recovery::SentFrame;
 use crate::recovery::Space;
+use crate::recovery::received::AckTrigger;
 use crate::sources::Candidate;
 use crate::sources::PacketCx;
 use crate::sources::SendCx;
@@ -452,14 +455,23 @@ impl<P: Prioritizer> Connection<P> {
             let continued = continues
                 .take()
                 .and_then(|from| self.continue_scan(lim.now, from, &joins, predict));
-            let scan = continued.unwrap_or_else(|| {
-                let alt = self
-                    .alt
-                    .is_some()
-                    .then(|| self.scan(lim.now, ALT_PATH, &joins, predict, None))
-                    .filter(|alt| alt.start.is_some());
-                alt.unwrap_or_else(|| self.scan(lim.now, PathId(0), &joins, predict, None))
-            });
+            let scan = match continued {
+                Some(scan) => scan,
+                None => {
+                    let alt = self
+                        .alt
+                        .is_some()
+                        .then(|| self.scan(lim.now, ALT_PATH, &joins, predict, None));
+                    add(&mut self.counters.full_scans, u32::from(alt.is_some()));
+                    match alt.filter(|alt| alt.start.is_some()) {
+                        Some(alt) => alt,
+                        None => {
+                            bump(&mut self.counters.full_scans);
+                            self.scan(lim.now, PathId(0), &joins, predict, None)
+                        }
+                    }
+                }
+            };
             empty = scan.empty;
             joins.empty = empty;
             let Some(start) = scan.start else {
@@ -1330,21 +1342,37 @@ impl<P: Prioritizer> Connection<P> {
         let mut carries_paced = false;
         let mut carries_probe = false;
         let mut streams_only = path == PathId(0);
+        // While every packet so far holds only an ACK frame, what made the first one's ACK due.
+        let mut ack_only = None;
+        let mut only_acks = true;
         for packet in built.iter().flatten() {
             carries_paced |= packet.packet.paced;
             carries_probe |= packet.probe;
             let cx = packet.packet;
             streams_only &= packet.space == Space::Data
                 && !(cx.close || cx.crypto || cx.handshake_done || cx.path || cx.ping);
+            let frames = &self.sent_frames[packet.space.index()];
             let mut flags = SentFlags::empty();
             if packet.ack_eliciting {
                 flags = flags | SentFlags::ACK_ELICITING | SentFlags::IN_FLIGHT;
                 if packet.probe {
                     flags = flags | SentFlags::PROBE;
+                    // The Probe source fills last and adds its PING only to a packet that nothing
+                    // else made ack-eliciting.
+                    if !cx.ping && matches!(frames[..], [SentFrame::Ping]) {
+                        bump(&mut self.counters.ping_only_probes);
+                    }
                 }
+                only_acks = false;
             } else {
                 self.tx_untracked_packets += 1;
                 self.tx_untracked_bytes += packet.layout.len as u32 + u32::from(packet.prefix);
+                // The frames sent leave CONNECTION_CLOSE out.
+                if only_acks && !cx.close && matches!(frames[..], [SentFrame::Ack { .. }]) {
+                    ack_only.get_or_insert(self.sources.ack[packet.space.index()].trigger());
+                } else {
+                    only_acks = false;
+                }
             }
             if packet.padded {
                 flags = flags | SentFlags::IN_FLIGHT;
@@ -1394,6 +1422,15 @@ impl<P: Prioritizer> Connection<P> {
             ack_eliciting |= packet.ack_eliciting;
             handshake_sent |= packet.space == Space::Handshake;
             challenge |= packet.packet.challenge;
+        }
+        if only_acks && let Some(trigger) = ack_only {
+            let counters = &mut self.counters;
+            bump(match trigger {
+                AckTrigger::Immediate => &mut counters.ack_only_immediate,
+                AckTrigger::Threshold => &mut counters.ack_only_threshold,
+                AckTrigger::Timer => &mut counters.ack_only_timer,
+                AckTrigger::Other => &mut counters.ack_only_other,
+            });
         }
         if let Some(Built { prefix: 1.., .. }) = built[Space::Data.index()]
             && let Some(interval) = self.config.scone_send_interval()
@@ -3066,6 +3103,45 @@ mod tests {
         assert_eq!(
             server.sources.fills_without_room, 0,
             "a source was offered a packet without room in it"
+        );
+    }
+
+    #[test]
+    fn the_full_scans_counted_are_the_scans_for_a_start_made() {
+        let mut pair = quiet_bulk_pair();
+        let (unbounded, forty) = (unbounded_limits(&pair), forty_datagrams(&pair));
+        let server = pair.server.conn_mut();
+        server.take_counters();
+        full_scans::reset();
+        // A PING alone, a bulk attempt cut short at 40 datagrams, the rest of the bulk, and an
+        // attempt with nothing to send.
+        server.ping();
+        server.poll_transmit(&unbounded, &mut VecSink::new(1500), &mut InlineSealer, None);
+        stage_on_new_stream(server, ORDER, 64 * 1024);
+        let out = server.poll_transmit(&forty, &mut VecSink::new(1500), &mut InlineSealer, None);
+        assert_eq!(out.stop, Stop::BatchFull);
+        server.poll_transmit(&unbounded, &mut VecSink::new(1500), &mut InlineSealer, None);
+        let out =
+            server.poll_transmit(&unbounded, &mut VecSink::new(1500), &mut InlineSealer, None);
+        assert_eq!(out.datagrams, 0, "the last attempt has nothing to send");
+        let server_scans = full_scans::read();
+        let server_counted = u64::from(server.take_counters().full_scans);
+        assert!(
+            server_scans >= 4,
+            "{server_scans} full scans in four attempts"
+        );
+        // Both sides' attempts as the acknowledgments go back and forth.
+        pair.client.conn_mut().take_counters();
+        full_scans::reset();
+        pair.run(pair.now + LIMIT);
+        let pair_scans = full_scans::read();
+        let pair_counted = u64::from(pair.server.conn_mut().take_counters().full_scans)
+            + u64::from(pair.client.conn_mut().take_counters().full_scans);
+        assert!(pair_scans > 0, "the pair made no full scan");
+        assert_eq!(
+            (server_counted, pair_counted),
+            (server_scans, pair_scans),
+            "full scans counted, in the server's attempts and in the pair's"
         );
     }
 

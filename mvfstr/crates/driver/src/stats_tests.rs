@@ -688,6 +688,11 @@ fn a_second_take_returns_zeroes() {
     rig.establish();
     let first = rig.take_server().counters;
     assert!(first.datagrams_received > 0);
+    // The full scans of the attempts after the connection's last harvest reach the take after the
+    // next, as any count that no touch harvests does.
+    let mut second = rig.take_server().counters;
+    second.conn.full_scans = 0;
+    assert_eq!(second, StatsBlock::default());
     assert_eq!(rig.take_server().counters, StatsBlock::default());
 }
 
@@ -974,11 +979,19 @@ fn a_stream_reaped_in_the_turn_its_connection_s_last_ack_arrives_counts_closed_a
         "{first:?}"
     );
     rig.lab.run_quiet(Duration::from_millis(500));
-    rig.take_server();
+    let mut second = rig.take_server().counters.conn;
     assert_eq!(
         idle_harvests(&rig.server),
-        0,
-        "the take after has no connection left to harvest"
+        1,
+        "the take after harvests the connection once, for the full scans of the attempts after \
+         the visit that reaped the stream"
+    );
+    assert!(second.full_scans > 0, "{second:?}");
+    second.full_scans = 0;
+    assert_eq!(
+        second,
+        Default::default(),
+        "the take after has no other count left to harvest"
     );
 }
 

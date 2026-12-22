@@ -46,6 +46,21 @@ pub enum AckDue {
     Now,
 }
 
+/// What made an ACK frame due at once, which [`AckDue::Now`] does not say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AckTrigger {
+    /// A packet acknowledged at once: an Initial or Handshake packet, a CE mark, or a packet out
+    /// of order or after a gap.
+    Immediate,
+    /// As many ack-eliciting packets as the policy sets.
+    Threshold,
+    /// The ACK timer passed.
+    Timer,
+    /// Anything else.
+    #[default]
+    Other,
+}
+
 /// The packets received in one space, and what that means for the next ACK frame.
 #[derive(Clone, Debug)]
 pub struct ReceivedPackets {
@@ -256,6 +271,17 @@ impl ReceivedPackets {
     /// after the first of them arrived. The caller evaluates it once per receive batch, after
     /// recording every packet in it.
     pub fn ack_due(&self, now: Instant, policy: &AckPolicy, delay: Duration) -> AckDue {
+        self.ack_due_by(now, policy, delay).0
+    }
+
+    /// Returns [`ack_due`](Self::ack_due) and, when it is [`AckDue::Now`], what made the ACK due;
+    /// otherwise [`AckTrigger::Other`].
+    pub(crate) fn ack_due_by(
+        &self,
+        now: Instant,
+        policy: &AckPolicy,
+        delay: Duration,
+    ) -> (AckDue, AckTrigger) {
         if let Some(first) = self.first_unacked_eliciting {
             let past_init = self
                 .largest
@@ -265,20 +291,24 @@ impl ReceivedPackets {
             } else {
                 policy.before_init
             };
-            if self.immediate || self.unacked_eliciting >= u32::from(threshold) {
-                return AckDue::Now;
+            if self.immediate {
+                return (AckDue::Now, AckTrigger::Immediate);
+            }
+            if self.unacked_eliciting >= u32::from(threshold) {
+                return (AckDue::Now, AckTrigger::Threshold);
             }
             let deadline = first.instant() + delay;
             if now >= deadline {
-                return AckDue::Now;
+                return (AckDue::Now, AckTrigger::Timer);
             }
-            return AckDue::At(deadline);
+            return (AckDue::At(deadline), AckTrigger::Other);
         }
-        if self.unacked {
+        let due = if self.unacked {
             AckDue::Piggyback
         } else {
             AckDue::None
-        }
+        };
+        (due, AckTrigger::Other)
     }
 
     /// Resets the ACK-due decision when an ACK frame that covers the packets so far is sealed.

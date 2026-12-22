@@ -55,7 +55,7 @@ pub enum UnitKind {
 impl UnitKind {
     const COUNT: usize = 11;
 
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Self::Attempt => 0,
             Self::ReceiveChunk => 1,
@@ -110,6 +110,10 @@ pub struct BudgetStats {
     /// the predicted cost of flushing the datagrams queued on the server socket, capped at half the
     /// slice.
     pub reserve_stops: u64,
+    /// Polls that reported [`PollOutcome::Stopped`], by the kind of the first unit a check refused
+    /// in the poll, at the kind's index (see [`UnitKind`]'s order). A poll that stopped without
+    /// refusing a unit, as one a grant admitted that ran a single unit, counts in none.
+    pub stops_by_kind: [u64; UnitKind::COUNT],
     past_us: [u64; UnitKind::COUNT],
 }
 
@@ -140,6 +144,8 @@ struct State {
     checked: Cell<Option<Instant>>,
     /// The running unit and the reading before it, until its time past the deadline is recorded.
     unit: Cell<Option<(UnitKind, Instant)>>,
+    /// The kind of the first unit a check of the running poll refused.
+    refused: Cell<Option<UnitKind>>,
     outcome: Cell<PollOutcome>,
     /// Whether a poll has ended since the last [`WorkBudget::take_report`].
     reported: Cell<bool>,
@@ -183,6 +189,7 @@ impl WorkBudget {
             begun: Cell::new(false),
             checked: Cell::new(None),
             unit: Cell::new(None),
+            refused: Cell::new(None),
             outcome: Cell::new(PollOutcome::Ran),
             reported: Cell::new(false),
             stats: Cell::default(),
@@ -212,6 +219,7 @@ impl WorkBudget {
         state.begun.set(false);
         state.checked.set(None);
         state.unit.set(None);
+        state.refused.set(None);
         !blocked || state.granted.get()
     }
 
@@ -232,6 +240,7 @@ impl WorkBudget {
         let state = &*self.0;
         state.checked.set(Some(now));
         if state.granted.get() || state.closed.get() {
+            self.refuse(kind);
             return false;
         }
         if let Some(deadline) = state.deadline.get()
@@ -239,10 +248,18 @@ impl WorkBudget {
         {
             state.closed.set(true);
             self.count(|stats| stats.reserve_stops += 1);
+            self.refuse(kind);
             return false;
         }
         state.unit.set(Some((kind, now)));
         true
+    }
+
+    /// Notes that a check refused a unit of `kind`, unless one already refused a unit in the
+    /// running poll.
+    fn refuse(&self, kind: UnitKind) {
+        let refused = &self.0.refused;
+        refused.set(refused.get().or(Some(kind)));
     }
 
     /// Begins an end-of-phase transmit flush at `before`, a reading taken after the unit before
@@ -370,10 +387,16 @@ impl WorkBudget {
         self.0.granted.set(false);
         self.0.outcome.set(outcome);
         self.0.reported.set(true);
+        let refused = self.0.refused.take();
         match outcome {
             PollOutcome::Ran => {}
             PollOutcome::Deferred => self.count(|stats| stats.deferrals += 1),
-            PollOutcome::Stopped => self.count(|stats| stats.stops += 1),
+            PollOutcome::Stopped => self.count(|stats| {
+                stats.stops += 1;
+                if let Some(kind) = refused {
+                    stats.stops_by_kind[kind.index()] += 1;
+                }
+            }),
         }
     }
 

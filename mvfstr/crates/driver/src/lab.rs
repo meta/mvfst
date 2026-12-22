@@ -1299,6 +1299,8 @@ pub(crate) struct Probe {
     pub(crate) aborts: Cell<bool>,
     /// Whether the next `poll_session` panics.
     pub(crate) panics: Cell<bool>,
+    /// The deadline the session reports to the driver.
+    pub(crate) deadline: Cell<Option<Instant>>,
 }
 
 impl Probe {
@@ -1487,6 +1489,10 @@ impl QuicSession for Bulk {
             }
         }
         Poll::Pending
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.probe.deadline.get()
     }
 }
 

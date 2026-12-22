@@ -17,6 +17,7 @@ use mvfstr_crypto::InlineSealer;
 use mvfstr_wire::AckForm;
 use mvfstr_wire::Dir;
 use mvfstr_wire::Frame;
+use mvfstr_wire::Frames;
 use mvfstr_wire::Side;
 use mvfstr_wire::StreamId;
 use mvfstr_wire::VarInt;
@@ -44,14 +45,19 @@ use super::tests::client_addr;
 use super::tests::deliver;
 use super::tests::handshake;
 use super::tests::limits;
+use super::tests::open_own_one_rtt;
 use super::tests::server_addr;
 use crate::AppCode;
 use crate::ConnCounters;
 use crate::ConnStats;
 use crate::DropReason;
+use crate::Ecn;
 use crate::PacketDrop;
 use crate::ReceiveTimestamps;
 use crate::RecvSummary;
+use crate::RxDatagram;
+use crate::RxMeta;
+use crate::RxTime;
 use crate::SendError;
 use crate::StreamSendCounts;
 use crate::TransportConfig;
@@ -1789,4 +1795,112 @@ fn in_order_1rtt_receive() {
         let client = pair.client.conn_mut();
         assert_eq!(deliver(client, now, server_addr(), packet).packets, 1);
     }
+}
+
+/// Returns the frames of each 1-RTT packet in `datagram`, which `conn` sent, PADDING left out.
+fn frames_sent(conn: &Connection, datagram: &[u8]) -> Vec<Vec<String>> {
+    open_own_one_rtt(conn, datagram)
+        .iter()
+        .map(|plaintext| {
+            Frames::new(plaintext)
+                .map(|frame| frame.expect("a frame"))
+                .filter(|frame| !matches!(frame, Frame::Padding { .. }))
+                .map(|frame| match frame {
+                    Frame::Ping => "PING".to_owned(),
+                    Frame::Ack(_) => "ACK".to_owned(),
+                    Frame::Stream { .. } => "STREAM".to_owned(),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_probe_timeout_with_one_packet_in_flight_sends_one_ping_only_probe() {
+    let mut pair = settled();
+    let now = pair.now;
+    let server = pair.server.conn_mut();
+    // One packet of stream data, which the client never receives.
+    let id = server.open_stream(Dir::Uni, ORDER).unwrap();
+    let mut data = Bytes::from(pattern(100));
+    assert_eq!(server.stream(id).unwrap().send(&mut data), Ok(100));
+    let mut sink = VecSink::new(1500);
+    server.poll_transmit(&limits(now), &mut sink, &mut InlineSealer, None);
+    assert_eq!(sink.take().len(), 1, "the stream takes one datagram");
+    let pto = server
+        .loss_deadline()
+        .expect("the packet arms the probe timeout");
+    server.on_deadline(pto, None);
+    server.take_counters();
+    server.poll_transmit(&limits(pto), &mut sink, &mut InlineSealer, None);
+    let probes: Vec<Vec<Vec<String>>> = sink
+        .take()
+        .iter()
+        .map(|datagram| frames_sent(server, &datagram.data))
+        .collect();
+    // The first probe carries the packet's STREAM frame again, and the second has nothing but a
+    // PING to carry.
+    assert_eq!(probes.len(), 2, "{probes:?}");
+    assert!(
+        probes[0].iter().flatten().any(|frame| frame == "STREAM"),
+        "{probes:?}"
+    );
+    assert_eq!(probes[1], [["PING"]], "{probes:?}");
+    assert_eq!(server.take_counters().ping_only_probes, 1);
+}
+
+/// Hands `conn` `datagrams` from `src` in one receive batch at `now`.
+fn deliver_batch(
+    conn: &mut Connection,
+    now: Instant,
+    src: std::net::SocketAddr,
+    mut datagrams: Vec<Vec<u8>>,
+) -> RecvSummary {
+    let meta = RxMeta {
+        src,
+        dst_ip: None,
+        ecn: Ecn::NotEct,
+        ttl: None,
+        stride: 0,
+        rx_time: RxTime::at(now),
+    };
+    let mut batch: Vec<RxDatagram<'_>> = datagrams
+        .iter_mut()
+        .map(|data| RxDatagram {
+            meta: &meta,
+            data: data.as_mut_slice(),
+        })
+        .collect();
+    conn.recv_batch(now, &mut batch, None)
+}
+
+/// Returns a 1-RTT packet from `peer` numbered `pn` with an ACK frame of its peer's packet
+/// `acked`, then `frames`, padded to `len` bytes.
+fn acking(peer: &Connection, pn: u64, acked: u64, frames: &[Frame<'_>], len: usize) -> Vec<u8> {
+    let mut forge = Forge::of(peer, Space::Data, pn, frames);
+    forge.ack = Some(acked..=acked);
+    forge.len = len;
+    forge.seal(peer)
+}
+
+#[test]
+fn received_packets_of_only_ack_and_padding_count_as_ack_only() {
+    let mut pair = settled();
+    let now = pair.now;
+    let ping = server_ping(&mut pair, now);
+    let client = pair.client.conn();
+    let pn = client.recovery.space(Space::Data).next_pn();
+    // An ACK alone, an ACK padded, an ACK with a PING, and an ACK alone again.
+    let packets = vec![
+        acking(client, pn, ping, &[], 0),
+        acking(client, pn + 1, ping, &[], 200),
+        acking(client, pn + 2, ping, &[Frame::Ping], 0),
+        acking(client, pn + 3, ping, &[], 0),
+    ];
+    let server = pair.server.conn_mut();
+    server.take_counters();
+    let summary = deliver_batch(server, now, client_addr(), packets);
+    assert_eq!(summary.packets, 4, "{summary:?}");
+    assert_eq!(server.take_counters().ack_only_received, 3);
 }
