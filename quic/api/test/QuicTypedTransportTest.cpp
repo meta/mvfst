@@ -6768,6 +6768,43 @@ TYPED_TEST(
   this->destroyTransport();
 }
 
+TYPED_TEST(QuicTypedTransportAfterStartTest, DatagramsNameTheirReadPosition) {
+  std::vector<Optional<ReceivedUdpPacket::ReadPosition>> positions;
+  auto mockPacketProcessor = std::make_unique<NiceMock<MockPacketProcessor>>();
+  ON_CALL(*mockPacketProcessor, onPacketRead(_))
+      .WillByDefault([&](const ReceivedUdpPacket& packet) {
+        positions.push_back(packet.maybeReadPosition);
+      });
+  this->getNonConstConn().packetProcessors.push_back(
+      std::move(mockPacketProcessor));
+
+  // two datagrams arrive in one read
+  const auto streamId = this->getNextPeerBidirectionalStreamId();
+  const auto* path =
+      this->getConn().pathManager->getPath(this->getConn().currentPathId);
+  ASSERT_NE(nullptr, path);
+  NetworkData networkData;
+  networkData.addPacket(ReceivedUdpPacket(
+      this->buildPeerPacketWithStreamData(streamId, buildRandomInputData(10))));
+  networkData.addPacket(ReceivedUdpPacket(this->buildPeerPacketWithStreamDataAt(
+      streamId, buildRandomInputData(10), 10 /* offset */, false)));
+  networkData.setPeerAddressForAllPackets(path->peerAddress);
+  this->getTransport()->onNetworkData(
+      path->localAddress, std::move(networkData));
+
+  // each names the read and its index in it
+  const auto readCount = this->getConn().readCount;
+  ASSERT_THAT(positions, SizeIs(2));
+  ASSERT_TRUE(positions[0].has_value());
+  ASSERT_TRUE(positions[1].has_value());
+  EXPECT_EQ(readCount, positions[0]->readCount);
+  EXPECT_EQ(0, positions[0]->index);
+  EXPECT_EQ(readCount, positions[1]->readCount);
+  EXPECT_EQ(1, positions[1]->index);
+
+  this->destroyTransport();
+}
+
 TYPED_TEST(
     QuicTypedTransportAfterStartTestForObservers,
     UdpPacketsReceivedEventsSingle) {

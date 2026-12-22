@@ -345,13 +345,13 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
         cipherUnavailable->protectionType == ProtectionType::KeyPhaseZero
         ? clientConn_->pendingOneRttData
         : clientConn_->pendingHandshakeData;
+    ReceivedUdpPacket pendingPacket(
+        std::move(cipherUnavailable->packet),
+        udpPacket.timings,
+        udpPacket.tosValue);
+    pendingPacket.maybeReadPosition = udpPacket.maybeReadPosition;
     pendingData.emplace_back(
-        localAddress,
-        ReceivedUdpPacket(
-            std::move(cipherUnavailable->packet),
-            udpPacket.timings,
-            udpPacket.tosValue),
-        peerAddress);
+        localAddress, std::move(pendingPacket), peerAddress);
     QLOG(
         *conn_,
         addPacketBuffered,

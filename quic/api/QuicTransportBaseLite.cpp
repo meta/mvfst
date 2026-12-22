@@ -409,9 +409,14 @@ void QuicTransportBaseLite::onNetworkData(
     }
 
     auto packets = std::move(networkData).movePackets();
+    uint64_t numPacketsRead = 0;
     for (auto& packet : packets) {
       if (!conn_->initialPeerTtl.has_value()) {
         conn_->initialPeerTtl = packet.ttlValue;
+      }
+      if (!packet.maybeReadPosition) {
+        packet.maybeReadPosition = ReceivedUdpPacket::ReadPosition{
+            .readCount = conn_->readCount, .index = numPacketsRead++};
       }
       for (const auto& pp : conn_->packetProcessors) {
         pp->onPacketRead(packet);

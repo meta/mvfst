@@ -129,6 +129,10 @@ struct ReceivedUdpPacket {
   // Source address of the datagram. Populated by socket readers
   // (recvmmsgNetworkData, recvMsg, recvMmsg).
   Optional<quic::SocketAddress> peerAddress;
+
+  // Set by the transport when it first reads the datagram, and kept when it
+  // buffers the datagram.
+  Optional<ReadPosition> maybeReadPosition;
 };
 
 struct NetworkData {

@@ -1055,6 +1055,8 @@ static void handleCipherUnavailable(
         std::move(originalData->packet),
         readData.udpPacket.timings,
         readData.udpPacket.tosValue);
+    pendingReadData.udpPacket.maybeReadPosition =
+        readData.udpPacket.maybeReadPosition;
     pendingData->emplace_back(std::move(pendingReadData));
     MVVLOG(10) << "Adding pending data to "
                << toString(originalData->protectionType)
