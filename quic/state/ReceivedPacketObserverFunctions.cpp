@@ -119,7 +119,7 @@ Event::PacketInfo buildPacketInfo(
  * it carries are not recorded.
  */
 bool hasReadPosition(
-    const QuicConnectionStateBase& conn,
+    [[maybe_unused]] const QuicConnectionStateBase& conn,
     const ReceivedUdpPacket& udpPacket) {
   PROTO_OOPS_LOG_BUILDER_IF(
       !udpPacket.maybeReadPosition.has_value(),
