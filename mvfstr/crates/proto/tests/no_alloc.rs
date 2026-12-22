@@ -11,7 +11,8 @@
 //! an attempt that seals a PING. Once warm, a server endpoint also keeps, evicts and replays 0-RTT
 //! datagrams for connection IDs it does not know yet without allocating. Census tests count what
 //! one side of a connected pair allocates on a steady path after a warm-up: bulk send with ACK
-//! processing, also with BBRv3 and pacing and on 64 incremental streams, bulk receive with consume,
+//! processing, also with BBRv3 and pacing, on 64 incremental streams and with a SCONE packet ahead
+//! of every datagram, bulk receive with consume,
 //! also under one percent loss, a paced send through a burst program's switch under a pacing cap
 //! and a throttle bucket, DATAGRAM receive, ACKs with receive timestamps, and a loss and retransmit
 //! cycle with spurious losses, plus a forged Initial through route and accept. Stream censuses
@@ -1159,6 +1160,7 @@ impl Bulk {
             .count();
         assert!(streams_read > 0, "the client consumed data");
         let after = pair.server.conn().stats();
+        let counters = pair.server.conn_mut().take_counters();
         Window {
             allocations: driver.census.allocations,
             largest_batch: driver.largest_batch,
@@ -1166,10 +1168,11 @@ impl Bulk {
             streams_read,
             acks: after.acks_received - before.acks_received,
             lost: after.lost_packets - before.lost_packets,
-            spurious: pair.server.conn_mut().take_counters().spurious_losses,
+            spurious: counters.spurious_losses,
             elapsed: pair.now - begun,
             drained: driver.drained,
             deferred: driver.deferred,
+            scone_sent: counters.scone_packets_sent,
         }
     }
 }
@@ -1231,6 +1234,8 @@ struct Window {
     drained: usize,
     /// The records drained while it was on of runs an ACK frame deferred.
     deferred: usize,
+    /// The SCONE packets the server sent while it was on.
+    scone_sent: u32,
 }
 
 /// The mask of the census with instrumentation: the recovery bits and the send bit.
@@ -1286,6 +1291,29 @@ fn census_bulk_send_with_ack_processing_allocates_nothing() {
         assert_eq!(
             window.allocations, 0,
             "bulk send with ACK processing, mask {mask:#x}"
+        );
+    }
+}
+
+#[test]
+fn census_bulk_send_with_a_scone_packet_ahead_of_every_datagram_allocates_nothing() {
+    let scone_supported = (VarInt::from_u32(0x219e), Bytes::new());
+    for mask in [0, FULL_MASK] {
+        let config = census_config_with(
+            TransportConfig::builder()
+                .scone_send_interval(Some(Duration::ZERO))
+                .extra_params(vec![scone_supported.clone()]),
+        );
+        let window = bulk_census(connected(config), Side::Server, 2000, 2000, mask);
+        assert!(window.acks > 0, "the server processes ACKs");
+        assert!(
+            window.scone_sent >= 2000,
+            "a SCONE packet leads each datagram, mask {mask:#x}: {}",
+            window.scone_sent
+        );
+        assert_eq!(
+            window.allocations, 0,
+            "bulk send with SCONE packets, mask {mask:#x}"
         );
     }
 }

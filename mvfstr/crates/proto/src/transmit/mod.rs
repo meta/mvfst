@@ -280,7 +280,8 @@ pub struct TxOutcome {
     /// them only in its `ConstrainedAndTracked` datagram mode, not in its default `Constrained`
     /// one.
     pub tracked_packets: u32,
-    /// The bytes of those packets, header and AEAD tag included.
+    /// The bytes of those packets, header and AEAD tag included, and of a SCONE packet that leads
+    /// one of them in its datagram.
     pub tracked_bytes: u32,
 }
 

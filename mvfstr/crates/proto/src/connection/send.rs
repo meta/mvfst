@@ -42,6 +42,13 @@
 //!
 //! A server configured to hold at its write keys builds nothing from their install until the
 //! application releases it, unless it closes first.
+//!
+//! As mvfst does, a server configured to send SCONE packets (draft-ietf-scone-protocol) to a client
+//! that sent scone_supported puts one ahead of the 1-RTT packet that starts a datagram on the
+//! current path while the connection is open: at the first chance, then once the interval has
+//! passed since the last one, and at the first chance again after the client moves. It goes only
+//! into a datagram with room for both, counts in the size of the packet behind it, and is timed
+//! and counted only once that packet is sealed.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -55,14 +62,18 @@ use mvfstr_wire::ConnectionId;
 use mvfstr_wire::HeaderSpec;
 use mvfstr_wire::PacketLayout;
 use mvfstr_wire::PacketWriter;
+use mvfstr_wire::SCONE_NO_ADVICE;
 use mvfstr_wire::Side;
 use mvfstr_wire::VarInt;
+use mvfstr_wire::encode_scone;
 use mvfstr_wire::packet_number_len;
+use mvfstr_wire::scone_len;
 
 use super::Connection;
 use super::MIN_DATAGRAM;
 use super::State;
 use super::ThrottleBucket;
+use super::bump;
 use crate::ClockEpoch;
 use crate::PathId;
 use crate::Prioritizer;
@@ -213,6 +224,8 @@ struct Built {
     ack_eliciting: bool,
     padded: bool,
     probe: bool,
+    /// The length of the SCONE packet ahead of it in the datagram, or 0.
+    prefix: u16,
 }
 
 /// The open GSO run: one release, and one pacer debit when it ends.
@@ -1118,7 +1131,18 @@ impl<P: Prioritizer> Connection<P> {
         };
         let skip = joins.skipped.union(masked);
         let mut built: [Option<Built>; 3] = [None; 3];
-        let mut pos = 0;
+        let mut prefix = 0;
+        // `armed` goes first, so that a connection that does not send SCONE packets pays one
+        // branch per datagram.
+        if self.scone.armed
+            && start.space == Space::Data
+            && start.path == PathId(0)
+            && self.state == State::Open
+            && self.scone.due.is_none_or(|due| times.now >= due)
+        {
+            prefix = self.write_scone(times, start, buf);
+        }
+        let mut pos = prefix;
         let mut carries_initial = false;
         let mut eliciting_initial = false;
         // A server that pads its ACK-only Initials pads Initials as a client does. Only a datagram
@@ -1227,15 +1251,30 @@ impl<P: Prioritizer> Connection<P> {
                 ack_eliciting,
                 padded,
                 probe,
+                // Only a 1-RTT start, alone in its datagram, follows a SCONE packet.
+                prefix: prefix as u16,
             });
             pos += layout.len;
         }
-        if pos == 0 {
+        // A SCONE packet written ahead of a packet that was not built is left out.
+        if pos == prefix {
             return Outcome::Empty;
         }
         self.commit::<PACES, Z>(
             times, start.path, slot, buf, &built, pos, sealer, tap, sends,
         )
+    }
+
+    /// Writes a SCONE packet carrying no rate advice at the start of `buf`, ahead of the 1-RTT
+    /// packet of `start`, and returns its length, or 0 if `buf` cannot hold it and the smallest
+    /// packet of `start`. As mvfst does, it goes to the 1-RTT packet's Destination Connection ID
+    /// from the connection ID of the server's long headers.
+    fn write_scone(&self, times: Times, start: StartCand, buf: &mut [u8]) -> usize {
+        let len = scone_len(start.dcid.len(), self.local_cid.len());
+        if (buf.len() as u64) < len as u64 + self.start_room(times, start) {
+            return 0;
+        }
+        encode_scone(buf, SCONE_NO_ADVICE, &start.dcid, &self.local_cid).unwrap_or(0)
     }
 
     /// Seals the datagram's packets, then records them: packet numbers, sent-frame records, the
@@ -1303,7 +1342,7 @@ impl<P: Prioritizer> Connection<P> {
                 }
             } else {
                 self.tx_untracked_packets += 1;
-                self.tx_untracked_bytes += packet.layout.len as u32;
+                self.tx_untracked_bytes += packet.layout.len as u32 + u32::from(packet.prefix);
             }
             if packet.padded {
                 flags = flags | SentFlags::IN_FLIGHT;
@@ -1319,7 +1358,7 @@ impl<P: Prioritizer> Connection<P> {
             for frame in self.sent_frames[packet.space.index()].drain(..) {
                 self.recovery.push_frame(packet.space, frame);
             }
-            let size = packet.layout.len as u16;
+            let size = packet.layout.len as u16 + packet.prefix;
             let in_flight_before = flags
                 .contains(SentFlags::IN_FLIGHT)
                 .then(|| self.recovery.bytes_in_flight());
@@ -1353,6 +1392,14 @@ impl<P: Prioritizer> Connection<P> {
             ack_eliciting |= packet.ack_eliciting;
             handshake_sent |= packet.space == Space::Handshake;
             challenge |= packet.packet.challenge;
+        }
+        if let Some(Built { prefix: 1.., .. }) = built[Space::Data.index()]
+            && let Some(interval) = self.config.scone_send_interval()
+        {
+            // A due time past the clock's range never comes.
+            self.scone.due = times.now.checked_add(interval);
+            self.scone.armed = self.scone.due.is_some();
+            bump(&mut self.counters.scone_packets_sent);
         }
         // A send can change the pacing rate (BBR3's restart from idle), which the pacer takes
         // before it stamps this datagram.
@@ -1438,7 +1485,7 @@ impl<P: Prioritizer> Connection<P> {
                 pn: packet.pn,
                 tx_seq: tx,
                 time_sent: 0,
-                size: packet.layout.len as u16,
+                size: packet.layout.len as u16 + packet.prefix,
                 space: packet.space.index() as u8,
                 flags: flags.bits(),
             };
@@ -1688,6 +1735,8 @@ impl<P: Prioritizer> Connection<P> {
             self.stats.sent_bytes,
             self.idle.base,
             self.idle.sent_since_receive,
+            self.scone.armed,
+            self.scone.due,
         )
             .hash(&mut h);
         let _ = write!(HashWriter(&mut h), "{:?}", self.state);
@@ -1802,26 +1851,39 @@ pub(super) mod padding_reads {
 #[cfg(all(test, feature = "rustls"))]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::Arc;
 
     use bytes::Bytes;
     use mvfstr_wire::Dir;
     use mvfstr_wire::Frame;
     use mvfstr_wire::Frames;
+    use mvfstr_wire::PacketType;
     use mvfstr_wire::StreamId;
     use mvfstr_wire::TransportErrorCode;
     use mvfstr_wire::Version;
+    use mvfstr_wire::scone_len;
 
     use super::*;
     use crate::AppCode;
+    use crate::ConnEvent;
+    use crate::DatagramSize;
     use crate::InlineSealer;
     use crate::SealError;
     use crate::SendOrder;
     use crate::TransportConfig;
     use crate::cid::lookups;
+    use crate::connection::scone_tests::check_scone_led;
+    use crate::connection::scone_tests::one_rtt_led;
+    use crate::connection::scone_tests::prefix_len;
+    use crate::connection::scone_tests::scone_client;
+    use crate::connection::scone_tests::scone_prefix;
+    use crate::connection::scone_tests::scone_server;
+    use crate::connection::scone_tests::sending_scone;
     use crate::connection::stream_tests::ORDER;
     use crate::connection::stream_tests::pattern;
     use crate::connection::tests::Accepted;
     use crate::connection::tests::LIMIT;
+    use crate::connection::tests::Refusing;
     use crate::connection::tests::accepted;
     use crate::connection::tests::client_addr;
     use crate::connection::tests::deliver;
@@ -1829,15 +1891,22 @@ mod tests {
     use crate::connection::tests::handshake;
     use crate::connection::tests::limits;
     use crate::connection::tests::open_own_one_rtt;
+    use crate::connection::tests::packet_types;
     use crate::connection::tests::server_addr;
+    use crate::connection::tests::start;
     use crate::sources::Chosen;
     use crate::sources::min_lens;
     use crate::sources::source_polls;
     use crate::streams::guard::census;
+    use crate::tap::TapRecord;
+    use crate::tap::flags;
+    use crate::tap::kind;
     use crate::testing::Pair;
+    use crate::testing::Peer;
     use crate::testing::SentDatagram;
     use crate::testing::VecSink;
     use crate::testing::fixtures::Setup;
+    use crate::testing::forge_one_rtt;
 
     #[test]
     fn building_a_packet_stops_at_the_frame_that_fills_it() {
@@ -3242,5 +3311,557 @@ mod tests {
             (0, 0),
             "{packets:?}"
         );
+    }
+
+    /// mvfst's default SCONE interval.
+    const SCONE_INTERVAL: Duration = Duration::from_secs(20);
+
+    /// Returns a pair of `setup` after its handshake, with a second for the deliveries and
+    /// deadlines that follow it, at the time of its last event.
+    fn scone_pair(setup: &Setup) -> Pair {
+        let (_, mut pair) = handshake(setup.pair());
+        pair.run(pair.now + Duration::from_secs(1));
+        pair
+    }
+
+    /// Returns when the server of `pair` sent its first SCONE packet.
+    fn first_scone_at(pair: &Pair) -> Instant {
+        pair.server
+            .sent
+            .iter()
+            .find(|(_, datagram)| scone_prefix(&datagram.data).is_some())
+            .map(|(at, _)| *at)
+            .expect("the server sent a SCONE packet")
+    }
+
+    /// Returns how many datagrams `peer` sent with a SCONE packet ahead of them.
+    fn scone_count(peer: &Peer) -> usize {
+        peer.sent
+            .iter()
+            .filter(|(_, datagram)| scone_prefix(&datagram.data).is_some())
+            .count()
+    }
+
+    /// Makes an unpaced attempt of `conn` at `now` with slots of `slot` bytes; returns its outcome
+    /// and its datagrams.
+    fn send_at(conn: &mut Connection, now: Instant, slot: u16) -> (TxOutcome, Vec<SentDatagram>) {
+        let mut sink = VecSink::new(slot);
+        let lim = TxLimits {
+            max_datagram: slot,
+            ..limits(now)
+        };
+        let outcome = conn.poll_transmit(&lim, &mut sink, &mut InlineSealer, None);
+        (outcome, sink.take())
+    }
+
+    /// Has `conn` send a PING at `now` and returns the one datagram that carries it.
+    fn ping_at(conn: &mut Connection, now: Instant) -> SentDatagram {
+        conn.ping();
+        let sent = send_at(conn, now, 1500).1;
+        let [datagram] = &sent[..] else {
+            panic!("{} datagrams for a PING", sent.len());
+        };
+        datagram.clone()
+    }
+
+    /// Returns the Sent records in `tap`, each with its DETAIL extension.
+    fn sent_with_detail(tap: &TapBuf) -> Vec<(Sent, SentDetail)> {
+        let mut out = Vec::new();
+        for group in tap.groups().filter(|group| group.header.kind == kind::SENT) {
+            assert_ne!(group.header.flags & flags::DETAIL, 0, "{:?}", group.header);
+            let (chunks, rest) = group
+                .payload
+                .as_chunks::<{ Sent::SIZE + SentDetail::SIZE }>();
+            assert!(rest.is_empty(), "{:?}", group.header);
+            out.extend(chunks.iter().map(|chunk| {
+                (
+                    Sent::decode(chunk),
+                    SentDetail::decode(&chunk[Sent::SIZE..]),
+                )
+            }));
+        }
+        out
+    }
+
+    /// The frames of the 1-RTT PINGs a forged client sends: a PING, with PADDING that keeps the
+    /// packet large enough to open.
+    fn ping_frames() -> [u8; 40] {
+        let mut frames = [0; 40];
+        frames[0] = 0x01;
+        frames
+    }
+
+    #[test]
+    fn a_servers_first_1rtt_led_datagram_starts_with_a_scone_packet_to_a_client_that_takes_them() {
+        let pair = scone_pair(&sending_scone(Some(SCONE_INTERVAL)));
+        let server = pair.server.conn();
+        let (_, first) = pair
+            .server
+            .sent
+            .iter()
+            .find(|(_, datagram)| one_rtt_led(&datagram.data))
+            .expect("a datagram led by a 1-RTT packet");
+        let data = &first.data;
+        // FF: the long header form, the fixed bit and the six high bits of rate 127; EF7DC0FD:
+        // the version that carries the rate's low bit.
+        assert_eq!(data[..5], [0xff, 0xef, 0x7d, 0xc0, 0xfd]);
+        let (dcid, scid) = (server.remote_cid(), server.local_cid);
+        let scid_at = 6 + dcid.len();
+        assert_eq!(usize::from(data[5]), dcid.len());
+        assert_eq!(&data[6..scid_at], dcid.as_slice());
+        assert_eq!(usize::from(data[scid_at]), scid.len());
+        assert_eq!(
+            &data[scid_at + 1..scid_at + 1 + scid.len()],
+            scid.as_slice()
+        );
+        let len = check_scone_led(server, data);
+        assert_eq!(len, scone_len(8, 8));
+        // The short header behind it carries the same Destination Connection ID.
+        assert_eq!(&data[len + 1..len + 1 + dcid.len()], dcid.as_slice());
+        assert!(
+            data.len() <= usize::from(server.mtu),
+            "{} bytes in a slot of {}",
+            data.len(),
+            server.mtu
+        );
+        assert_eq!(open_own_one_rtt(server, &data[len..]).len(), 1);
+    }
+
+    #[test]
+    fn a_scone_packet_counts_in_the_size_of_the_packet_behind_it_but_not_in_its_body() {
+        for mtu in [1200, 1452] {
+            let setup = Setup {
+                server_transport: scone_server(
+                    Some(SCONE_INTERVAL),
+                    TransportConfig::builder().datagram_size(DatagramSize::Fixed(mtu)),
+                ),
+                ..sending_scone(None)
+            };
+            let mut pair = scone_pair(&setup);
+            let due = first_scone_at(&pair) + SCONE_INTERVAL;
+            let server = pair.server.conn_mut();
+            server.set_tap_mask(mask::SENT | mask::DETAIL, due);
+            let id = server.open_stream(Dir::Uni, ORDER).unwrap();
+            let mut bytes = Bytes::from(pattern(usize::from(mtu)));
+            assert_eq!(
+                server.stream(id).unwrap().send(&mut bytes),
+                Ok(usize::from(mtu))
+            );
+            let pn = server.recovery.space(Space::Data).next_pn();
+            let in_flight = server.recovery.bytes_in_flight();
+            let sent_bytes = server.stats().sent_bytes;
+            let mut tap = TapBuf::default();
+            let mut sink = VecSink::new(1500);
+            let out =
+                server.poll_transmit(&limits(due), &mut sink, &mut InlineSealer, Some(&mut tap));
+            let datagrams = sink.take();
+            let lens: Vec<usize> = datagrams.iter().map(|d| d.data.len()).collect();
+            assert_eq!(lens.len(), 2, "{mtu}: {lens:?}");
+            check_scone_led(server, &datagrams[0].data);
+            assert_eq!(
+                prefix_len(&datagrams[1].data),
+                0,
+                "{mtu}: only the first datagram carries a SCONE packet"
+            );
+            // The first datagram fills its slot, SCONE packet included, so the run goes on.
+            assert_eq!(lens[0], usize::from(mtu));
+            let meta = datagrams[0].meta;
+            assert_eq!(datagrams[1].meta.tx, meta.tx, "{mtu}: one run");
+            assert_eq!(
+                (usize::from(meta.segments), usize::from(meta.segment_size)),
+                (2, lens[0])
+            );
+            let total: usize = lens.iter().sum();
+            assert_eq!(
+                (
+                    out.bytes as usize,
+                    out.tracked_packets,
+                    out.tracked_bytes as usize
+                ),
+                (total, 2, total),
+                "{mtu}"
+            );
+            assert_eq!(server.recovery.bytes_in_flight() - in_flight, total as u64);
+            assert_eq!(server.stats().sent_bytes - sent_bytes, total as u64);
+            let records = sent_with_detail(&tap);
+            assert_eq!(records.len(), 2, "{mtu}");
+            let mut through = sent_bytes;
+            for (i, (datagram, (record, detail))) in datagrams.iter().zip(&records).enumerate() {
+                let len = datagram.data.len();
+                assert!(len <= usize::from(mtu), "{mtu}: {len}");
+                let pn = pn + i as u64;
+                let packet = server.recovery.space(Space::Data).get(pn).unwrap();
+                assert_eq!(
+                    usize::from(packet.size),
+                    len,
+                    "{mtu}: packet {pn} in recovery"
+                );
+                assert_eq!(
+                    (record.pn, usize::from(record.size)),
+                    (pn, len),
+                    "{mtu}: its Sent record"
+                );
+                through += len as u64;
+                assert_eq!(detail.total_bytes_sent, through, "{mtu}: packet {pn}");
+                let prefix = prefix_len(&datagram.data);
+                let [plaintext] = &open_own_one_rtt(server, &datagram.data[prefix..])[..] else {
+                    panic!("{mtu}: not one 1-RTT packet behind the SCONE packet");
+                };
+                assert_eq!(
+                    usize::from(detail.body_size),
+                    plaintext.len(),
+                    "{mtu}: the body of packet {pn}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_build_that_yields_no_packet_leaves_the_scone_packet_due_and_uncounted() {
+        let mut pair = scone_pair(&sending_scone(Some(SCONE_INTERVAL)));
+        let due = first_scone_at(&pair) + SCONE_INTERVAL;
+        let server = pair.server.conn_mut();
+        server.take_counters();
+        server.ping();
+        let joins = JoinLimits {
+            skipped: SourceSet::default(),
+            empty: SourceSet::default(),
+            grant: true,
+            pacing: None,
+            hold: Hold::Pacing,
+        };
+        let start = server
+            .scan(due, PathId(0), &joins, false, None)
+            .start
+            .expect("the PING starts a datagram");
+        assert_eq!((start.source, start.space), (SourceId::Ping, Space::Data));
+        // The build may take no source, as an attempt's later datagrams may not take the sources
+        // whose starts came out empty, so it writes no packet.
+        let mut skipped = SourceSet::default();
+        for id in SourceId::ORDER {
+            skipped.insert(id);
+        }
+        let (tx_seq, sent_bytes) = (server.tx_seq, server.stats().sent_bytes);
+        let mut buf = vec![0; usize::from(server.mtu)];
+        let outcome = server.build::<false, _>(
+            Times {
+                now: due,
+                release: due,
+            },
+            start,
+            &JoinLimits { skipped, ..joins },
+            SlotId(1),
+            &mut buf,
+            &mut InlineSealer,
+            None,
+            false,
+        );
+        assert!(matches!(outcome, Outcome::Empty), "{outcome:?}");
+        assert_eq!(
+            (server.tx_seq, server.stats().sent_bytes),
+            (tx_seq, sent_bytes)
+        );
+        assert_eq!(server.take_counters().scone_packets_sent, 0);
+        let next = ping_at(server, due);
+        check_scone_led(server, &next.data);
+        assert_eq!(server.take_counters().scone_packets_sent, 1);
+    }
+
+    #[test]
+    fn a_datagram_its_sealer_refuses_leaves_the_scone_packet_due_and_uncounted() {
+        let mut pair = scone_pair(&sending_scone(Some(SCONE_INTERVAL)));
+        let due = first_scone_at(&pair) + SCONE_INTERVAL;
+        let server = pair.server.conn_mut();
+        server.take_counters();
+        server.ping();
+        let mut sink = VecSink::new(1500);
+        let refused = server.poll_transmit(&limits(due), &mut sink, &mut Refusing, None);
+        assert_eq!((refused.datagrams, refused.stop), (0, Stop::Inconsistent));
+        assert!(sink.take().is_empty());
+        assert_eq!(server.take_counters().scone_packets_sent, 0);
+        let next = ping_at(server, due);
+        check_scone_led(server, &next.data);
+        assert_eq!(server.take_counters().scone_packets_sent, 1);
+    }
+
+    #[test]
+    fn a_slot_without_room_for_the_scone_packet_and_the_smallest_packet_keeps_it_due() {
+        let mut pair = scone_pair(&sending_scone(Some(SCONE_INTERVAL)));
+        let due = first_scone_at(&pair) + SCONE_INTERVAL;
+        let server = pair.server.conn_mut();
+        let len = scone_len(server.remote_cid().len(), server.local_cid.len());
+        // The room of a 1-RTT packet that holds only a PING, the PING's start.
+        let smallest = server.packet_room(Space::Data, PathId(0), 1);
+        let slot = u16::try_from(len + smallest).unwrap();
+        server.ping();
+        let sent = send_at(server, due, slot - 1).1;
+        let [short] = &sent[..] else {
+            panic!("{} datagrams in slots of {}", sent.len(), slot - 1);
+        };
+        assert_eq!(prefix_len(&short.data), 0, "a slot of {} bytes", slot - 1);
+        let plaintexts = open_own_one_rtt(server, &short.data);
+        assert!(
+            plaintexts.iter().any(|plaintext| frames(plaintext)
+                .iter()
+                .any(|frame| matches!(frame, Frame::Ping))),
+            "the PING goes without the SCONE packet"
+        );
+        server.ping();
+        let sent = send_at(server, due, slot).1;
+        let [fits] = &sent[..] else {
+            panic!("{} datagrams in slots of {slot}", sent.len());
+        };
+        check_scone_led(server, &fits.data);
+        assert!(fits.data.len() <= usize::from(slot));
+    }
+
+    #[test]
+    fn a_server_sends_no_scone_packet_to_a_client_that_did_not_send_scone_supported() {
+        let interval = Some(Duration::ZERO);
+        let listed = scone_pair(&sending_scone(interval));
+        assert!(scone_count(&listed.server) > 0, "the client that lists it");
+        let mut unlisted = scone_pair(&Setup {
+            client_transport: Arc::new(TransportConfig::default()),
+            ..sending_scone(interval)
+        });
+        let now = unlisted.now;
+        assert!(
+            unlisted
+                .server
+                .sent
+                .iter()
+                .any(|(_, d)| one_rtt_led(&d.data))
+        );
+        assert_eq!(scone_count(&unlisted.server), 0);
+        let pinged = ping_at(unlisted.server.conn_mut(), now);
+        assert_eq!(prefix_len(&pinged.data), 0);
+    }
+
+    #[test]
+    fn a_server_without_a_scone_interval_sends_no_scone_packet() {
+        let configured = scone_pair(&sending_scone(Some(Duration::ZERO)));
+        assert!(scone_count(&configured.server) > 0, "the configured server");
+        let mut unconfigured = scone_pair(&sending_scone(None));
+        let now = unconfigured.now;
+        assert!(
+            unconfigured
+                .server
+                .sent
+                .iter()
+                .any(|(_, d)| one_rtt_led(&d.data))
+        );
+        assert_eq!(scone_count(&unconfigured.server), 0);
+        let pinged = ping_at(unconfigured.server.conn_mut(), now);
+        assert_eq!(prefix_len(&pinged.data), 0);
+    }
+
+    #[test]
+    fn a_client_with_a_scone_interval_sends_no_scone_packet() {
+        // Each side has an interval and lists scone_supported: only the server sends.
+        let both =
+            scone_client(TransportConfig::builder().scone_send_interval(Some(Duration::ZERO)));
+        let mut pair = scone_pair(&Setup::default().transport(both));
+        let now = pair.now;
+        assert!(scone_count(&pair.server) > 0, "the server");
+        assert!(pair.client.sent.iter().any(|(_, d)| one_rtt_led(&d.data)));
+        assert_eq!(scone_count(&pair.client), 0, "the client");
+        let pinged = ping_at(pair.client.conn_mut(), now);
+        assert_eq!(prefix_len(&pinged.data), 0);
+    }
+
+    #[test]
+    fn a_1rtt_packet_in_a_datagram_led_by_a_handshake_packet_carries_no_scone_packet() {
+        // The server's application writes when the 1-RTT keys arrive, so its first flight carries
+        // 1-RTT data behind its Handshake packet.
+        let setup = Setup {
+            server_transport: scone_server(
+                Some(SCONE_INTERVAL),
+                TransportConfig::builder().hold_at_write_keys(true),
+            ),
+            ..sending_scone(None)
+        };
+        let (epoch, mut pair) = start(setup.pair());
+        assert!(pair.run_until(epoch + LIMIT, |pair| {
+            pair.server.has_event(&ConnEvent::WriteKeysReady)
+        }));
+        let server = pair.server.conn_mut();
+        let id = server.open_stream(Dir::Uni, ORDER).unwrap();
+        let mut bytes = Bytes::from_static(&[7; 100]);
+        assert_eq!(server.stream(id).unwrap().send(&mut bytes), Ok(100));
+        server.release_write_keys_hold();
+        assert!(pair.handshake(epoch + LIMIT));
+        pair.run(pair.now + Duration::from_secs(1));
+        let server = pair.server.conn();
+        let sent: Vec<&[u8]> = pair.server.sent.iter().map(|(_, d)| &d.data[..]).collect();
+        let joined = sent
+            .iter()
+            .position(|d| !one_rtt_led(d) && packet_types(d).contains(&PacketType::OneRtt))
+            .expect("a 1-RTT packet behind a Handshake packet");
+        let first = sent
+            .iter()
+            .position(|d| one_rtt_led(d))
+            .expect("a datagram led by a 1-RTT packet");
+        assert!(joined < first, "the joined 1-RTT packet goes first");
+        check_scone_led(server, sent[first]);
+        for datagram in &sent {
+            if scone_prefix(datagram).is_some() {
+                check_scone_led(server, datagram);
+            }
+        }
+    }
+
+    #[test]
+    fn a_datagram_carrying_connection_close_carries_no_scone_packet() {
+        let mut pair = scone_pair(&sending_scone(Some(Duration::ZERO)));
+        let now = pair.now;
+        let server = pair.server.conn_mut();
+        // With an interval of zero, every 1-RTT-led datagram carries one.
+        let datagram = ping_at(server, now);
+        check_scone_led(server, &datagram.data);
+        server.close(now, AppCode::from_u32(1), Bytes::new());
+        let closes = send_at(server, now, 1500).1;
+        assert!(!closes.is_empty(), "the CONNECTION_CLOSE");
+        for datagram in &closes {
+            assert_eq!(prefix_len(&datagram.data), 0);
+            let plaintexts = open_own_one_rtt(server, &datagram.data);
+            assert!(
+                plaintexts.iter().any(|plaintext| frames(plaintext)
+                    .iter()
+                    .any(|frame| matches!(frame, Frame::ApplicationClose { .. }))),
+                "a datagram without the CONNECTION_CLOSE"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_sends_its_next_scone_packet_once_the_interval_has_passed() {
+        let mut pair = scone_pair(&sending_scone(Some(SCONE_INTERVAL)));
+        let first = first_scone_at(&pair);
+        assert_eq!(
+            scone_count(&pair.server),
+            1,
+            "one SCONE packet in the first second"
+        );
+        let server = pair.server.conn_mut();
+        let early = ping_at(server, first + SCONE_INTERVAL - Duration::from_nanos(1));
+        assert_eq!(
+            prefix_len(&early.data),
+            0,
+            "1 ns before the interval passes"
+        );
+        let due = ping_at(server, first + SCONE_INTERVAL);
+        check_scone_led(server, &due.data);
+        let again = ping_at(server, first + SCONE_INTERVAL);
+        assert_eq!(
+            prefix_len(&again.data),
+            0,
+            "the interval runs from the last one"
+        );
+    }
+
+    #[test]
+    fn with_an_interval_of_zero_every_1rtt_led_datagram_carries_a_scone_packet() {
+        let mut pair = scone_pair(&sending_scone(Some(Duration::ZERO)));
+        stage_bulk(pair.server.conn_mut());
+        pair.run(pair.now + LIMIT);
+        let server = pair.server.conn();
+        let led: Vec<&SentDatagram> = pair
+            .server
+            .sent
+            .iter()
+            .map(|(_, datagram)| datagram)
+            .filter(|datagram| one_rtt_led(&datagram.data))
+            .collect();
+        // 32 KiB take at least 28 datagrams.
+        assert!(led.len() >= 28, "{} datagrams", led.len());
+        for datagram in led {
+            check_scone_led(server, &datagram.data);
+        }
+    }
+
+    #[test]
+    fn with_the_longest_interval_a_server_sends_one_scone_packet_and_then_none() {
+        let mut pair = scone_pair(&sending_scone(Some(Duration::MAX)));
+        assert_eq!(scone_count(&pair.server), 1);
+        let first = first_scone_at(&pair);
+        let server = pair.server.conn_mut();
+        for later in [first + SCONE_INTERVAL, first + Duration::from_secs(1 << 20)] {
+            assert_eq!(prefix_len(&ping_at(server, later).data), 0);
+        }
+    }
+
+    #[test]
+    fn an_ack_only_datagram_carries_a_due_scone_packet_outside_the_bytes_in_flight() {
+        let setup = Setup {
+            server_transport: scone_server(
+                Some(SCONE_INTERVAL),
+                TransportConfig::builder().ack_policy(every_other_packet()),
+            ),
+            ..sending_scone(None)
+        };
+        let mut pair = scone_pair(&setup);
+        let due = first_scone_at(&pair) + SCONE_INTERVAL;
+        let client = pair.client.conn();
+        let pings = [0, 1].map(|ahead| forge_one_rtt(client, ahead, &ping_frames()));
+        let server = pair.server.conn_mut();
+        for ping in pings {
+            deliver(server, due, client_addr(), ping);
+        }
+        let pn = server.recovery.space(Space::Data).next_pn();
+        let in_flight = server.recovery.bytes_in_flight();
+        let sent_bytes = server.stats().sent_bytes;
+        let (out, sent) = send_at(server, due, 1500);
+        let [datagram] = &sent[..] else {
+            panic!("{} datagrams for an ACK", sent.len());
+        };
+        let len = check_scone_led(server, &datagram.data);
+        let [plaintext] = &open_own_one_rtt(server, &datagram.data[len..])[..] else {
+            panic!("not one 1-RTT packet behind the SCONE packet");
+        };
+        let frames = frames(plaintext);
+        assert!(
+            frames.iter().all(|frame| !frame.kind().is_ack_eliciting()),
+            "an ACK-only packet: {frames:?}"
+        );
+        let total = datagram.data.len();
+        assert_eq!(
+            (out.bytes as usize, out.tracked_packets, out.tracked_bytes),
+            (total, 0, 0)
+        );
+        assert_eq!(server.recovery.bytes_in_flight(), in_flight);
+        assert_eq!(server.stats().sent_bytes - sent_bytes, total as u64);
+        let packet = server.recovery.space(Space::Data).get(pn).unwrap();
+        assert_eq!(usize::from(packet.size), total);
+    }
+
+    #[test]
+    fn a_probe_datagram_carries_a_due_scone_packet() {
+        let mut pair = scone_pair(&sending_scone(Some(SCONE_INTERVAL)));
+        let due = first_scone_at(&pair) + SCONE_INTERVAL;
+        let server = pair.server.conn_mut();
+        let pinged = ping_at(server, due - Duration::from_millis(1));
+        assert_eq!(prefix_len(&pinged.data), 0, "not due yet");
+        server.take_counters();
+        let pto = server.next_deadline().expect("the PING's probe timeout");
+        assert!(
+            pto >= due,
+            "the probe timeout comes {:?} before 20 s",
+            due - pto
+        );
+        server.on_deadline(pto, None);
+        assert_eq!(server.take_counters().ptos, 1);
+        let pn = server.recovery.space(Space::Data).next_pn();
+        let probes = send_at(server, pto, 1500).1;
+        assert!(!probes.is_empty(), "a probe");
+        check_scone_led(server, &probes[0].data);
+        let packet = server.recovery.space(Space::Data).get(pn).unwrap();
+        assert!(
+            packet.flags.contains(SentFlags::PROBE),
+            "{:?}",
+            packet.flags
+        );
+        for later in &probes[1..] {
+            assert_eq!(prefix_len(&later.data), 0);
+        }
     }
 }

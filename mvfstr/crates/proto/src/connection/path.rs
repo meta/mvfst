@@ -129,6 +129,7 @@ impl<P: Prioritizer> Connection<P> {
         if let Some(alt) = self.alt.filter(|alt| alt.remote == src) {
             self.remote = src;
             bump(&mut self.counters.migrations);
+            self.scone.due = None;
             self.path = alt.credit;
             self.rx_dcid = dcid;
             self.sources.path.slots = [alt_slot, current_slot];
@@ -165,6 +166,7 @@ impl<P: Prioritizer> Connection<P> {
             }
             self.remote = src;
             bump(&mut self.counters.migrations);
+            self.scone.due = None;
             bump(&mut self.counters.paths_added);
             self.rx_dcid = dcid;
             self.path = PathCredit {

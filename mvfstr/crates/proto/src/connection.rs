@@ -450,6 +450,16 @@ impl ConnSetup {
     }
 }
 
+/// The SCONE packets (draft-ietf-scone-protocol) a server sends ahead of its 1-RTT packets.
+#[derive(Clone, Copy, Debug, Default)]
+struct SconeSend {
+    /// Whether the connection sends them: a server configured with an interval does, to a client
+    /// that sent scone_supported.
+    armed: bool,
+    /// When the next one is due; `None` means at the first chance.
+    due: Option<Instant>,
+}
+
 /// One QUIC connection, client or server, created by
 /// [`Endpoint::accept`](crate::Endpoint::accept) or [`Endpoint::connect`](crate::Endpoint::connect).
 ///
@@ -459,6 +469,7 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     side: Side,
     version: Version,
     config: Arc<TransportConfig>,
+    scone: SconeSend,
     alpn_policy: AlpnPolicy,
     remote: SocketAddr,
     local_ip: Option<IpAddr>,
@@ -799,6 +810,7 @@ impl<P: Prioritizer> Connection<P> {
             now: setup.now,
             created_at: setup.now,
             config,
+            scone: SconeSend::default(),
             _not_sync: PhantomData,
         })
     }
@@ -2840,6 +2852,9 @@ pub struct ConnCounters {
     pub key_updates_received: u32,
     /// First packets opened in a new key phase (`key_update_attempt_succeeded`).
     pub key_updates_succeeded: u32,
+    /// SCONE packets (draft-ietf-scone-protocol) a server sent ahead of its 1-RTT packets,
+    /// counted once the datagram carrying each is sealed (`scone_packet_sent`).
+    pub scone_packets_sent: u32,
     /// Peer addresses given a path, the first one included (`path_added`).
     pub paths_added: u32,
     /// Paths validated for the first time (`path_validation_success`).

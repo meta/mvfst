@@ -33,11 +33,15 @@ use mvfstr_wire::TransportErrorCode;
 use mvfstr_wire::VarInt;
 use mvfstr_wire::Version;
 use mvfstr_wire::encode_version_negotiation;
+use mvfstr_wire::scone_len;
 use rustls::pki_types::ServerName;
 
 use super::Connection;
 use super::MIN_DATAGRAM;
 use super::State;
+use super::scone_tests::check_scone_led;
+use super::scone_tests::prefix_len;
+use super::scone_tests::sending_scone;
 use super::tests::Forge;
 use super::tests::LIMIT;
 use super::tests::client_addr;
@@ -2048,6 +2052,196 @@ fn after_a_migration_the_previous_address_is_challenged_on_its_own_path() {
         [PathFrame::Challenge(_)]
     ));
     assert!(old[0].data.len() >= 1200, "{}", old[0].data.len());
+}
+
+/// mvfst's default SCONE interval.
+const SCONE_INTERVAL: Duration = Duration::from_secs(20);
+
+/// Returns when the server of `pair` sent its first SCONE packet.
+fn first_scone_at(pair: &Pair) -> Instant {
+    pair.server
+        .sent
+        .iter()
+        .find(|(_, datagram)| prefix_len(&datagram.data) > 0)
+        .map(|(at, _)| *at)
+        .expect("the server sent a SCONE packet")
+}
+
+/// Returns the plaintexts of the 1-RTT packets of `datagram`, which `conn` sent, behind the SCONE
+/// packet that leads it, if any.
+fn one_rtt_behind_scone(conn: &Connection, datagram: &[u8]) -> Vec<Vec<u8>> {
+    open_own_one_rtt(conn, &datagram[prefix_len(datagram)..])
+}
+
+#[test]
+fn after_a_rebinding_the_new_address_gets_a_scone_packet_and_the_challenge_to_the_old_one_none() {
+    let mut pair = settled(&sending_scone(Some(SCONE_INTERVAL)));
+    let now = pair.now;
+    let moved = from_client(&pair, 10, &[Frame::Ping, Frame::Padding { len: 1200 }]);
+    let server = pair.server.conn_mut();
+    deliver(server, now, rebound_port(), moved);
+    assert_eq!(server.remote_address(), rebound_port());
+    let sent = transmit(server, now);
+    let to_old = sent
+        .iter()
+        .position(|datagram| datagram.meta.dst == client_addr())
+        .expect("the challenge to the previous address");
+    let to_new = sent
+        .iter()
+        .position(|datagram| datagram.meta.dst == rebound_port())
+        .expect("a datagram to the new address");
+    assert!(to_old < to_new, "the alternate path's challenge goes first");
+    let old = &sent[to_old];
+    assert_eq!(
+        prefix_len(&old.data),
+        0,
+        "the challenge to the previous address carries no SCONE packet"
+    );
+    assert_eq!(old.meta.path, PathId(1));
+    assert!(matches!(
+        path_frames(server, &old.data)[..],
+        [PathFrame::Challenge(_)]
+    ));
+    check_scone_led(server, &sent[to_new].data);
+    assert_eq!(
+        sent.iter()
+            .filter(|datagram| prefix_len(&datagram.data) > 0)
+            .count(),
+        1
+    );
+
+    // The client comes back to its validated address before the server validates the new one.
+    let back = from_client(&pair, 11, &[Frame::Ping]);
+    let server = pair.server.conn_mut();
+    deliver(server, now, client_addr(), back);
+    assert_eq!(server.remote_address(), client_addr());
+    server.ping();
+    let sent = transmit(server, now);
+    let first = sent
+        .iter()
+        .find(|datagram| datagram.meta.dst == client_addr())
+        .expect("a datagram to the address it came back to");
+    check_scone_led(server, &first.data);
+    // Both moves came less than 20 s after the server's first SCONE packet.
+    assert!(now < first_scone_at(&pair) + SCONE_INTERVAL);
+}
+
+#[test]
+fn returning_to_the_previous_address_after_a_failed_validation_sends_no_scone_packet_again() {
+    let mut pair = settled(&sending_scone(Some(SCONE_INTERVAL)));
+    let now = pair.now;
+    let moved = from_client(&pair, 10, &[Frame::Ping, Frame::Padding { len: 1200 }]);
+    let server = pair.server.conn_mut();
+    deliver(server, now, stranger(), moved);
+    let sent = transmit(server, now);
+    let to_new = sent
+        .iter()
+        .find(|datagram| datagram.meta.dst == stranger())
+        .expect("a datagram to the new address");
+    check_scone_led(server, &to_new.data);
+    // The new address never answers, so its validation fails and the server goes back.
+    let mut at = now;
+    for _ in 0..100 {
+        if server.remote_address() == client_addr() {
+            break;
+        }
+        at = server.next_deadline().expect("the validation's deadline");
+        server.on_deadline(at, None);
+        for datagram in transmit(server, at) {
+            assert_eq!(
+                prefix_len(&datagram.data),
+                0,
+                "a datagram to {} at {:?}",
+                datagram.meta.dst,
+                at - now
+            );
+        }
+    }
+    assert_eq!(server.remote_address(), client_addr());
+    assert!(
+        events(server).contains(&ConnEvent::Path(PathEvent::ValidationFailed {
+            remote: stranger()
+        }))
+    );
+    assert!(at < now + SCONE_INTERVAL);
+    server.ping();
+    let sent = transmit(server, at);
+    let back = sent
+        .iter()
+        .find(|datagram| datagram.meta.dst == client_addr())
+        .expect("a datagram to the previous address");
+    assert_eq!(
+        prefix_len(&back.data),
+        0,
+        "the return is not a move that sends a SCONE packet again"
+    );
+}
+
+#[test]
+fn a_new_paths_credit_too_small_for_a_scone_packet_and_a_packet_holds_the_scone_packet() {
+    // With an interval of zero, every datagram the credit allows carries a SCONE packet.
+    let mut pair = settled(&sending_scone(Some(Duration::ZERO)));
+    let now = pair.now;
+    let server = pair.server.conn();
+    let len = scone_len(server.remote_cid().len(), server.local_cid.len());
+    // The room of a 1-RTT packet that holds only a PING.
+    let smallest = server.packet_room(Space::Data, PathId(0), 1);
+    // The client moves with a datagram whose credit leaves, after the 1,200-byte challenge
+    // datagram, room for a PING but not for a SCONE packet ahead of it.
+    let overhead = from_client(&pair, 10, &[Frame::Ping]).len();
+    let target = (1200 + smallest + len / 2).div_ceil(3);
+    let moved = from_client(
+        &pair,
+        10,
+        &[
+            Frame::Ping,
+            Frame::Padding {
+                len: target - overhead,
+            },
+        ],
+    );
+    let server = pair.server.conn_mut();
+    deliver(server, now, stranger(), moved);
+    let sent = transmit(server, now);
+    let challenges: Vec<_> = sent
+        .iter()
+        .filter(|datagram| datagram.meta.dst == stranger())
+        .collect();
+    assert_eq!(challenges.len(), 1, "one datagram to the new address");
+    assert_eq!(challenges[0].data.len(), 1200);
+    let credit = server.credit_of(PathId(0));
+    assert!(
+        (smallest as u64..(smallest + len) as u64).contains(&credit),
+        "a credit of {credit} bytes, for a smallest packet of {smallest} and a SCONE packet of \
+         {len}"
+    );
+    server.ping();
+    let sent = transmit(server, now);
+    let [pinged] = &sent[..] else {
+        panic!("{} datagrams for a PING", sent.len());
+    };
+    assert_eq!(pinged.meta.dst, stranger());
+    assert_eq!(
+        prefix_len(&pinged.data),
+        0,
+        "the credit holds only the PING"
+    );
+    assert!(
+        one_rtt_behind_scone(server, &pinged.data)
+            .iter()
+            .any(|plaintext| Frames::new(plaintext).any(|frame| matches!(frame, Ok(Frame::Ping))))
+    );
+    // Another datagram from the new address raises the credit.
+    let more = from_client(&pair, 11, &[Frame::Ping, Frame::Padding { len: 100 }]);
+    let server = pair.server.conn_mut();
+    deliver(server, now, stranger(), more);
+    server.ping();
+    let sent = transmit(server, now);
+    let first = sent
+        .iter()
+        .find(|datagram| datagram.meta.dst == stranger())
+        .expect("a datagram to the new address");
+    check_scone_led(server, &first.data);
 }
 
 /// Collapses the server's window, then moves the client to `to` and has it answer the server's

@@ -1777,6 +1777,9 @@ impl<P: Prioritizer> Connection<P> {
             retry_scid: self.retry.as_ref().map(|retry| retry.scid),
         };
         let peer = params::peer_params(&raw, ids)?;
+        self.scone.armed = self.side == Side::Server
+            && self.config.scone_send_interval().is_some()
+            && params::scone_supported(&peer);
         if self.side == Side::Client {
             let preferred = peer
                 .preferred_address

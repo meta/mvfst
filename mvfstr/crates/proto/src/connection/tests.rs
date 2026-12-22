@@ -4104,7 +4104,7 @@ fn a_dropped_datagram_is_lost_at_once_and_its_ack_sent_again() {
 }
 
 /// A sealer that refuses every packet.
-struct Refusing;
+pub(super) struct Refusing;
 
 impl Sealer for Refusing {
     fn seal(&mut self, _job: SealJob<'_>, _pkt: &mut [u8]) -> Result<(), SealError> {

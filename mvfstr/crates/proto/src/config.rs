@@ -743,6 +743,7 @@ pub struct TransportConfig {
     pad_ack_only_initials: bool,
     receive_timestamps: ReceiveTimestamps,
     reset_stream_at: bool,
+    scone_send_interval: Option<Duration>,
 }
 
 /// The largest transport parameter id RFC 9000 defines, retry_source_connection_id.
@@ -816,6 +817,7 @@ impl Default for TransportConfig {
             pad_ack_only_initials: false,
             receive_timestamps: ReceiveTimestamps::default(),
             reset_stream_at: false,
+            scone_send_interval: None,
         }
     }
 }
@@ -1121,6 +1123,13 @@ impl TransportConfig {
     /// RESET_STREAM_AT.
     pub fn reset_stream_at(&self) -> bool {
         self.reset_stream_at
+    }
+
+    /// Returns how often a server sends a SCONE packet (draft-ietf-scone-protocol) to a client that
+    /// sent scone_supported, or `None` if it sends none; see
+    /// [`TransportConfigBuilder::scone_send_interval`].
+    pub fn scone_send_interval(&self) -> Option<Duration> {
+        self.scone_send_interval
     }
 }
 
@@ -1527,6 +1536,16 @@ impl TransportConfigBuilder {
     /// refused.
     pub fn reset_stream_at(mut self, advertise: bool) -> Self {
         self.config.reset_stream_at = advertise;
+        self
+    }
+
+    /// Sets how often a server sends a SCONE packet (draft-ietf-scone-protocol): to a client that
+    /// sent scone_supported, a server puts a SCONE packet carrying the no-advice rate signal ahead
+    /// of a 1-RTT packet at most once per `interval`, and again after its peer moves to another
+    /// address. A client never sends one. Any interval is valid, zero included, as mvfst allows.
+    /// Default `None`: no SCONE packets are sent.
+    pub fn scone_send_interval(mut self, interval: Option<Duration>) -> Self {
+        self.config.scone_send_interval = interval;
         self
     }
 

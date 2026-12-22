@@ -38,6 +38,7 @@ use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::TransportErrorCode;
+use mvfstr_proto::VarInt;
 use mvfstr_proto::Version;
 use rustls::crypto::GetRandomFailed;
 use rustls::crypto::SecureRandom;
@@ -1511,6 +1512,40 @@ fn each_connection_that_completes_its_handshake_counts_as_opened_once() {
     rig.lab.run_quiet(Duration::from_millis(500));
     assert_eq!(rig.take_server().counters.connections_opened, 2);
     assert_eq!(rig.take_client().counters.connections_opened, 2);
+}
+
+#[test]
+fn the_scone_packets_a_server_sends_sum_across_its_connections() {
+    let scone_supported = (VarInt::from_u32(0x219e), Bytes::new());
+    let rig = Rig::new(Plan {
+        transport: config(Settings::default())
+            .to_builder()
+            .scone_send_interval(Some(Duration::from_secs(20)))
+            .build()
+            .expect("a transport config"),
+        ..Plan::default()
+    });
+    let clients: Vec<Rc<Probe>> = (0..2)
+        .map(|_| {
+            let transport = config(Settings::default())
+                .to_builder()
+                .extra_params(vec![scone_supported.clone()])
+                .build()
+                .expect("a transport config");
+            rig.connect(transport, 0, Some(0)).0
+        })
+        .collect();
+    let accepted = Rc::clone(&rig.accepted);
+    rig.lab.run_until(|| {
+        clients.iter().all(|client| client.connected.get())
+            && accepted
+                .borrow()
+                .get(..2)
+                .is_some_and(|servers| servers.iter().all(|(server, _)| server.connected.get()))
+    });
+    rig.lab.run_quiet(Duration::from_millis(100));
+    assert_eq!(rig.take_server().counters.conn.scone_packets_sent, 2);
+    assert_eq!(rig.take_client().counters.conn.scone_packets_sent, 0);
 }
 
 /// Has a client session reset a new stream with 0x10c, and returns the rig.

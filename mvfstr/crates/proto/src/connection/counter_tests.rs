@@ -31,6 +31,8 @@ use super::receive_timestamp_tests::handshake_packet;
 use super::receive_timestamp_tests::has_ecn;
 use super::receive_timestamp_tests::held_finished;
 use super::receive_timestamp_tests::plain;
+use super::scone_tests::prefix_len;
+use super::scone_tests::sending_scone;
 use super::stream_tests::App;
 use super::stream_tests::ORDER;
 use super::stream_tests::RTT;
@@ -107,6 +109,29 @@ fn take_counters_returns_the_counts_and_starts_again_from_zero() {
     deliver(server, now, client_addr(), packet);
     assert_eq!(server.take_counters().duplicates, 1);
     assert_eq!(server.take_counters(), ConnCounters::default());
+}
+
+#[test]
+fn a_server_counts_each_scone_packet_it_sends_once() {
+    // With an interval of zero, every 1-RTT-led datagram carries a SCONE packet.
+    let (_, mut pair) = handshake(sending_scone(Some(Duration::ZERO)).pair());
+    let server = pair.server.conn_mut();
+    let id = server.open_stream(Dir::Uni, ORDER).unwrap();
+    let mut data = Bytes::from(pattern(10_000));
+    assert_eq!(server.stream(id).unwrap().send(&mut data), Ok(10_000));
+    pair.run(pair.now + Duration::from_secs(1));
+    let sent = pair
+        .server
+        .sent
+        .iter()
+        .filter(|(_, datagram)| prefix_len(&datagram.data) > 0)
+        .count();
+    // 10,000 bytes take at least 9 datagrams.
+    assert!(sent >= 9, "{sent} datagrams with a SCONE packet");
+    let server = pair.server.conn_mut();
+    assert_eq!(server.take_counters().scone_packets_sent as usize, sent);
+    assert_eq!(server.take_counters().scone_packets_sent, 0, "counted once");
+    assert_eq!(pair.client.conn_mut().take_counters().scone_packets_sent, 0);
 }
 
 #[test]

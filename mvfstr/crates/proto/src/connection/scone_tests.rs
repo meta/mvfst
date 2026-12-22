@@ -9,17 +9,26 @@
 //! each one without reading its rate signal or checking its connection IDs and goes on to the
 //! packets behind it, and a closed one ends the datagram there. Also how a server counts the flow
 //! indicator a SCONE client appends to the datagrams of its first flight, apart from drops, and how
-//! either side counts any other long header after the first packet that does not parse.
+//! either side counts any other long header after the first packet that does not parse. The helpers
+//! at the end serve the tests of the SCONE packets a server sends, which live with the send path,
+//! path migration and the counters.
 
 use std::iter;
+use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Frame;
+use mvfstr_wire::Header;
+use mvfstr_wire::PacketType;
 use mvfstr_wire::SCONE_NO_ADVICE;
+use mvfstr_wire::SconeHeader;
 use mvfstr_wire::VarInt;
+use mvfstr_wire::Version;
 use mvfstr_wire::encode_scone;
+use mvfstr_wire::scone_len;
 
 use super::Connection;
 use super::State;
@@ -39,6 +48,8 @@ use crate::RecvSummary;
 use crate::Route;
 use crate::RxMeta;
 use crate::RxTime;
+use crate::TransportConfig;
+use crate::config::TransportConfigBuilder;
 use crate::recovery::Space;
 use crate::testing::fixtures::Setup;
 use crate::testing::forge_one_rtt;
@@ -534,4 +545,85 @@ fn other_reasons_stay_after_the_first_packet_and_a_leading_long_header_stays_a_p
             "{case} leading a datagram"
         );
     }
+}
+
+/// The id of scone_supported (draft-ietf-scone-protocol).
+const SCONE_SUPPORTED: u32 = 0x219e;
+
+/// Returns the transport config of `builder` for a server that sends a SCONE packet at most every
+/// `interval`.
+pub(super) fn scone_server(
+    interval: Option<Duration>,
+    builder: TransportConfigBuilder,
+) -> Arc<TransportConfig> {
+    builder.scone_send_interval(interval).build().unwrap()
+}
+
+/// Returns the transport config of `builder` for a client that lists scone_supported, with the
+/// empty value SCONE clients send.
+pub(super) fn scone_client(builder: TransportConfigBuilder) -> Arc<TransportConfig> {
+    builder
+        .extra_params(vec![(VarInt::from_u32(SCONE_SUPPORTED), Bytes::new())])
+        .build()
+        .unwrap()
+}
+
+/// Returns a setup whose server sends a SCONE packet at most every `interval` to its client, which
+/// lists scone_supported.
+pub(super) fn sending_scone(interval: Option<Duration>) -> Setup {
+    Setup {
+        server_transport: scone_server(interval, TransportConfig::builder()),
+        client_transport: scone_client(TransportConfig::builder()),
+        ..Setup::default()
+    }
+}
+
+/// Returns the SCONE packet that leads `datagram`, if one does.
+pub(super) fn scone_prefix(datagram: &[u8]) -> Option<SconeHeader<'_>> {
+    match Header::parse(datagram, 8) {
+        Ok(Header::Scone(scone)) => Some(scone),
+        _ => None,
+    }
+}
+
+/// Returns the length of the SCONE packet that leads `datagram`, or 0 if none does.
+pub(super) fn prefix_len(datagram: &[u8]) -> usize {
+    scone_prefix(datagram).map_or(0, |scone| scone.packet_len())
+}
+
+/// Returns whether the first packet of `datagram` after a SCONE packet, if any, is a 1-RTT packet.
+pub(super) fn one_rtt_led(datagram: &[u8]) -> bool {
+    datagram[prefix_len(datagram)] & 0x80 == 0
+}
+
+/// Checks that a SCONE packet carrying no rate advice leads `datagram`, which `server` sent: as
+/// mvfst writes it, first byte 0xff and version 0xef7dc0fd, to the Destination Connection ID of
+/// the 1-RTT packet behind it and from the server's own connection ID, the one its long headers
+/// carry, with exactly that one packet behind it. Returns the SCONE packet's length.
+pub(super) fn check_scone_led(server: &Connection, datagram: &[u8]) -> usize {
+    assert_eq!(
+        datagram.get(..5),
+        Some(&[0xff, 0xef, 0x7d, 0xc0, 0xfd][..]),
+        "a SCONE packet with rate 127 leads the datagram"
+    );
+    let scone = scone_prefix(datagram).expect("the SCONE packet parses");
+    assert_eq!(
+        (scone.rate(), scone.version()),
+        (SCONE_NO_ADVICE, Version::SCONE_V2)
+    );
+    let len = scone.packet_len();
+    let behind = Header::parse(&datagram[len..], scone.dcid().len()).expect("a packet behind it");
+    assert!(
+        matches!(behind, Header::Protected(packet) if packet.ty() == PacketType::OneRtt),
+        "a 1-RTT packet follows the SCONE packet: {behind:?}"
+    );
+    assert_eq!(
+        behind.packet_len(),
+        datagram.len() - len,
+        "exactly one packet follows the SCONE packet"
+    );
+    assert_eq!(scone.dcid(), behind.dcid());
+    assert_eq!(scone.scid(), server.local_cid.as_slice());
+    assert_eq!(len, scone_len(scone.dcid().len(), server.local_cid.len()));
+    len
 }

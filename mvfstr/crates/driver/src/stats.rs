@@ -325,6 +325,8 @@ conn_totals! {
     key_updates_received,
     /// `key_update_attempt_succeeded`.
     key_updates_succeeded,
+    /// `scone_packet_sent`.
+    scone_packets_sent,
     /// `path_added`.
     paths_added,
     /// `path_validation_success`.
