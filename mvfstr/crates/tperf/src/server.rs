@@ -22,6 +22,7 @@ use std::cell::Cell;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::mem;
 use std::num::NonZeroU16;
 use std::num::NonZeroU64;
 use std::rc::Rc;
@@ -52,6 +53,7 @@ use mvfstr_driver::QuicSession;
 use mvfstr_driver::Refusal;
 use mvfstr_driver::RxProbe;
 use mvfstr_driver::SendSink;
+use mvfstr_driver::StatsBlock;
 use mvfstr_driver::StatsDelta;
 use mvfstr_io::Backend;
 use mvfstr_proto::BurstProgram;
@@ -980,6 +982,15 @@ pub(crate) struct ServerCounters {
     tap: Option<TapCounters>,
     /// What the driver's phase meter counts, if the server installs one.
     meter: Option<MeterCounts>,
+    /// The driver's work counts over its takes since a hosted server last handed them out.
+    work: Mutex<StatsBlock>,
+}
+
+/// Adds each count to the total at its index.
+fn add_each<const N: usize>(totals: &mut [u64; N], counts: &[u64; N]) {
+    for (total, n) in totals.iter_mut().zip(counts) {
+        *total += n;
+    }
 }
 
 impl ServerCounters {
@@ -1035,7 +1046,37 @@ impl ServerCounters {
     ) {
         let mut delta = StatsDelta::default();
         driver.take_stats(&mut delta);
+        self.add_work(&delta.counters);
         self.add_counts(&delta.counters.conn);
+    }
+
+    /// Adds the driver's work counts of one take of its stats: its transmit attempts, deadline
+    /// serves and moves, loss steps, receive batches, empty visits and receive phases cut short,
+    /// and its connections' full scans and ACK-only and PING-only packets.
+    fn add_work(&self, block: &StatsBlock) {
+        let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
+        add_each(&mut work.tx_attempts, &block.tx_attempts);
+        add_each(&mut work.deadline_serves, &block.deadline_serves);
+        add_each(&mut work.deadline_moves, &block.deadline_moves);
+        add_each(&mut work.loss_steps, &block.loss_steps);
+        add_each(&mut work.rx_batch_datagrams, &block.rx_batch_datagrams);
+        work.empty_receive_visits += block.empty_receive_visits;
+        work.empty_stream_takes += block.empty_stream_takes;
+        work.receive_cut_short += block.receive_cut_short;
+        let (total, conn) = (&mut work.conn, &block.conn);
+        total.full_scans += conn.full_scans;
+        total.ack_only_immediate += conn.ack_only_immediate;
+        total.ack_only_threshold += conn.ack_only_threshold;
+        total.ack_only_timer += conn.ack_only_timer;
+        total.ack_only_other += conn.ack_only_other;
+        total.ping_only_probes += conn.ping_only_probes;
+        total.ack_only_received += conn.ack_only_received;
+    }
+
+    /// Returns the work counts that the takes since the last call added, the block's other counts
+    /// 0.
+    pub(crate) fn take_work(&self) -> StatsBlock {
+        mem::take(&mut *self.work.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Adds the counters of one take of the driver's stats.
@@ -1269,6 +1310,7 @@ impl Pace {
 
 #[cfg(test)]
 mod tests {
+    use std::array;
     use std::num::NonZeroU32;
 
     use mvfstr_proto::Side;
@@ -1302,6 +1344,53 @@ mod tests {
                 tally.step_log_high_water
             ),
             (1, 2, 3)
+        );
+    }
+
+    #[test]
+    fn each_take_adds_the_drivers_work_counts_and_handing_them_out_starts_them_again() {
+        let counters = ServerCounters::default();
+        // Each work count at `scale` times its place, and a count of other work after them.
+        let work = |scale: u64| {
+            let mut place = 0;
+            let mut value = || {
+                place += 1;
+                scale * place
+            };
+            let mut block = StatsBlock::default();
+            block.tx_attempts = array::from_fn(|_| value());
+            block.deadline_serves = array::from_fn(|_| value());
+            block.deadline_moves = array::from_fn(|_| value());
+            block.loss_steps = array::from_fn(|_| value());
+            block.rx_batch_datagrams = array::from_fn(|_| value());
+            block.empty_receive_visits = value();
+            block.empty_stream_takes = value();
+            block.receive_cut_short = value();
+            let conn = &mut block.conn;
+            conn.full_scans = value();
+            conn.ack_only_immediate = value();
+            conn.ack_only_threshold = value();
+            conn.ack_only_timer = value();
+            conn.ack_only_other = value();
+            conn.ping_only_probes = value();
+            conn.ack_only_received = value();
+            block.packets_sent = value();
+            block
+        };
+        counters.add_work(&work(1));
+        counters.add_work(&work(100));
+
+        let mut expected = work(101);
+        expected.packets_sent = 0;
+        assert_eq!(
+            counters.take_work(),
+            expected,
+            "each work count adds up, at its own place, and no other count does"
+        );
+        assert_eq!(
+            counters.take_work(),
+            StatsBlock::default(),
+            "a second hand-out finds nothing new"
         );
     }
 

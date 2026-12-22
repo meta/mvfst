@@ -27,6 +27,7 @@ use mvfstr_driver::EndpointDriverBuilder;
 use mvfstr_driver::EndpointHandle;
 use mvfstr_driver::HostTimers;
 use mvfstr_driver::QuicApplication;
+use mvfstr_driver::StatsBlock;
 use mvfstr_driver::StatsDelta;
 use mvfstr_driver::Steering;
 use mvfstr_driver::WorkBudget;
@@ -298,6 +299,7 @@ pub struct HostedServer {
     addr: SocketAddr,
     startup: String,
     closed: mpsc::Receiver<Closed>,
+    counters: Arc<ServerCounters>,
 }
 
 impl HostedServer {
@@ -327,6 +329,15 @@ impl HostedServer {
                 )
             })
             .collect()
+    }
+
+    /// Returns the driver's work counts that the server took with its stats since the last call:
+    /// its transmit attempts, deadline serves and moves, loss steps, receive batches, empty visits
+    /// and receive phases cut short, and its connections' full scans and ACK-only and PING-only
+    /// packets. The block's other counts are 0. The server takes the driver's stats as each
+    /// connection closes under `--stats`, and as the null drain needs them under `--tap`.
+    pub fn take_driver_work(&self) -> StatsBlock {
+        self.counters.take_work()
     }
 }
 
@@ -384,6 +395,7 @@ pub fn start_hosted_server_with<B: Backend>(
         ));
     }
     let setup = ServerSetup::new(flags)?;
+    let counters = setup.settings.counters();
     let (backend, timers) = open(setup.addr, &backend_options(flags))
         .map_err(|error| RunError::Start(error.to_string()))?;
     let (addr, caps, _) = spawn_server(
@@ -405,6 +417,7 @@ pub fn start_hosted_server_with<B: Backend>(
             flags.release_hold,
         ),
         closed: setup.closed,
+        counters,
     })
 }
 
