@@ -937,13 +937,15 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Returns whether the pacer holds back and stamps datagrams: when configured, once the 1-RTT
-    /// keys exist, the path has an RTT sample and the controller is ready to pace. Before that
-    /// sample the rate would come from the initial RTT alone, and mvfst does not pace then either.
-    /// BBR3 sends its initial window unpaced.
-    fn pacing_active(&self) -> bool {
+    /// keys exist and the controller is ready to pace, from the path's first RTT sample. BBR3
+    /// paces before that sample at its initial rate, as the draft does, unless configured to send
+    /// its initial window unpaced; NewReno and CUBIC wait for it, since their rate would come from
+    /// the initial RTT alone. The pacer's first release from a fresh clock still holds the whole
+    /// initial window at that rate.
+    pub(super) fn pacing_active(&self) -> bool {
         self.config.pacing()
             && self.has_keys(Space::Data)
-            && self.recovery.rtt().first_sample_time().is_some()
+            && (self.recovery.rtt().first_sample_time().is_some() || self.cc.paces_from_the_start())
             && self.cc.pacing_ready()
     }
 

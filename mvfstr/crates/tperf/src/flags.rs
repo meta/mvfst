@@ -746,6 +746,7 @@ fn parse_bbr3_config(mut switches: Bbr3Config, value: &str) -> Option<Bbr3Config
             "startup_loss_exit" => switches.startup_loss_exit = on,
             "inflight_longterm_cap" => switches.inflight_longterm_cap = on,
             "short_term_model" => switches.short_term_model = on,
+            "pace_initial_window" => switches.pace_initial_window = on,
             _ => return None,
         }
     }
@@ -1449,6 +1450,23 @@ mod tests {
             Bbr3Config {
                 startup_loss_exit: false,
                 inflight_longterm_cap: false,
+                ..Bbr3Config::default()
+            }
+        );
+    }
+
+    #[test]
+    fn bbr3_config_names_the_paced_initial_window() {
+        let flags = parse(&[
+            "--congestion=bbr3",
+            "--pacing",
+            "--bbr3_config=pace_initial_window=false",
+        ])
+        .unwrap();
+        assert_eq!(
+            flags.bbr3,
+            Bbr3Config {
+                pace_initial_window: false,
                 ..Bbr3Config::default()
             }
         );

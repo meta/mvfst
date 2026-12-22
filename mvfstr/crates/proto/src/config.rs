@@ -921,7 +921,8 @@ impl TransportConfig {
     }
 
     /// Returns whether datagrams are paced once the 1-RTT keys exist and the path has an RTT
-    /// sample.
+    /// sample. BBR3 does not wait for the sample unless [`Bbr3Config::pace_initial_window`] is
+    /// off.
     pub fn pacing(&self) -> bool {
         self.pacing
     }
@@ -1235,7 +1236,8 @@ impl TransportConfigBuilder {
     }
 
     /// Sets whether to pace datagrams at the congestion controller's pacing rate, once the 1-RTT
-    /// keys exist and the path has an RTT sample. ACK-only and probe datagrams do not take pacing
+    /// keys exist and the path has an RTT sample. BBR3 does not wait for the sample unless
+    /// [`Bbr3Config::pace_initial_window`] is off. ACK-only and probe datagrams do not take pacing
     /// tokens. Default off, as in mvfst's tperf. [`build`](Self::build) refuses
     /// [`CongestionControl::Bbr3`] with pacing off.
     pub fn pacing(mut self, enabled: bool) -> Self {
@@ -2913,11 +2915,13 @@ mod tests {
         assert!(switches.startup_loss_exit, "{switches:?}");
         assert!(switches.inflight_longterm_cap, "{switches:?}");
         assert!(switches.short_term_model, "{switches:?}");
+        assert!(switches.pace_initial_window, "{switches:?}");
         let off = Bbr3Config {
             spurious_undo: false,
             startup_loss_exit: false,
             inflight_longterm_cap: false,
             short_term_model: false,
+            pace_initial_window: false,
         };
         let config = TransportConfig::builder().bbr3(off).build().unwrap();
         assert_eq!(config.bbr3(), off);

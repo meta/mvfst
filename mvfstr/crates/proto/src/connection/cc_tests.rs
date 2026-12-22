@@ -48,10 +48,12 @@ use crate::SendOrder;
 use crate::Stop;
 use crate::ThrottleBucket;
 use crate::TransportConfig;
+use crate::TxClass;
 use crate::TxLimits;
 use crate::TxOutcome;
 use crate::TxReport;
 use crate::TxSeqRange;
+use crate::cc::Bbr3Config;
 use crate::cc::bbr3::State;
 use crate::cc::bbr3::tests::up_and_idle;
 use crate::cc::bbr3::tests::up_and_idle_at;
@@ -1500,8 +1502,12 @@ fn a_burst_program_charges_probe_datagrams_and_not_ack_only_ones() {
 
 #[test]
 fn a_burst_program_charges_the_datagrams_bbr3_sends_before_it_paces() {
-    // BBR3 sends its initial window unpaced; the program charges it all the same.
-    let bbr3 = config(|c| c.congestion_control(CongestionControl::Bbr3).pacing(true));
+    // BBR3 configured to send its initial window unpaced; the program charges it all the same.
+    let bbr3 = config(|c| {
+        c.congestion_control(CongestionControl::Bbr3)
+            .pacing(true)
+            .bbr3(unpaced_initial_window())
+    });
     let (_, mut pair) = handshake(setup(bbr3).pair());
     pair.run(pair.now + RTT);
     let conn = pair.client.conn_mut();
@@ -1936,7 +1942,11 @@ fn bbr3_reports_its_bandwidth_estimate_and_the_window_controllers_none() {
 
 #[test]
 fn bbr3_sends_its_initial_window_unpaced_and_paces_from_the_next_ack() {
-    let bbr3 = config(|c| c.congestion_control(CongestionControl::Bbr3).pacing(true));
+    let bbr3 = config(|c| {
+        c.congestion_control(CongestionControl::Bbr3)
+            .pacing(true)
+            .bbr3(unpaced_initial_window())
+    });
     let (_, mut pair) = handshake(setup(bbr3).pair());
     pair.run(pair.now + RTT);
     let conn = pair.client.conn_mut();
@@ -1954,6 +1964,108 @@ fn bbr3_sends_its_initial_window_unpaced_and_paces_from_the_next_ack() {
         .iter()
         .any(|o| matches!(o.stop, Stop::Pacing(_)));
     assert!(paced);
+}
+
+/// Returns BBR3's switches with the initial window sent unpaced.
+fn unpaced_initial_window() -> Bbr3Config {
+    Bbr3Config {
+        pace_initial_window: false,
+        ..Bbr3Config::default()
+    }
+}
+
+/// Returns a pair whose paced BBR3 client has `bbr3`'s switches and an initial window of 20
+/// datagrams, one RTT after the handshake, with 100,000 bytes queued on a stream.
+fn bbr3_initial_window_of_20(bbr3: Bbr3Config) -> Pair {
+    let client = config(|c| {
+        c.congestion_control(CongestionControl::Bbr3)
+            .pacing(true)
+            .initial_window(20)
+            .bbr3(bbr3)
+    });
+    let (_, mut pair) = handshake(setup(client).pair());
+    pair.run(pair.now + RTT);
+    let conn = pair.client.conn_mut();
+    let id = conn.open_stream(Dir::Uni, ORDER).unwrap();
+    let mut data = Bytes::from(pattern(100_000));
+    conn.stream(id).unwrap().send(&mut data).unwrap();
+    pair
+}
+
+#[test]
+fn bbr3_paces_its_initial_window_in_runs_after_the_first_rtt_sample() {
+    let mut pair = bbr3_initial_window_of_20(Bbr3Config::default());
+    let conn = pair.client.conn();
+    assert!(conn.recovery.rtt().first_sample_time().is_some());
+    let (burst, t) = (usize::from(conn.pacer.burst()), conn.pacer.run_time());
+    // At 2.77 times the initial window per min_rtt and a 1 ms tick, a run is the minimum burst.
+    assert!(2 * burst < 20, "{:?}", conn.pacer);
+    let now = pair.now;
+    let (outcome, runs) = attempt_runs(&mut pair, now);
+    // At a build horizon of 0 a run leaves when it is built, so the pacer's credit and one run,
+    // two runs of N, leave at the attempt, and the pacer stops the rest of the window until one
+    // run time later. An unpaced ACK-only run would start Urgent.
+    let paced: Vec<&Vec<SentDatagram>> = runs
+        .iter()
+        .filter(|run| run[0].meta.class == TxClass::Data)
+        .collect();
+    assert_eq!(
+        paced.iter().map(|run| run.len()).collect::<Vec<_>>(),
+        [burst, burst],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stop, Stop::Pacing(now + t), "{outcome:?}");
+    assert!(outcome.datagrams < 20, "{outcome:?}");
+    // With the initial window unpaced, the window stops the attempt, not the pacer.
+    let mut pair = bbr3_initial_window_of_20(unpaced_initial_window());
+    let now = pair.now;
+    let (outcome, _) = attempt_runs(&mut pair, now);
+    assert_eq!(outcome.stop, Stop::Cwnd, "{outcome:?}");
+}
+
+/// Returns whether the server of a pair with `server`'s settings paces once it holds the 1-RTT
+/// keys, before its first RTT sample.
+fn server_paces_before_its_first_rtt_sample(server: Arc<TransportConfig>) -> bool {
+    use super::tests::LIMIT;
+
+    let setup = Setup {
+        server_transport: server,
+        ..Setup::default()
+    };
+    let (epoch, mut pair) = start(setup.pair());
+    let keyed = |pair: &Pair| {
+        let server = pair.server.conn.as_ref();
+        server.is_some_and(|conn| conn.has_keys(Space::Data))
+    };
+    assert!(pair.run_until(epoch + LIMIT, keyed));
+    let server = pair.server.conn();
+    assert_eq!(server.recovery.rtt().first_sample_time(), None);
+    server.pacing_active()
+}
+
+#[test]
+fn a_bbr3_connection_paces_before_its_first_rtt_sample_unless_its_initial_window_is_unpaced() {
+    let bbr3 = |switches| {
+        config(|c| {
+            c.congestion_control(CongestionControl::Bbr3)
+                .pacing(true)
+                .bbr3(switches)
+        })
+    };
+    assert!(server_paces_before_its_first_rtt_sample(bbr3(
+        Bbr3Config::default()
+    )));
+    assert!(!server_paces_before_its_first_rtt_sample(bbr3(
+        unpaced_initial_window()
+    )));
+}
+
+#[test]
+fn newreno_and_cubic_connections_do_not_pace_before_their_first_rtt_sample() {
+    for cc in CONTROLLERS {
+        let paced = config(|c| c.congestion_control(cc).pacing(true));
+        assert!(!server_paces_before_its_first_rtt_sample(paced), "{cc:?}");
+    }
 }
 
 #[test]

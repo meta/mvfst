@@ -532,10 +532,38 @@ fn the_offload_budget_saturates_at_any_rate_and_horizon() {
     assert_eq!(sim.bbr().max_inflight(), u64::MAX);
 }
 
+/// Returns the controller settings with the initial window sent unpaced.
+fn unpaced_initial_window() -> CcConfig {
+    CcConfig {
+        bbr3: Bbr3Config {
+            pace_initial_window: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_initial_window_is_paced_from_construction_at_2_77_times_it_per_1ms() {
+    // No RTT sample and nothing sent: the controller is ready to pace at once, at the initial
+    // rate with 1 ms for the missing srtt.
+    let sim = Sim::new();
+    assert!(sim.cc.pacing_ready(), "before the first send");
+    let initial = IW * 2770;
+    assert!(
+        sim.rate().abs_diff(initial) <= IW,
+        "{} B/s, want {initial} B/s within one initial window",
+        sim.rate()
+    );
+    // With the initial window unpaced, pacing waits for it.
+    let sim = Sim::start(unpaced_initial_window(), CcStart::default());
+    assert!(!sim.cc.pacing_ready(), "before the first send");
+}
+
 #[test]
 fn pacing_waits_for_a_control_update_after_the_initial_window_is_sent() {
     // The initial window goes out unpaced.
-    let mut sim = Sim::new();
+    let mut sim = Sim::start(unpaced_initial_window(), CcStart::default());
     sim.send(5);
     sim.ack(1);
     assert!(
@@ -985,7 +1013,7 @@ fn up_adds_two_datagrams_to_the_quantization_budget() {
 fn a_new_datagram_size_moves_the_initial_window_the_minimum_and_the_maximum() {
     let config = CcConfig {
         max_window_packets: 20,
-        ..CcConfig::default()
+        ..unpaced_initial_window()
     };
     let mut sim = Sim::start(config, CcStart::default());
     sim.bw = 1_000_000;

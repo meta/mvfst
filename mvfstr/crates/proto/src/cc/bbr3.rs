@@ -15,8 +15,8 @@
 //! empty sample if the frame did not produce one, or only the control outputs for a loss timeout.
 //! cwnd lives in the shared `Window`, so admission and the maximum window work as for NewReno and
 //! CUBIC, except that BBR.MinPipeCwnd, four datagrams, wins over a smaller maximum. It is meant to
-//! run with pacing on: the initial window goes out unpaced, and later sends are paced at
-//! C.pacing_rate.
+//! run with pacing on: sends are paced at C.pacing_rate from the first one, or from the first
+//! control update after the initial window when that is configured to go out unpaced.
 
 use std::time::Duration;
 use std::time::Instant;
@@ -299,7 +299,8 @@ pub struct Bbr3 {
     has_seen_rtt: bool,
     /// C.send_quantum in bytes.
     send_quantum: u64,
-    /// Whether pacing has started; the initial window goes out unpaced.
+    /// Whether pacing has started: from construction, or once the initial window is sent when
+    /// configured to send it unpaced.
     pacing_ready: bool,
     /// Whether a send changed C.pacing_rate since the pacer last took it.
     pacer_refresh: bool,
@@ -394,7 +395,7 @@ impl Bbr3 {
             last_send: None,
             loss_episode: None,
         };
-        bbr.pacing_ready = start.total_sent >= bbr.window.initial;
+        bbr.pacing_ready = bbr.config.pace_initial_window || start.total_sent >= bbr.window.initial;
         bbr.send_quantum = 2 * bbr.window.mss;
         // The initial window may be below MinPipeCwnd when max_window is.
         bbr.bound_cwnd_to_window();
@@ -736,7 +737,8 @@ impl Bbr3 {
     /// Sets the pacing rate, send quantum and cwnd, the draft's UpdateControlParameters().
     fn update_control_parameters(&mut self, event: &AckOrLoss<'_>, newly_acked: u64) {
         self.set_pacing_rate();
-        // As in mvfst, pacing starts at the first update after InitialCwnd bytes were sent.
+        // With the initial window unpaced, pacing starts at the first update after InitialCwnd
+        // bytes were sent.
         self.pacing_ready |= event.total_sent >= self.window.initial;
         self.set_send_quantum();
         self.set_cwnd(newly_acked, event.delivered);
@@ -1343,6 +1345,12 @@ impl Bbr3 {
     /// Returns whether the pacer should pace.
     pub(super) fn pacing_ready(&self) -> bool {
         self.pacing_ready
+    }
+
+    /// Returns whether the initial window is paced, so that pacing need not wait for an RTT
+    /// sample.
+    pub(super) fn paces_from_the_start(&self) -> bool {
+        self.config.pace_initial_window
     }
 
     /// Returns and clears whether a send changed the pacing rate since the pacer last took it.

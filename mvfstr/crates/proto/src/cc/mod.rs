@@ -149,6 +149,10 @@ pub struct Bbr3Config {
     pub inflight_longterm_cap: bool,
     /// The short-term model's bounds on bw and cwnd. On by default, as in the draft.
     pub short_term_model: bool,
+    /// Pace the initial window from the first send at the initial rate, as the draft does. Off
+    /// sends the initial window unpaced and starts pacing at the first control update after it,
+    /// as mvfst does by default.
+    pub pace_initial_window: bool,
 }
 
 impl Default for Bbr3Config {
@@ -158,6 +162,7 @@ impl Default for Bbr3Config {
             startup_loss_exit: true,
             inflight_longterm_cap: true,
             short_term_model: true,
+            pace_initial_window: true,
         }
     }
 }
@@ -511,12 +516,21 @@ impl Cc {
         NonZeroU64::new(rate).unwrap_or(NonZeroU64::MIN)
     }
 
-    /// Returns whether the pacer should pace yet. BBR3 sends its initial window unpaced, as
-    /// mvfst's BBR3 does; the others always pace.
+    /// Returns whether the pacer should pace yet. BBR3 paces once its initial window is sent when
+    /// configured to send it unpaced; the others always pace.
     pub fn pacing_ready(&self) -> bool {
         match self {
             Self::Bbr3(c) => c.pacing_ready(),
             _ => true,
+        }
+    }
+
+    /// Returns whether the controller paces before the path's first RTT sample: BBR3 with its
+    /// initial window paced.
+    pub(crate) fn paces_from_the_start(&self) -> bool {
+        match self {
+            Self::Bbr3(c) => c.paces_from_the_start(),
+            _ => false,
         }
     }
 

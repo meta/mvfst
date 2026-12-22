@@ -2897,6 +2897,10 @@ fn a_bbr3_controller_rebuilt_on_a_move_to_a_new_ip_is_seeded_and_ready_to_pace_a
             .congestion_control(CongestionControl::Bbr3)
             .pacing(true)
             .initial_window(2)
+            .bbr3(Bbr3Config {
+                pace_initial_window: false,
+                ..Bbr3Config::default()
+            })
             .build()
             .unwrap(),
         ..Setup::default()
@@ -2926,12 +2930,49 @@ fn a_bbr3_controller_rebuilt_on_a_move_to_a_new_ip_is_seeded_and_ready_to_pace_a
 }
 
 #[test]
+fn a_bbr3_controller_rebuilt_on_a_move_paces_before_the_new_paths_first_sample() {
+    // The setup above, at the default and with the initial window unpaced.
+    let moved = |pace_initial_window| {
+        let setup = Setup {
+            server_transport: TransportConfig::builder()
+                .congestion_control(CongestionControl::Bbr3)
+                .pacing(true)
+                .initial_window(2)
+                .bbr3(Bbr3Config {
+                    pace_initial_window,
+                    ..Bbr3Config::default()
+                })
+                .build()
+                .unwrap(),
+            ..Setup::default()
+        };
+        let (_, _, pair) = migrate_after_congestion_in(&setup, stranger(), |_| {});
+        pair
+    };
+    let pair = moved(true);
+    let server = pair.server.conn();
+    assert_eq!(server.recovery.rtt().first_sample_time(), None);
+    assert!(
+        server.pacing_active(),
+        "the rebuilt controller paces at once"
+    );
+    // Unpaced, the connection waits for the new path's first RTT sample, though the controller
+    // is ready.
+    let pair = moved(false);
+    let server = pair.server.conn();
+    assert_eq!(server.recovery.rtt().first_sample_time(), None);
+    assert!(server.cc.pacing_ready());
+    assert!(!server.pacing_active());
+}
+
+#[test]
 fn a_bbr3_controller_rebuilt_on_a_move_to_a_new_ip_keeps_its_switches() {
     let switches = Bbr3Config {
         spurious_undo: false,
         startup_loss_exit: true,
         inflight_longterm_cap: false,
         short_term_model: true,
+        pace_initial_window: false,
     };
     let setup = Setup {
         server_transport: TransportConfig::builder()
