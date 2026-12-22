@@ -700,14 +700,16 @@ impl PeerCids {
         self.active.iter().find(|peer| peer.seq == seq)
     }
 
-    /// Records that a datagram went out on the path of `slot` with its ID.
-    pub(crate) fn on_sent(&mut self, slot: usize) {
+    /// Records that a datagram went out on the path of `slot` with its ID. Returns whether it is
+    /// the first, from which on the ID's token counts.
+    pub(crate) fn on_sent(&mut self, slot: usize) -> bool {
         #[cfg(test)]
         lookups::count();
         let seq = self.seq_of(slot);
-        if let Some(peer) = self.active.iter_mut().find(|peer| Some(peer.seq) == seq) {
-            peer.used = true;
-        }
+        self.active
+            .iter_mut()
+            .find(|peer| Some(peer.seq) == seq)
+            .is_some_and(|peer| !std::mem::replace(&mut peer.used, true))
     }
 
     /// Returns the ID the current path sends with and its stateless reset token.

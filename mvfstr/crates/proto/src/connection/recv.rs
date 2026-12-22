@@ -50,6 +50,7 @@ use super::ConnError;
 use super::Connection;
 use super::MAX_CRYPTO_BUFFER;
 use super::MIN_DATAGRAM;
+use super::PeerChanges;
 use super::PeerParams;
 use super::RetryState;
 use super::State;
@@ -396,6 +397,7 @@ impl<P: Prioritizer> Connection<P> {
         }
         self.spaces[Space::Initial.index()].keys = Some(keys);
         self.sources.cids.peer.set_handshake_cid(scid);
+        self.peer_changes.mark(PeerChanges::IDS);
         self.retry = Some(Box::new(RetryState {
             token: Bytes::copy_from_slice(retry.token()),
             scid,
@@ -579,6 +581,7 @@ impl<P: Prioritizer> Connection<P> {
             // The client sends to the connection ID the server chose (RFC 9000).
             self.peer_initial_scid = Some(info.scid);
             self.sources.cids.peer.set_handshake_cid(info.scid);
+            self.peer_changes.mark(PeerChanges::IDS);
         }
         if matches!(self.state, State::Closing { .. }) {
             self.recv_while_closing(now, payload);
@@ -1014,6 +1017,8 @@ impl<P: Prioritizer> Connection<P> {
                     cid,
                     reset_token,
                 } => {
+                    // The frame may retire IDs and give a path another one even when it then fails.
+                    self.peer_changes.mark(PeerChanges::IDS_AND_RETIRED);
                     self.sources
                         .cids
                         .peer
@@ -1796,6 +1801,7 @@ impl<P: Prioritizer> Connection<P> {
                 .cids
                 .peer
                 .on_server_params(peer.stateless_reset_token, preferred);
+            self.peer_changes.mark(PeerChanges::IDS);
         }
         self.recovery
             .set_peer_max_ack_delay(std::time::Duration::from_millis(

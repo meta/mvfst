@@ -30,6 +30,7 @@ use super::Connection;
 use super::GRANULARITY;
 use super::MIN_DATAGRAM;
 use super::PathCredit;
+use super::PeerChanges;
 use super::bump;
 use crate::CloseReason;
 use crate::ConnEvent;
@@ -102,6 +103,7 @@ impl<P: Prioritizer> Connection<P> {
                 self.drop_alt();
                 self.sources.cids.peer.open_alt(own_id);
                 bump(&mut self.counters.paths_added);
+                self.peer_changes.mark(PeerChanges::IDS_AND_RETIRED);
                 self.alt = Some(AltPath {
                     remote: src,
                     credit: PathCredit {
@@ -128,6 +130,7 @@ impl<P: Prioritizer> Connection<P> {
         };
         if let Some(alt) = self.alt.filter(|alt| alt.remote == src) {
             self.remote = src;
+            self.peer_changes.mark(PeerChanges::IDS);
             bump(&mut self.counters.migrations);
             self.scone.due = None;
             self.path = alt.credit;
@@ -165,6 +168,7 @@ impl<P: Prioritizer> Connection<P> {
                 ids.open_alt(false);
             }
             self.remote = src;
+            self.peer_changes.mark(PeerChanges::IDS_AND_RETIRED);
             bump(&mut self.counters.migrations);
             self.scone.due = None;
             bump(&mut self.counters.paths_added);
@@ -289,6 +293,7 @@ impl<P: Prioritizer> Connection<P> {
             match self.alt.filter(|alt| alt.credit.validated) {
                 Some(alt) => {
                     self.remote = alt.remote;
+                    self.peer_changes.mark(PeerChanges::IDS);
                     self.path = alt.credit;
                     self.rx_dcid = alt.rx_dcid;
                     self.sources.path.swap();
@@ -314,6 +319,10 @@ impl<P: Prioritizer> Connection<P> {
     /// Closes the connection once path changes left more peer connection IDs retired without
     /// acknowledgment than twice this endpoint's active_connection_id_limit.
     pub(super) fn check_retire_bound(&mut self, now: Instant) {
+        #[cfg(test)]
+        {
+            self.retire_bound_checks += 1;
+        }
         if let Err(error) = self.sources.cids.peer.retire_bound() {
             self.close_on_error(now, error);
         }
@@ -322,6 +331,7 @@ impl<P: Prioritizer> Connection<P> {
     /// Drops the alternate path, its Path source state and its own peer connection ID.
     pub(super) fn drop_alt(&mut self) {
         self.alt = None;
+        self.peer_changes.mark(PeerChanges::IDS_AND_RETIRED);
         self.sources.path.slots[ALTERNATE] = PathSlot::default();
         self.sources.cids.peer.drop_alt();
     }
@@ -367,7 +377,9 @@ impl<P: Prioritizer> Connection<P> {
         challenge: bool,
     ) {
         let slot = usize::from(path.0).min(ALTERNATE);
-        self.sources.cids.peer.on_sent(slot);
+        if self.sources.cids.peer.on_sent(slot) {
+            self.peer_changes.mark(PeerChanges::IDS);
+        }
         if slot == CURRENT {
             self.path.sent += len as u64;
         } else if let Some(alt) = &mut self.alt {

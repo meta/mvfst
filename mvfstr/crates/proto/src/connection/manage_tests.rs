@@ -2838,6 +2838,503 @@ fn a_failed_validation_that_retires_past_the_bound_closes_the_connection() {
     );
 }
 
+/// Returns the peer IDs `conn` holds, with their tokens, the ID its current path sends with, and
+/// the addresses of its paths.
+fn peer_id_state(
+    conn: &Connection,
+) -> (
+    Vec<(u64, ConnectionId, Option<ResetToken>)>,
+    ConnectionId,
+    SocketAddr,
+    Option<SocketAddr>,
+) {
+    (
+        conn.sources.cids.peer.ids(),
+        conn.remote_cid(),
+        conn.remote_address(),
+        conn.alt.map(|alt| alt.remote),
+    )
+}
+
+/// Returns the `PeerResetTokens` events among the endpoint events `conn` has now.
+fn token_events(conn: &mut Connection) -> Vec<EndpointEvent> {
+    endpoint_events(conn)
+        .into_iter()
+        .filter(|event| matches!(event, EndpointEvent::PeerResetTokens { .. }))
+        .collect()
+}
+
+/// Returns a `PeerResetTokens` event.
+fn tokens(
+    current: Option<(SocketAddr, ResetToken)>,
+    alternate: Option<(SocketAddr, ResetToken)>,
+) -> EndpointEvent {
+    EndpointEvent::PeerResetTokens { current, alternate }
+}
+
+/// Returns a NEW_CONNECTION_ID frame from the client for its ID `seq`, whose bytes and token are
+/// `seq` repeated.
+fn client_id(seq: u8, retire_prior_to: u8) -> Frame<'static> {
+    Frame::NewConnectionId {
+        seq: VarInt::from_u32(seq.into()),
+        retire_prior_to: VarInt::from_u32(retire_prior_to.into()),
+        cid: ConnectionId::new(&[seq; 8]).unwrap(),
+        reset_token: ResetToken([seq; 16]),
+    }
+}
+
+#[test]
+fn peer_reset_tokens_are_not_looked_up_again_without_a_peer_id_or_path_change() {
+    let mut pair = settled(&Setup::default());
+    let state = [
+        peer_id_state(pair.client.conn()),
+        peer_id_state(pair.server.conn()),
+    ];
+    let recvs = [pair.client.recvs.len(), pair.server.recvs.len()];
+    let attempts = [pair.client.outcomes.len(), pair.server.outcomes.len()];
+    for peer in [&pair.client, &pair.server] {
+        peer.conn().peer_token_computations.set(0);
+    }
+    // Each round, the client pings and the server acknowledges: receive batches and attempts on
+    // both sides, each followed by the endpoint event polls the driver makes.
+    for _ in 0..100 {
+        pair.client.conn_mut().ping();
+        let quiet = pair.now + Duration::from_millis(100);
+        pair.run(quiet);
+    }
+    let batches = [
+        pair.client.recvs.len() - recvs[0],
+        pair.server.recvs.len() - recvs[1],
+    ];
+    let tried = [
+        pair.client.outcomes.len() - attempts[0],
+        pair.server.outcomes.len() - attempts[1],
+    ];
+    assert!(
+        batches.iter().all(|&n| n >= 100) && tried.iter().all(|&n| n >= 100),
+        "receive batches {batches:?} and attempts {tried:?} of the client and the server"
+    );
+    assert_eq!(
+        [
+            peer_id_state(pair.client.conn()),
+            peer_id_state(pair.server.conn()),
+        ],
+        state,
+        "no peer ID or path changed"
+    );
+    assert_eq!(
+        [
+            pair.client.conn().peer_token_computations.get(),
+            pair.server.conn().peer_token_computations.get(),
+        ],
+        [0, 0],
+        "lookups of the client's and the server's peer reset tokens over {batches:?} receive \
+         batches and {tried:?} attempts"
+    );
+    // A change of the ID in use is looked up and reported: Retire Prior To 1 moves the server to
+    // the client's ID 1, whose token counts once a packet went out with it.
+    let now = pair.now;
+    let (seq, _, token) = pair.server.conn().sources.cids.peer.ids()[1];
+    assert_eq!(seq, 1);
+    let retire = client_packet(&pair, 10, None, None, &[client_id(2, 1)]);
+    let server = pair.server.conn_mut();
+    deliver(server, now, client_addr(), retire);
+    assert!(!transmit(server, now).is_empty());
+    assert_eq!(
+        token_events(server),
+        [tokens(Some((client_addr(), token.unwrap())), None)]
+    );
+    assert!(
+        server.peer_token_computations.get() > 0,
+        "the change was looked up"
+    );
+}
+
+#[test]
+fn served_ack_deadlines_do_not_check_the_retire_bound_without_a_retirement() {
+    let mut pair = settled(&Setup::default());
+    let mut now = pair.now;
+    let mut checks = 0;
+    // In order after the client's own packets, so that each ping waits for the ACK timer. The
+    // first deadline is not counted: it may check what the settling changed after the last one.
+    for ahead in 0..=100 {
+        let ping = client_packet(&pair, ahead, None, None, &[Frame::Ping]);
+        let server = pair.server.conn_mut();
+        deliver(server, now, client_addr(), ping);
+        transmit(server, now);
+        let at = server.next_deadline().expect("the ACK deadline");
+        let due = server.due_timers(at);
+        assert!(
+            due.ack && !due.loss && !due.other,
+            "only the ACK timer is due at {at:?}: {due:?}"
+        );
+        let before = server.retire_bound_checks;
+        server.on_deadline(at, None);
+        if ahead > 0 {
+            checks += server.retire_bound_checks - before;
+        }
+        assert!(!transmit(server, at).is_empty(), "the ACK goes out");
+        now = at;
+    }
+    assert_eq!(
+        checks, 0,
+        "checks of the retire bound in 100 served ACK deadlines"
+    );
+    // A retirement in a served deadline is checked in that deadline: the move's validation
+    // fails, and the connection returns to the old path and retires the new path's ID.
+    let moved = client_packet(
+        &pair,
+        101,
+        Some(spare_server_id(&pair)),
+        None,
+        &[Frame::Ping, Frame::Padding { len: 1200 }],
+    );
+    let server = pair.server.conn_mut();
+    deliver(server, now, stranger(), moved);
+    assert_eq!(server.remote_address(), stranger());
+    transmit(server, now);
+    let limit = now + LIMIT;
+    loop {
+        let at = server.next_deadline().expect("a deadline");
+        assert!(at <= limit, "validation never failed");
+        let before = server.retire_bound_checks;
+        server.on_deadline(at, None);
+        if server.remote_address() == client_addr() {
+            assert!(
+                server.retire_bound_checks > before,
+                "the bound is checked in the deadline that retired an ID"
+            );
+            break;
+        }
+        transmit(server, at);
+    }
+}
+
+#[test]
+fn a_migration_to_a_new_path_and_back_reports_each_change_of_the_peer_reset_tokens() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    let (seq, _, token) = pair.server.conn().sources.cids.peer.ids()[1];
+    assert_eq!(seq, 1);
+    let first = (client_addr(), token.unwrap());
+    let ids = [pair.client.conn().remote_cid(), spare_server_id(&pair)];
+    let mut reported = Vec::new();
+    // Retire Prior To 1 moves the server to the client's ID 1.
+    let retire = client_packet(&pair, 10, None, None, &[client_id(2, 1)]);
+    // The client moves under another server ID; the old path, validated, becomes the alternate
+    // path and keeps ID 1, and the new one takes ID 2.
+    let moved = client_packet(
+        &pair,
+        11,
+        Some(ids[1]),
+        None,
+        &[Frame::Ping, Frame::Padding { len: 1200 }],
+    );
+    // Before the new path is validated, the client comes back to the old one, which the
+    // connection returns to without validating it again: it drops the new path and retires ID 2.
+    let back = client_packet(
+        &pair,
+        12,
+        Some(ids[0]),
+        None,
+        &[Frame::Ping, Frame::Padding { len: 1200 }],
+    );
+    // The client gives the server ID 3 and moves again; this time it answers the challenge, and
+    // the validation drops the old path, which retires ID 1.
+    let again = client_packet(
+        &pair,
+        13,
+        Some(ids[1]),
+        None,
+        &[client_id(3, 1), Frame::Ping, Frame::Padding { len: 1200 }],
+    );
+    let server = pair.server.conn_mut();
+    deliver(server, now, client_addr(), retire);
+    reported.extend(token_events(server));
+    transmit(server, now);
+    reported.extend(token_events(server));
+    deliver(server, now, stranger(), moved);
+    reported.extend(token_events(server));
+    transmit(server, now);
+    reported.extend(token_events(server));
+    deliver(server, now, client_addr(), back);
+    assert_eq!(server.remote_address(), client_addr());
+    assert!(server.alt.is_none(), "the new path is dropped");
+    reported.extend(token_events(server));
+    transmit(server, now);
+    reported.extend(token_events(server));
+    deliver(server, now, stranger(), again);
+    reported.extend(token_events(server));
+    let sent = transmit(server, now);
+    reported.extend(token_events(server));
+    let data = challenge_to(server, &sent, stranger()).expect("a challenge to the new address");
+    let response = client_packet(
+        &pair,
+        14,
+        Some(ids[1]),
+        None,
+        &[Frame::PathResponse(data), Frame::Padding { len: 1200 }],
+    );
+    let server = pair.server.conn_mut();
+    deliver(server, now, stranger(), response);
+    assert_eq!(
+        events(server),
+        [ConnEvent::Path(PathEvent::Migrated { remote: stranger() })]
+    );
+    assert!(server.alt.is_none(), "the old path is dropped");
+    reported.extend(token_events(server));
+    transmit(server, now);
+    reported.extend(token_events(server));
+    let second = (stranger(), ResetToken([2; 16]));
+    let third = (stranger(), ResetToken([3; 16]));
+    assert_eq!(
+        reported,
+        [
+            // ID 1 counts once a packet went out with it.
+            tokens(Some(first), None),
+            // The move: ID 2 does not count yet, ID 1 goes on at the old address.
+            tokens(None, Some(first)),
+            tokens(Some(second), Some(first)),
+            // Back on the old path, without the new one.
+            tokens(Some(first), None),
+            // The second move, then its validation drops the old path.
+            tokens(None, Some(first)),
+            tokens(Some(third), Some(first)),
+            tokens(Some(third), None),
+        ]
+    );
+}
+
+#[test]
+fn a_move_to_a_probed_address_reports_the_swapped_peer_reset_tokens() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    let (seq, _, token) = pair.server.conn().sources.cids.peer.ids()[1];
+    assert_eq!(seq, 1);
+    let first = (client_addr(), token.unwrap());
+    let second = (stranger(), ResetToken([2; 16]));
+    let spare = spare_server_id(&pair);
+    // Retire Prior To 1 moves the server to the client's ID 1 and leaves ID 2 unused.
+    let retire = client_packet(&pair, 10, None, None, &[client_id(2, 1)]);
+    // A probe under a spare server ID makes the new address the alternate path, with ID 2.
+    let probe = client_packet(
+        &pair,
+        11,
+        Some(spare),
+        None,
+        &[Frame::PathChallenge([7; 8]), Frame::Padding { len: 1200 }],
+    );
+    // The client then moves there before the server validated it: the connection swaps the two
+    // paths and their IDs, and the old path, validated, stays as the alternate one.
+    let moved = client_packet(
+        &pair,
+        12,
+        Some(spare),
+        None,
+        &[Frame::Ping, Frame::Padding { len: 1200 }],
+    );
+    let mut reported = Vec::new();
+    let server = pair.server.conn_mut();
+    deliver(server, now, client_addr(), retire);
+    transmit(server, now);
+    reported.extend(token_events(server));
+    deliver(server, now, stranger(), probe);
+    assert_eq!(server.alt.map(|alt| alt.remote), Some(stranger()));
+    reported.extend(token_events(server));
+    transmit(server, now);
+    reported.extend(token_events(server));
+    deliver(server, now, stranger(), moved);
+    assert_eq!(server.remote_address(), stranger());
+    assert_eq!(server.alt.map(|alt| alt.remote), Some(client_addr()));
+    reported.extend(token_events(server));
+    let sent = transmit(server, now);
+    reported.extend(token_events(server));
+    let data = challenge_to(server, &sent, stranger()).expect("a challenge to the new address");
+    let response = client_packet(
+        &pair,
+        13,
+        Some(spare),
+        None,
+        &[Frame::PathResponse(data), Frame::Padding { len: 1200 }],
+    );
+    let server = pair.server.conn_mut();
+    deliver(server, now, stranger(), response);
+    assert!(server.alt.is_none(), "the old path is dropped");
+    reported.extend(token_events(server));
+    assert_eq!(
+        reported,
+        [
+            tokens(Some(first), None),
+            // ID 2 counts once the answer to the probe went out with it.
+            tokens(Some(first), Some(second)),
+            // The move swaps the paths, each with the ID it already used.
+            tokens(Some(second), Some(first)),
+            // The validation drops the old path.
+            tokens(Some(second), None),
+        ]
+    );
+}
+
+#[test]
+fn a_rebinding_before_a_move_is_validated_reports_the_new_address_with_the_same_token() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    let (seq, _, token) = pair.server.conn().sources.cids.peer.ids()[1];
+    assert_eq!(seq, 1);
+    let first = (client_addr(), token.unwrap());
+    let second = |at| (at, ResetToken([2; 16]));
+    let spare = spare_server_id(&pair);
+    // Retire Prior To 1 moves the server to the client's ID 1 and leaves ID 2 unused.
+    let retire = client_packet(&pair, 10, None, None, &[client_id(2, 1)]);
+    // A move under a spare server ID gives the new address ID 2, and the old path, validated,
+    // keeps ID 1 as the alternate path.
+    let moved = client_packet(
+        &pair,
+        11,
+        Some(spare),
+        None,
+        &[Frame::Ping, Frame::Padding { len: 1200 }],
+    );
+    // Before the server validated it, a NAT rebinding moves the client again under the same
+    // server ID: the new address keeps ID 2, and the validated old path stays the alternate one.
+    let rebound = client_packet(
+        &pair,
+        12,
+        Some(spare),
+        None,
+        &[Frame::Ping, Frame::Padding { len: 1200 }],
+    );
+    let mut reported = Vec::new();
+    let server = pair.server.conn_mut();
+    deliver(server, now, client_addr(), retire);
+    transmit(server, now);
+    reported.extend(token_events(server));
+    deliver(server, now, stranger(), moved);
+    reported.extend(token_events(server));
+    transmit(server, now);
+    reported.extend(token_events(server));
+    deliver(server, now, third_address(), rebound);
+    assert_eq!(server.remote_address(), third_address());
+    assert_eq!(
+        server.alt.map(|alt| alt.remote),
+        Some(client_addr()),
+        "the old path stays the alternate one"
+    );
+    reported.extend(token_events(server));
+    let sent = transmit(server, now);
+    reported.extend(token_events(server));
+    let data =
+        challenge_to(server, &sent, third_address()).expect("a challenge to the new address");
+    let response = client_packet(
+        &pair,
+        13,
+        Some(spare),
+        None,
+        &[Frame::PathResponse(data), Frame::Padding { len: 1200 }],
+    );
+    let server = pair.server.conn_mut();
+    deliver(server, now, third_address(), response);
+    assert!(server.alt.is_none(), "the old path is dropped");
+    reported.extend(token_events(server));
+    assert_eq!(
+        reported,
+        [
+            tokens(Some(first), None),
+            // The move: ID 2 does not count yet, ID 1 goes on at the old address.
+            tokens(None, Some(first)),
+            tokens(Some(second(stranger())), Some(first)),
+            // The rebinding changes only the address of ID 2.
+            tokens(Some(second(third_address())), Some(first)),
+            // The validation drops the old path.
+            tokens(Some(second(third_address())), None),
+        ]
+    );
+}
+
+#[test]
+fn retirements_by_path_changes_close_the_connection_in_the_deadline_that_passes_the_bound() {
+    let mut pair = settled(&Setup::default());
+    let now = pair.now;
+    // The client alternates between two server IDs and two addresses, so each move is under a new
+    // ID: the server moves to the client's next ID and keeps the old one for the old path.
+    let ids = [pair.client.conn().remote_cid(), spare_server_id(&pair)];
+    let addrs = [client_addr(), stranger()];
+    // Four moves, each validated, whose validations drop the old paths and retire the client's
+    // IDs 0 to 3: as many retirements without acknowledgment as twice the
+    // active_connection_id_limit of 2. Each move but the first carries the client's next ID.
+    for round in 1..=4u8 {
+        let to = addrs[usize::from(round % 2)];
+        let dcid = ids[usize::from(round % 2)];
+        let mut frames = vec![Frame::Ping, Frame::Padding { len: 1200 }];
+        if round > 1 {
+            frames.insert(0, client_id(round, 0));
+        }
+        let ahead = u64::from(round) * 2;
+        let moved = client_packet(&pair, ahead, Some(dcid), None, &frames);
+        let server = pair.server.conn_mut();
+        deliver(server, now, to, moved);
+        assert_eq!(server.remote_address(), to, "move {round}");
+        let sent = transmit(server, now);
+        let data = challenge_to(server, &sent, to).expect("a challenge to the new address");
+        let response = client_packet(
+            &pair,
+            ahead + 1,
+            Some(dcid),
+            None,
+            &[Frame::PathResponse(data), Frame::Padding { len: 1200 }],
+        );
+        let server = pair.server.conn_mut();
+        deliver(server, now, to, response);
+        assert_eq!(
+            events(server),
+            [ConnEvent::Path(PathEvent::Migrated { remote: to })],
+            "move {round}"
+        );
+        assert_eq!(server.state, State::Open, "move {round}");
+        transmit(server, now);
+    }
+    // A fifth move, to the client's ID 5, goes unanswered: the deadline that fails its validation
+    // returns the connection to the old path and retires ID 5, a fifth retirement.
+    let moved = client_packet(
+        &pair,
+        10,
+        Some(ids[1]),
+        None,
+        &[client_id(5, 0), Frame::Ping, Frame::Padding { len: 1200 }],
+    );
+    let server = pair.server.conn_mut();
+    deliver(server, now, stranger(), moved);
+    assert_eq!(server.remote_address(), stranger());
+    let fails_at = server.sources.path.slots[CURRENT]
+        .validation
+        .expect("the new path is validated")
+        .deadline;
+    transmit(server, now);
+    let mut served = Vec::new();
+    while server.remote_address() == stranger() {
+        let at = server.next_deadline().expect("a deadline");
+        assert!(at <= now + LIMIT, "validation never failed: {served:?}");
+        assert_eq!(server.state, State::Open, "closed early: {served:?}");
+        server.on_deadline(at, None);
+        served.push(at);
+        if server.remote_address() == stranger() {
+            transmit(server, at);
+        }
+    }
+    assert_eq!(served.last(), Some(&fails_at), "{served:?}");
+    assert_ne!(
+        server.state,
+        State::Open,
+        "the deadline that returns to the old path and retires ID 5 closes the connection"
+    );
+    assert!(
+        events(server)
+            .iter()
+            .any(transport_close(TransportErrorCode::PROTOCOL_VIOLATION)),
+        "too many connection IDs retired without acknowledgment"
+    );
+}
+
 #[test]
 fn a_connection_that_closes_while_waiting_for_a_peer_id_drains_without_a_close() {
     let mut pair = settled(&Setup::default());

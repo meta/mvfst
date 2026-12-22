@@ -450,6 +450,37 @@ impl ConnSetup {
     }
 }
 
+/// Changes to the peer's connection IDs and the paths that a connection has yet to act on, as bits
+/// of one byte. Both marks share the byte to keep the connection's inline size down.
+#[derive(Clone, Copy, Debug)]
+struct PeerChanges(u8);
+
+impl PeerChanges {
+    /// The peer's IDs, the first use of one, or a path's address changed, so the peer reset tokens
+    /// may have changed.
+    const IDS: Self = Self(1);
+    /// Peer IDs were retired, so more of them may wait for an acknowledgment than the bound allows.
+    /// An acknowledgment is not marked: it only lowers that count.
+    const RETIRED: Self = Self(2);
+    /// Both changes.
+    const IDS_AND_RETIRED: Self = Self(Self::IDS.0 | Self::RETIRED.0);
+
+    fn mark(&mut self, changes: Self) {
+        self.0 |= changes.0;
+    }
+
+    fn contains(self, change: Self) -> bool {
+        self.0 & change.0 != 0
+    }
+
+    /// Clears `change` and returns whether it was marked.
+    fn take(&mut self, change: Self) -> bool {
+        let marked = self.contains(change);
+        self.0 &= !change.0;
+        marked
+    }
+}
+
 /// The SCONE packets (draft-ietf-scone-protocol) a server sends ahead of its 1-RTT packets.
 #[derive(Clone, Copy, Debug, Default)]
 struct SconeSend {
@@ -528,6 +559,10 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     endpoint_events: VecDeque<EndpointEvent>,
     /// The peer reset tokens last reported to the endpoint.
     reported_tokens: [Option<(SocketAddr, ResetToken)>; 2],
+    /// The changes to the peer's IDs and the paths that the endpoint event poll and the served
+    /// deadlines have yet to look at. Every site of such a change marks it, so the polls and the
+    /// deadlines in between skip the peer reset token lookups and the retire bound check.
+    peer_changes: PeerChanges,
     buffered: BufferedPackets,
     /// Whether keys or handshake progress may have made buffered packets processable.
     replay_due: bool,
@@ -583,6 +618,14 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     /// The times `tls_due` read the TLS session for host input, for tests of its cost.
     #[cfg(test)]
     tls_input_reads: Cell<u64>,
+    /// The times [`peer_tokens`](Self::peer_tokens) looked up the peer reset tokens, for tests of
+    /// its cost.
+    #[cfg(test)]
+    peer_token_computations: Cell<u64>,
+    /// The times [`check_retire_bound`](Self::check_retire_bound) checked the bound on peer IDs
+    /// retired without acknowledgment, for tests of its cost.
+    #[cfg(test)]
+    retire_bound_checks: u64,
     /// 0-RTT keys and parameters while they are in use.
     early: Option<Box<EarlyState>>,
     /// When an ack-eliciting packet last went out or the keepalive last fired: the keepalive
@@ -781,6 +824,7 @@ impl<P: Prioritizer> Connection<P> {
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
             reported_tokens: [None; 2],
+            peer_changes: PeerChanges::IDS,
             buffered: BufferedPackets::new(setup.pool),
             replay_due: false,
             write_keys_held: false,
@@ -814,6 +858,10 @@ impl<P: Prioritizer> Connection<P> {
             key_discard_times: 0,
             #[cfg(test)]
             tls_input_reads: Cell::new(0),
+            #[cfg(test)]
+            peer_token_computations: Cell::new(0),
+            #[cfg(test)]
+            retire_bound_checks: 0,
             early: None,
             keepalive_base: setup.now,
             now: setup.now,
@@ -1224,7 +1272,14 @@ impl<P: Prioritizer> Connection<P> {
             self.early = None;
         }
         self.on_path_deadline(now);
-        self.check_retire_bound(now);
+        debug_assert!(
+            self.peer_changes.contains(PeerChanges::RETIRED)
+                || self.sources.cids.peer.retire_bound().is_ok(),
+            "peer IDs were retired past the bound without the retirement being marked"
+        );
+        if self.peer_changes.take(PeerChanges::RETIRED) {
+            self.check_retire_bound(now);
+        }
         if self.state != State::Open {
             return;
         }
@@ -1473,12 +1528,16 @@ impl<P: Prioritizer> Connection<P> {
     pub fn poll_endpoint_event(&mut self) -> Option<EndpointEvent> {
         // The tokens follow every change of path or peer ID, wherever it happened.
         if self.state != State::Drained {
-            let tokens = self.peer_tokens();
-            if tokens != self.reported_tokens {
-                self.reported_tokens = tokens;
-                let [current, alternate] = tokens;
-                self.endpoint_events
-                    .push_back(EndpointEvent::PeerResetTokens { current, alternate });
+            #[cfg(debug_assertions)]
+            self.assert_tokens_reported();
+            if self.peer_changes.take(PeerChanges::IDS) {
+                let tokens = self.peer_tokens();
+                if tokens != self.reported_tokens {
+                    self.reported_tokens = tokens;
+                    let [current, alternate] = tokens;
+                    self.endpoint_events
+                        .push_back(EndpointEvent::PeerResetTokens { current, alternate });
+                }
             }
         }
         let event = self.endpoint_events.pop_front();
@@ -2477,9 +2536,37 @@ impl<P: Prioritizer> Connection<P> {
         );
     }
 
+    /// Checks that the tokens last reported are the peer's tokens now, unless a change is pending,
+    /// which is what lets [`poll_endpoint_event`](Self::poll_endpoint_event) skip the lookups.
+    /// Tests do not count these lookups.
+    #[cfg(debug_assertions)]
+    fn assert_tokens_reported(&self) {
+        if self.peer_changes.contains(PeerChanges::IDS) {
+            return;
+        }
+        #[cfg(test)]
+        let counts = (
+            self.peer_token_computations.get(),
+            crate::cid::lookups::read(),
+        );
+        let tokens = self.peer_tokens();
+        #[cfg(test)]
+        {
+            self.peer_token_computations.set(counts.0);
+            crate::cid::lookups::restore(counts.1);
+        }
+        debug_assert_eq!(
+            tokens, self.reported_tokens,
+            "the peer reset tokens changed without a change of peer ID or path being marked"
+        );
+    }
+
     /// Returns the stateless reset tokens of the peer IDs in use, each with the address it is used
     /// at: the current path's and the alternate path's (RFC 9000).
     fn peer_tokens(&self) -> [Option<(SocketAddr, ResetToken)>; 2] {
+        #[cfg(test)]
+        self.peer_token_computations
+            .set(self.peer_token_computations.get() + 1);
         let ids = &self.sources.cids.peer;
         let current = ids.token_of(CURRENT).map(|token| (self.remote, token));
         let alternate = self
