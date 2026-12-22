@@ -278,7 +278,7 @@ impl<P: Prioritizer> Connection<P> {
         let mut first_dcid = None;
         while offset < data.len() {
             let Some(info) = self.parse(&data[offset..]) else {
-                match self.unparsed(&data[offset..], summary) {
+                match self.unparsed(&data[offset..], offset > 0, summary) {
                     Some(skip) => {
                         offset += skip;
                         continue;
@@ -424,10 +424,16 @@ impl<P: Prioritizer> Connection<P> {
     }
 
     /// Handles the packet at the front of `data` that [`parse`](Self::parse) refused, reading the
-    /// header again. Returns the length of a SCONE packet to skip, or `None` if the datagram ends
-    /// there; a malformed or unexpected header ends it, counted as dropped.
+    /// header again; `coalesced` is whether a packet came before it in the datagram. Returns the
+    /// length of a SCONE packet to skip, or `None` if the datagram ends there; a malformed or
+    /// unexpected header ends it, counted as dropped. As mvfst counts them, a server counts a
+    /// datagram that ends in exactly the SCONE flow indicator after a packet in
+    /// [`RecvSummary::scone_flow_indicators`], not as a drop, and any other long header after the
+    /// first packet that does not parse is [`UnexpectedNothing`](PacketDrop::UnexpectedNothing),
+    /// unless it starts a SCONE packet.
     #[cold]
-    fn unparsed(&self, data: &[u8], summary: &mut RecvSummary) -> Option<usize> {
+    fn unparsed(&self, data: &[u8], coalesced: bool, summary: &mut RecvSummary) -> Option<usize> {
+        let long = data.first().is_some_and(|first| first & 0x80 != 0);
         let drop = match Header::parse(data, self.local_cid.len()) {
             Ok(Header::Scone(h)) => return self.skip_scone(h, summary),
             Ok(Header::Retry(_)) => PacketDrop::UnexpectedRetry,
@@ -435,14 +441,17 @@ impl<P: Prioritizer> Connection<P> {
             Ok(Header::UnsupportedVersion(_)) => PacketDrop::InvalidPacketVersion,
             // A SCONE packet cut short counts once, as a long header that does not parse.
             Err(_) if is_scone_start(data) => PacketDrop::ParseErrorLongHeader,
-            // A header that does not parse, or a connection ID longer than any.
-            Ok(Header::Protected(_)) | Err(_) => {
-                if data.first().is_some_and(|first| first & 0x80 != 0) {
-                    PacketDrop::ParseErrorLongHeader
-                } else {
-                    PacketDrop::ParseErrorShortHeader
-                }
+            // A SCONE client ends each datagram of its first flight with the flow indicator
+            // (draft-ietf-scone-protocol Section 6.1); mvfst's server counts it apart from drops
+            // when it is all that follows a packet.
+            Err(_) if coalesced && self.side == Side::Server && data == SCONE_FLOW_INDICATOR => {
+                summary.count_flow_indicator();
+                return None;
             }
+            Err(_) if long && coalesced => PacketDrop::UnexpectedNothing,
+            // A header that does not parse, or a connection ID longer than any.
+            Ok(Header::Protected(_)) | Err(_) if long => PacketDrop::ParseErrorLongHeader,
+            Ok(Header::Protected(_)) | Err(_) => PacketDrop::ParseErrorShortHeader,
         };
         summary.count_drop(drop);
         None
@@ -2083,6 +2092,10 @@ impl<P: Prioritizer> Connection<P> {
 fn ack_time(rx_time: RxTime, now: Instant) -> Instant {
     rx_time.instant().min(now)
 }
+
+/// The two bytes a SCONE client appends to each datagram it sends before it hears from the server
+/// (draft-ietf-scone-protocol Section 6.1).
+const SCONE_FLOW_INDICATOR: [u8; 2] = [0xc8, 0x13];
 
 /// Returns whether `data` starts with a long header of a SCONE version.
 fn is_scone_start(data: &[u8]) -> bool {

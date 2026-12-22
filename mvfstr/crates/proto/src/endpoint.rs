@@ -334,6 +334,9 @@ pub struct EndpointCounters {
     /// connection's [`ConnCounters::buffered_zero_rtt`](crate::ConnCounters::buffered_zero_rtt)
     /// counts.
     pub accept_buffered: u32,
+    /// Those datagrams that ended in the SCONE flow indicator after a packet
+    /// (`scone_flow_indicator_received`).
+    pub accept_scone_flow_indicators: u32,
     /// Route misses for another host, [`RxDropReason::WrongHost`], each counted as it is
     /// classified, whether or not its stateless reset is built (`ROUTING_ERROR_WRONG_HOST`).
     pub wrong_host: u32,
@@ -471,6 +474,9 @@ impl EndpointCounters {
     fn count_accept(&mut self, summary: &RecvSummary) {
         self.accept_packets = self.accept_packets.saturating_add(summary.packets);
         self.accept_buffered = self.accept_buffered.saturating_add(summary.buffered);
+        self.accept_scone_flow_indicators = self
+            .accept_scone_flow_indicators
+            .saturating_add(summary.scone_flow_indicators);
         for (count, &dropped) in self.accept_drops.iter_mut().zip(&summary.drops) {
             *count = count.saturating_add(u32::from(dropped));
         }
@@ -5765,6 +5771,25 @@ mod tests {
     }
 
     #[test]
+    fn accept_counts_the_scone_flow_indicator_after_the_first_initial_apart_from_drops() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        let (_, mut datagram) = client(&setup, now);
+        // The two bytes a SCONE client appends to the datagrams of its first flight.
+        datagram.extend_from_slice(&[0xc8, 0x13]);
+        let incoming = offer(&mut endpoint, now, &datagram);
+        accept_as_key(&mut endpoint, &setup, now, incoming).unwrap();
+        let mut accepted = EndpointCounters {
+            accept_packets: 1,
+            accept_scone_flow_indicators: 1,
+            ..EndpointCounters::default()
+        };
+        accepted.cid_draws[0] = 1;
+        assert_eq!(endpoint.take_counters(), accepted);
+    }
+
+    #[test]
     fn accept_counts_the_packets_its_datagram_buffered() {
         let mut counters = EndpointCounters::default();
         let summary = RecvSummary {
@@ -5783,6 +5808,7 @@ mod tests {
             accept_packets: u32::MAX,
             accept_drops: [u32::MAX; PacketDrop::COUNT],
             accept_buffered: u32::MAX,
+            accept_scone_flow_indicators: u32::MAX,
             ..EndpointCounters::default()
         };
         let mut counters = full;

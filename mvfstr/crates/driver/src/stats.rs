@@ -428,6 +428,10 @@ pub struct StatsBlock {
     /// Client Initials of versions reserved for negotiation, which count only in the total
     /// (`received_client_initial`).
     pub initials_reserved: u64,
+    /// Datagrams that ended in the SCONE flow indicator after a packet, in the connections'
+    /// receive batches and in the datagrams the endpoint hands each new connection
+    /// (`scone_flow_indicator_received`, which mvfst's server counts apart from drops).
+    pub scone_flow_indicators: u64,
     /// Packets sent: the connections', and the stateless replies but the answers to the health
     /// check token, which mvfst does not count (`packet_sent`).
     pub packets_sent: u64,
@@ -923,6 +927,7 @@ impl Collector {
     pub(crate) fn summary(&mut self, summary: &RecvSummary) {
         self.block.packets_processed += u64::from(summary.packets);
         self.block.buffered_for_keys += u64::from(summary.buffered);
+        self.block.scone_flow_indicators += u64::from(summary.scone_flow_indicators);
         if summary.drops != [0; PacketDrop::COUNT] {
             add_drops(&mut self.block.drops, summary.drops.map(u32::from));
         }
@@ -1014,6 +1019,7 @@ impl Collector {
             accept_packets,
             accept_drops,
             accept_buffered,
+            accept_scone_flow_indicators,
             wrong_host,
             unknown_cid_version,
             cannot_forward,
@@ -1059,6 +1065,7 @@ impl Collector {
         block.packets_processed += u64::from(accept_packets);
         add_drops(&mut block.drops, accept_drops);
         block.buffered_for_keys += u64::from(accept_buffered);
+        block.scone_flow_indicators += u64::from(accept_scone_flow_indicators);
         for (total, &count) in block.cid_draws.iter_mut().zip(&cid_draws) {
             *total += u64::from(count);
         }
@@ -1914,6 +1921,7 @@ mod tests {
         let mut collector = Collector::default();
         let mut summary = RecvSummary {
             packets: 5,
+            scone_flow_indicators: 2,
             ..RecvSummary::default()
         };
         summary.drops[PacketDrop::DecryptionError.index()] = 3;
@@ -1923,6 +1931,7 @@ mod tests {
         assert_eq!(counted.packets_processed, 5);
         assert_eq!(counted.drops[PacketDrop::DecryptionError.index()], 3);
         assert_eq!(counted.drops[PacketDrop::InvalidSrcPort.index()], 0);
+        assert_eq!(counted.scone_flow_indicators, 2);
     }
 
     #[test]
@@ -1943,6 +1952,7 @@ mod tests {
             gate_refusals: 13,
             accept_packets: 14,
             accept_buffered: 17,
+            accept_scone_flow_indicators: 18,
             ..EndpointCounters::default()
         };
         counters.initials[0] = 1;
@@ -1972,6 +1982,7 @@ mod tests {
         assert_eq!(c.drops[PacketDrop::DuplicatePacket.index()], 15);
         assert_eq!(c.drops[PacketDrop::InvalidSrcPort.index()], 0);
         assert_eq!(c.buffered_for_keys, 17);
+        assert_eq!(c.scone_flow_indicators, 18);
     }
 
     #[test]

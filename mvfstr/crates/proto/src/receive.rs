@@ -153,6 +153,10 @@ pub struct RecvSummary {
     pub tls_due: bool,
     /// The packets or datagrams discarded, by reason, at [`PacketDrop::index`].
     pub drops: [u16; PacketDrop::COUNT],
+    /// Datagrams of a server that ended in exactly the SCONE flow indicator after a packet
+    /// (draft-ietf-scone-protocol Section 6.1), which mvfst counts apart from drops
+    /// (`scone_flow_indicator_received`).
+    pub scone_flow_indicators: u32,
 }
 
 impl RecvSummary {
@@ -171,6 +175,11 @@ impl RecvSummary {
     pub(crate) fn count_drop(&mut self, reason: PacketDrop) {
         let count = &mut self.drops[reason.index()];
         *count = count.saturating_add(1);
+    }
+
+    /// Counts a datagram that ended in the SCONE flow indicator.
+    pub(crate) fn count_flow_indicator(&mut self) {
+        self.scone_flow_indicators = self.scone_flow_indicators.saturating_add(1);
     }
 }
 
@@ -221,7 +230,9 @@ listed_enum! {
         InvalidPacketVn,
         /// A short header that does not parse; the rest of the datagram goes with it.
         ParseErrorShortHeader,
-        /// A long header that does not parse; the rest of the datagram goes with it.
+        /// A long header at the front of a datagram that does not parse, or a SCONE packet
+        /// anywhere in one that is cut short or has a connection ID over 20 bytes. The rest of the
+        /// datagram goes with it, except after a SCONE packet that an open connection skips.
         ParseErrorLongHeader,
         /// A long header of a version other than the connection's.
         InvalidPacketVersion,
@@ -254,6 +265,10 @@ listed_enum! {
         DecryptionError,
         /// A packet whose number was already received.
         DuplicatePacket,
+        /// A long header after the first packet of a datagram that does not parse, other than the
+        /// SCONE flow indicator that ends a client's datagram at a server, which
+        /// [`RecvSummary::scone_flow_indicators`] counts; the rest of the datagram goes with it.
+        UnexpectedNothing,
     }
 }
 

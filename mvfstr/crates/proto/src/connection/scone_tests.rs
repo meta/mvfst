@@ -7,7 +7,9 @@
 
 //! How a connection receives SCONE packets (draft-ietf-scone-protocol): an open connection skips
 //! each one without reading its rate signal or checking its connection IDs and goes on to the
-//! packets behind it, and a closed one ends the datagram there.
+//! packets behind it, and a closed one ends the datagram there. Also how a server counts the flow
+//! indicator a SCONE client appends to the datagrams of its first flight, apart from drops, and how
+//! either side counts any other long header after the first packet that does not parse.
 
 use std::iter;
 use std::time::Instant;
@@ -356,4 +358,180 @@ fn a_client_counts_a_leading_scone_packet_with_a_source_id_over_20_bytes_once_an
         (1, 1, 1)
     );
     assert_eq!(pings(client), 1);
+}
+
+/// The flow indicator a SCONE client that advertises `scone_supported` appends to the long-header
+/// datagrams of its first flight: on its own it reads as a long header that does not parse.
+const FLOW_INDICATOR: [u8; 2] = [0xc8, 0x13];
+
+/// Returns the version-independent fields of a long header (RFC 8999): `first`, `version` and
+/// the connection IDs, which may be longer than any version allows.
+fn invariant(first: u8, version: u32, dcid: &[u8], scid: &[u8]) -> Vec<u8> {
+    let mut out = vec![first];
+    out.extend_from_slice(&version.to_be_bytes());
+    out.push(u8::try_from(dcid.len()).unwrap());
+    out.extend_from_slice(dcid);
+    out.push(u8::try_from(scid.len()).unwrap());
+    out.extend_from_slice(scid);
+    out
+}
+
+#[test]
+fn a_server_counts_the_scone_flow_indicator_after_a_client_initial_apart_from_drops() {
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = accepted(&Setup::default());
+    let mut initial = Forge::of(&client, Space::Initial, 1, &[Frame::Ping]);
+    initial.len = 1200;
+    let datagram = [initial.seal(&client), FLOW_INDICATOR.to_vec()].concat();
+    let summary = deliver(&mut server, now, client_addr(), datagram);
+    assert_eq!(
+        (
+            summary.packets,
+            summary.dropped(),
+            summary.scone_flow_indicators
+        ),
+        (1, 0, 1),
+        "the Initial is processed, and the two bytes after it counted as mvfst's server counts them"
+    );
+    assert_eq!(summary.dropped_for(PacketDrop::ParseErrorLongHeader), 0);
+}
+
+#[test]
+fn a_client_counts_the_flow_indicator_after_a_packet_from_its_server_as_unexpected_nothing() {
+    let Accepted {
+        now,
+        mut client,
+        server,
+    } = mid_handshake();
+    let pn = server.recovery.space(Space::Handshake).next_pn();
+    let packet = Forge::of(&server, Space::Handshake, pn, &[Frame::Ping]).seal(&server);
+    let datagram = [packet, FLOW_INDICATOR.to_vec()].concat();
+    let summary = deliver(&mut client, now, server_addr(), datagram);
+    assert_eq!(counts(&summary, PacketDrop::UnexpectedNothing), (1, 1, 1));
+    assert_eq!(summary.scone_flow_indicators, 0);
+}
+
+#[test]
+fn a_long_header_too_short_for_its_version_after_the_first_packet_counts_as_unexpected_nothing() {
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = mid_handshake();
+    let datagram = [handshake_ping(&client, 0), vec![0xc0, 0x00, 0x00]].concat();
+    let summary = deliver(&mut server, now, client_addr(), datagram);
+    assert_eq!(counts(&summary, PacketDrop::UnexpectedNothing), (1, 1, 1));
+    assert_eq!(summary.dropped_for(PacketDrop::ParseErrorLongHeader), 0);
+}
+
+#[test]
+fn a_version_1_long_header_that_does_not_parse_after_the_first_packet_is_unexpected_nothing() {
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = mid_handshake();
+    let (dcid, scid) = (client.remote_cid(), client.local_cid);
+    // A Handshake header, version 1, with the long header form, the fixed bit and type 10.
+    let handshake = |dcid: &[u8]| invariant(0xe0, 1, dcid, &scid);
+    let cases: [(&str, Vec<u8>, bool); 6] = [
+        (
+            "the flow indicator with its last bit changed",
+            vec![0xc8, 0x12],
+            false,
+        ),
+        (
+            "the flow indicator with a byte after it",
+            vec![0xc8, 0x13, 0x00],
+            false,
+        ),
+        (
+            "a header cut off in its Destination Connection ID",
+            vec![0xc0, 0, 0, 0, 1, 20, 1, 2],
+            false,
+        ),
+        (
+            "a Destination Connection ID of 21 bytes",
+            [handshake(&[1; 21]), vec![0x40, 32], vec![0; 32]].concat(),
+            true,
+        ),
+        (
+            "a Length past the end of the datagram",
+            [handshake(&dcid), vec![0x7f, 0xff], vec![0; 32]].concat(),
+            true,
+        ),
+        (
+            "a Length too short for a header protection sample",
+            [handshake(&dcid), vec![4], vec![0; 4]].concat(),
+            true,
+        ),
+    ];
+    for (pn, (case, remnant, followed)) in (0..).step_by(2).zip(cases) {
+        let mut datagram = [handshake_ping(&client, pn), remnant].concat();
+        if followed {
+            datagram.extend_from_slice(&handshake_ping(&client, pn + 1));
+        }
+        let summary = deliver(&mut server, now, client_addr(), datagram);
+        assert_eq!(
+            counts(&summary, PacketDrop::UnexpectedNothing),
+            (1, 1, 1),
+            "{case}: the packet after it, if any, goes with it"
+        );
+        assert_eq!(summary.scone_flow_indicators, 0, "{case}");
+    }
+}
+
+#[test]
+fn other_reasons_stay_after_the_first_packet_and_a_leading_long_header_stays_a_parse_error() {
+    let Accepted {
+        now,
+        client,
+        mut server,
+    } = mid_handshake();
+    let (dcid, scid) = (client.remote_cid(), client.local_cid);
+    let after_a_packet: [(&str, Vec<u8>, PacketDrop); 4] = [
+        (
+            "a short header too short for a header protection sample",
+            vec![0x40; 12],
+            PacketDrop::ParseErrorShortHeader,
+        ),
+        (
+            "a Retry",
+            [invariant(0xf0, 1, &dcid, &scid), vec![7; 8], vec![0; 16]].concat(),
+            PacketDrop::UnexpectedRetry,
+        ),
+        (
+            "a Version Negotiation packet",
+            [invariant(0x80, 0, &dcid, &scid), vec![0, 0, 0, 1]].concat(),
+            PacketDrop::InvalidPacketVn,
+        ),
+        (
+            "a long header of an unknown version",
+            [invariant(0xc0, 0x1a2a_3a4a, &dcid, &scid), vec![0; 32]].concat(),
+            PacketDrop::InvalidPacketVersion,
+        ),
+    ];
+    for (pn, (case, packet, reason)) in (0..).zip(after_a_packet) {
+        let datagram = [handshake_ping(&client, pn), packet].concat();
+        let summary = deliver(&mut server, now, client_addr(), datagram);
+        assert_eq!(counts(&summary, reason), (1, 1, 1), "{case}: {reason:?}");
+    }
+    for (case, alone) in [
+        ("the flow indicator", FLOW_INDICATOR.to_vec()),
+        ("a header too short for its version", vec![0xc0, 0x00, 0x00]),
+    ] {
+        let summary = deliver(&mut server, now, client_addr(), alone);
+        assert_eq!(
+            counts(&summary, PacketDrop::ParseErrorLongHeader),
+            (0, 1, 1),
+            "{case} leading a datagram"
+        );
+        assert_eq!(
+            summary.scone_flow_indicators, 0,
+            "{case} leading a datagram"
+        );
+    }
 }

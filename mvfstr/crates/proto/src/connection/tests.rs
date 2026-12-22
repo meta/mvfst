@@ -327,7 +327,7 @@ pub(super) struct Forge<'a> {
     /// Bytes written as they are after the frames, for frames encoded as `frames` would not be.
     pub(super) raw: &'a [u8],
     /// PADDING up to this packet length.
-    len: usize,
+    pub(super) len: usize,
     /// Bits set in the first byte under header protection.
     first_bits: u8,
     /// Whether the payload is empty, so the AEAD tag follows the header. Short headers only.
