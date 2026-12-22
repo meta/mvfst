@@ -17,6 +17,7 @@
 #include <quic/state/QuicStreamUtilities.h>
 
 #include <deque>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -54,6 +55,7 @@ class SocketObserverInterface {
     packetsReceivedFrameDetails = 15,
     sendFlowControlEvents = 16,
     streamSendBufferEvents = 17,
+    connectionMigrationEvents = 18,
   };
   virtual ~SocketObserverInterface() = default;
 
@@ -882,6 +884,53 @@ class SocketObserverInterface {
   };
 
   /**
+   * Connection migration occurred on the socket, either a forward migration to
+   * a new path or a server fallback reversion to a previously validated path.
+   */
+  struct ConnectionMigrationEvent {
+    // When the connection migration occurred.
+    const TimePoint time;
+    // Path ID before the migration.
+    const PathIdType oldPathId;
+    // Path ID after the migration.
+    const PathIdType newPathId;
+    // True when the migration was intentional (client switched connection ID
+    // on the server, or client-initiated migration).
+    const bool isIntentional;
+    // True when the server's NAT-rebinding heuristic (maybeNATRebinding: same
+    // peer IP with changed port, or IPv4 address change within the same /24)
+    // matched. False for client-initiated migration and fallback reversion.
+    const bool isNatRebinding;
+    // True when the server reverted to a previously validated fallback path
+    // after validation of the migrated path failed.
+    const bool isFallback;
+
+    struct BuilderFields {
+      Optional<TimePoint> maybeTime;
+      Optional<PathIdType> maybeOldPathId;
+      Optional<PathIdType> maybeNewPathId;
+      Optional<bool> maybeIsIntentional;
+      Optional<bool> maybeIsNatRebinding;
+      Optional<bool> maybeIsFallback;
+      explicit BuilderFields() = default;
+    };
+
+    struct Builder : public BuilderFields {
+      Builder&& setTime(TimePoint timeIn);
+      Builder&& setOldPathId(PathIdType oldPathIdIn);
+      Builder&& setNewPathId(PathIdType newPathIdIn);
+      Builder&& setIsIntentional(bool isIntentionalIn);
+      Builder&& setIsNatRebinding(bool isNatRebindingIn);
+      Builder&& setIsFallback(bool isFallbackIn);
+      ConnectionMigrationEvent build() &&;
+      explicit Builder() = default;
+    };
+
+    // Use builder to construct.
+    explicit ConnectionMigrationEvent(BuilderFields&& builderFields);
+  };
+
+  /**
    * Events.
    */
 
@@ -1130,6 +1179,22 @@ class SocketObserverInterface {
   virtual void streamSendBufferDrained(
       QuicSocketLite* /* socket */,
       const StreamSendBufferDrainedEvent& /* event */) noexcept {}
+
+  /**
+   * connectionMigration() is invoked when the connection migrates to a
+   * different path, including server fallback reversion to a previously
+   * validated path after validation fails.
+   *
+   * @param socket   Socket associated with the event.
+   * @param event    Event with the old and new path IDs, timestamp, and
+   *                 migration classification flags.
+   */
+  virtual void connectionMigration(
+      QuicSocketLite* /* socket */,
+      const ConnectionMigrationEvent& /* event */) {}
 };
+
+static_assert(std::is_nothrow_move_constructible_v<
+              SocketObserverInterface::ConnectionMigrationEvent>);
 
 } // namespace quic

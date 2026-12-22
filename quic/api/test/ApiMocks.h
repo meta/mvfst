@@ -300,6 +300,11 @@ class MockLegacyObserver : public LegacyObserver {
       streamSendBufferDrained,
       (QuicSocketLite*, const StreamSendBufferDrainedEvent&),
       (noexcept));
+  MOCK_METHOD(
+      (void),
+      connectionMigration,
+      (QuicSocketLite*, const ConnectionMigrationEvent&),
+      (noexcept));
 
   static auto getLossPacketNum(PacketNum packetNum) {
     return testing::Field(

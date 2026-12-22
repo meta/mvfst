@@ -756,4 +756,81 @@ SocketObserverInterface::SendFlowControlEvent::SendFlowControlEvent(
         return builderFields.maybeTime.value();
       }()) {}
 
+SocketObserverInterface::ConnectionMigrationEvent::Builder&&
+SocketObserverInterface::ConnectionMigrationEvent::Builder::setTime(
+    const TimePoint timeIn) {
+  maybeTime = timeIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::ConnectionMigrationEvent::Builder&&
+SocketObserverInterface::ConnectionMigrationEvent::Builder::setOldPathId(
+    const PathIdType oldPathIdIn) {
+  maybeOldPathId = oldPathIdIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::ConnectionMigrationEvent::Builder&&
+SocketObserverInterface::ConnectionMigrationEvent::Builder::setNewPathId(
+    const PathIdType newPathIdIn) {
+  maybeNewPathId = newPathIdIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::ConnectionMigrationEvent::Builder&&
+SocketObserverInterface::ConnectionMigrationEvent::Builder::setIsIntentional(
+    const bool isIntentionalIn) {
+  maybeIsIntentional = isIntentionalIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::ConnectionMigrationEvent::Builder&&
+SocketObserverInterface::ConnectionMigrationEvent::Builder::setIsNatRebinding(
+    const bool isNatRebindingIn) {
+  maybeIsNatRebinding = isNatRebindingIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::ConnectionMigrationEvent::Builder&&
+SocketObserverInterface::ConnectionMigrationEvent::Builder::setIsFallback(
+    const bool isFallbackIn) {
+  maybeIsFallback = isFallbackIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::ConnectionMigrationEvent
+SocketObserverInterface::ConnectionMigrationEvent::Builder::build() && {
+  return ConnectionMigrationEvent(std::move(*this));
+}
+
+SocketObserverInterface::ConnectionMigrationEvent::ConnectionMigrationEvent(
+    SocketObserverInterface::ConnectionMigrationEvent::BuilderFields&&
+        builderFields)
+    : time([&]() {
+        MVCHECK(builderFields.maybeTime.has_value());
+        return builderFields.maybeTime.value();
+      }()),
+      oldPathId([&]() {
+        MVCHECK(builderFields.maybeOldPathId.has_value());
+        return builderFields.maybeOldPathId.value();
+      }()),
+      newPathId([&]() {
+        MVCHECK(builderFields.maybeNewPathId.has_value());
+        return builderFields.maybeNewPathId.value();
+      }()),
+      isIntentional([&]() {
+        MVCHECK(builderFields.maybeIsIntentional.has_value());
+        return builderFields.maybeIsIntentional.value();
+      }()),
+      isNatRebinding([&]() {
+        MVCHECK(builderFields.maybeIsNatRebinding.has_value());
+        return builderFields.maybeIsNatRebinding.value();
+      }()),
+      isFallback([&]() {
+        MVCHECK(builderFields.maybeIsFallback.has_value());
+        return builderFields.maybeIsFallback.value();
+      }()) {
+  MVCHECK(!(isFallback && (isIntentional || isNatRebinding)));
+}
+
 } // namespace quic

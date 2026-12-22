@@ -1174,4 +1174,68 @@ TEST_F(SocketObserverInterfaceTest, InvokeForEachNewOutstandingPacketOrdered) {
   }
 }
 
+TEST_F(SocketObserverInterfaceTest, ConnectionMigrationEventBuilder) {
+  const auto now = Clock::now();
+  const auto unintentional =
+      SocketObserverInterface::ConnectionMigrationEvent::Builder()
+          .setTime(now)
+          .setOldPathId(0)
+          .setNewPathId(1)
+          .setIsIntentional(false)
+          .setIsNatRebinding(false)
+          .setIsFallback(false)
+          .build();
+  EXPECT_EQ(unintentional.time, now);
+  EXPECT_EQ(unintentional.oldPathId, 0);
+  EXPECT_EQ(unintentional.newPathId, 1);
+  EXPECT_FALSE(unintentional.isIntentional);
+  EXPECT_FALSE(unintentional.isNatRebinding);
+  EXPECT_FALSE(unintentional.isFallback);
+
+  const auto intentionalOnly =
+      SocketObserverInterface::ConnectionMigrationEvent::Builder()
+          .setTime(now)
+          .setOldPathId(1)
+          .setNewPathId(2)
+          .setIsIntentional(true)
+          .setIsNatRebinding(false)
+          .setIsFallback(false)
+          .build();
+  EXPECT_EQ(intentionalOnly.oldPathId, 1);
+  EXPECT_EQ(intentionalOnly.newPathId, 2);
+  EXPECT_TRUE(intentionalOnly.isIntentional);
+  EXPECT_FALSE(intentionalOnly.isNatRebinding);
+  EXPECT_FALSE(intentionalOnly.isFallback);
+
+  const auto natRebindingOnly =
+      SocketObserverInterface::ConnectionMigrationEvent::Builder()
+          .setTime(now)
+          .setOldPathId(2)
+          .setNewPathId(3)
+          .setIsIntentional(false)
+          .setIsNatRebinding(true)
+          .setIsFallback(false)
+          .build();
+  EXPECT_EQ(natRebindingOnly.oldPathId, 2);
+  EXPECT_EQ(natRebindingOnly.newPathId, 3);
+  EXPECT_FALSE(natRebindingOnly.isIntentional);
+  EXPECT_TRUE(natRebindingOnly.isNatRebinding);
+  EXPECT_FALSE(natRebindingOnly.isFallback);
+
+  const auto fallbackOnly =
+      SocketObserverInterface::ConnectionMigrationEvent::Builder()
+          .setTime(now)
+          .setOldPathId(3)
+          .setNewPathId(1)
+          .setIsIntentional(false)
+          .setIsNatRebinding(false)
+          .setIsFallback(true)
+          .build();
+  EXPECT_EQ(fallbackOnly.oldPathId, 3);
+  EXPECT_EQ(fallbackOnly.newPathId, 1);
+  EXPECT_FALSE(fallbackOnly.isIntentional);
+  EXPECT_FALSE(fallbackOnly.isNatRebinding);
+  EXPECT_TRUE(fallbackOnly.isFallback);
+}
+
 } // namespace quic::test
