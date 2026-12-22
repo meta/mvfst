@@ -374,18 +374,18 @@ void QuicTransportBaseLite::onNetworkData(
     conn_->lossState.totalBytesRecvd += networkData.getTotalData();
     auto originalAckVersion = currentAckStateVersion(*conn_);
 
-    // handle PacketsReceivedEvent if requested by observers
+    // handle UdpPacketsReceivedEvent if requested by observers
     SOCKET_OBSERVER_IF(
         getSocketObserverContainer(),
-        SocketObserverInterface::Events::packetsReceivedEvents) {
-      auto builder = SocketObserverInterface::PacketsReceivedEvent::Builder()
+        SocketObserverInterface::Events::udpPacketsReceivedEvents) {
+      auto builder = SocketObserverInterface::UdpPacketsReceivedEvent::Builder()
                          .setReceiveLoopTime(TimePoint::clock::now())
                          .setNumPacketsReceived(networkData.getPackets().size())
                          .setNumBytesReceived(networkData.getTotalData());
       for (auto& packet : networkData.getPackets()) {
         auto receivedUdpPacketBuilder =
-            SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::
-                Builder()
+            SocketObserverInterface::UdpPacketsReceivedEvent::
+                ReceivedUdpPacket::Builder()
                     .setPacketReceiveTime(packet.timings.receiveTimePoint)
                     .setPacketNumBytes(packet.buf.chainLength())
                     .setPacketTos(packet.tosValue);
@@ -399,10 +399,10 @@ void QuicTransportBaseLite::onNetworkData(
 
       getSocketObserverContainer()
           ->invokeInterfaceMethod<
-              SocketObserverInterface::Events::packetsReceivedEvents>(
+              SocketObserverInterface::Events::udpPacketsReceivedEvents>(
               [event = std::move(builder).build()](
                   auto observer, auto observed) {
-                observer->packetsReceived(observed, event);
+                observer->udpPacketsReceived(observed, event);
               });
     }
 

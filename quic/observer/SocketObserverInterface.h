@@ -39,7 +39,7 @@ class SocketObserverInterface {
     knobFrameEvents = 8,
     streamEvents = 9,
     acksProcessedEvents = 10,
-    packetsReceivedEvents = 11,
+    udpPacketsReceivedEvents = 11,
     l4sWeightUpdatedEvents = 12,
     pacingRateUpdatedEvents = 13,
     sendFlowControlEvents = 16,
@@ -220,7 +220,7 @@ class SocketObserverInterface {
     explicit PacketsWrittenEvent(BuilderFields&& builderFields);
   };
 
-  struct PacketsReceivedEvent {
+  struct UdpPacketsReceivedEvent {
     /**
      * Packet received.
      */
@@ -291,12 +291,12 @@ class SocketObserverInterface {
       Builder&& setNumPacketsReceived(const uint64_t numPacketsReceivedIn);
       Builder&& setNumBytesReceived(const uint64_t numBytesReceivedIn);
       Builder&& addReceivedUdpPacket(ReceivedUdpPacket&& packetIn);
-      PacketsReceivedEvent build() &&;
+      UdpPacketsReceivedEvent build() &&;
       explicit Builder() = default;
     };
 
     // Use builder to construct.
-    explicit PacketsReceivedEvent(BuilderFields&& builderFields);
+    explicit UdpPacketsReceivedEvent(BuilderFields&& builderFields);
   };
 
   struct AcksProcessedEvent {
@@ -597,14 +597,15 @@ class SocketObserverInterface {
       const AppLimitedEvent& /* event */) {}
 
   /**
-   * packetsReceived() is invoked when raw packets are received from UDP socket.
+   * udpPacketsReceived() is invoked when UDP packets are read from the socket,
+   * before they are decrypted and processed.
    *
    * @param socket   Socket for which packets were received.
-   * @param event    PacketsReceivedEvent with details.
+   * @param event    UdpPacketsReceivedEvent with details.
    */
-  virtual void packetsReceived(
+  virtual void udpPacketsReceived(
       QuicSocketLite* /* socket */,
-      const PacketsReceivedEvent& /* event */) {}
+      const UdpPacketsReceivedEvent& /* event */) {}
 
   /**
    * acksProcessed() is invoked when ACKs from remote are processed.

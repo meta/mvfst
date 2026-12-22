@@ -312,15 +312,15 @@ SocketObserverInterface::PacketsWrittenEvent::PacketsWrittenEvent(
         return builderFields.maybeNumBytesWritten.value();
       }()) {}
 
-SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::Builder&&
-SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::Builder::
+SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket::Builder&&
+SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket::Builder::
     setPacketReceiveTime(const TimePoint packetReceiveTimeIn) {
   maybePacketReceiveTime = packetReceiveTimeIn;
   return std::move(*this);
 }
 
-SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::Builder&&
-SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::Builder::
+SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket::Builder&&
+SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket::Builder::
     setPacketSoftwareRxTimestamp(
         const std::chrono::system_clock::time_point
             packetSoftwareRxTimestampIn) {
@@ -328,29 +328,29 @@ SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::Builder::
   return std::move(*this);
 }
 
-SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::Builder&&
-SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::Builder::
+SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket::Builder&&
+SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket::Builder::
     setPacketNumBytes(const uint64_t packetNumBytesIn) {
   maybePacketNumBytes = packetNumBytesIn;
   return std::move(*this);
 }
 
-SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::Builder&&
-SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::Builder::
+SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket::Builder&&
+SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket::Builder::
     setPacketTos(const uint8_t tosIn) {
   maybePacketTos = tosIn;
   return std::move(*this);
 }
 
-SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket
-SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::Builder::
+SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket
+SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket::Builder::
     build() && {
   return ReceivedUdpPacket(std::move(*this));
 }
 
-SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::
+SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket::
     ReceivedUdpPacket(
-        SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::
+        SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket::
             BuilderFields&& builderFields)
     : packetReceiveTime([&]() {
         MVCHECK(builderFields.maybePacketReceiveTime.has_value());
@@ -367,41 +367,41 @@ SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket::
       maybePacketSoftwareRxTimestamp(
           builderFields.maybePacketSoftwareRxTimestamp) {}
 
-SocketObserverInterface::PacketsReceivedEvent::Builder&&
-SocketObserverInterface::PacketsReceivedEvent::Builder::setReceiveLoopTime(
+SocketObserverInterface::UdpPacketsReceivedEvent::Builder&&
+SocketObserverInterface::UdpPacketsReceivedEvent::Builder::setReceiveLoopTime(
     const TimePoint receiveLoopTimeIn) {
   maybeReceiveLoopTime = receiveLoopTimeIn;
   return std::move(*this);
 }
 
-SocketObserverInterface::PacketsReceivedEvent::Builder&&
-SocketObserverInterface::PacketsReceivedEvent::Builder::setNumPacketsReceived(
-    const uint64_t numPacketsReceivedIn) {
+SocketObserverInterface::UdpPacketsReceivedEvent::Builder&&
+SocketObserverInterface::UdpPacketsReceivedEvent::Builder::
+    setNumPacketsReceived(const uint64_t numPacketsReceivedIn) {
   maybeNumPacketsReceived = numPacketsReceivedIn;
   return std::move(*this);
 }
 
-SocketObserverInterface::PacketsReceivedEvent::Builder&&
-SocketObserverInterface::PacketsReceivedEvent::Builder::setNumBytesReceived(
+SocketObserverInterface::UdpPacketsReceivedEvent::Builder&&
+SocketObserverInterface::UdpPacketsReceivedEvent::Builder::setNumBytesReceived(
     const uint64_t numBytesReceivedIn) {
   maybeNumBytesReceived = numBytesReceivedIn;
   return std::move(*this);
 }
 
-SocketObserverInterface::PacketsReceivedEvent::Builder&&
-SocketObserverInterface::PacketsReceivedEvent::Builder::addReceivedUdpPacket(
+SocketObserverInterface::UdpPacketsReceivedEvent::Builder&&
+SocketObserverInterface::UdpPacketsReceivedEvent::Builder::addReceivedUdpPacket(
     ReceivedUdpPacket&& packetIn) {
   receivedPackets.emplace_back(packetIn);
   return std::move(*this);
 }
 
-SocketObserverInterface::PacketsReceivedEvent
-SocketObserverInterface::PacketsReceivedEvent::Builder::build() && {
-  return PacketsReceivedEvent(std::move(*this));
+SocketObserverInterface::UdpPacketsReceivedEvent
+SocketObserverInterface::UdpPacketsReceivedEvent::Builder::build() && {
+  return UdpPacketsReceivedEvent(std::move(*this));
 }
 
-SocketObserverInterface::PacketsReceivedEvent::PacketsReceivedEvent(
-    SocketObserverInterface::PacketsReceivedEvent::BuilderFields&&
+SocketObserverInterface::UdpPacketsReceivedEvent::UdpPacketsReceivedEvent(
+    SocketObserverInterface::UdpPacketsReceivedEvent::BuilderFields&&
         builderFields)
     : receiveLoopTime([&]() {
         MVCHECK(builderFields.maybeReceiveLoopTime.has_value());

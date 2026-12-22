@@ -3230,7 +3230,7 @@ template <typename T>
 struct ReceivedUdpPacketMatcherBuilder {
   using Builder = ReceivedUdpPacketMatcherBuilder;
   using Obj =
-      quic::SocketObserverInterface::PacketsReceivedEvent::ReceivedUdpPacket;
+      quic::SocketObserverInterface::UdpPacketsReceivedEvent::ReceivedUdpPacket;
 
   Builder&& setExpectedPacketReceiveTime(
       const TimePoint expectedPacketReceiveTime) {
@@ -6740,10 +6740,10 @@ TYPED_TEST(
 
 TYPED_TEST(
     QuicTypedTransportAfterStartTestForObservers,
-    PacketsReceivedEventsSingle) {
-  using Event = quic::SocketObserverInterface::PacketsReceivedEvent;
+    UdpPacketsReceivedEventsSingle) {
+  using Event = quic::SocketObserverInterface::UdpPacketsReceivedEvent;
   LegacyObserver::EventSet eventSet;
-  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+  eventSet.enable(SocketObserverInterface::Events::udpPacketsReceivedEvents);
 
   auto transport = this->getTransport();
   auto obs1 = std::make_unique<NiceMock<MockLegacyObserver>>();
@@ -6796,9 +6796,9 @@ TYPED_TEST(
                     .setExpectedTosValue(packetTosValue)
                     .build())));
 
-    EXPECT_CALL(*obs1, packetsReceived(_, _)).Times(0);
-    EXPECT_CALL(*obs2, packetsReceived(transport, matcher));
-    EXPECT_CALL(*obs3, packetsReceived(transport, matcher));
+    EXPECT_CALL(*obs1, udpPacketsReceived(_, _)).Times(0);
+    EXPECT_CALL(*obs2, udpPacketsReceived(transport, matcher));
+    EXPECT_CALL(*obs3, udpPacketsReceived(transport, matcher));
   }
   this->deliverPacket(std::move(pkt1), pkt1RecvTime, packetTosValue);
 
@@ -6824,9 +6824,9 @@ TYPED_TEST(
                     .setExpectedTosValue(packetTosValue)
                     .build())));
 
-    EXPECT_CALL(*obs1, packetsReceived(_, _)).Times(0);
-    EXPECT_CALL(*obs2, packetsReceived(transport, matcher));
-    EXPECT_CALL(*obs3, packetsReceived(transport, matcher));
+    EXPECT_CALL(*obs1, udpPacketsReceived(_, _)).Times(0);
+    EXPECT_CALL(*obs2, udpPacketsReceived(transport, matcher));
+    EXPECT_CALL(*obs3, udpPacketsReceived(transport, matcher));
   }
   this->deliverPacket(std::move(pkt2), pkt2RecvTime, packetTosValue);
 
@@ -6835,16 +6835,16 @@ TYPED_TEST(
 
 TYPED_TEST(
     QuicTypedTransportAfterStartTestForObservers,
-    PacketsReceivedEventsMulti) {
+    UdpPacketsReceivedEventsMulti) {
   // skip for client transport tests for now as supporting test foundation
   // does not properly support batch delivery
   if constexpr (std::is_base_of_v<TypeParam, QuicClientTransportTestBase>) {
     return;
   }
 
-  using Event = quic::SocketObserverInterface::PacketsReceivedEvent;
+  using Event = quic::SocketObserverInterface::UdpPacketsReceivedEvent;
   LegacyObserver::EventSet eventSet;
-  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+  eventSet.enable(SocketObserverInterface::Events::udpPacketsReceivedEvents);
 
   auto transport = this->getTransport();
   auto obs1 = std::make_unique<NiceMock<MockLegacyObserver>>();
@@ -6913,9 +6913,9 @@ TYPED_TEST(
                     .setExpectedTosValue(packetTosValue)
                     .build())));
 
-    EXPECT_CALL(*obs1, packetsReceived(_, _)).Times(0);
-    EXPECT_CALL(*obs2, packetsReceived(transport, matcher));
-    EXPECT_CALL(*obs3, packetsReceived(transport, matcher));
+    EXPECT_CALL(*obs1, udpPacketsReceived(_, _)).Times(0);
+    EXPECT_CALL(*obs2, udpPacketsReceived(transport, matcher));
+    EXPECT_CALL(*obs3, udpPacketsReceived(transport, matcher));
   }
   this->deliverPackets(std::move(pktBatch1), pktBatch1RecvTime, packetTosValue);
 
@@ -6958,9 +6958,9 @@ TYPED_TEST(
                     .setExpectedTosValue(packetTosValue)
                     .build())));
 
-    EXPECT_CALL(*obs1, packetsReceived(_, _)).Times(0);
-    EXPECT_CALL(*obs2, packetsReceived(transport, matcher));
-    EXPECT_CALL(*obs3, packetsReceived(transport, matcher));
+    EXPECT_CALL(*obs1, udpPacketsReceived(_, _)).Times(0);
+    EXPECT_CALL(*obs2, udpPacketsReceived(transport, matcher));
+    EXPECT_CALL(*obs3, udpPacketsReceived(transport, matcher));
   }
   this->deliverPackets(std::move(pktBatch2), pktBatch2RecvTime, packetTosValue);
 

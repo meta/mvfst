@@ -179,8 +179,9 @@ class MockObserver : public QuicSocket::ManagedObserver {
   MOCK_METHOD((void), detached, (QuicSocketLite*), (noexcept));
   MOCK_METHOD(
       (void),
-      packetsReceived,
-      (QuicSocketLite*, const SocketObserverInterface::PacketsReceivedEvent&));
+      udpPacketsReceived,
+      (QuicSocketLite*,
+       const SocketObserverInterface::UdpPacketsReceivedEvent&));
   MOCK_METHOD(
       (void),
       destroyed,
@@ -241,8 +242,8 @@ class MockLegacyObserver : public LegacyObserver {
       (noexcept));
   MOCK_METHOD(
       (void),
-      packetsReceived,
-      (QuicSocketLite*, const PacketsReceivedEvent&),
+      udpPacketsReceived,
+      (QuicSocketLite*, const UdpPacketsReceivedEvent&),
       (noexcept));
   MOCK_METHOD(
       (void),
