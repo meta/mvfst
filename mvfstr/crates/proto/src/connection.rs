@@ -2447,6 +2447,7 @@ fn congestion_state(
         initial_window_packets: config.initial_window(),
         min_window_packets: config.min_window(),
         max_window_packets: config.max_window(),
+        bbr3: config.bbr3(),
         ..CcConfig::default()
     };
     let kind = config.congestion_control();

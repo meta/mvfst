@@ -25,6 +25,16 @@ fn up_with_flight_from(mut sim: Sim, n: usize) -> Sim {
     sim
 }
 
+/// Returns the default controller settings with `switches` applied to BBR3's.
+fn with_bbr3(switches: impl FnOnce(&mut Bbr3Config)) -> CcConfig {
+    let mut bbr3 = Bbr3Config::default();
+    switches(&mut bbr3);
+    CcConfig {
+        bbr3,
+        ..CcConfig::default()
+    }
+}
+
 #[test]
 fn up_ends_on_more_than_2_percent_lost_in_the_round_with_two_loss_events() {
     // One run of two lost packets, 2,400 bytes, is above 2% of the 62,400 bytes in flight when the
@@ -213,6 +223,32 @@ fn cwnd_is_capped_by_inflight_longterm_its_headroom_in_cruise_and_inflight_short
 }
 
 #[test]
+fn with_the_long_term_cap_off_cwnd_is_capped_by_neither_inflight_longterm_nor_its_headroom() {
+    // The steps of the test above: inflight_longterm still gates CRUISE, but caps neither DOWN nor
+    // CRUISE. The short-term cap and the MinPipeCwnd floor still apply.
+    let mut sim = Sim::start(
+        with_bbr3(|b| b.inflight_longterm_cap = false),
+        CcStart::default(),
+    );
+    sim.to_probe_bw();
+    assert!(sim.cc.cwnd() > 20 * MSS, "{}", sim.cc.cwnd());
+    sim.bbr_mut().inflight_longterm = Some(20 * MSS);
+    sim.ack(1);
+    assert_eq!(sim.bbr().state, State::ProbeBwDown);
+    assert!(sim.cc.cwnd() > 20 * MSS, "{}", sim.cc.cwnd());
+    sim.ack(12);
+    assert_eq!(sim.bbr().state, State::ProbeBwCruise);
+    assert_eq!(sim.bbr().inflight_longterm, Some(20 * MSS));
+    assert!(sim.cc.cwnd() > 20_400, "{}", sim.cc.cwnd());
+    sim.bbr_mut().inflight_shortterm = Some(15_000);
+    sim.ack(1);
+    assert_eq!(sim.cc.cwnd(), 15_000);
+    sim.bbr_mut().inflight_shortterm = Some(1000);
+    sim.ack(1);
+    assert_eq!(sim.cc.cwnd(), 4 * MSS);
+}
+
+#[test]
 fn cwnd_is_capped_by_inflight_longterm_in_refill_and_up() {
     let mut sim = Sim::new();
     sim.to_probe_bw();
@@ -276,6 +312,27 @@ fn outside_a_probe_each_loss_round_with_a_loss_lowers_the_short_term_model() {
     // The next one, at 500 kB/s, lowers bw_shortterm to the latest delivery rate.
     cruise_loss_round(&mut sim, 500_000);
     assert_eq!(sim.bbr().bw_shortterm, Some(500_000));
+}
+
+#[test]
+fn with_the_short_term_model_off_its_bounds_are_kept_but_not_applied() {
+    // The steps of the test above: the loss rounds set the same bounds, but bw stays max_bw and
+    // cwnd is not capped at inflight_shortterm.
+    let mut sim = Sim::start(
+        with_bbr3(|b| b.short_term_model = false),
+        CcStart::default(),
+    );
+    sim.to_probe_bw();
+    sim.ack(29);
+    assert_eq!(sim.bbr().state, State::ProbeBwCruise);
+    let cwnd = cruise_loss_round(&mut sim, 500_000);
+    assert_eq!(sim.bbr().bw_shortterm, Some(700_000));
+    assert_eq!(sim.bbr().inflight_shortterm, Some(cwnd * 7 / 10));
+    assert_eq!(sim.bbr().bw, 1_000_000);
+    assert!(sim.cc.cwnd() > cwnd * 7 / 10, "{} of {cwnd}", sim.cc.cwnd());
+    cruise_loss_round(&mut sim, 500_000);
+    assert_eq!(sim.bbr().bw_shortterm, Some(500_000));
+    assert_eq!(sim.bbr().bw, 1_000_000);
 }
 
 #[test]
@@ -414,6 +471,21 @@ fn each_round_start_in_up_at_inflight_longterm_doubles_the_next_rounds_growth() 
     assert!(sim.bbr().round_start);
     assert_eq!(sim.bbr().probe_up_acked_per_inc, cwnd / 2);
     assert_eq!(sim.bbr().bw_probe_up_rounds, 2);
+}
+
+#[test]
+fn with_the_long_term_cap_off_up_still_restarts_the_plateau_check_at_inflight_longterm() {
+    // The go-down rule still reads inflight_longterm: a sender that fills a cwnd at it restarts
+    // the plateau check from max_bw, as in the test of UP at the maximum window.
+    let mut sim = up_at_inflight_longterm(with_bbr3(|b| b.inflight_longterm_cap = false), u64::MAX);
+    let bbr = sim.bbr_mut();
+    bbr.full_bw = 0;
+    bbr.full_bw_count = 2;
+    sim.ack(1);
+    assert!(!sim.bbr().round_start);
+    assert_eq!(sim.bbr().state, State::ProbeBwUp);
+    assert_eq!(sim.bbr().full_bw, 1_000_000);
+    assert_eq!(sim.bbr().full_bw_count, 0);
 }
 
 #[test]

@@ -262,7 +262,12 @@ fn undoing_the_episode_that_ended_startup_in_probe_rtt_stays_in_probe_rtt() {
 /// Returns a sender whose UP at 1 MB/s and 20 ms ended on loss in an episode of three lost packets,
 /// as in the first loss exit test, with six packets still in flight.
 fn up_ended_on_loss() -> Sim {
-    let mut sim = Sim::new();
+    up_ended_on_loss_with(CcConfig::default())
+}
+
+/// Does what [`up_ended_on_loss`] does, for a controller with `config`.
+fn up_ended_on_loss_with(config: CcConfig) -> Sim {
+    let mut sim = Sim::start(config, CcStart::default());
     sim.to_probe_bw_up();
     sim.now += 20 * MS;
     sim.ack(1);
@@ -285,6 +290,28 @@ fn undoing_the_episode_that_ended_up_refills_for_a_new_probe() {
     // REFILL's round starts at the undo, so a packet sent before it does not end the round.
     sim.ack(1);
     assert_eq!(sim.bbr().state, State::ProbeBwRefill);
+}
+
+#[test]
+fn a_spurious_loss_keeps_its_response_when_the_undo_is_off() {
+    // The loss exit of UP above, whose three lost packets are then all acknowledged as spurious.
+    // The loss response stays: inflight_longterm, and DOWN rather than REFILL.
+    let config = CcConfig {
+        bbr3: Bbr3Config {
+            spurious_undo: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut sim = up_ended_on_loss_with(config);
+    let opened = sim.bbr().loss_episode.is_some();
+    sim.event(0, 0, 3, false);
+    assert_eq!(sim.bbr().inflight_longterm, Some(63_600));
+    assert_ne!(sim.bbr().state, State::ProbeBwRefill);
+    assert_eq!(sim.bbr().state, State::ProbeBwDown);
+    // No episode opens, so none is left open either.
+    assert!(!opened, "an episode opened at the losses");
+    assert!(sim.bbr().loss_episode.is_none());
 }
 
 #[test]

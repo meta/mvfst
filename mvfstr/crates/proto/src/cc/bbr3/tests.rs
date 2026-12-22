@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::cc::AckPart;
+use crate::cc::Bbr3Config;
 use crate::cc::Cc;
 use crate::cc::CcConfig;
 use crate::cc::CongestionSignal;
@@ -676,7 +677,12 @@ fn persistent_congestion_drops_cwnd_to_4_mss_and_ending_recovery_restores_it() {
 /// among them whose losses are runs of consecutive packets, of the lengths in `runs`: the first
 /// run, a packet sent after it, then the other runs, each in an ACK of the packet after it.
 fn loss_round(flight: usize, runs: &[usize]) -> Sim {
-    let mut sim = Sim::new();
+    loss_round_with(CcConfig::default(), flight, runs)
+}
+
+/// Does what [`loss_round`] does, for a controller with `config`.
+fn loss_round_with(config: CcConfig, flight: usize, runs: &[usize]) -> Sim {
+    let mut sim = Sim::start(config, CcStart::default());
     sim.bw = 1_000_000;
     sim.round(10, 20 * MS);
     sim.send(flight);
@@ -715,6 +721,25 @@ fn startup_ends_on_more_than_2_percent_loss_with_6_loss_events_in_recovery() {
     sim.ack(sim.flight.len());
     assert!(!sim.cc.in_recovery(sim.now - MS));
     assert!(sim.bbr().full_bw_reached);
+}
+
+#[test]
+fn startup_stays_through_too_much_loss_when_the_loss_exit_is_off() {
+    // The loss round that ends Startup by default, with six loss events in recovery, 10% of its
+    // tx_in_flight. Without the loss exit only the plateau ends Startup.
+    let config = CcConfig {
+        bbr3: Bbr3Config {
+            startup_loss_exit: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut sim = loss_round_with(config, 40, &[1; 6]);
+    assert!(sim.cc.in_recovery(sim.now));
+    sim.ack(sim.flight.len());
+    assert_eq!(sim.bbr().state, State::Startup);
+    assert!(!sim.bbr().full_bw_reached);
+    assert_eq!(sim.bbr().inflight_longterm, None);
 }
 
 #[test]

@@ -19,6 +19,7 @@ use mvfstr_proto::BurstProgram;
 use mvfstr_proto::ConfigError;
 use mvfstr_proto::CongestionControl;
 use mvfstr_proto::LossRecoveryRules;
+use mvfstr_proto::cc::Bbr3Config;
 use mvfstr_proto::recovery::RecoveryConfig;
 use mvfstr_proto::tap;
 
@@ -127,6 +128,8 @@ pub struct Flags {
     pub(crate) window: u64,
     pub(crate) autotune_window: bool,
     pub(crate) congestion: CongestionControl,
+    /// `--bbr3_config`, with `--congestion=bbr3`.
+    pub(crate) bbr3: Bbr3Config,
     pub(crate) pacing: bool,
     pub(crate) gso: bool,
     pub(crate) max_cwnd_mss: u32,
@@ -250,6 +253,7 @@ impl Default for Flags {
             window: 1024 * 1024,
             autotune_window: true,
             congestion: CongestionControl::Cubic,
+            bbr3: Bbr3Config::default(),
             pacing: false,
             gso: true,
             max_cwnd_mss: 860_000,
@@ -321,6 +325,7 @@ impl Flags {
         I: IntoIterator<Item = String>,
     {
         let mut flags = Flags::default();
+        let mut bbr3_config_given = false;
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             let Some(body) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
@@ -328,6 +333,7 @@ impl Flags {
             };
             if let Some((name, value)) = body.split_once('=') {
                 flags.set(name, value)?;
+                bbr3_config_given |= name == "bbr3_config";
             } else if BOOL_FLAGS.contains(&body) {
                 flags.set(body, "true")?;
             } else if let Some(name) = body.strip_prefix("no")
@@ -339,6 +345,7 @@ impl Flags {
                     .next()
                     .ok_or_else(|| FlagError::MissingValue(body.to_owned()))?;
                 flags.set(body, &value)?;
+                bbr3_config_given |= body == "bbr3_config";
             } else {
                 return Err(FlagError::Unknown(body.to_owned()));
             }
@@ -401,6 +408,9 @@ impl Flags {
         }
         if flags.congestion == CongestionControl::Bbr3 && !flags.pacing {
             return Err(FlagError::Bbr3NeedsPacing);
+        }
+        if flags.congestion != CongestionControl::Bbr3 && bbr3_config_given {
+            return Err(FlagError::Bbr3ConfigNeedsBbr3);
         }
         let horizon_us = flags.build_horizon_us.unwrap_or(0);
         if !flags.pacing {
@@ -484,6 +494,7 @@ impl Flags {
                     _ => return Err(bad()),
                 }
             }
+            "bbr3_config" => self.bbr3 = parse_bbr3_config(self.bbr3, value).ok_or_else(bad)?,
             "pacing" => self.pacing = bool_value()?,
             "gso" => self.gso = bool_value()?,
             "max_cwnd_mss" => self.max_cwnd_mss = value.parse().map_err(|_| bad())?,
@@ -654,7 +665,7 @@ const BOOL_FLAGS: [&str; 12] = [
 ];
 
 /// The flags that take a value, which gflags also takes from the next argument.
-const VALUE_FLAGS: [&str; 41] = [
+const VALUE_FLAGS: [&str; 42] = [
     "mode",
     "host",
     "port",
@@ -663,6 +674,7 @@ const VALUE_FLAGS: [&str; 41] = [
     "writes_per_loop",
     "window",
     "congestion",
+    "bbr3_config",
     "max_cwnd_mss",
     "num_streams",
     "bytes_per_stream",
@@ -724,6 +736,22 @@ fn positive<T: FromStr + Default + PartialEq>(value: &str) -> Option<T> {
     value.parse().ok().filter(|number| *number != T::default())
 }
 
+/// Sets the BBR3 switches `value` names, as `<name>=<bool>[,<name>=<bool>...]`, over `switches`.
+fn parse_bbr3_config(mut switches: Bbr3Config, value: &str) -> Option<Bbr3Config> {
+    for pair in value.split(',') {
+        let (name, on) = pair.split_once('=')?;
+        let on = parse_bool(on)?;
+        match name {
+            "spurious_undo" => switches.spurious_undo = on,
+            "startup_loss_exit" => switches.startup_loss_exit = on,
+            "inflight_longterm_cap" => switches.inflight_longterm_cap = on,
+            "short_term_model" => switches.short_term_model = on,
+            _ => return None,
+        }
+    }
+    Some(switches)
+}
+
 /// Parses a boolean in gflags syntax.
 fn parse_bool(value: &str) -> Option<bool> {
     match value {
@@ -746,6 +774,8 @@ pub enum FlagError {
     ClientOnly(&'static str),
     /// BBR3 was chosen without pacing, which it needs.
     Bbr3NeedsPacing,
+    /// `--bbr3_config` was given with a controller other than BBR3, which ignores it.
+    Bbr3ConfigNeedsBbr3,
     /// BBR3 was chosen for the client, which never paces.
     Bbr3ServerSide,
     /// A pacing flag was set without `--pacing`.
@@ -803,6 +833,7 @@ impl fmt::Display for FlagError {
                 f,
                 "--congestion=bbr3 needs --pacing; mvfstr-tperf does not fall back to another controller"
             ),
+            Self::Bbr3ConfigNeedsBbr3 => write!(f, "--bbr3_config needs --congestion=bbr3"),
             Self::Bbr3ServerSide => write!(
                 f,
                 "--congestion=bbr3 is server-side: the client never paces, so it takes newreno or cubic"
@@ -886,6 +917,7 @@ mod tests {
             window: 1024 * 1024,
             autotune_window: true,
             congestion: CongestionControl::Cubic,
+            bbr3: Bbr3Config::default(),
             pacing: false,
             gso: true,
             // mvfst's large maximum congestion window, in datagrams.
@@ -1107,6 +1139,7 @@ mod tests {
                 window: 2 * 1024 * 1024,
                 autotune_window: false,
                 congestion: CongestionControl::NewReno,
+                bbr3: Bbr3Config::default(),
                 pacing: true,
                 gso: false,
                 max_cwnd_mss: 1000,
@@ -1380,6 +1413,95 @@ mod tests {
             assert_eq!(parse(args), Err(FlagError::Bbr3NeedsPacing), "{args:?}");
         }
         assert!(parse(&["--pacing", "--congestion=bbr3"]).is_ok());
+    }
+
+    #[test]
+    fn bbr3_config_turns_off_the_named_bbr3_switches_and_leaves_the_rest_on() {
+        assert_eq!(
+            parse(&["--congestion=bbr3", "--pacing"]).map(|flags| flags.bbr3),
+            Ok(Bbr3Config::default())
+        );
+        let flags = parse(&[
+            "--congestion=bbr3",
+            "--pacing",
+            "--bbr3_config=spurious_undo=false,short_term_model=false",
+        ])
+        .unwrap();
+        assert_eq!(
+            flags.bbr3,
+            Bbr3Config {
+                spurious_undo: false,
+                short_term_model: false,
+                ..Bbr3Config::default()
+            }
+        );
+        // The other two names, gflags' booleans, the next-argument form, and the flag before the
+        // controller.
+        let flags = parse(&[
+            "--bbr3_config",
+            "startup_loss_exit=f,inflight_longterm_cap=0,spurious_undo=yes",
+            "--pacing",
+            "--congestion=bbr3",
+        ])
+        .unwrap();
+        assert_eq!(
+            flags.bbr3,
+            Bbr3Config {
+                startup_loss_exit: false,
+                inflight_longterm_cap: false,
+                ..Bbr3Config::default()
+            }
+        );
+    }
+
+    #[test]
+    fn bbr3_config_refuses_an_unknown_switch_or_a_bad_boolean() {
+        for value in [
+            "pace=false",
+            "spurious_undo=maybe",
+            "spurious_undo",
+            "short_term_model=",
+        ] {
+            assert_eq!(
+                parse(&[
+                    "--congestion=bbr3",
+                    "--pacing",
+                    &format!("--bbr3_config={value}"),
+                ]),
+                Err(FlagError::BadValue {
+                    flag: "bbr3_config".to_owned(),
+                    value: value.to_owned(),
+                }),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn bbr3_config_needs_bbr3() {
+        for args in [
+            &["--bbr3_config=spurious_undo=false"][..],
+            &["--congestion=cubic", "--bbr3_config=short_term_model=false"],
+            &[
+                "--congestion=newreno",
+                "--pacing",
+                "--bbr3_config=startup_loss_exit=false",
+            ],
+            // Also when it leaves every switch on.
+            &["--bbr3_config=spurious_undo=true"],
+            &[
+                "--congestion=cubic",
+                "--bbr3_config",
+                "short_term_model=true",
+            ],
+            &[
+                "--congestion=newreno",
+                "--pacing",
+                "--bbr3_config=startup_loss_exit=1,inflight_longterm_cap=yes",
+            ],
+        ] {
+            assert_eq!(parse(args), Err(FlagError::Bbr3ConfigNeedsBbr3), "{args:?}");
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ use rustls::crypto::SecureRandom;
 #[cfg(feature = "rustls")]
 use rustls::pki_types::ServerName;
 
+use crate::cc::Bbr3Config;
 use crate::cid::CidLayout;
 use crate::endpoint::HEALTH_CHECK_ANSWER;
 use crate::recovery::RecoveryConfig;
@@ -720,6 +721,7 @@ pub struct TransportConfig {
     adaptive_time_threshold: bool,
     packet_threshold: u32,
     adaptive_packet_threshold: bool,
+    bbr3: Bbr3Config,
     active_connection_id_limit: u64,
     key_update: KeyUpdatePolicy,
     datagram_size: DatagramSize,
@@ -794,6 +796,7 @@ impl Default for TransportConfig {
             adaptive_time_threshold: true,
             packet_threshold: 3,
             adaptive_packet_threshold: true,
+            bbr3: Bbr3Config::default(),
             active_connection_id_limit: 2,
             key_update: KeyUpdatePolicy::default(),
             datagram_size: DatagramSize::default(),
@@ -998,6 +1001,12 @@ impl TransportConfig {
     /// lost at, as mvfst does by default.
     pub fn adaptive_packet_threshold(&self) -> bool {
         self.adaptive_packet_threshold
+    }
+
+    /// Returns the BBR3 switches, which only BBR3 reads. The defaults are draft-ietf-ccwg-bbr's
+    /// behaviour.
+    pub fn bbr3(&self) -> Bbr3Config {
+        self.bbr3
     }
 
     /// Returns active_connection_id_limit, how many connection IDs from the peer we are willing
@@ -1334,6 +1343,13 @@ impl TransportConfigBuilder {
     /// lost at, as mvfst does by default. On by default.
     pub fn adaptive_packet_threshold(mut self, adaptive: bool) -> Self {
         self.config.adaptive_packet_threshold = adaptive;
+        self
+    }
+
+    /// Sets the BBR3 switches, which only BBR3 reads. Default [`Bbr3Config::default`], the
+    /// draft's behaviour.
+    pub fn bbr3(mut self, bbr3: Bbr3Config) -> Self {
+        self.config.bbr3 = bbr3;
         self
     }
 
@@ -2886,6 +2902,25 @@ mod tests {
             .build()
             .unwrap();
         assert!(!config.adaptive_packet_threshold());
+    }
+
+    #[test]
+    fn the_bbr3_switches_default_to_the_drafts_behaviour_and_build_back() {
+        let switches = TransportConfig::default().bbr3();
+        assert_eq!(switches, Bbr3Config::default());
+        // Every switch is on by default, as in the draft.
+        assert!(switches.spurious_undo, "{switches:?}");
+        assert!(switches.startup_loss_exit, "{switches:?}");
+        assert!(switches.inflight_longterm_cap, "{switches:?}");
+        assert!(switches.short_term_model, "{switches:?}");
+        let off = Bbr3Config {
+            spurious_undo: false,
+            startup_loss_exit: false,
+            inflight_longterm_cap: false,
+            short_term_model: false,
+        };
+        let config = TransportConfig::builder().bbr3(off).build().unwrap();
+        assert_eq!(config.bbr3(), off);
     }
 
     #[test]

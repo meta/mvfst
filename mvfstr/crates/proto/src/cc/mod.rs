@@ -51,6 +51,8 @@ pub struct CcConfig {
     pub pacing_gain: (u32, u32),
     /// CUBIC parameters.
     pub cubic: CubicConfig,
+    /// BBR3 switches.
+    pub bbr3: Bbr3Config,
 }
 
 impl CcConfig {
@@ -99,6 +101,7 @@ impl Default for CcConfig {
             max_window_packets: 2000,
             pacing_gain: (5, 4),
             cubic: CubicConfig::default(),
+            bbr3: Bbr3Config::default(),
         }
     }
 }
@@ -127,6 +130,34 @@ impl Default for CubicConfig {
             fast_convergence: true,
             reno_friendly: true,
             spurious_undo: true,
+        }
+    }
+}
+
+/// BBR3 switches. Each default is draft-ietf-ccwg-bbr's behaviour; turning a switch off gives the
+/// behaviour of mvfst's matching setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bbr3Config {
+    /// The undo of a loss recovery episode whose losses all prove spurious. On by default, as in
+    /// the draft.
+    pub spurious_undo: bool,
+    /// Startup's exit on too much loss. On by default, as in the draft.
+    pub startup_loss_exit: bool,
+    /// The cap of cwnd by inflight_longterm, or by its headroom in CRUISE and ProbeRTT. On by
+    /// default, as in the draft. With the cap off, inflight_longterm still ends UP and gates
+    /// CRUISE.
+    pub inflight_longterm_cap: bool,
+    /// The short-term model's bounds on bw and cwnd. On by default, as in the draft.
+    pub short_term_model: bool,
+}
+
+impl Default for Bbr3Config {
+    fn default() -> Self {
+        Self {
+            spurious_undo: true,
+            startup_loss_exit: true,
+            inflight_longterm_cap: true,
+            short_term_model: true,
         }
     }
 }
@@ -303,7 +334,7 @@ impl Cc {
         Ok(match kind {
             CongestionControl::NewReno => Self::NewReno(NewReno::new(window)),
             CongestionControl::Cubic => Self::Cubic(Cubic::new(window, config.cubic)),
-            CongestionControl::Bbr3 => Self::Bbr3(Box::new(Bbr3::new(window, start))),
+            CongestionControl::Bbr3 => Self::Bbr3(Box::new(Bbr3::new(window, config.bbr3, start))),
         })
     }
 

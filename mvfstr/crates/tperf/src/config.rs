@@ -98,16 +98,16 @@ pub(crate) fn client_transport(
         .build()
 }
 
-/// Returns the server's transport settings: `--congestion`, `--pacing` and `--max_cwnd_mss`, and
-/// the datagram sizes of mvfst's tperf server: 1,232 bytes, and with `--override_packet_size` the
-/// client's max_udp_payload_size up to 1,452 bytes once its transport parameters arrive, whatever
-/// `--max_receive_packet_size` advertises. A `--max_receive_packet_size` above 1,452 bytes, which
-/// mvfst does not send, is the cap instead. `--pacing` also sets mvfst tperf's 200 µs tick and
-/// minimum burst of 5, or the pacing flags' values, `--writes_per_loop` as the maximum burst, and
-/// the burst credit from `--pacing_burst_credit`, on by default. `--initial_rtt_ms` sets the
-/// initial RTT and `--loss_recovery` the loss recovery, as on the client. Flow-control windows
-/// are mvfst's defaults. The server requests receive timestamps in ACKs as
-/// [`receive_timestamps`] says.
+/// Returns the server's transport settings: `--congestion`, `--bbr3_config`, `--pacing` and
+/// `--max_cwnd_mss`, and the datagram sizes of mvfst's tperf server: 1,232 bytes, and with
+/// `--override_packet_size` the client's max_udp_payload_size up to 1,452 bytes once its transport
+/// parameters arrive, whatever `--max_receive_packet_size` advertises. A
+/// `--max_receive_packet_size` above 1,452 bytes, which mvfst does not send, is the cap instead.
+/// `--pacing` also sets mvfst tperf's 200 µs tick and minimum burst of 5, or the pacing flags'
+/// values, `--writes_per_loop` as the maximum burst, and the burst credit from
+/// `--pacing_burst_credit`, on by default. `--initial_rtt_ms` sets the initial RTT and
+/// `--loss_recovery` the loss recovery, as on the client. Flow-control windows are mvfst's
+/// defaults. The server requests receive timestamps in ACKs as [`receive_timestamps`] says.
 pub(crate) fn server_transport(flags: &Flags) -> Result<Arc<TransportConfig>, ConfigError> {
     let mut builder = loss_recovery(initial_rtt(TransportConfig::builder(), flags), flags);
     if flags.pacing {
@@ -124,6 +124,7 @@ pub(crate) fn server_transport(flags: &Flags) -> Result<Arc<TransportConfig>, Co
         .idle_timeout(Some(IDLE_TIMEOUT))
         .max_udp_payload_size(flags.max_receive_packet_size)
         .congestion_control(flags.congestion)
+        .bbr3(flags.bbr3)
         .pacing(flags.pacing)
         .max_window(flags.max_cwnd_mss)
         .active_connection_id_limit(SERVER_CONNECTION_ID_LIMIT)
@@ -377,6 +378,7 @@ mod tests {
     use std::net::Ipv6Addr;
 
     use mvfstr_proto::CongestionControl;
+    use mvfstr_proto::cc::Bbr3Config;
     use rustls::CipherSuite;
     use rustls::SignatureAlgorithm;
     use rustls::SignatureScheme;
@@ -512,6 +514,29 @@ mod tests {
             ReceiveTimestamps::default(),
             "0 requests none"
         );
+    }
+
+    #[test]
+    fn the_server_runs_bbr3_with_the_bbr3_config_flags_switches() {
+        let paced = Flags {
+            congestion: CongestionControl::Bbr3,
+            pacing: true,
+            ..Flags::default()
+        };
+        assert_eq!(
+            server_transport(&paced).unwrap().bbr3(),
+            Bbr3Config::default()
+        );
+        let switches = Bbr3Config {
+            spurious_undo: false,
+            short_term_model: false,
+            ..Bbr3Config::default()
+        };
+        let flags = Flags {
+            bbr3: switches,
+            ..paced
+        };
+        assert_eq!(server_transport(&flags).unwrap().bbr3(), switches);
     }
 
     #[test]

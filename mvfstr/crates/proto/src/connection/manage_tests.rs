@@ -93,6 +93,7 @@ use crate::Tick;
 use crate::TransportConfig;
 use crate::TxLimits;
 use crate::TxOutcome;
+use crate::cc::Bbr3Config;
 use crate::cc::Cc;
 use crate::cc::CcConfig;
 use crate::cc::CongestionSignal;
@@ -2922,6 +2923,35 @@ fn a_bbr3_controller_rebuilt_on_a_move_to_a_new_ip_is_seeded_and_ready_to_pace_a
         (before, after),
         "reproducible from the connection's seed"
     );
+}
+
+#[test]
+fn a_bbr3_controller_rebuilt_on_a_move_to_a_new_ip_keeps_its_switches() {
+    let switches = Bbr3Config {
+        spurious_undo: false,
+        startup_loss_exit: true,
+        inflight_longterm_cap: false,
+        short_term_model: true,
+    };
+    let setup = Setup {
+        server_transport: TransportConfig::builder()
+            .congestion_control(CongestionControl::Bbr3)
+            .pacing(true)
+            .bbr3(switches)
+            .build()
+            .unwrap(),
+        ..Setup::default()
+    };
+    let mut before = None;
+    let mut seed = None;
+    let (_, _, pair) = migrate_after_congestion_in(&setup, stranger(), |server| {
+        before = Some(server.cc.bbr3().config());
+        seed = Some(server.cc.bbr3().rng());
+    });
+    let cc = &pair.server.conn().cc;
+    assert_ne!(Some(cc.bbr3().rng()), seed, "a rebuilt controller");
+    assert_eq!(before, Some(switches));
+    assert_eq!(cc.bbr3().config(), switches);
 }
 
 #[test]

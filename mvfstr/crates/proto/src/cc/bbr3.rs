@@ -23,6 +23,7 @@ use std::time::Instant;
 
 use super::AckOrLoss;
 use super::AckPart;
+use super::Bbr3Config;
 use super::CcStart;
 use super::SentEvent;
 use super::Window;
@@ -238,6 +239,8 @@ pub struct Bbr3 {
     /// The pacer's granularity and pacing horizon.
     granularity: Duration,
     horizon: Duration,
+    /// The switches that turn parts of the draft's behaviour off.
+    config: Bbr3Config,
     state: State,
     /// C.pacing_gain in hundredths.
     pacing_gain: u64,
@@ -326,12 +329,13 @@ pub struct Bbr3 {
 }
 
 impl Bbr3 {
-    pub(super) fn new(window: Window, start: &CcStart) -> Self {
+    pub(super) fn new(window: Window, config: Bbr3Config, start: &CcStart) -> Self {
         let mut bbr = Self {
             window,
             rng: start.seed,
             granularity: start.pacing_granularity,
             horizon: start.horizon,
+            config,
             state: State::Startup,
             pacing_gain: STARTUP_PACING_GAIN,
             cwnd_gain: DEFAULT_CWND_GAIN,
@@ -477,9 +481,10 @@ impl Bbr3 {
     }
 
     /// Adds the event's losses to the open loss episode if every lost packet was sent by its start,
-    /// or else ends it and may open a new one. Persistent congestion ends it.
+    /// or else ends it and may open a new one. Persistent congestion ends it, and with the undo off
+    /// none opens.
     fn update_loss_episode(&mut self, event: &AckOrLoss<'_>) {
-        if event.persistent_congestion {
+        if !self.config.spurious_undo || event.persistent_congestion {
             self.loss_episode = None;
             return;
         }
@@ -704,10 +709,12 @@ impl Bbr3 {
     }
 
     /// Marks the pipe full on too much loss, the draft's CheckStartupHighLoss(), only at the end
-    /// of a loss round in recovery with at least six loss events in it.
+    /// of a loss round in recovery with at least six loss events in it, and never with the loss
+    /// exit off.
     fn check_startup_high_loss(&mut self, rs: Option<&RateSample>) {
         let Some(rs) = rs else { return };
-        if self.full_bw_reached
+        if !self.config.startup_loss_exit
+            || self.full_bw_reached
             || !self.loss_round_start
             || !self.in_recovery
             || !too_high(
@@ -1082,13 +1089,14 @@ impl Bbr3 {
         self.cwnd_gain = cwnd_gain;
     }
 
-    /// Sets bw, the draft's BoundBWForModel(), within the bandwidth cap.
+    /// Sets bw, the draft's BoundBWForModel(), within the bandwidth cap. With the short-term model
+    /// off, bw_shortterm is still computed but does not bound bw, as with mvfst's switch.
     fn bound_bw_for_model(&mut self) {
-        self.bw = self
-            .max_bw
-            .best()
-            .min(self.bw_shortterm.unwrap_or(u64::MAX))
-            .min(self.bw_cap);
+        self.bw = self.max_bw.best();
+        if self.config.short_term_model {
+            self.bw = self.bw.min(self.bw_shortterm.unwrap_or(u64::MAX));
+        }
+        self.bw = self.bw.min(self.bw_cap);
     }
 
     /// Bounds bw at `cap` bytes per second from the next ACK on, and with it the pacing rate,
@@ -1252,17 +1260,23 @@ impl Bbr3 {
 
     /// Caps cwnd by the model, the draft's BoundCwndForModel(). As in mvfst and the draft's
     /// pseudocode, inflight_longterm does not cap Drain, though the draft's table of states does.
+    /// As mvfst's switches do, turning off the long-term cap or the short-term model leaves the
+    /// model computed and only stops applying it.
     fn bound_cwnd_for_model(&mut self) {
-        let cap = match self.state {
-            State::ProbeBwDown | State::ProbeBwRefill | State::ProbeBwUp => self.inflight_longterm,
-            State::ProbeBwCruise | State::ProbeRtt => Some(self.inflight_with_headroom()),
-            State::Startup | State::Drain => None,
-        };
-        let cap = cap
-            .unwrap_or(u64::MAX)
-            .min(self.inflight_shortterm.unwrap_or(u64::MAX))
-            .max(self.min_pipe_cwnd());
-        self.window.cwnd = self.window.cwnd.min(cap);
+        let mut cap = u64::MAX;
+        if self.config.inflight_longterm_cap {
+            cap = match self.state {
+                State::ProbeBwDown | State::ProbeBwRefill | State::ProbeBwUp => {
+                    self.inflight_longterm.unwrap_or(u64::MAX)
+                }
+                State::ProbeBwCruise | State::ProbeRtt => self.inflight_with_headroom(),
+                State::Startup | State::Drain => u64::MAX,
+            };
+        }
+        if self.config.short_term_model {
+            cap = cap.min(self.inflight_shortterm.unwrap_or(u64::MAX));
+        }
+        self.window.cwnd = self.window.cwnd.min(cap.max(self.min_pipe_cwnd()));
     }
 
     /// Bounds cwnd to at most max_window datagrams and at least MinPipeCwnd, the floor winning.
@@ -1361,6 +1375,11 @@ impl Bbr3 {
     #[cfg(test)]
     pub(crate) fn state(&self) -> State {
         self.state
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config(&self) -> Bbr3Config {
+        self.config
     }
 
     /// Bounds cwnd again after a datagram size change, which may have left it below MinPipeCwnd
