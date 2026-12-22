@@ -161,6 +161,10 @@ pub struct Bbr3Config {
     /// needs to fill the target inflight, at most 63, as the draft does. Off waits for the probe
     /// timer alone, as mvfst does by default.
     pub reno_coexistence: bool,
+    /// After a probe that ended on too much loss, end the next probe once the bytes in flight
+    /// before an ACK reach inflight_longterm, and start the one after at the next round, as the
+    /// draft does. Off probes as usual after such a probe, as mvfst does by default.
+    pub precautionary_probing: bool,
     /// Which estimates BBR3 uses. Default [`Bbr3Rules::Draft`].
     pub rules: Bbr3Rules,
 }
@@ -175,6 +179,7 @@ impl Default for Bbr3Config {
             pace_initial_window: true,
             ack_aggregation_in_startup: true,
             reno_coexistence: true,
+            precautionary_probing: true,
             rules: Bbr3Rules::Draft,
         }
     }

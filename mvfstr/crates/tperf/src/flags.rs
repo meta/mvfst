@@ -759,6 +759,7 @@ fn parse_bbr3_config(mut switches: Bbr3Config, value: &str) -> Option<Bbr3Config
             "pace_initial_window" => switches.pace_initial_window = on,
             "ack_aggregation_in_startup" => switches.ack_aggregation_in_startup = on,
             "reno_coexistence" => switches.reno_coexistence = on,
+            "precautionary_probing" => switches.precautionary_probing = on,
             _ => return None,
         }
     }
@@ -1553,6 +1554,40 @@ mod tests {
             Ok(Bbr3Config::default())
         );
         for value in ["reno_coexistence=mvfst", "reno_coexistence="] {
+            assert_eq!(
+                bbr3(value),
+                Err(FlagError::BadValue {
+                    flag: "bbr3_config".to_owned(),
+                    value: value.to_owned(),
+                }),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn bbr3_config_names_precautionary_probing() {
+        let bbr3 = |value: &str| {
+            parse(&[
+                "--congestion=bbr3",
+                "--pacing",
+                &format!("--bbr3_config={value}"),
+            ])
+            .map(|flags| flags.bbr3)
+        };
+        assert_eq!(
+            bbr3("precautionary_probing=false"),
+            Ok(Bbr3Config {
+                precautionary_probing: false,
+                ..Bbr3Config::default()
+            })
+        );
+        // The last value wins, and it takes gflags' booleans.
+        assert_eq!(
+            bbr3("precautionary_probing=no,precautionary_probing=t"),
+            Ok(Bbr3Config::default())
+        );
+        for value in ["precautionary_probing=mvfst", "precautionary_probing="] {
             assert_eq!(
                 bbr3(value),
                 Err(FlagError::BadValue {

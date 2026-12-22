@@ -155,6 +155,13 @@ fn inflight_at_loss(lost_packet: &LostSample, lost: u64) -> u64 {
     inflight_prev.saturating_add(u64::try_from(prefix).unwrap_or(u64::MAX))
 }
 
+/// Returns the bytes in flight before `event`: those after it plus those it acknowledged or
+/// declared lost.
+fn inflight_before(event: &AckOrLoss<'_>) -> u64 {
+    let lost: u64 = event.lost.iter().map(|lost| u64::from(lost.size)).sum();
+    event.bytes_in_flight + event.ack.map_or(0, |ack| ack.acked_bytes) + lost
+}
+
 /// Loss events as mvfst counts them, each a run of consecutive lost packet numbers in one space.
 #[derive(Clone, Copy, Debug, Default)]
 struct LossEvents {
@@ -390,6 +397,11 @@ pub struct Bbr3 {
     check_probe_loss: bool,
     /// Set in DOWN until the probe's samples end at a round start.
     is_bw_probe_stopping: bool,
+    /// BBR.prev_probe_too_high: whether the latest probe ended on too much loss.
+    prev_probe_too_high: bool,
+    /// BBR.prev_probe_precautionary: whether the latest probe ended at inflight_longterm as a
+    /// precaution.
+    prev_probe_precautionary: bool,
     /// BBR.bw_shortterm, BBR.inflight_shortterm and BBR.inflight_longterm; `None` is infinite.
     bw_shortterm: Option<u64>,
     inflight_shortterm: Option<u64>,
@@ -479,6 +491,8 @@ impl Bbr3 {
             probe_up_acked_per_inc: u64::MAX,
             check_probe_loss: false,
             is_bw_probe_stopping: false,
+            prev_probe_too_high: false,
+            prev_probe_precautionary: false,
             bw_shortterm: None,
             inflight_shortterm: None,
             inflight_longterm: None,
@@ -725,6 +739,7 @@ impl Bbr3 {
         app_limited: bool,
         event: &AckOrLoss<'_>,
     ) {
+        self.prev_probe_too_high = true;
         // Only one response per bandwidth probe.
         self.check_probe_loss = false;
         if !app_limited {
@@ -993,10 +1008,9 @@ impl Bbr3 {
         newly_acked: u64,
         event: &AckOrLoss<'_>,
     ) {
-        if !self.full_bw_reached {
+        if !self.full_bw_reached || self.adapt_long_term_model(rs, newly_acked, event.delivered) {
             return;
         }
-        self.adapt_long_term_model(rs, newly_acked);
         let (now, delivered) = (event.now, event.delivered);
         match self.state {
             State::ProbeBwDown => {
@@ -1014,7 +1028,8 @@ impl Bbr3 {
                 }
             }
             State::ProbeBwUp => {
-                if self.is_time_to_go_down() {
+                if self.is_time_to_go_down(event) {
+                    self.prev_probe_too_high = false;
                     self.start_probe_bw_down(now, delivered);
                 }
             }
@@ -1022,9 +1037,14 @@ impl Bbr3 {
         }
     }
 
-    /// Adapts the long-term model, the draft's AdaptLongTermModel(). As in mvfst, precautionary
-    /// acceleration never fires.
-    fn adapt_long_term_model(&mut self, rs: Option<&RateSample>, newly_acked: u64) {
+    /// Adapts the long-term model, the draft's AdaptLongTermModel(), and returns whether its
+    /// precautionary acceleration started REFILL, which only follows a precautionary deceleration.
+    fn adapt_long_term_model(
+        &mut self,
+        rs: Option<&RateSample>,
+        newly_acked: u64,
+        delivered: u64,
+    ) -> bool {
         if self.is_bw_probe_stopping && self.round_start {
             // The probe's samples have ended.
             self.check_probe_loss = false;
@@ -1032,9 +1052,13 @@ impl Bbr3 {
             if self.is_in_probe_bw() && rs.is_some_and(|rs| !rs.is_app_limited) {
                 self.cycle_count += 1;
             }
+            if self.is_in_probe_bw() && self.prev_probe_precautionary && !self.prev_probe_too_high {
+                self.start_probe_bw_refill(delivered);
+                return true;
+            }
         }
         let (Some(rs), Some(longterm)) = (rs, self.inflight_longterm) else {
-            return;
+            return false;
         };
         // Drain, which inflight_longterm does not cap, and packets it did not cap do not raise it.
         if self.state == State::Drain
@@ -1046,12 +1070,13 @@ impl Bbr3 {
                 PROBE_BW_FULL_LOSS_COUNT,
             )
         {
-            return;
+            return false;
         }
         self.inflight_longterm = Some(longterm.max(rs.tx_in_flight));
         if self.state == State::ProbeBwUp {
             self.probe_inflight_longterm_upward(newly_acked);
         }
+        false
     }
 
     /// Raises inflight_longterm in UP, the draft's ProbeInflightLongtermUpward().
@@ -1096,6 +1121,7 @@ impl Bbr3 {
         self.reset_short_term_model();
         self.bw_probe_up_rounds = 0;
         self.bw_probe_up_acked = 0;
+        self.prev_probe_precautionary = false;
         self.is_bw_probe_stopping = false;
         self.start_round(delivered);
         self.state = State::ProbeBwRefill;
@@ -1166,8 +1192,18 @@ impl Bbr3 {
             && inflight <= self.inflight(self.max_bw.best(), 100)
     }
 
-    /// Returns whether to end UP, the draft's IsTimeToGoDown() without precautionary deceleration.
-    fn is_time_to_go_down(&mut self) -> bool {
+    /// Returns whether to end UP, the draft's IsTimeToGoDown() with its precautionary deceleration
+    /// unless that is turned off. As in mvfst, the deceleration reads the bytes in flight before
+    /// the ACK: inflight_longterm caps cwnd, so those after it cannot reach the cap.
+    fn is_time_to_go_down(&mut self, event: &AckOrLoss<'_>) -> bool {
+        if self.config.precautionary_probing
+            && self.prev_probe_too_high
+            && let Some(longterm) = self.inflight_longterm
+            && inflight_before(event) >= longterm
+        {
+            self.prev_probe_precautionary = true;
+            return true;
+        }
         if self.cwnd_limited_in_round
             && self
                 .inflight_longterm
@@ -1565,6 +1601,18 @@ impl Bbr3 {
     #[cfg(test)]
     pub(crate) fn rounds_since_probe_up(&self) -> u64 {
         self.rounds_since_probe_up
+    }
+
+    /// Returns BBR.prev_probe_too_high.
+    #[cfg(test)]
+    pub(crate) fn prev_probe_too_high(&self) -> bool {
+        self.prev_probe_too_high
+    }
+
+    /// Returns BBR.prev_probe_precautionary.
+    #[cfg(test)]
+    pub(crate) fn prev_probe_precautionary(&self) -> bool {
+        self.prev_probe_precautionary
     }
 
     /// Bounds cwnd again after a datagram size change, which may have left it below MinPipeCwnd

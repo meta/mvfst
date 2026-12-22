@@ -526,9 +526,16 @@ fn a_loss_timeout_reruns_the_control_outputs() {
 
 #[test]
 fn the_probe_after_a_loss_exit_is_not_cut_short_at_inflight_longterm() {
-    // BBR3 does not decelerate as a precaution, so it does not accelerate as one either. UP ended
-    // on loss with inflight_longterm at 63,600 bytes.
-    let mut sim = up_with_flight(60);
+    // With precautionary probing off, as mvfst has it by default, BBR3 does not decelerate as a
+    // precaution, so it does not accelerate as one either. UP ended on loss with inflight_longterm
+    // at 63,600 bytes.
+    let mut sim = up_with_flight_from(
+        Sim::start(
+            with_bbr3(|b| b.precautionary_probing = false),
+            CcStart::default(),
+        ),
+        60,
+    );
     sim.ack(50);
     sim.event(2, 1, 0, false);
     sim.lose(1);
@@ -557,4 +564,200 @@ fn the_probe_after_a_loss_exit_is_not_cut_short_at_inflight_longterm() {
     sim.ack(1);
     assert_eq!(sim.inflight(), 58 * MSS);
     assert_eq!(sim.bbr().state, State::ProbeBwUp);
+}
+
+/// Runs the steps of [`the_probe_after_a_loss_exit_is_not_cut_short_at_inflight_longterm`] with
+/// `config` to the next probe's UP: a probe that ends on too much loss with inflight_longterm at
+/// 63,600 bytes, DOWN, CRUISE, REFILL once the probe wait has passed, then `n` packets sent at once
+/// into the empty pipe, packet `i` with `(i + 1) * MSS` in flight, and UP at the ACK of the first,
+/// which leaves `n - 1` in flight. Also returns whether the loss exit set prev_probe_too_high.
+fn up_after_a_loss_exit(config: CcConfig, n: usize) -> (Sim, bool) {
+    let mut sim = up_with_flight_from(Sim::start(config, CcStart::default()), 60);
+    sim.ack(50);
+    sim.event(2, 1, 0, false);
+    sim.lose(1);
+    assert_eq!(sim.bbr().state, State::ProbeBwDown);
+    assert_eq!(sim.bbr().inflight_longterm, Some(63_600));
+    let too_high = sim.bbr().prev_probe_too_high();
+    let refill = sim.now + sim.bbr().bw_probe_wait + MS;
+    sim.ack(sim.flight.len());
+    sim.send(1);
+    sim.now += 20 * MS;
+    sim.ack(1);
+    assert!(sim.bbr().round_start);
+    assert_eq!(sim.bbr().state, State::ProbeBwCruise);
+    sim.send(1);
+    sim.now = refill;
+    sim.ack(1);
+    assert_eq!(sim.bbr().state, State::ProbeBwRefill);
+    sim.send(n);
+    sim.now += 20 * MS;
+    sim.ack(1);
+    assert_eq!(sim.bbr().state, State::ProbeBwUp);
+    assert_eq!(sim.bbr().inflight_longterm, Some(63_600));
+    (sim, too_high)
+}
+
+#[test]
+fn after_a_loss_exit_the_next_probe_stops_at_inflight_longterm_and_the_one_after_starts_a_round_later()
+ {
+    // The draft's precautionary deceleration and acceleration. The loss exit set
+    // prev_probe_too_high, and the next probe has 70,800 bytes in flight before this ACK, at least
+    // inflight_longterm, so it goes DOWN at once, as a precaution.
+    let (mut sim, too_high) = up_after_a_loss_exit(CcConfig::default(), 60);
+    sim.ack(1);
+    assert_eq!(sim.inflight(), 58 * MSS);
+    let bbr = sim.bbr();
+    assert_eq!(
+        (
+            too_high,
+            bbr.state,
+            bbr.prev_probe_precautionary(),
+            bbr.prev_probe_too_high()
+        ),
+        (true, State::ProbeBwDown, true, false),
+        "prev_probe_too_high after the loss exit, then the state, prev_probe_precautionary and \
+         prev_probe_too_high after this ACK"
+    );
+    let down = sim.now;
+    // The probe's samples end at the next round start, which refills at once rather than after the
+    // probe wait. The rest of the flight was sent before DOWN, so it does not end DOWN's round.
+    sim.ack(sim.flight.len());
+    assert!(!sim.bbr().round_start);
+    assert_ne!(sim.bbr().state, State::ProbeBwRefill);
+    sim.send(1);
+    sim.now += 20 * MS;
+    sim.ack(1);
+    assert!(sim.bbr().round_start);
+    assert_eq!(sim.bbr().state, State::ProbeBwRefill);
+    assert!(!sim.bbr().prev_probe_precautionary());
+    // Far sooner than the probe wait, which is 2 s or more.
+    let after = sim.now - down;
+    assert!(after < 500 * MS, "REFILL {after:?} after DOWN");
+}
+
+#[test]
+fn too_much_loss_before_the_precautionary_probes_samples_end_leaves_the_next_probe_to_the_probe_wait()
+ {
+    // The acceleration needs prev_probe_too_high to stay false until the probe's samples end. UP's
+    // loss response is still on in DOWN's round, so two loss events among UP's flight set it again.
+    let (mut sim, _) = up_after_a_loss_exit(CcConfig::default(), 60);
+    sim.ack(1);
+    assert!(sim.bbr().prev_probe_precautionary());
+    let (down, wait) = (sim.now, sim.bbr().bw_probe_wait);
+    // The second event's packet went out with 7,200 bytes in flight, and the round has lost 3,600.
+    sim.event(2, 1, 0, false);
+    sim.event(1, 0, 0, false);
+    assert_eq!(sim.bbr().state, State::ProbeBwDown);
+    assert!(sim.bbr().prev_probe_too_high());
+    // The round start that ends the samples cruises rather than refilling.
+    sim.ack(sim.flight.len());
+    sim.send(1);
+    sim.now += 20 * MS;
+    sim.ack(1);
+    assert!(sim.bbr().round_start);
+    assert_eq!(sim.bbr().state, State::ProbeBwCruise);
+    // The next probe starts once the probe wait from DOWN has passed, and not before.
+    sim.send(1);
+    sim.now = down + wait;
+    sim.ack(1);
+    assert_eq!(sim.bbr().state, State::ProbeBwCruise);
+    sim.send(1);
+    sim.now += MS;
+    sim.ack(1);
+    assert_eq!(sim.bbr().state, State::ProbeBwRefill);
+}
+
+#[test]
+fn a_probe_rtt_begun_in_the_precautionary_probes_last_round_does_not_refill_at_its_round_start() {
+    // The acceleration starts REFILL only from ProbeBW. ProbeRTT begins in DOWN's round at an ACK of
+    // UP's flight once min_rtt has expired, and the probe's samples end at ProbeRTT's round start.
+    let (mut sim, _) = up_after_a_loss_exit(CcConfig::default(), 60);
+    sim.ack(1);
+    assert!(sim.bbr().prev_probe_precautionary());
+    sim.bbr_mut().min_rtt_stamp = Some(sim.now - MIN_RTT_FILTER_LEN - MS);
+    sim.ack(1);
+    assert_eq!(sim.bbr().state, State::ProbeRtt);
+    // ProbeRTT's 200 ms start once the rest of the flight is acknowledged; its round ends 20 ms later.
+    sim.ack(sim.flight.len());
+    sim.send(1);
+    sim.now += 20 * MS;
+    sim.ack(1);
+    assert!(sim.bbr().round_start);
+    assert_eq!(sim.bbr().state, State::ProbeRtt);
+    assert!(sim.bbr().prev_probe_precautionary());
+}
+
+#[test]
+fn the_precautionary_exit_reads_the_bytes_in_flight_before_the_ack() {
+    // inflight_longterm caps cwnd in UP, so the bytes in flight after an ACK cannot reach it. As in
+    // mvfst, the exit reads the bytes in flight before the ACK: those after it plus the bytes it
+    // acknowledges and declares lost. Here UP starts with 53 packets, 63,600 bytes, in flight, so
+    // this ACK has exactly inflight_longterm before it and 62,400 bytes after it.
+    let (mut sim, _) = up_after_a_loss_exit(CcConfig::default(), 54);
+    assert_eq!(sim.inflight(), 63_600);
+    sim.ack(1);
+    assert_eq!(sim.inflight(), 62_400);
+    assert_eq!(sim.bbr().state, State::ProbeBwDown);
+    assert!(sim.bbr().prev_probe_precautionary());
+    // An ACK frame that also declares a packet lost, one loss event, which is not too much loss:
+    // 61,200 bytes after it, plus 1,200 acknowledged and 1,200 lost, is inflight_longterm again.
+    let (mut sim, _) = up_after_a_loss_exit(CcConfig::default(), 54);
+    sim.event(1, 1, 0, false);
+    assert_eq!(sim.inflight(), 61_200);
+    assert_eq!(sim.bbr().state, State::ProbeBwDown);
+    assert!(sim.bbr().prev_probe_precautionary());
+    // With 62,400 bytes in flight before the ACK, below inflight_longterm, UP goes on, with
+    // prev_probe_too_high still set.
+    let (mut sim, _) = up_after_a_loss_exit(CcConfig::default(), 53);
+    assert_eq!(sim.inflight(), 62_400);
+    sim.ack(1);
+    assert_eq!(sim.bbr().state, State::ProbeBwUp);
+    assert!(!sim.bbr().prev_probe_precautionary());
+    assert!(sim.bbr().prev_probe_too_high());
+}
+
+#[test]
+fn only_a_probe_that_ended_on_too_much_loss_makes_the_next_one_precautionary() {
+    // A probe that ends on the plateau rule, three rounds without growth of max_bw, with
+    // inflight_longterm at 36,000 bytes, as an earlier probe could have left it.
+    let mut sim = Sim::new();
+    sim.to_probe_bw_up();
+    sim.now += 20 * MS;
+    sim.ack(1);
+    sim.bbr_mut().inflight_longterm = Some(30 * MSS);
+    for _ in 0..3 {
+        sim.round(1, 20 * MS);
+    }
+    assert_eq!(sim.bbr().state, State::ProbeBwDown);
+    assert!(sim.bbr().full_bw_now);
+    let too_high = sim.bbr().prev_probe_too_high();
+    // The next probe: DOWN's round, CRUISE, REFILL once the probe wait has passed, and UP.
+    let refill = sim.now + sim.bbr().bw_probe_wait + MS;
+    sim.send(1);
+    sim.now += 20 * MS;
+    sim.ack(1);
+    assert_eq!(sim.bbr().state, State::ProbeBwCruise);
+    sim.send(1);
+    sim.now = refill;
+    sim.ack(1);
+    assert_eq!(sim.bbr().state, State::ProbeBwRefill);
+    sim.send(40);
+    sim.now += 20 * MS;
+    sim.ack(1);
+    assert_eq!(sim.bbr().state, State::ProbeBwUp);
+    // 46,800 bytes in flight before this ACK and 45,600 after it, both above inflight_longterm, and
+    // UP goes on.
+    sim.ack(1);
+    assert_eq!(sim.inflight(), 38 * MSS);
+    assert_eq!(sim.bbr().inflight_longterm, Some(30 * MSS));
+    assert_eq!(
+        (
+            too_high,
+            sim.bbr().state,
+            sim.bbr().prev_probe_precautionary()
+        ),
+        (false, State::ProbeBwUp, false),
+        "prev_probe_too_high after the plateau exit, then the state and prev_probe_precautionary"
+    );
 }
