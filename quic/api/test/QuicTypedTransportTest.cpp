@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <quic/api/test/Mocks.h>
@@ -7088,6 +7089,741 @@ TYPED_TEST(
     EXPECT_CALL(*obs3, udpPacketsReceived(transport, matcher));
   }
   this->deliverPackets(std::move(pktBatch2), pktBatch2RecvTime, packetTosValue);
+
+  this->destroyTransport();
+}
+
+namespace {
+
+using PacketsReceivedEvent =
+    quic::SocketObserverInterface::PacketsReceivedEvent;
+
+PacketsReceivedEvent::FrameKinds makeFrameKinds(
+    std::initializer_list<PacketsReceivedEvent::FrameKind> kinds) {
+  PacketsReceivedEvent::FrameKinds frameKinds;
+  for (const auto kind : kinds) {
+    frameKinds.add(kind);
+  }
+  return frameKinds;
+}
+
+PacketsReceivedEvent::StreamDetails::StreamIntervals makeStreamIntervals(
+    std::initializer_list<std::pair<uint64_t, uint64_t>> intervals) {
+  PacketsReceivedEvent::StreamDetails::StreamIntervals streamIntervals;
+  for (const auto& [start, end] : intervals) {
+    streamIntervals.insert(start, end);
+  }
+  return streamIntervals;
+}
+
+} // namespace
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
+    PacketsReceivedEventsStreamData) {
+  using FrameKind = PacketsReceivedEvent::FrameKind;
+  using ProcessedPacket = PacketsReceivedEvent::ProcessedPacket;
+  using UdpPacketsReceivedEvent =
+      SocketObserverInterface::UdpPacketsReceivedEvent;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+  eventSet.enable(SocketObserverInterface::Events::udpPacketsReceivedEvents);
+
+  auto transport = this->getTransport();
+  auto obs1 = std::make_unique<NiceMock<MockLegacyObserver>>();
+  auto obs2 = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs1.get());
+  transport->addObserver(obs2.get());
+
+  std::vector<UdpPacketsReceivedEvent> udpEvents;
+  std::vector<PacketsReceivedEvent> events;
+  EXPECT_CALL(*obs1, packetsReceived(_, _)).Times(0);
+  EXPECT_CALL(*obs2, udpPacketsReceived(transport, _))
+      .WillRepeatedly([&](auto, const UdpPacketsReceivedEvent& event) {
+        udpEvents.push_back(event);
+      });
+  EXPECT_CALL(*obs2, packetsReceived(transport, _))
+      .WillRepeatedly([&](auto, const PacketsReceivedEvent& event) {
+        events.push_back(event);
+      });
+
+  // pkt1 carries bytes [0, 99] of a new peer stream
+  const auto streamId = this->getNextPeerBidirectionalStreamId();
+  const auto pkt1Num = this->peerPacketNumStore.nextAppDataPacketNum;
+  this->deliverPacket(
+      this->buildPeerPacketWithStreamData(streamId, buildRandomInputData(100)));
+
+  // pkt2 repeats bytes [50, 99] and adds [100, 149]
+  const auto pkt2Num = this->peerPacketNumStore.nextAppDataPacketNum;
+  this->deliverPacket(this->buildPeerPacketWithStreamDataAt(
+      streamId, buildRandomInputData(100), 50 /* offset */, false /* eof */));
+
+  ASSERT_THAT(udpEvents, SizeIs(2));
+  ASSERT_THAT(events, SizeIs(2));
+  {
+    EXPECT_EQ(udpEvents[0].readCount, events[0].readCount);
+    ASSERT_THAT(events[0].receivedPackets, SizeIs(1));
+    const auto* packet =
+        std::get_if<ProcessedPacket>(&events[0].receivedPackets[0]);
+    ASSERT_NE(nullptr, packet);
+    EXPECT_EQ(pkt1Num, packet->packetInfo.packetNum);
+    EXPECT_EQ(PacketNumberSpace::AppData, packet->packetInfo.packetNumberSpace);
+    EXPECT_EQ(udpEvents[0].readCount, packet->packetInfo.datagram.readCount);
+    EXPECT_EQ(0, packet->packetInfo.datagram.index);
+    EXPECT_EQ(
+        udpEvents[0].receivedPackets[0].packetReceiveTime,
+        packet->packetInfo.timings.receiveTimePoint);
+    EXPECT_EQ(makeFrameKinds({FrameKind::Stream}), packet->frameKinds);
+    EXPECT_FALSE(packet->maybeTimestamp.has_value());
+    EXPECT_FALSE(packet->maybeFrameDetails.has_value());
+    EXPECT_EQ(PacketsReceivedEvent::PacketAnomalies(), packet->anomalies);
+    ASSERT_THAT(packet->detailsPerStream, SizeIs(1));
+    const auto& details = packet->detailsPerStream.at(streamId);
+    EXPECT_EQ(makeStreamIntervals({{0, 99}}), details.streamIntervals);
+    EXPECT_EQ(100, details.streamBytesReceived);
+    EXPECT_EQ(100, details.newStreamBytesReceived);
+    ASSERT_TRUE(details.maybeFirstNewStreamByteOffset.has_value());
+    EXPECT_EQ(0, *details.maybeFirstNewStreamByteOffset);
+  }
+  {
+    EXPECT_EQ(udpEvents[1].readCount, events[1].readCount);
+    ASSERT_THAT(events[1].receivedPackets, SizeIs(1));
+    const auto* packet =
+        std::get_if<ProcessedPacket>(&events[1].receivedPackets[0]);
+    ASSERT_NE(nullptr, packet);
+    EXPECT_EQ(pkt2Num, packet->packetInfo.packetNum);
+    EXPECT_EQ(udpEvents[1].readCount, packet->packetInfo.datagram.readCount);
+    EXPECT_EQ(0, packet->packetInfo.datagram.index);
+    EXPECT_EQ(
+        udpEvents[1].receivedPackets[0].packetReceiveTime,
+        packet->packetInfo.timings.receiveTimePoint);
+    ASSERT_THAT(packet->detailsPerStream, SizeIs(1));
+    const auto& details = packet->detailsPerStream.at(streamId);
+    EXPECT_EQ(makeStreamIntervals({{50, 149}}), details.streamIntervals);
+    EXPECT_EQ(100, details.streamBytesReceived);
+    EXPECT_EQ(50, details.newStreamBytesReceived);
+    ASSERT_TRUE(details.maybeFirstNewStreamByteOffset.has_value());
+    EXPECT_EQ(100, *details.maybeFirstNewStreamByteOffset);
+  }
+
+  this->destroyTransport();
+}
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
+    PacketsReceivedEventsStreamDataAfterReliableReset) {
+  using ProcessedPacket = PacketsReceivedEvent::ProcessedPacket;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+
+  auto transport = this->getTransport();
+  this->getNonConstConn()
+      .transportSettings.advertisedReliableResetStreamSupport = true;
+  this->getNonConstConn().peerAdvertisedReliableStreamResetSupport = true;
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs.get());
+
+  std::vector<PacketsReceivedEvent> events;
+  EXPECT_CALL(*obs, packetsReceived(transport, _))
+      .WillRepeatedly([&](auto, const PacketsReceivedEvent& event) {
+        events.push_back(event);
+      });
+
+  // pkt1 carries bytes [0, 99] of a new peer stream. The peer then resets it
+  // reliably at 50 bytes, which closes its receive side but leaves its read
+  // offset at 0, since the app has read nothing.
+  const auto streamId = this->getNextPeerBidirectionalStreamId();
+  this->deliverPacket(
+      this->buildPeerPacketWithStreamData(streamId, buildRandomInputData(100)));
+  this->deliverPacket(this->buildPeerPacketWithRstStreamFrame(
+      streamId, 200 /* offset */, 50 /* reliableSize */));
+  const auto* stream = this->getConn().streamManager->findStream(streamId);
+  ASSERT_NE(nullptr, stream);
+  ASSERT_EQ(StreamRecvState::Closed, stream->recvState);
+  ASSERT_EQ(0, stream->currentReadOffset);
+
+  // pkt3 carries bytes [100, 199], which the transport now discards
+  const auto pkt3Num = this->peerPacketNumStore.nextAppDataPacketNum;
+  this->deliverPacket(this->buildPeerPacketWithStreamDataAt(
+      streamId, buildRandomInputData(100), 100 /* offset */, false /* eof */));
+
+  ASSERT_THAT(events, SizeIs(3));
+  ASSERT_THAT(events[2].receivedPackets, SizeIs(1));
+  const auto* packet =
+      std::get_if<ProcessedPacket>(&events[2].receivedPackets[0]);
+  ASSERT_NE(nullptr, packet);
+  EXPECT_EQ(pkt3Num, packet->packetInfo.packetNum);
+  ASSERT_THAT(packet->detailsPerStream, SizeIs(1));
+  const auto& details = packet->detailsPerStream.at(streamId);
+  EXPECT_EQ(makeStreamIntervals({{100, 199}}), details.streamIntervals);
+  EXPECT_EQ(100, details.streamBytesReceived);
+  EXPECT_EQ(0, details.newStreamBytesReceived);
+  EXPECT_FALSE(details.maybeFirstNewStreamByteOffset.has_value());
+
+  this->destroyTransport();
+}
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
+    PacketsReceivedEventsStreamDataAfterIngressRetired) {
+  using ProcessedPacket = PacketsReceivedEvent::ProcessedPacket;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+
+  auto transport = this->getTransport();
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs.get());
+
+  std::vector<PacketsReceivedEvent> events;
+  EXPECT_CALL(*obs, packetsReceived(transport, _))
+      .WillRepeatedly([&](auto, const PacketsReceivedEvent& event) {
+        events.push_back(event);
+      });
+
+  // pkt1 carries bytes [0, 99] of a new peer stream, and the application then
+  // retires the stream's ingress
+  const auto streamId = this->getNextPeerBidirectionalStreamId();
+  this->deliverPacket(
+      this->buildPeerPacketWithStreamData(streamId, buildRandomInputData(100)));
+  ASSERT_FALSE(transport
+                   ->stopSendingAndDropIngress(
+                       streamId, GenericApplicationErrorCode::UNKNOWN)
+                   .hasError());
+
+  // pkt2 carries bytes [0, 199], which the transport now discards
+  const auto pkt2Num = this->peerPacketNumStore.nextAppDataPacketNum;
+  this->deliverPacket(this->buildPeerPacketWithStreamDataAt(
+      streamId, buildRandomInputData(200), 0 /* offset */, false /* eof */));
+
+  ASSERT_THAT(events, SizeIs(2));
+  ASSERT_THAT(events[1].receivedPackets, SizeIs(1));
+  const auto* packet =
+      std::get_if<ProcessedPacket>(&events[1].receivedPackets[0]);
+  ASSERT_NE(nullptr, packet);
+  EXPECT_EQ(pkt2Num, packet->packetInfo.packetNum);
+  ASSERT_THAT(packet->detailsPerStream, SizeIs(1));
+  const auto& details = packet->detailsPerStream.at(streamId);
+  EXPECT_EQ(200, details.streamBytesReceived);
+  EXPECT_EQ(0, details.newStreamBytesReceived);
+  EXPECT_FALSE(details.maybeFirstNewStreamByteOffset.has_value());
+
+  this->destroyTransport();
+}
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
+    PacketsReceivedEventsTimestampFrame) {
+  using FrameKind = PacketsReceivedEvent::FrameKind;
+  using ProcessedPacket = PacketsReceivedEvent::ProcessedPacket;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+
+  auto transport = this->getTransport();
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs.get());
+
+  std::vector<PacketsReceivedEvent> events;
+  EXPECT_CALL(*obs, packetsReceived(transport, _))
+      .WillRepeatedly([&](auto, const PacketsReceivedEvent& event) {
+        events.push_back(event);
+      });
+
+  // the peer sends TIMESTAMP values shifted right by 3
+  constexpr uint8_t kExponent = 3;
+  auto& conn = this->getNonConstConn();
+  conn.peerTimestampFrameState.sendExponent = kExponent;
+  auto codecParams = conn.readCodec->getCodecParameters();
+  codecParams.peerTimestampFrameTimestampExponent = kExponent;
+  conn.readCodec->setCodecParameters(std::move(codecParams));
+
+  this->deliverPacket(this->buildPeerPacketWithTimestampFrame(1234));
+
+  ASSERT_THAT(events, SizeIs(1));
+  ASSERT_THAT(events[0].receivedPackets, SizeIs(1));
+  const auto* packet =
+      std::get_if<ProcessedPacket>(&events[0].receivedPackets[0]);
+  ASSERT_NE(nullptr, packet);
+  // the packet builder pads packets this short
+  EXPECT_EQ(
+      makeFrameKinds({FrameKind::Timestamp, FrameKind::Padding}),
+      packet->frameKinds);
+  ASSERT_TRUE(packet->maybeTimestamp.has_value());
+  const auto& timestamp = *packet->maybeTimestamp;
+  EXPECT_EQ(std::chrono::microseconds(1234 * 8), timestamp.value);
+  EXPECT_EQ(kExponent, timestamp.exponent);
+  EXPECT_EQ(std::chrono::microseconds(8), timestamp.resolution());
+  EXPECT_EQ(1234, timestamp.value.count() >> timestamp.exponent);
+  EXPECT_EQ(PacketsReceivedEvent::PacketAnomalies(), packet->anomalies);
+  EXPECT_TRUE(packet->detailsPerStream.empty());
+
+  this->destroyTransport();
+}
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
+    PacketsReceivedEventsMultipleTimestampFrames) {
+  using FrameKind = PacketsReceivedEvent::FrameKind;
+  using PacketAnomaly = PacketsReceivedEvent::PacketAnomaly;
+  using ProcessedPacket = PacketsReceivedEvent::ProcessedPacket;
+  using TimestampFrameDetails = PacketsReceivedEvent::TimestampFrameDetails;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedFrameDetails);
+
+  auto transport = this->getTransport();
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs.get());
+
+  std::vector<PacketsReceivedEvent> events;
+  EXPECT_CALL(*obs, packetsReceived(transport, _))
+      .WillRepeatedly([&](auto, const PacketsReceivedEvent& event) {
+        events.push_back(event);
+      });
+
+  // build a packet with two TIMESTAMP frames
+  auto buf = [&]() {
+    ShortHeader header(
+        ProtectionType::KeyPhaseZero,
+        this->getDstConnectionId(),
+        this->peerPacketNumStore.nextAppDataPacketNum++);
+    RegularQuicPacketBuilder builder(
+        static_cast<uint32_t>(this->getConn().udpSendPacketLen),
+        std::move(header),
+        0 /* largestAcked */);
+    CHECK(!builder.encodePacketHeader().hasError());
+    CHECK(!writeFrame(TimestampFrame(11), builder).hasError());
+    CHECK(!writeFrame(TimestampFrame(22), builder).hasError());
+    auto packetBuf = quic::test::packetToBuf(std::move(builder).buildPacket());
+    packetBuf->coalesce();
+    return packetBuf;
+  }();
+  this->deliverPacket(std::move(buf));
+
+  ASSERT_THAT(events, SizeIs(1));
+  ASSERT_THAT(events[0].receivedPackets, SizeIs(1));
+  const auto* packet =
+      std::get_if<ProcessedPacket>(&events[0].receivedPackets[0]);
+  ASSERT_NE(nullptr, packet);
+  EXPECT_TRUE(packet->frameKinds.contains(FrameKind::Timestamp));
+  EXPECT_TRUE(
+      packet->anomalies.contains(PacketAnomaly::MultipleTimestampFrames));
+
+  // the packet's value is the last one, and every frame is still recorded
+  ASSERT_TRUE(packet->maybeTimestamp.has_value());
+  EXPECT_EQ(std::chrono::microseconds(22), packet->maybeTimestamp->value);
+  ASSERT_TRUE(packet->maybeFrameDetails.has_value());
+  const auto& frames = *packet->maybeFrameDetails;
+  ASSERT_GE(frames.size(), 2);
+  const auto* first = std::get_if<TimestampFrameDetails>(&frames.at(0));
+  ASSERT_NE(nullptr, first);
+  EXPECT_EQ(std::chrono::microseconds(11), first->timestamp.value);
+  const auto* second = std::get_if<TimestampFrameDetails>(&frames.at(1));
+  ASSERT_NE(nullptr, second);
+  EXPECT_EQ(std::chrono::microseconds(22), second->timestamp.value);
+
+  this->destroyTransport();
+}
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
+    PacketsReceivedEventsFrameDetails) {
+  using FrameKind = PacketsReceivedEvent::FrameKind;
+  using ProcessedPacket = PacketsReceivedEvent::ProcessedPacket;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedFrameDetails);
+
+  auto transport = this->getTransport();
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs.get());
+
+  std::vector<PacketsReceivedEvent> events;
+  EXPECT_CALL(*obs, packetsReceived(transport, _))
+      .WillRepeatedly([&](auto, const PacketsReceivedEvent& event) {
+        events.push_back(event);
+      });
+
+  // build a packet with a TIMESTAMP frame, then a STREAM frame with FIN
+  const auto streamId = this->getNextPeerBidirectionalStreamId();
+  const auto streamData = buildRandomInputData(10);
+  auto buf = [&]() {
+    ShortHeader header(
+        ProtectionType::KeyPhaseZero,
+        this->getDstConnectionId(),
+        this->peerPacketNumStore.nextAppDataPacketNum++);
+    RegularQuicPacketBuilder builder(
+        static_cast<uint32_t>(this->getConn().udpSendPacketLen),
+        std::move(header),
+        0 /* largestAcked */);
+    CHECK(!builder.encodePacketHeader().hasError());
+    CHECK(!writeFrame(TimestampFrame(77), builder).hasError());
+    const auto dataLen = streamData->computeChainDataLength();
+    auto headerRes = writeStreamFrameHeader(
+        builder,
+        streamId,
+        0 /* offset */,
+        dataLen,
+        dataLen,
+        true /* eof */,
+        std::nullopt /* skipLenHint */);
+    CHECK(headerRes.has_value() && headerRes->has_value());
+    writeStreamFrameData(builder, streamData->clone(), dataLen);
+    auto packetBuf = quic::test::packetToBuf(std::move(builder).buildPacket());
+    packetBuf->coalesce();
+    return packetBuf;
+  }();
+  this->deliverPacket(std::move(buf));
+
+  ASSERT_THAT(events, SizeIs(1));
+  ASSERT_THAT(events[0].receivedPackets, SizeIs(1));
+  const auto* packet =
+      std::get_if<ProcessedPacket>(&events[0].receivedPackets[0]);
+  ASSERT_NE(nullptr, packet);
+  // the packet builder pads packets this short
+  EXPECT_EQ(
+      makeFrameKinds(
+          {FrameKind::Timestamp, FrameKind::Stream, FrameKind::Padding}),
+      packet->frameKinds);
+  ASSERT_TRUE(packet->maybeFrameDetails.has_value());
+  const auto& frames = *packet->maybeFrameDetails;
+  ASSERT_THAT(frames, SizeIs(3));
+
+  const auto* timestamp =
+      std::get_if<PacketsReceivedEvent::TimestampFrameDetails>(&frames.at(0));
+  ASSERT_NE(nullptr, timestamp);
+  EXPECT_EQ(std::chrono::microseconds(77), timestamp->timestamp.value);
+
+  const auto* stream =
+      std::get_if<PacketsReceivedEvent::StreamFrameDetails>(&frames.at(1));
+  ASSERT_NE(nullptr, stream);
+  EXPECT_EQ(streamId, stream->streamId);
+  EXPECT_EQ(0, stream->offset);
+  EXPECT_EQ(10, stream->length);
+  EXPECT_TRUE(stream->fin);
+
+  const auto* padding =
+      std::get_if<PacketsReceivedEvent::PaddingFrameDetails>(&frames.at(2));
+  ASSERT_NE(nullptr, padding);
+  EXPECT_GT(padding->numBytes, 0);
+
+  this->destroyTransport();
+}
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
+    PacketsReceivedEventsDuplicatePacket) {
+  using IgnoredPacket = PacketsReceivedEvent::IgnoredPacket;
+  using ProcessedPacket = PacketsReceivedEvent::ProcessedPacket;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+  eventSet.enable(SocketObserverInterface::Events::udpPacketsReceivedEvents);
+
+  auto transport = this->getTransport();
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs.get());
+
+  std::vector<uint64_t> udpReadCounts;
+  std::vector<PacketsReceivedEvent> events;
+  EXPECT_CALL(*obs, udpPacketsReceived(transport, _))
+      .WillRepeatedly([&](auto, const auto& event) {
+        udpReadCounts.push_back(event.readCount);
+      });
+  EXPECT_CALL(*obs, packetsReceived(transport, _))
+      .WillRepeatedly([&](auto, const PacketsReceivedEvent& event) {
+        events.push_back(event);
+      });
+
+  // the peer's packet arrives twice
+  const auto streamId = this->getNextPeerBidirectionalStreamId();
+  const auto pktNum = this->peerPacketNumStore.nextAppDataPacketNum;
+  auto pkt =
+      this->buildPeerPacketWithStreamData(streamId, buildRandomInputData(10));
+  auto pktCopy = pkt->clone();
+  this->deliverPacket(std::move(pkt));
+  this->deliverPacket(std::move(pktCopy));
+
+  ASSERT_THAT(udpReadCounts, SizeIs(2));
+  ASSERT_THAT(events, SizeIs(2));
+  ASSERT_THAT(events[0].receivedPackets, SizeIs(1));
+  EXPECT_TRUE(
+      std::holds_alternative<ProcessedPacket>(events[0].receivedPackets[0]));
+
+  // the second copy is decrypted, then ignored as a duplicate
+  ASSERT_THAT(events[1].receivedPackets, SizeIs(1));
+  const auto* ignored =
+      std::get_if<IgnoredPacket>(&events[1].receivedPackets[0]);
+  ASSERT_NE(nullptr, ignored);
+  EXPECT_EQ(pktNum, ignored->packetInfo.packetNum);
+  EXPECT_EQ(PacketNumberSpace::AppData, ignored->packetInfo.packetNumberSpace);
+  EXPECT_EQ(udpReadCounts[1], ignored->packetInfo.datagram.readCount);
+  EXPECT_EQ(0, ignored->packetInfo.datagram.index);
+  EXPECT_TRUE(
+      ignored->dropReason ==
+      PacketDropReason(PacketDropReason::DUPLICATE_PACKET));
+
+  this->destroyTransport();
+}
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
+    PacketsReceivedEventsPeerAddressChange) {
+  using IgnoredPacket = PacketsReceivedEvent::IgnoredPacket;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+
+  auto transport = this->getTransport();
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs.get());
+
+  std::vector<PacketsReceivedEvent> events;
+  EXPECT_CALL(*obs, packetsReceived(transport, _))
+      .WillRepeatedly([&](auto, const PacketsReceivedEvent& event) {
+        events.push_back(event);
+      });
+
+  // the client knows no path to a new peer address, and the server accepts
+  // none while migration is disabled
+  this->getNonConstConn().transportSettings.disableMigration = true;
+  this->getNonConstConn().transportSettings.closeIfMigrationDuringHandshake =
+      false;
+  const auto* path =
+      this->getConn().pathManager->getPath(this->getConn().currentPathId);
+  ASSERT_NE(nullptr, path);
+  const auto pktNum = this->peerPacketNumStore.nextAppDataPacketNum;
+  NetworkData networkData;
+  networkData.addPacket(ReceivedUdpPacket(this->buildPeerPacketWithStreamData(
+      this->getNextPeerBidirectionalStreamId(), buildRandomInputData(10))));
+  networkData.setPeerAddressForAllPackets(
+      quic::SocketAddress("127.0.0.2", 4433));
+  transport->onNetworkData(path->localAddress, std::move(networkData));
+
+  ASSERT_THAT(events, SizeIs(1));
+  ASSERT_THAT(events[0].receivedPackets, SizeIs(1));
+  const auto* ignored =
+      std::get_if<IgnoredPacket>(&events[0].receivedPackets[0]);
+  ASSERT_NE(nullptr, ignored);
+  EXPECT_EQ(pktNum, ignored->packetInfo.packetNum);
+  EXPECT_EQ(PacketNumberSpace::AppData, ignored->packetInfo.packetNumberSpace);
+  EXPECT_EQ(events[0].readCount, ignored->packetInfo.datagram.readCount);
+  EXPECT_EQ(0, ignored->packetInfo.datagram.index);
+  EXPECT_TRUE(
+      ignored->dropReason ==
+      PacketDropReason(PacketDropReason::PEER_ADDRESS_CHANGE));
+  EXPECT_TRUE(transport->good());
+
+  this->destroyTransport();
+}
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
+    PacketsReceivedEventsBeforePeerClose) {
+  using FrameKind = PacketsReceivedEvent::FrameKind;
+  using ProcessedPacket = PacketsReceivedEvent::ProcessedPacket;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+
+  auto transport = this->getTransport();
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs.get());
+  EXPECT_CALL(this->getConnCallback(), onConnectionError(_)).Times(AnyNumber());
+  EXPECT_CALL(this->getConnCallback(), onConnectionEnd()).Times(AnyNumber());
+
+  // the packet that closes the connection is reported before the close
+  std::vector<PacketsReceivedEvent> events;
+  {
+    InSequence s;
+    EXPECT_CALL(*obs, packetsReceived(transport, _))
+        .WillOnce([&](auto, const PacketsReceivedEvent& event) {
+          events.push_back(event);
+        });
+    EXPECT_CALL(*obs, closeStarted(transport, _)).Times(AtLeast(1));
+  }
+
+  const auto pktNum = this->peerPacketNumStore.nextAppDataPacketNum;
+  this->deliverDataWithoutErrorCheck(NetworkData(
+      this->buildPeerPacketWithConnectionCloseFrame(
+          QuicErrorCode(TransportErrorCode::NO_ERROR), "peer closing"),
+      TimePoint::clock::now(),
+      0 /* tosValue */));
+
+  ASSERT_THAT(events, SizeIs(1));
+  ASSERT_THAT(events[0].receivedPackets, SizeIs(1));
+  const auto* packet =
+      std::get_if<ProcessedPacket>(&events[0].receivedPackets[0]);
+  ASSERT_NE(nullptr, packet);
+  EXPECT_EQ(pktNum, packet->packetInfo.packetNum);
+  EXPECT_TRUE(packet->frameKinds.contains(FrameKind::Other));
+
+  this->destroyTransport();
+}
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
+    PacketsReceivedEventsBeforeProcessingError) {
+  using ProcessedPacket = PacketsReceivedEvent::ProcessedPacket;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+
+  auto transport = this->getTransport();
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs.get());
+  EXPECT_CALL(this->getConnCallback(), onConnectionError(_)).Times(AnyNumber());
+  EXPECT_CALL(this->getConnCallback(), onConnectionEnd()).Times(AnyNumber());
+
+  // pkt2 exceeds the stream's flow control window, so processing it fails
+  const auto streamId = this->getNextPeerBidirectionalStreamId();
+  const auto pkt1Num = this->peerPacketNumStore.nextAppDataPacketNum;
+  auto pkt1 =
+      this->buildPeerPacketWithStreamData(streamId, buildRandomInputData(10));
+  auto pkt2 = this->buildPeerPacketWithStreamDataAt(
+      streamId,
+      buildRandomInputData(10),
+      uint64_t{1} << 40 /* offset */,
+      false /* eof */);
+
+  // the packets processed before the error are reported before the close; the
+  // packet whose processing failed is not
+  std::vector<PacketsReceivedEvent> events;
+  {
+    InSequence s;
+    EXPECT_CALL(*obs, packetsReceived(transport, _))
+        .WillOnce([&](auto, const PacketsReceivedEvent& event) {
+          events.push_back(event);
+        });
+    EXPECT_CALL(*obs, closeStarted(transport, _)).Times(AtLeast(1));
+  }
+  // both packets arrive in one read
+  const auto* path =
+      this->getConn().pathManager->getPath(this->getConn().currentPathId);
+  ASSERT_NE(nullptr, path);
+  NetworkData networkData;
+  networkData.addPacket(ReceivedUdpPacket(std::move(pkt1)));
+  networkData.addPacket(ReceivedUdpPacket(std::move(pkt2)));
+  networkData.setPeerAddressForAllPackets(path->peerAddress);
+  transport->onNetworkData(path->localAddress, std::move(networkData));
+
+  ASSERT_THAT(events, SizeIs(1));
+  ASSERT_THAT(events[0].receivedPackets, SizeIs(1));
+  const auto* packet =
+      std::get_if<ProcessedPacket>(&events[0].receivedPackets[0]);
+  ASSERT_NE(nullptr, packet);
+  EXPECT_EQ(pkt1Num, packet->packetInfo.packetNum);
+  ASSERT_TRUE(this->getConn().localConnectionError.has_value());
+
+  this->destroyTransport();
+}
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
+    PacketsReceivedEventsBeforeCloseDuringRead) {
+  using ProcessedPacket = PacketsReceivedEvent::ProcessedPacket;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+
+  auto transport = this->getTransport();
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs.get());
+  EXPECT_CALL(this->getConnCallback(), onConnectionError(_)).Times(AnyNumber());
+  EXPECT_CALL(this->getConnCallback(), onConnectionEnd()).Times(AnyNumber());
+
+  const auto streamId = this->getNextPeerBidirectionalStreamId();
+  const auto pkt1Num = this->peerPacketNumStore.nextAppDataPacketNum;
+  auto pkt1 =
+      this->buildPeerPacketWithStreamData(streamId, buildRandomInputData(10));
+  auto pkt2 = this->buildPeerPacketWithStreamDataAt(
+      streamId, buildRandomInputData(10), 10 /* offset */, false /* eof */);
+
+  // the connection is closed while the transport reads pkt2
+  auto mockPacketProcessor = std::make_unique<NiceMock<MockPacketProcessor>>();
+  auto rawPacketProcessor = mockPacketProcessor.get();
+  this->getNonConstConn().packetProcessors.push_back(
+      std::move(mockPacketProcessor));
+  uint64_t numPacketsRead = 0;
+  ON_CALL(*rawPacketProcessor, onPacketRead(_)).WillByDefault([&](auto&&) {
+    if (++numPacketsRead == 2) {
+      transport->closeNow(QuicError(
+          QuicErrorCode(GenericApplicationErrorCode::NO_ERROR), "closing"));
+    }
+  });
+
+  // what the transport received before the close is reported first
+  std::vector<PacketsReceivedEvent> events;
+  {
+    InSequence s;
+    EXPECT_CALL(*obs, packetsReceived(transport, _))
+        .WillOnce([&](auto, const PacketsReceivedEvent& event) {
+          events.push_back(event);
+        });
+    EXPECT_CALL(*obs, closeStarted(transport, _)).Times(AtLeast(1));
+  }
+  // both packets arrive in one read
+  const auto* path =
+      this->getConn().pathManager->getPath(this->getConn().currentPathId);
+  ASSERT_NE(nullptr, path);
+  NetworkData networkData;
+  networkData.addPacket(ReceivedUdpPacket(std::move(pkt1)));
+  networkData.addPacket(ReceivedUdpPacket(std::move(pkt2)));
+  networkData.setPeerAddressForAllPackets(path->peerAddress);
+  transport->onNetworkData(path->localAddress, std::move(networkData));
+
+  ASSERT_THAT(events, SizeIs(1));
+  ASSERT_THAT(events[0].receivedPackets, SizeIs(1));
+  const auto* packet =
+      std::get_if<ProcessedPacket>(&events[0].receivedPackets[0]);
+  ASSERT_NE(nullptr, packet);
+  EXPECT_EQ(pkt1Num, packet->packetInfo.packetNum);
+
+  this->destroyTransport();
+}
+
+TYPED_TEST(
+    QuicTypedTransportAfterStartTestForObservers,
+    PacketsReceivedEventsLinkAckEvents) {
+  using FrameKind = PacketsReceivedEvent::FrameKind;
+  using ProcessedPacket = PacketsReceivedEvent::ProcessedPacket;
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+  eventSet.enable(SocketObserverInterface::Events::acksProcessedEvents);
+
+  auto transport = this->getTransport();
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  transport->addObserver(obs.get());
+
+  // local sends stream data, then the peer ACKs it
+  const auto streamId =
+      this->getTransport()->createBidirectionalStream().value();
+  auto writeChainResult = this->getTransport()->writeChain(
+      streamId, IOBuf::copyBuffer("hello"), false /* eof */);
+  const auto maybeWrittenPackets = this->loopForWrites();
+  ASSERT_TRUE(maybeWrittenPackets.has_value());
+
+  // the packet carrying the ACK is reported before its AckEvent, and the
+  // AckEvent names it
+  const auto ackPacketNum = this->peerPacketNumStore.nextAppDataPacketNum;
+  {
+    InSequence s;
+    EXPECT_CALL(*obs, packetsReceived(transport, _))
+        .WillOnce([&](auto, const PacketsReceivedEvent& event) {
+          ASSERT_THAT(event.receivedPackets, SizeIs(1));
+          const auto* packet =
+              std::get_if<ProcessedPacket>(&event.receivedPackets[0]);
+          ASSERT_NE(nullptr, packet);
+          EXPECT_EQ(ackPacketNum, packet->packetInfo.packetNum);
+          EXPECT_EQ(
+              PacketNumberSpace::AppData, packet->packetInfo.packetNumberSpace);
+          EXPECT_TRUE(packet->frameKinds.contains(FrameKind::Ack));
+        });
+    EXPECT_CALL(*obs, acksProcessed(transport, _))
+        .WillOnce([&](auto, const auto& event) {
+          ASSERT_THAT(event.getAckEvents(), SizeIs(1));
+          const auto& ackEvent = event.getAckEvents()[0];
+          EXPECT_EQ(PacketNumberSpace::AppData, ackEvent.packetNumberSpace);
+          ASSERT_TRUE(ackEvent.ackFramePacketNum.has_value());
+          EXPECT_EQ(ackPacketNum, *ackEvent.ackFramePacketNum);
+        });
+  }
+  this->deliverPacket(
+      this->buildAckPacketForSentAppDataPackets(*maybeWrittenPackets));
 
   this->destroyTransport();
 }

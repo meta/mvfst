@@ -739,6 +739,7 @@ class QuicTransportBaseLite : virtual public QuicSocketLite,
   void handleNewStreamCallbacks(std::vector<StreamId>& newPeerStreams);
   void handleKnobCallbacks();
   void handleAckEventCallbacks();
+  void invokePacketsReceivedObservers(ReadContext& readContext);
   void handleCancelByteEventCallbacks();
   void invokeStreamsAvailableCallbacks();
   void handleDeliveryCallbacks();

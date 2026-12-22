@@ -19,6 +19,8 @@
 #include <quic/state/QuicStreamFunctions.h>
 #include <quic/state/test/Mocks.h>
 
+#include <variant>
+
 using namespace testing;
 using namespace folly;
 
@@ -4355,6 +4357,69 @@ TEST_P(
   EXPECT_EQ(server->getConn().pendingOneRttData, nullptr);
   EXPECT_EQ(
       server->getConn().qLogger->scid, server->getConn().serverConnectionId);
+}
+
+TEST_P(
+    QuicServerTransportPendingDataTest,
+    PendingOneRttPacketNamesTheReadThatReceivedIt) {
+  using PacketsReceivedEvent = SocketObserverInterface::PacketsReceivedEvent;
+  recvClientHello();
+
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::udpPacketsReceivedEvents);
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  server->addObserver(obs.get());
+  std::vector<uint64_t> udpReadCounts;
+  std::vector<PacketsReceivedEvent> events;
+  EXPECT_CALL(*obs, udpPacketsReceived(_, _))
+      .WillRepeatedly([&](auto, const auto& event) {
+        udpReadCounts.push_back(event.readCount);
+      });
+  EXPECT_CALL(*obs, packetsReceived(_, _))
+      .WillRepeatedly([&](auto, const PacketsReceivedEvent& event) {
+        events.push_back(event);
+      });
+
+  // a 1-RTT packet that arrives before the server can decrypt it is buffered
+  const auto packetNum = clientNextAppDataPacketNum;
+  auto data = IOBuf::copyBuffer("data");
+  deliverData(packetToBuf(createStreamPacket(
+      *clientConnectionId,
+      *server->getConn().serverConnectionId,
+      clientNextAppDataPacketNum++,
+      2 /* streamId */,
+      *data,
+      0 /* cipherOverhead */,
+      0 /* largestAcked */,
+      std::nullopt,
+      false)));
+  EXPECT_THAT(udpReadCounts, SizeIs(1));
+  EXPECT_THAT(events, IsEmpty());
+
+  // once replayed, the packet names the datagram of the read that received it
+  EXPECT_CALL(handshakeFinishedCallback, onHandshakeFinished());
+  recvClientFinished();
+  std::vector<PacketsReceivedEvent::PacketInfo> replayedPacketInfos;
+  for (const auto& event : events) {
+    for (const auto& receivedPacket : event.receivedPackets) {
+      const auto* packet =
+          std::get_if<PacketsReceivedEvent::ProcessedPacket>(&receivedPacket);
+      if (packet && packet->packetInfo.packetNum == packetNum &&
+          packet->packetInfo.packetNumberSpace == PacketNumberSpace::AppData) {
+        replayedPacketInfos.push_back(packet->packetInfo);
+      }
+    }
+  }
+  // EXPECT rather than ASSERT, so the observer is removed before it is freed
+  EXPECT_EQ(1, replayedPacketInfos.size());
+  EXPECT_THAT(udpReadCounts, Not(IsEmpty()));
+  if (replayedPacketInfos.size() == 1 && !udpReadCounts.empty()) {
+    EXPECT_EQ(udpReadCounts[0], replayedPacketInfos[0].datagram.readCount);
+    EXPECT_EQ(0, replayedPacketInfos[0].datagram.index);
+  }
+
+  server->removeObserver(obs.get());
 }
 
 TEST_P(

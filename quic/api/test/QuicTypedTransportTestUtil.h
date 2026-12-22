@@ -372,7 +372,8 @@ class QuicTypedTransportTestBase : protected QuicTransportTestClass {
    */
   quic::BufPtr buildPeerPacketWithRstStreamFrame(
       const quic::StreamId streamId,
-      const uint64_t offset) {
+      const uint64_t offset,
+      const Optional<uint64_t>& reliableSize = std::nullopt) {
     ShortHeader header(
         ProtectionType::KeyPhaseZero,
         getDstConnectionId(),
@@ -383,7 +384,7 @@ class QuicTypedTransportTestBase : protected QuicTransportTestClass {
     CHECK(builder.canBuildPacket());
 
     RstStreamFrame rstStreamFrame(
-        streamId, GenericApplicationErrorCode::UNKNOWN, offset);
+        streamId, GenericApplicationErrorCode::UNKNOWN, offset, reliableSize);
     CHECK(!writeFrame(rstStreamFrame, builder).hasError());
 
     auto buf = quic::test::packetToBuf(std::move(builder).buildPacket());

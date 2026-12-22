@@ -7938,6 +7938,94 @@ TEST_F(QuicProcessDataTest, ProcessPendingData) {
   EXPECT_TRUE(folly::IOBufEqualTo()(*cryptoData, *handshakeReadData));
 }
 
+// A 1-RTT packet the client buffers until it can decrypt it names the read
+// that received its datagram, not the read that processes it.
+TEST_F(QuicProcessDataTest, PendingOneRttPacketNamesTheReadThatReceivedIt) {
+  using PacketsReceivedEvent = SocketObserverInterface::PacketsReceivedEvent;
+  auto params = mockClientHandshake->getServerTransportParams();
+  params->parameters.push_back(encodeConnIdParameter(
+      TransportParameterId::initial_source_connection_id, *serverChosenConnId));
+  params->parameters.push_back(encodeConnIdParameter(
+      TransportParameterId::original_destination_connection_id,
+      *client->getConn().initialDestinationConnectionId));
+  mockClientHandshake->setServerTransportParams(std::move(*params));
+  auto serverHello = IOBuf::copyBuffer("Fake SHLO");
+  ChainedByteRangeHead serverHelloRch(serverHello);
+  PacketNum nextPacketNum = initialPacketNum++;
+  auto& aead = getInitialCipher();
+  auto packet = createCryptoPacket(
+      *serverChosenConnId,
+      *originalConnId,
+      nextPacketNum,
+      QuicVersion::QUIC_V1,
+      ProtectionType::Initial,
+      serverHelloRch,
+      aead,
+      0 /* largestAcked */);
+  auto packetData = packetToBufCleartext(
+      packet, aead, getInitialHeaderCipher(), nextPacketNum);
+  deliverData(serverAddr, packetData->coalesce());
+
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::packetsReceivedEvents);
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  client->addObserver(obs.get());
+  SCOPE_EXIT {
+    client->removeObserver(obs.get());
+  };
+  std::vector<PacketsReceivedEvent> events;
+  EXPECT_CALL(*obs, packetsReceived(_, _))
+      .WillRepeatedly([&](auto, const PacketsReceivedEvent& event) {
+        events.push_back(event);
+      });
+
+  // the client cannot decrypt the first 1-RTT packet yet, so it buffers it
+  mockClientHandshake->setOneRttReadCipher(nullptr);
+  auto data = folly::IOBuf::copyBuffer("1RTT data!");
+  const auto pkt1Num = appDataPacketNum;
+  auto streamPacket1 = packetToBuf(createStreamPacket(
+      *serverChosenConnId /* src */,
+      *originalConnId /* dest */,
+      appDataPacketNum++,
+      client->createBidirectionalStream().value(),
+      *data,
+      0 /* cipherOverhead */,
+      0 /* largestAcked */));
+  deliverData(streamPacket1->coalesce());
+  ASSERT_EQ(client->getConn().pendingOneRttData.size(), 1);
+  const auto pkt1ReadCount = client->getConn().readCount;
+
+  // the next read has the keys and processes the buffered packet too
+  mockClientHandshake->setOneRttReadCipher(createNoOpAead());
+  auto streamPacket2 = packetToBuf(createStreamPacket(
+      *serverChosenConnId /* src */,
+      *originalConnId /* dest */,
+      appDataPacketNum++,
+      client->createBidirectionalStream().value(),
+      *data,
+      0 /* cipherOverhead */,
+      0 /* largestAcked */));
+  deliverData(streamPacket2->coalesce());
+  ASSERT_TRUE(client->getConn().pendingOneRttData.empty());
+  ASSERT_GT(client->getConn().readCount, pkt1ReadCount);
+
+  std::vector<PacketsReceivedEvent::PacketInfo> pkt1Infos;
+  for (const auto& event : events) {
+    for (const auto& receivedPacket : event.receivedPackets) {
+      const auto* processed =
+          std::get_if<PacketsReceivedEvent::ProcessedPacket>(&receivedPacket);
+      if (processed && processed->packetInfo.packetNum == pkt1Num &&
+          processed->packetInfo.packetNumberSpace ==
+              PacketNumberSpace::AppData) {
+        pkt1Infos.push_back(processed->packetInfo);
+      }
+    }
+  }
+  ASSERT_EQ(1, pkt1Infos.size());
+  EXPECT_EQ(pkt1ReadCount, pkt1Infos[0].datagram.readCount);
+  EXPECT_EQ(0, pkt1Infos[0].datagram.index);
+}
+
 TEST_F(QuicProcessDataTest, ProcessPendingDataBufferLimit) {
   auto params = mockClientHandshake->getServerTransportParams();
   params->parameters.push_back(encodeConnIdParameter(

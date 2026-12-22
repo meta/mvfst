@@ -423,8 +423,24 @@ void QuicTransportBaseLite::onNetworkData(
               });
     }
 
+    // collect decrypted packets for PacketsReceivedEvent if requested by
+    // observers
+    SOCKET_OBSERVER_IF(
+        getSocketObserverContainer(),
+        SocketObserverInterface::Events::packetsReceivedEvents) {
+      auto& collection = readContext.maybePacketsReceived.emplace();
+      collection.eventBuilder.receivedPackets.reserve(
+          networkData.getPackets().size());
+      SOCKET_OBSERVER_IF(
+          getSocketObserverContainer(),
+          SocketObserverInterface::Events::packetsReceivedFrameDetails) {
+        collection.recordFrameDetails = true;
+      }
+    }
+
     auto packets = std::move(networkData).movePackets();
     uint64_t numPacketsRead = 0;
+    Optional<QuicError> maybeCloseError;
     for (auto& packet : packets) {
       if (!conn_->initialPeerTtl.has_value()) {
         conn_->initialPeerTtl = packet.ttlValue;
@@ -440,13 +456,18 @@ void QuicTransportBaseLite::onNetworkData(
       if (!res.has_value()) {
         MVVLOG(4) << __func__ << " " << res.error().message << " " << *this;
         exceptionCloseWhat_ = res.error().message;
-        return closeImpl(res.error());
+        maybeCloseError = std::move(res.error());
+        break;
       }
       if (conn_->peerConnectionError) {
-        closeImpl(QuicError(
-            QuicErrorCode(TransportErrorCode::NO_ERROR), "Peer closed"));
-        return;
+        maybeCloseError = QuicError(
+            QuicErrorCode(TransportErrorCode::NO_ERROR), "Peer closed");
+        break;
       }
+    }
+    invokePacketsReceivedObservers(readContext);
+    if (maybeCloseError) {
+      return closeImpl(std::move(*maybeCloseError));
     }
 
     if (!conn_->transportSettings.networkDataPerSocketRead) {
@@ -2096,6 +2117,14 @@ void QuicTransportBaseLite::closeImpl(
     return;
   }
 
+  // a read that closes the connection reports what it received first
+  if (currentReadContext_) {
+    invokePacketsReceivedObservers(*currentReadContext_);
+    if (closeState_ == CloseState::CLOSED) {
+      return;
+    }
+  }
+
   SOCKET_OBSERVER_IF_ANY(getSocketObserverContainer()) {
     SocketObserverInterface::CloseStartedEvent event;
     event.maybeCloseReason = errorCode;
@@ -2626,6 +2655,33 @@ void QuicTransportBaseLite::handleAckEventCallbacks() {
             });
   }
   lastProcessedAckEvents.clear();
+}
+
+void QuicTransportBaseLite::invokePacketsReceivedObservers(
+    ReadContext& readContext) {
+  auto& maybeCollection = readContext.maybePacketsReceived;
+  if (!maybeCollection) {
+    return;
+  }
+  // the read collects nothing more once its event is delivered
+  auto eventBuilder = std::move(maybeCollection->eventBuilder);
+  maybeCollection.reset();
+  if (eventBuilder.receivedPackets.empty()) {
+    return;
+  }
+
+  SOCKET_OBSERVER_IF(
+      getSocketObserverContainer(),
+      SocketObserverInterface::Events::packetsReceivedEvents) {
+    const auto event =
+        std::move(eventBuilder).setReadCount(readContext.readCount).build();
+    getSocketObserverContainer()
+        ->invokeInterfaceMethod<
+            SocketObserverInterface::Events::packetsReceivedEvents>(
+            [&event](auto observer, auto observed) {
+              observer->packetsReceived(observed, event);
+            });
+  }
 }
 
 void QuicTransportBaseLite::handleCancelByteEventCallbacks() {
