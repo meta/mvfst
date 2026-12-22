@@ -29,6 +29,7 @@ mvfst_add_library(mvfst_server_state_server
     mvfst_state_connection_oops_fields
     mvfst_state_datagram_handler
     mvfst_state_pacing_functions
+    mvfst_state_received_packet_observer_functions
     mvfst_state_stats_callback
     mvfst_state_stream
   EXPORTED_DEPS

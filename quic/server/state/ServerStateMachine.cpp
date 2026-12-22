@@ -26,6 +26,7 @@
 #include <quic/state/QuicPacingFunctions.h>
 #include <quic/state/QuicStreamFunctions.h>
 #include <quic/state/QuicTransportStatsCallback.h>
+#include <quic/state/ReceivedPacketObserverFunctions.h>
 #include <quic/state/SimpleFrameFunctions.h>
 #include <quic/state/stream/StreamReceiveHandlers.h>
 #include <quic/state/stream/StreamSendHandlers.h>
@@ -1099,7 +1100,7 @@ static void handleCipherUnavailable(
 quic::Expected<void, QuicError> onServerReadDataFromOpen(
     QuicServerConnectionState& conn,
     ServerEvents::ReadData& readData,
-    [[maybe_unused]] ReadContext& readContext) {
+    ReadContext& readContext) {
   PROTO_OOPS_LOG_BUILDER_IF(
       conn.state != ServerState::Open,
       conn.oopsLogger,
@@ -1511,6 +1512,13 @@ quic::Expected<void, QuicError> onServerReadDataFromOpen(
             onPacketDropped,
             PacketDropReason::PEER_ADDRESS_CHANGE);
         if (!conn.transportSettings.closeIfMigrationDuringHandshake) {
+          maybeAddIgnoredPacket(
+              conn,
+              readContext,
+              packetNum,
+              packetNumberSpace,
+              readData.udpPacket,
+              PacketDropReason::PEER_ADDRESS_CHANGE);
           continue;
         }
         const char* errMsg = encryptionLevel != EncryptionLevel::AppData
@@ -1539,6 +1547,13 @@ quic::Expected<void, QuicError> onServerReadDataFromOpen(
       QUIC_STATS(
           conn.statsCallback,
           onPacketDropped,
+          PacketDropReason::DUPLICATE_PACKET);
+      maybeAddIgnoredPacket(
+          conn,
+          readContext,
+          packetNum,
+          packetNumberSpace,
+          readData.udpPacket,
           PacketDropReason::DUPLICATE_PACKET);
       continue;
     }
@@ -1665,7 +1680,12 @@ quic::Expected<void, QuicError> onServerReadDataFromOpen(
       conn.pathManager->onPathPacketReceived(readPath.id);
     }
 
+    auto maybePacketBuilder = maybeStartProcessedPacket(
+        conn, readContext, packetNum, packetNumberSpace, readData.udpPacket);
     for (auto& quicFrame : regularPacket.frames) {
+      if (maybePacketBuilder) {
+        recordReceivedFrame(conn, *maybePacketBuilder, quicFrame);
+      }
       switch (quicFrame.type()) {
         case QuicFrame::Type::ReadAckFrame: {
           MVVLOG(10) << "Server received ack frame packet=" << packetNum << " "
@@ -1712,6 +1732,7 @@ quic::Expected<void, QuicError> onServerReadDataFromOpen(
           if (result.hasError()) {
             return quic::make_unexpected(result.error());
           }
+          result.value().ackFramePacketNum = packetNum;
           conn.lastProcessedAckEvents.emplace_back(std::move(result.value()));
           break;
         }
@@ -1876,6 +1897,11 @@ quic::Expected<void, QuicError> onServerReadDataFromOpen(
           if (getSendConnFlowControlBytesWire(conn) == 0 &&
               conn.flowControlState.sumCurStreamBufferLen) {
             MVVLOG(2) << "Client gives up a flow control blocked connection";
+          }
+          // the peer closed the connection, so the rest of the packet is
+          // ignored
+          if (maybePacketBuilder) {
+            addProcessedPacket(readContext, std::move(*maybePacketBuilder));
           }
           return {};
         }
@@ -2062,6 +2088,9 @@ quic::Expected<void, QuicError> onServerReadDataFromOpen(
       conn.readCodec->setInitialReadCipher(nullptr);
       conn.readCodec->setInitialHeaderCipher(nullptr);
       implicitAckCryptoStream(conn, EncryptionLevel::Initial);
+    }
+    if (maybePacketBuilder) {
+      addProcessedPacket(readContext, std::move(*maybePacketBuilder));
     }
     processedPacketsTotal++;
     subsequentPacketProcessedSuccessfully = true;

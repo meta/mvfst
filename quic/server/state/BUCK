@@ -36,6 +36,7 @@ mvfst_cpp_library(
         "fbsource//xplat/quic/state:connection_oops_fields",
         "fbsource//xplat/quic/state:datagram_handler",
         "fbsource//xplat/quic/state:pacing_functions",
+        "fbsource//xplat/quic/state:received_packet_observer_functions",
         "fbsource//xplat/quic/state:stats_callback",
         "fbsource//xplat/quic/state/stream:stream",
     ],
