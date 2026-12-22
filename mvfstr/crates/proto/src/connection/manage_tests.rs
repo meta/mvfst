@@ -2975,6 +2975,7 @@ fn a_bbr3_controller_rebuilt_on_a_move_to_a_new_ip_keeps_its_switches() {
         short_term_model: true,
         pace_initial_window: false,
         ack_aggregation_in_startup: false,
+        reno_coexistence: false,
         rules: Bbr3Rules::Mvfst,
     };
     let setup = Setup {

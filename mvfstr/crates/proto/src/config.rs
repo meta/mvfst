@@ -2918,6 +2918,7 @@ mod tests {
         assert!(switches.short_term_model, "{switches:?}");
         assert!(switches.pace_initial_window, "{switches:?}");
         assert!(switches.ack_aggregation_in_startup, "{switches:?}");
+        assert!(switches.reno_coexistence, "{switches:?}");
         assert_eq!(switches.rules, Bbr3Rules::Draft);
         let off = Bbr3Config {
             spurious_undo: false,
@@ -2926,6 +2927,7 @@ mod tests {
             short_term_model: false,
             pace_initial_window: false,
             ack_aggregation_in_startup: false,
+            reno_coexistence: false,
             rules: Bbr3Rules::Mvfst,
         };
         let config = TransportConfig::builder().bbr3(off).build().unwrap();

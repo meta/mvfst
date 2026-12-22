@@ -758,6 +758,7 @@ fn parse_bbr3_config(mut switches: Bbr3Config, value: &str) -> Option<Bbr3Config
             "short_term_model" => switches.short_term_model = on,
             "pace_initial_window" => switches.pace_initial_window = on,
             "ack_aggregation_in_startup" => switches.ack_aggregation_in_startup = on,
+            "reno_coexistence" => switches.reno_coexistence = on,
             _ => return None,
         }
     }
@@ -1518,6 +1519,40 @@ mod tests {
             "ack_aggregation_in_startup=mvfst",
             "ack_aggregation_in_startup=maybe",
         ] {
+            assert_eq!(
+                bbr3(value),
+                Err(FlagError::BadValue {
+                    flag: "bbr3_config".to_owned(),
+                    value: value.to_owned(),
+                }),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn bbr3_config_names_reno_coexistence() {
+        let bbr3 = |value: &str| {
+            parse(&[
+                "--congestion=bbr3",
+                "--pacing",
+                &format!("--bbr3_config={value}"),
+            ])
+            .map(|flags| flags.bbr3)
+        };
+        assert_eq!(
+            bbr3("reno_coexistence=false"),
+            Ok(Bbr3Config {
+                reno_coexistence: false,
+                ..Bbr3Config::default()
+            })
+        );
+        // The last value wins, and it takes gflags' booleans.
+        assert_eq!(
+            bbr3("reno_coexistence=f,reno_coexistence=1"),
+            Ok(Bbr3Config::default())
+        );
+        for value in ["reno_coexistence=mvfst", "reno_coexistence="] {
             assert_eq!(
                 bbr3(value),
                 Err(FlagError::BadValue {

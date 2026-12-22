@@ -157,6 +157,10 @@ pub struct Bbr3Config {
     /// Add extra_acked to max_inflight in Startup too, as the draft does. Off adds it only once
     /// the pipe is full, as mvfst does by default.
     pub ack_aggregation_in_startup: bool,
+    /// Also start a bandwidth probe once as many rounds have passed since the last as a Reno flow
+    /// needs to fill the target inflight, at most 63, as the draft does. Off waits for the probe
+    /// timer alone, as mvfst does by default.
+    pub reno_coexistence: bool,
     /// Which estimates BBR3 uses. Default [`Bbr3Rules::Draft`].
     pub rules: Bbr3Rules,
 }
@@ -170,6 +174,7 @@ impl Default for Bbr3Config {
             short_term_model: true,
             pace_initial_window: true,
             ack_aggregation_in_startup: true,
+            reno_coexistence: true,
             rules: Bbr3Rules::Draft,
         }
     }
@@ -187,6 +192,8 @@ pub enum Bbr3Rules {
     ///   forget a smaller sample within the window.
     /// - max_bw is the same estimate over the current and the previous ProbeBW cycle, so it can
     ///   forget the previous cycle's maximum.
+    /// - The Reno-coexistence bound's target includes the quantization budget, so a BDP below one
+    ///   datagram still waits a few rounds.
     Mvfst,
 }
 

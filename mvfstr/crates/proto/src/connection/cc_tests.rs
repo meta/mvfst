@@ -55,6 +55,7 @@ use crate::TxOutcome;
 use crate::TxReport;
 use crate::TxSeqRange;
 use crate::cc::Bbr3Config;
+use crate::cc::Bbr3Rules;
 use crate::cc::bbr3::State;
 use crate::cc::bbr3::tests::up_and_idle;
 use crate::cc::bbr3::tests::up_and_idle_at;
@@ -2135,17 +2136,23 @@ fn bbr3_restarting_probe_bw_from_idle_sizes_the_attempts_runs_at_the_restart_rat
     assert_eq!(outcome.stop, Stop::Pacing(now + Duration::from_micros(201)));
 }
 
-#[test]
-fn bbr3_fills_a_fixed_rate_link_within_a_few_round_trips_and_keeps_its_queue_small() {
-    // 10 Mbit/s with a 20 ms round trip, a BDP of 25,000 bytes, and a drop-tail buffer of one
-    // BDP.
-    const RATE: u64 = 1_250_000;
-    const BDP: u64 = RATE / 50;
+/// 10 Mbit/s with a 20 ms round trip, a BDP of 25,000 bytes.
+const FIXED_RATE: u64 = 1_250_000;
+const FIXED_RATE_BDP: u64 = FIXED_RATE / 50;
+
+/// Runs a paced BBR3 client with `bbr3`'s switches over the `FIXED_RATE` link with a drop-tail
+/// buffer of one BDP for 3.5 s, and checks that it fills the link within a few round trips and
+/// probes. Returns the time average of the queue in ProbeBW.
+fn bbr3_queue_on_a_fixed_rate_link(bbr3: Bbr3Config) -> u128 {
     const ROUND_TRIP: Duration = Duration::from_millis(20);
-    let bbr3 = config(|c| c.congestion_control(CongestionControl::Bbr3).pacing(true));
-    let mut config = setup(bbr3).pair();
-    config.to_server.rate = Some(RATE);
-    config.to_server.buffer = Some(BDP as usize);
+    let client = config(|c| {
+        c.congestion_control(CongestionControl::Bbr3)
+            .pacing(true)
+            .bbr3(bbr3)
+    });
+    let mut config = setup(client).pair();
+    config.to_server.rate = Some(FIXED_RATE);
+    config.to_server.buffer = Some(FIXED_RATE_BDP as usize);
     let (_, mut pair) = handshake(config);
     pair.run(pair.now + RTT);
     let start = pair.now;
@@ -2179,7 +2186,7 @@ fn bbr3_fills_a_fixed_rate_link_within_a_few_round_trips_and_keeps_its_queue_sma
     let busy =
         u128::from(link_bytes(&pair) - early_link) * 1_000_000_000 / (pair.now - from).as_nanos();
     assert!(
-        busy * 10 >= u128::from(RATE) * 9,
+        busy * 10 >= u128::from(FIXED_RATE) * 9,
         "the link delivered {busy} bytes per second in round trips 10 to 20"
     );
     // And the stream gets 90% of the link rate or more from then on, over long enough for one
@@ -2187,14 +2194,39 @@ fn bbr3_fills_a_fixed_rate_link_within_a_few_round_trips_and_keeps_its_queue_sma
     bulk.run_with(&mut pair, start + Duration::from_millis(3500), &mut sample);
     let delivered = (bulk.received() - early) as u128;
     let rate = delivered * 1_000_000_000 / (pair.now - from).as_nanos();
-    assert!(rate * 10 >= u128::from(RATE) * 9, "{rate} bytes per second");
+    assert!(
+        rate * 10 >= u128::from(FIXED_RATE) * 9,
+        "{rate} bytes per second"
+    );
+    assert!(probed, "no bandwidth probe");
+    weighted / probing.as_nanos()
+}
+
+#[test]
+fn bbr3_fills_a_fixed_rate_link_within_a_few_round_trips_and_keeps_its_queue_small() {
+    // ProbeBW paces at bw in CRUISE and REFILL. UP paces at 1.25 times bw for a few round trips,
+    // and DOWN drains what UP queued by pacing at 0.9 times bw. The Reno-coexistence bound starts
+    // a probe every target-inflight rounds, about 21 here, rather than once in a 2-3 s cycle, so
+    // UP's queue recurs about four times as often. The queue's time average must still stay below
+    // a third of a BDP, far below the buffer's one BDP.
+    let average = bbr3_queue_on_a_fixed_rate_link(Bbr3Config::default());
+    assert!(
+        average * 3 < u128::from(FIXED_RATE_BDP),
+        "an average queue of {average} bytes"
+    );
+}
+
+#[test]
+fn bbr3_fills_a_fixed_rate_link_and_keeps_its_queue_smaller_with_the_reno_bound_off() {
     // ProbeBW paces at bw in CRUISE and REFILL. UP paces at 1.25 times bw for a few round trips of
     // a 2-3 s cycle, and DOWN drains what UP queued by pacing at 0.9 times bw. So the queue's time
     // average must stay below a quarter of a BDP, far below the buffer's one BDP.
-    assert!(probed, "no bandwidth probe");
-    let average = weighted / probing.as_nanos();
+    let average = bbr3_queue_on_a_fixed_rate_link(Bbr3Config {
+        reno_coexistence: false,
+        ..Bbr3Config::default()
+    });
     assert!(
-        average * 4 < u128::from(BDP),
+        average * 4 < u128::from(FIXED_RATE_BDP),
         "an average queue of {average} bytes"
     );
 }
@@ -2271,6 +2303,115 @@ fn bbr3_reaches_the_link_rate_in_startup_through_ack_aggregation() {
     assert!(
         without < largest,
         "the largest Startup cwnd is {without} bytes without extra_acked and {largest} with it"
+    );
+}
+
+/// Runs a paced BBR3 client with `bbr3`'s switches over a link of `rate` bytes per second, a
+/// propagation round trip of `round_trip` split evenly between the two directions, and an
+/// unbounded buffer, until its first REFILL, within 15 s. Returns the time from the first DOWN
+/// entry to that REFILL and the round starts between them.
+fn bbr3_first_probe(bbr3: Bbr3Config, rate: u64, round_trip: Duration) -> (Duration, u64) {
+    let client = config(|c| {
+        c.congestion_control(CongestionControl::Bbr3)
+            .pacing(true)
+            .bbr3(bbr3)
+    });
+    let mut config = setup(client).pair();
+    config.to_server.rate = Some(rate);
+    config.to_server.delay = round_trip / 2;
+    config.to_client.delay = round_trip / 2;
+    let (_, mut pair) = handshake(config);
+    let start = pair.now;
+    let mut bulk = Bulk::start(&mut pair, 16 << 20);
+    let (mut down, mut refill) = (None, None);
+    while refill.is_none() && pair.now < start + Duration::from_secs(15) {
+        let until = pair.now + Duration::from_millis(10);
+        bulk.run_with(&mut pair, until, |pair| {
+            let bbr = pair.client.conn().cc.bbr3();
+            let state = bbr.state();
+            let probe_bw = matches!(
+                state,
+                State::ProbeBwDown | State::ProbeBwCruise | State::ProbeBwRefill | State::ProbeBwUp
+            );
+            if probe_bw && down.is_none() {
+                // DOWN was entered at this instant, which may also have left it.
+                assert_eq!(bbr.cycle_stamp(), Some(pair.now), "{state:?}");
+                down = Some((pair.now, bbr.round_count()));
+            }
+            if state == State::ProbeBwRefill && refill.is_none() {
+                let (at, _) = down.expect("REFILL follows DOWN");
+                assert_eq!(bbr.cycle_stamp(), Some(at), "the first ProbeBW cycle");
+                refill = Some((pair.now, bbr.round_count()));
+            }
+        });
+    }
+    let (down_at, down_round) = down.expect("DOWN within 15 s");
+    let (refill_at, refill_round) = refill.expect("REFILL within 15 s");
+    (refill_at - down_at, refill_round - down_round)
+}
+
+#[test]
+fn bbr3_probes_within_a_second_on_a_2_mbit_link() {
+    // A Reno flow on a 2 Mbit/s path of 40 ms round trip fills its BDP of about 9 datagrams in as
+    // many rounds, so the Reno bound starts the probe well within a second of DOWN, before the
+    // 2-3 s probe wait.
+    let (wait, rounds) =
+        bbr3_first_probe(Bbr3Config::default(), 250_000, Duration::from_millis(40));
+    assert!(
+        wait < Duration::from_secs(1),
+        "REFILL {wait:?} and {rounds} rounds after DOWN"
+    );
+}
+
+#[test]
+fn bbr3_waits_for_the_probe_timer_on_a_2_mbit_link_with_the_reno_bound_off() {
+    let (wait, rounds) = bbr3_first_probe(
+        Bbr3Config {
+            reno_coexistence: false,
+            ..Bbr3Config::default()
+        },
+        250_000,
+        Duration::from_millis(40),
+    );
+    assert!(
+        wait >= Duration::from_secs(2),
+        "REFILL {wait:?} and {rounds} rounds after DOWN"
+    );
+}
+
+/// 1 Mbit/s with a propagation round trip of 5 ms, a BDP of 625 bytes, below one datagram. The
+/// 9.6 ms a datagram takes to serialize also counts in min_rtt, so the controller's BDP is 1,825
+/// bytes, one datagram and a half.
+const BELOW_ONE_DATAGRAM: (u64, Duration) = (125_000, Duration::from_millis(5));
+
+#[test]
+fn bbr3_probes_within_one_round_for_reno_below_one_datagram() {
+    // The draft's target is the BDP, one datagram counted whole, so the bound needs at most one
+    // round start after DOWN, none when the counter starts at 1.
+    let (rate, round_trip) = BELOW_ONE_DATAGRAM;
+    let (wait, rounds) = bbr3_first_probe(Bbr3Config::default(), rate, round_trip);
+    assert!(
+        rounds <= 1 && wait < Duration::from_secs(1),
+        "REFILL {wait:?} and {rounds} rounds after DOWN"
+    );
+}
+
+#[test]
+fn bbr3_waits_several_rounds_for_reno_below_one_datagram_under_mvfst_rules() {
+    // mvfst's target adds the quantization budget, three 2-MSS send quanta here, so the bound
+    // waits five or six rounds, still well within a second.
+    let (rate, round_trip) = BELOW_ONE_DATAGRAM;
+    let (wait, rounds) = bbr3_first_probe(
+        Bbr3Config {
+            rules: Bbr3Rules::Mvfst,
+            ..Bbr3Config::default()
+        },
+        rate,
+        round_trip,
+    );
+    assert!(
+        rounds >= 4 && wait < Duration::from_secs(1),
+        "REFILL {wait:?} and {rounds} rounds after DOWN"
     );
 }
 

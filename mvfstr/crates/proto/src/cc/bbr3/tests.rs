@@ -400,9 +400,21 @@ fn drain_ends_after_three_full_rounds_or_at_inflight_1() {
     assert_eq!(sim.bbr().state, State::ProbeBwCruise);
 }
 
+/// Returns the controller settings with the Reno-coexistence bound off, so that only the probe
+/// wait starts a bandwidth probe.
+fn without_reno_bound() -> CcConfig {
+    CcConfig {
+        bbr3: Bbr3Config {
+            reno_coexistence: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 #[test]
 fn probe_bw_cycles_down_cruise_refill_up_with_a_probe_wait_of_2_to_3_seconds() {
-    let mut sim = Sim::new();
+    let mut sim = Sim::start(without_reno_bound(), CcStart::default());
     sim.to_probe_bw();
     let down = sim.now;
     let wait = sim.bbr().bw_probe_wait;
@@ -451,7 +463,7 @@ fn probe_bw_cycles_down_cruise_refill_up_with_a_probe_wait_of_2_to_3_seconds() {
     let waits: Vec<Duration> = (0..4)
         .map(|seed| {
             let mut sim = Sim::start(
-                CcConfig::default(),
+                without_reno_bound(),
                 CcStart {
                     seed,
                     ..CcStart::default()
@@ -465,11 +477,218 @@ fn probe_bw_cycles_down_cruise_refill_up_with_a_probe_wait_of_2_to_3_seconds() {
     assert!(waits.iter().any(|w| *w != wait), "{waits:?}");
 }
 
+/// SplitMix64's increment, by which the controller's generator state advances at each draw.
+const SPLITMIX64_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Returns the first `N` outputs of the SplitMix64 generator that `seed` starts.
+fn splitmix64<const N: usize>(seed: u64) -> [u64; N] {
+    let mut state = seed;
+    std::array::from_fn(|_| {
+        state = state.wrapping_add(SPLITMIX64_GAMMA);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    })
+}
+
+/// Returns a start whose random choices come from `seed`.
+fn seeded(seed: u64) -> CcStart {
+    CcStart {
+        seed,
+        ..CcStart::default()
+    }
+}
+
+#[test]
+fn the_probe_wait_draws_the_reno_rounds_before_the_jitter() {
+    // Entering DOWN draws twice from the seed: the rounds counter's start, 0 or 1, then the
+    // probe wait's jitter, whether or not the Reno bound is on. Nothing draws before the first
+    // DOWN, so these are the seed's first two outputs.
+    let mut starts = [false; 2];
+    for seed in 0..8 {
+        let [first, second] = splitmix64(seed);
+        starts[usize::from(first % 2 == 1)] = true;
+        for config in [CcConfig::default(), without_reno_bound()] {
+            let reno = config.bbr3.reno_coexistence;
+            let mut sim = Sim::start(config, seeded(seed));
+            sim.to_probe_bw();
+            assert_eq!(
+                (sim.bbr().rounds_since_probe_up(), sim.bbr().bw_probe_wait),
+                (
+                    first % 2,
+                    MIN_PROBE_WAIT + Duration::from_millis(second % 1000)
+                ),
+                "seed {seed}, Reno bound {reno}"
+            );
+            assert_eq!(
+                sim.bbr().rng(),
+                seed.wrapping_add(SPLITMIX64_GAMMA.wrapping_mul(2)),
+                "seed {seed}, Reno bound {reno}: two draws"
+            );
+        }
+    }
+    assert_eq!(
+        starts,
+        [true, true],
+        "the seeds start the counter at 0 and at 1"
+    );
+}
+
+/// Records the state, the rounds counter and cwnd in `seen` if the controller is in ProbeBW, and
+/// returns whether it is in REFILL.
+fn record_probe_bw(sim: &Sim, seen: &mut Vec<(State, u64, u64)>) -> bool {
+    let bbr = sim.bbr();
+    if bbr.is_in_probe_bw() {
+        seen.push((bbr.state, bbr.rounds_since_probe_up(), sim.cc.cwnd()));
+    }
+    bbr.state == State::ProbeBwRefill
+}
+
+/// Runs the path of [`down_cruises_once_inflight_is_at_most_the_bdp_with_its_quantization_budget`]
+/// (100 kB/s and 20 ms, a BDP of 2,000 bytes) with `config` and `seed` to the end of Drain, then
+/// CRUISE and rounds of one datagram, until REFILL. Returns (state, rounds counter, cwnd) after
+/// each ACK in ProbeBW, the last one REFILL's, and the time from the DOWN entry to REFILL.
+fn reno_rounds_at_a_bdp_of_2000_bytes(
+    config: CcConfig,
+    seed: u64,
+) -> (Vec<(State, u64, u64)>, Duration) {
+    let mut sim = Sim::start(config, seeded(seed));
+    sim.bw = 100_000;
+    for _ in 0..3 {
+        sim.round(10, 20 * MS);
+    }
+    sim.send(20);
+    sim.now += 20 * MS;
+    sim.ack(10);
+    assert_eq!(sim.bbr().state, State::Drain);
+    let mut seen = Vec::new();
+    // Drain ends at its third round start, ten packets staying in flight.
+    for _ in 0..3 {
+        sim.send(11);
+        sim.now += 20 * MS;
+        sim.ack(sim.flight.len() - 10);
+        if record_probe_bw(&sim, &mut seen) {
+            break;
+        }
+    }
+    let down = sim.bbr().cycle_stamp.expect("DOWN was entered");
+    // The packets sent before DOWN start no round; then each round of one datagram starts one.
+    if sim.bbr().state != State::ProbeBwRefill {
+        sim.ack(sim.flight.len());
+        let mut rounds = 0;
+        while !record_probe_bw(&sim, &mut seen) {
+            rounds += 1;
+            assert!(rounds <= 50, "no REFILL within 50 rounds of DOWN: {seen:?}");
+            sim.round(1, 20 * MS);
+        }
+    }
+    (seen, sim.now - down)
+}
+
+#[test]
+fn the_mvfst_reno_target_adds_the_quantization_budget() {
+    // The draft's target is the BDP, 2,000 bytes, one datagram; mvfst's adds the quantization
+    // budget, Inflight(max_bw, 1.0) of three 2-MSS send quanta, 7,200 bytes, six datagrams. REFILL
+    // starts at the ACK whose round start takes the counter to that many, from its start of 0 or 1,
+    // long before the probe wait.
+    let mut starts = [false; 2];
+    for seed in 0..4 {
+        starts[usize::from(splitmix64::<1>(seed)[0] % 2 == 1)] = true;
+        for (rules, target) in [(Bbr3Rules::Draft, 1), (Bbr3Rules::Mvfst, 6)] {
+            let (seen, wait) = reno_rounds_at_a_bdp_of_2000_bytes(with_rules(rules), seed);
+            let (refill, before) = seen.split_last().expect("REFILL was recorded");
+            // cwnd does not bound mvfst's target below 7,200 bytes.
+            for (state, counter, cwnd) in before {
+                assert!(
+                    *cwnd >= 7200,
+                    "seed {seed}, {rules:?}: cwnd {cwnd} in {state:?}"
+                );
+                assert!(
+                    *counter < target,
+                    "seed {seed}, {rules:?}: {state:?} at {counter} rounds: {seen:?}"
+                );
+            }
+            assert_eq!(
+                (refill.0, refill.1),
+                (State::ProbeBwRefill, target),
+                "seed {seed}, {rules:?}: {seen:?}"
+            );
+            assert!(
+                wait < MIN_PROBE_WAIT / 2,
+                "seed {seed}, {rules:?}: {wait:?}"
+            );
+        }
+    }
+    assert_eq!(
+        starts,
+        [true, true],
+        "the seeds start the counter at 0 and at 1"
+    );
+}
+
+#[test]
+fn reno_coexistence_waits_at_most_63_rounds() {
+    // At 100 MB/s and 10 ms the BDP is 1,000,000 bytes, 833 datagrams, and cwnd stays far above 63
+    // datagrams, so the bound waits its cap: REFILL starts when the counter reaches 63, 62 or 63
+    // round starts after DOWN by the counter's start, at 10 ms a round long before the probe wait.
+    let mut starts = [false; 2];
+    for seed in 0..4 {
+        let start = splitmix64::<1>(seed)[0] % 2;
+        starts[usize::from(start == 1)] = true;
+        let mut sim = Sim::start(CcConfig::default(), seeded(seed));
+        sim.bw = 100_000_000;
+        // Startup ends three rounds after the first sample, and Drain on the same ACK with this
+        // little in flight.
+        let mut startup = 0;
+        while !sim.bbr().is_in_probe_bw() {
+            startup += 1;
+            assert!(startup <= 10, "seed {seed}: {:?}", sim.bbr().state);
+            sim.round(100, 10 * MS);
+        }
+        let down = sim.bbr().cycle_stamp.expect("DOWN was entered");
+        assert_eq!(
+            down, sim.now,
+            "seed {seed}: DOWN was entered at the latest ACK"
+        );
+        let down_round = sim.bbr().round_count;
+        let mut rounds = 0;
+        while sim.bbr().state != State::ProbeBwRefill {
+            assert!(
+                sim.cc.cwnd() >= 64 * MSS,
+                "seed {seed}: cwnd {}",
+                sim.cc.cwnd()
+            );
+            rounds += 1;
+            assert!(rounds <= 400, "seed {seed}: no REFILL within 400 rounds");
+            sim.round(1, 10 * MS);
+        }
+        assert_eq!(
+            (
+                sim.bbr().rounds_since_probe_up(),
+                sim.bbr().round_count - down_round
+            ),
+            (63, 63 - start),
+            "seed {seed}"
+        );
+        assert!(
+            sim.now - down < MIN_PROBE_WAIT,
+            "seed {seed}: {:?}",
+            sim.now - down
+        );
+    }
+    assert_eq!(
+        starts,
+        [true, true],
+        "the seeds start the counter at 0 and at 1"
+    );
+}
+
 #[test]
 fn down_cruises_once_inflight_is_at_most_the_bdp_with_its_quantization_budget() {
     // At 100 kB/s and 20 ms the BDP is 2,000 bytes, so Inflight(max_bw, 1.0) is the quantization
     // budget, three 2-MSS send quanta or 7,200 bytes.
-    let mut sim = Sim::new();
+    let mut sim = Sim::start(without_reno_bound(), CcStart::default());
     sim.bw = 100_000;
     for _ in 0..3 {
         sim.round(10, 20 * MS);

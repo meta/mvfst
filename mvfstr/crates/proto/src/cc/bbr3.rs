@@ -54,6 +54,8 @@ const HEADROOM: u64 = 15;
 const MIN_PROBE_WAIT: Duration = Duration::from_secs(2);
 const PROBE_WAIT_JITTER_MS: u64 = 1000;
 const MAX_PROBE_UP_ROUNDS: u32 = 30;
+/// The most rounds the Reno-coexistence bound waits.
+const MAX_RENO_COEXISTENCE_ROUNDS: u64 = 63;
 /// ExtraAckedFilterLen in rounds.
 const EXTRA_ACKED_ROUNDS: u64 = 10;
 /// BBR.LossThresh in percent, and the loss events a round needs before its loss counts as too high.
@@ -378,6 +380,9 @@ pub struct Bbr3 {
     /// When the current ProbeBW cycle started.
     cycle_stamp: Option<Instant>,
     bw_probe_wait: Duration,
+    /// BBR.rounds_since_probe_up: rounds started since the probe wait was picked, from a random
+    /// 0 or 1.
+    rounds_since_probe_up: u64,
     bw_probe_up_rounds: u32,
     bw_probe_up_acked: u64,
     probe_up_acked_per_inc: u64,
@@ -468,6 +473,7 @@ impl Bbr3 {
             drain_start_round: 0,
             cycle_stamp: None,
             bw_probe_wait: Duration::ZERO,
+            rounds_since_probe_up: 0,
             bw_probe_up_rounds: 0,
             bw_probe_up_acked: 0,
             probe_up_acked_per_inc: u64::MAX,
@@ -871,6 +877,7 @@ impl Bbr3 {
         if self.round_start {
             self.start_round(delivered);
             self.round_count += 1;
+            self.rounds_since_probe_up += 1;
         }
         // As in mvfst, an app-limited sample enters only if strictly greater than max_bw.
         if let Some(rs) = rs
@@ -1105,12 +1112,13 @@ impl Bbr3 {
         self.raise_inflight_longterm_slope();
     }
 
-    /// Starts REFILL once the probe wait has passed and returns whether it did: the draft's
-    /// IsTimeToProbeBW() without the Reno-coexistence bound, which mvfst leaves off.
+    /// Starts REFILL once the probe wait has passed or the Reno-coexistence bound is reached, and
+    /// returns whether it did: the draft's IsTimeToProbeBW(), unless the bound is turned off.
     fn is_time_to_probe_bw(&mut self, now: Instant, delivered: u64) -> bool {
         if self
             .cycle_stamp
             .is_some_and(|stamp| now > stamp + self.bw_probe_wait)
+            || self.is_reno_coexistence_probe_time()
         {
             self.start_probe_bw_refill(delivered);
             return true;
@@ -1118,10 +1126,27 @@ impl Bbr3 {
         false
     }
 
-    /// Picks the probe wait, the draft's PickProbeWait(): 2 s plus 0-999 ms.
+    /// Picks the probe wait, the draft's PickProbeWait(): two draws, the rounds counter's start of
+    /// 0 or 1 first, then 2 s plus 0-999 ms, whether or not the Reno-coexistence bound is on.
     fn pick_probe_wait(&mut self) {
+        self.rounds_since_probe_up = self.random() % 2;
         let jitter = self.random() % PROBE_WAIT_JITTER_MS;
         self.bw_probe_wait = MIN_PROBE_WAIT + Duration::from_millis(jitter);
+    }
+
+    /// Returns whether as many rounds have passed since the probe wait was picked as a Reno flow,
+    /// which grows by one datagram per round, needs to fill the target inflight: the draft's
+    /// IsRenoCoexistenceProbeTime(), counting TargetInflight() in datagrams. mvfst's rules add
+    /// the quantization budget to the target, so a BDP below one datagram still waits a few rounds.
+    fn is_reno_coexistence_probe_time(&self) -> bool {
+        if !self.config.reno_coexistence {
+            return false;
+        }
+        let target = match self.config.rules {
+            Bbr3Rules::Draft => self.target_inflight(),
+            Bbr3Rules::Mvfst => self.inflight(self.bw, 100).min(self.window.cwnd),
+        };
+        self.rounds_since_probe_up >= (target / self.window.mss).min(MAX_RENO_COEXISTENCE_ROUNDS)
     }
 
     /// Draws the next SplitMix64 value from the connection's seed.
@@ -1522,6 +1547,24 @@ impl Bbr3 {
     #[cfg(test)]
     pub(crate) fn max_bw(&self) -> u64 {
         self.max_bw.best()
+    }
+
+    /// Returns BBR.round_count.
+    #[cfg(test)]
+    pub(crate) fn round_count(&self) -> u64 {
+        self.round_count
+    }
+
+    /// Returns BBR.cycle_stamp, when the latest DOWN was entered.
+    #[cfg(test)]
+    pub(crate) fn cycle_stamp(&self) -> Option<Instant> {
+        self.cycle_stamp
+    }
+
+    /// Returns BBR.rounds_since_probe_up.
+    #[cfg(test)]
+    pub(crate) fn rounds_since_probe_up(&self) -> u64 {
+        self.rounds_since_probe_up
     }
 
     /// Bounds cwnd again after a datagram size change, which may have left it below MinPipeCwnd
