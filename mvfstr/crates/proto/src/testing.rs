@@ -932,6 +932,8 @@ impl Pair {
         while tls.held.front().is_some_and(|(at, _)| *at <= now) {
             if let Some((_, step)) = tls.held.pop_front() {
                 let _ = conn.tls_deliver(now, step, Some(&mut *tap));
+                #[cfg(test)]
+                conn.check_tls_due();
                 progress = true;
             }
         }
@@ -945,7 +947,11 @@ impl Pair {
                 break;
             }
             let _ = conn.tls_deliver(now, step, Some(&mut *tap));
+            #[cfg(test)]
+            conn.check_tls_due();
         }
+        #[cfg(test)]
+        conn.check_tls_due();
         progress
     }
 
@@ -1063,6 +1069,8 @@ fn recv(peer: &mut Peer, now: Instant, src: SocketAddr, mut batch: Vec<Vec<u8>>)
         .map(|(data, meta)| RxDatagram { meta, data })
         .collect();
     let summary = conn.recv_batch(now, &mut datagrams, Some(&mut peer.tap));
+    #[cfg(test)]
+    conn.check_tls_due();
     peer.recvs.push(summary);
 }
 

@@ -480,6 +480,9 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     peer_initial_scid: Option<ConnectionId>,
     tls: TlsSession,
     tls_host: HostState,
+    /// Whether [`tls_input`](Self::tls_input) has handed out `Finish`. The session has no host
+    /// input after it, so a receive batch need not read the boxed session to learn that.
+    tls_done: bool,
     spaces: [PacketSpace; 3],
     sources: Sources<P>,
     cid_gen: CidGenerator,
@@ -577,6 +580,9 @@ pub struct Connection<P: Prioritizer = MvfstOrder> {
     /// Discard times computed for the previous 1-RTT read keys, for tests of their cost.
     #[cfg(test)]
     key_discard_times: u64,
+    /// The times `tls_due` read the TLS session for host input, for tests of its cost.
+    #[cfg(test)]
+    tls_input_reads: Cell<u64>,
     /// 0-RTT keys and parameters while they are in use.
     early: Option<Box<EarlyState>>,
     /// When an ack-eliciting packet last went out or the keepalive last fired: the keepalive
@@ -738,6 +744,7 @@ impl<P: Prioritizer> Connection<P> {
             peer_initial_scid: None,
             tls,
             tls_host: HostState::Idle,
+            tls_done: false,
             spaces,
             sources: Sources::new(
                 MAX_ACK_RANGES,
@@ -805,6 +812,8 @@ impl<P: Prioritizer> Connection<P> {
             retry_probes: 0,
             #[cfg(test)]
             key_discard_times: 0,
+            #[cfg(test)]
+            tls_input_reads: Cell::new(0),
             early: None,
             keepalive_base: setup.now,
             now: setup.now,
@@ -850,7 +859,10 @@ impl<P: Prioritizer> Connection<P> {
         }
         let input = self.tls.tls_input()?;
         self.tls_host = match input {
-            TlsInput::Finish => HostState::Finishing,
+            TlsInput::Finish => {
+                self.tls_done = true;
+                HostState::Finishing
+            }
             _ => HostState::Live,
         };
         Some(input)
@@ -939,10 +951,37 @@ impl<P: Prioritizer> Connection<P> {
     /// [`take_tls_cancel`](Self::take_tls_cancel) has work for the TLS host.
     fn tls_due(&self) -> bool {
         if self.state == State::Open {
-            self.tls.has_tls_input()
+            debug_assert!(
+                !self.tls_done || !self.tls.has_tls_input(),
+                "a TLS session that handed out Finish has host input"
+            );
+            !self.tls_done && {
+                #[cfg(test)]
+                self.tls_input_reads.set(self.tls_input_reads.get() + 1);
+                self.tls.has_tls_input()
+            }
         } else {
             self.tls_host != HostState::Idle
         }
+    }
+
+    /// Panics unless [`tls_due`](Self::tls_due) gives the TLS session's own answer while the
+    /// connection is open. The pair harness calls it after every receive batch and every TLS host
+    /// step it delivers, so `tls_due`'s own checks run there too. It does not count as a read of
+    /// the session.
+    #[cfg(test)]
+    pub(crate) fn check_tls_due(&self) {
+        if self.state != State::Open {
+            return;
+        }
+        let reads = self.tls_input_reads.get();
+        let due = self.tls_due();
+        self.tls_input_reads.set(reads);
+        assert_eq!(
+            due,
+            self.tls.has_tls_input(),
+            "tls_due disagrees with the TLS session"
+        );
     }
 
     /// Makes one transmit attempt: builds packets into slots from `sink`, seals each with

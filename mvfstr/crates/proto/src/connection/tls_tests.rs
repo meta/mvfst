@@ -343,6 +343,37 @@ fn a_server_whose_host_answered_finish_leaves_it_nothing_to_cancel_at_close() {
 }
 
 #[test]
+fn a_server_stops_asking_its_session_for_host_input_once_it_handed_out_finish() {
+    let (epoch, mut pair, logs) = recorded(&Setup::default(), &[Side::Server], Duration::ZERO);
+    let log = logs[0].clone();
+    assert!(pair.run_until(epoch + LIMIT, |_| log.borrow().inputs.contains(&"finish")));
+    // The endpoint's accept reads the client's first Initial in a batch of its own.
+    let before_finish = 1 + pair.server.recvs.len() as u64;
+    assert_eq!(
+        pair.server.conn().tls_input_reads.get(),
+        before_finish,
+        "one read per receive batch before Finish"
+    );
+    let finished_at = pair.server.recvs.len();
+    while pair.server.recvs.len() < finished_at + 100 {
+        let seen = pair.server.recvs.len();
+        pair.client.conn_mut().ping();
+        assert!(pair.run_until(pair.now + LIMIT, |pair| pair.server.recvs.len() > seen));
+    }
+    let after_finish = &pair.server.recvs[finished_at..];
+    assert!(
+        after_finish.iter().all(|summary| summary.packets > 0),
+        "{after_finish:?}"
+    );
+    assert_eq!(
+        pair.server.conn().tls_input_reads.get(),
+        before_finish,
+        "no read in the {} receive batches after Finish",
+        after_finish.len()
+    );
+}
+
+#[test]
 fn a_closed_connection_hands_its_host_no_input() {
     let setup = Setup::default();
     let (_, client_tls) = setup.rustls();
