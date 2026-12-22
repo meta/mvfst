@@ -19,6 +19,9 @@ mvfst_add_library(mvfst_observer_socket_observer_interface
     mvfst_common_mvfst_logging
   EXPORTED_DEPS
     mvfst_common_function_ref
+    mvfst_common_interval_set
+    mvfst_common_network_data
+    mvfst_constants
     mvfst_exception
     mvfst_state_ack_event
     mvfst_state_outstanding_packet

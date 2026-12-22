@@ -76,6 +76,21 @@ mvfst_cpp_test(
 )
 
 mvfst_cpp_test(
+    name = "ReceivedPacketObserverFunctionsTest",
+    srcs = [
+        "ReceivedPacketObserverFunctionsTest.cpp",
+    ],
+    supports_static_listing = False,
+    deps = [
+        "fbsource//third-party/googletest:gmock",
+        "fbsource//xplat/quic/fizz/server/handshake:fizz_server_handshake",
+        "fbsource//xplat/quic/server/state:server",
+        "fbsource//xplat/quic/state:received_packet_observer_functions",
+        "fbsource//xplat/quic/state:stream_functions",
+    ],
+)
+
+mvfst_cpp_test(
     name = "AckHandlersTest",
     srcs = [
         "AckHandlersTest.cpp",

@@ -107,6 +107,13 @@ struct AckEvent {
   // acked.
   const PacketNum largestAckedPacket;
 
+  // packet number of the received packet that carried the AckFrame, in
+  // packetNumberSpace.
+  //
+  // not set for implicit ACKs; set by packet processing after the AckEvent is
+  // built.
+  Optional<PacketNum> ackFramePacketNum;
+
   // for all packets (newly) acked during this event, sum of encoded sizes
   // encoded size includes header and body
   //

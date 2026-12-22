@@ -31,8 +31,11 @@ mvfst_cpp_library(
     headers = ["SocketObserverInterface.h"],
     deps = ["fbsource//xplat/quic/common:mvfst_logging"],
     exported_deps = [
+        "fbsource//xplat/quic:constants",
         "fbsource//xplat/quic:exception",
         "fbsource//xplat/quic/common:function_ref",
+        "fbsource//xplat/quic/common:interval_set",
+        "fbsource//xplat/quic/common:network_data",
         "fbsource//xplat/quic/state:ack_event",
         "fbsource//xplat/quic/state:outstanding_packet",
         "fbsource//xplat/quic/state:quic_stream_utilities",

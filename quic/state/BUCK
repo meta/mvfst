@@ -373,6 +373,24 @@ mvfst_cpp_library(
 )
 
 mvfst_cpp_library(
+    name = "received_packet_observer_functions",
+    srcs = [
+        "ReceivedPacketObserverFunctions.cpp",
+    ],
+    headers = [
+        "ReceivedPacketObserverFunctions.h",
+    ],
+    deps = [
+        ":quic_stream_utilities",
+    ],
+    exported_deps = [
+        "fbsource//xplat/quic/codec:types",
+        "fbsource//xplat/quic/observer:socket_observer_interface",
+        ":quic_state_machine",
+    ],
+)
+
+mvfst_cpp_library(
     name = "quic_connection_stats",
     srcs = [],
     headers = [

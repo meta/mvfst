@@ -73,6 +73,15 @@ struct ReceivedUdpPacket {
     ~Timings() = default;
   };
 
+  /**
+   * Where the transport first reported a datagram: the count of the read that
+   * received it and its index among that read's datagrams.
+   */
+  struct ReadPosition {
+    uint64_t readCount{0};
+    uint64_t index{0};
+  };
+
   ReceivedUdpPacket() = default;
 
   explicit ReceivedUdpPacket(BufPtr&& bufIn) : buf(std::move(bufIn)) {}

@@ -26,6 +26,15 @@ quic_add_test(TARGET QuicStreamFunctionsTest
   mvfst_test_utils
 )
 
+quic_add_test(TARGET ReceivedPacketObserverFunctionsTest
+  SOURCES
+  ReceivedPacketObserverFunctionsTest.cpp
+  DEPENDS
+  mvfst_server_server
+  mvfst_state_received_packet_observer_functions
+  mvfst_state_stream_functions
+)
+
 quic_add_test(TARGET QuicStreamManagerTest
   SOURCES
   QuicStreamManagerTest.cpp

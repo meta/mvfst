@@ -226,6 +226,17 @@ mvfst_add_library(mvfst_state_timestamp_frame_functions
     mvfst_state_quic_state_machine
 )
 
+mvfst_add_library(mvfst_state_received_packet_observer_functions
+  SRCS
+    ReceivedPacketObserverFunctions.cpp
+  DEPS
+    mvfst_state_quic_stream_utilities
+  EXPORTED_DEPS
+    mvfst_codec_types
+    mvfst_observer_socket_observer_interface
+    mvfst_state_quic_state_machine
+)
+
 mvfst_add_library(mvfst_state_quic_connection_stats
   EXPORTED_DEPS
     mvfst_config

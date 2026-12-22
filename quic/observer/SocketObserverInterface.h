@@ -7,14 +7,19 @@
 
 #pragma once
 
+#include <quic/QuicConstants.h>
 #include <quic/QuicException.h>
 #include <quic/common/FunctionRef.h>
+#include <quic/common/IntervalSet.h>
+#include <quic/common/NetworkData.h>
 #include <quic/state/AckEvent.h>
 #include <quic/state/OutstandingPacket.h>
 #include <quic/state/QuicStreamUtilities.h>
 
 #include <deque>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace quic {
 class QuicEventBase;
@@ -42,6 +47,11 @@ class SocketObserverInterface {
     udpPacketsReceivedEvents = 11,
     l4sWeightUpdatedEvents = 12,
     pacingRateUpdatedEvents = 13,
+    packetsReceivedEvents = 14,
+    // Adds per-frame details to PacketsReceivedEvent while any observer
+    // enables packetsReceivedEvents. The transport builds one event per read
+    // for all observers, so every observer of the event gets the details.
+    packetsReceivedFrameDetails = 15,
     sendFlowControlEvents = 16,
     streamSendBufferEvents = 17,
   };
@@ -297,6 +307,361 @@ class SocketObserverInterface {
 
     // Use builder to construct.
     explicit UdpPacketsReceivedEvent(BuilderFields&& builderFields);
+  };
+
+  /**
+   * Duration that the peer encoded in units of 2^exponent microseconds, as it
+   * does for the value of a TIMESTAMP frame.
+   *
+   * The value the peer sent is value.count() >> exponent.
+   */
+  struct ScaledMicroseconds {
+    explicit ScaledMicroseconds(
+        const std::chrono::microseconds valueIn,
+        const uint8_t exponentIn)
+        : value(valueIn), exponent(exponentIn) {}
+
+    // Duration decoded from the value the peer sent.
+    const std::chrono::microseconds value;
+
+    // Exponent the peer applied when it encoded the duration.
+    const uint8_t exponent;
+
+    // Precision of value: the duration the peer encoded is at least value and
+    // less than value + resolution().
+    [[nodiscard]] std::chrono::microseconds resolution() const {
+      return std::chrono::microseconds(uint64_t{1} << exponent);
+    }
+  };
+
+  struct PacketsReceivedEvent {
+    /**
+     * Kinds of frames a received packet can carry.
+     */
+    enum class FrameKind : uint8_t {
+      Padding = 0,
+      Ack = 1,
+      Stream = 2,
+      Crypto = 3,
+      Timestamp = 4,
+      Ping = 5,
+      Other = 6,
+    };
+    // FrameKinds holds values below 8
+    static_assert(static_cast<uint8_t>(FrameKind::Other) < 8);
+
+    /**
+     * Ways a packet departed from what the protocol expects. The transport
+     * processes such a packet as it would any other, and the event still
+     * records every frame.
+     */
+    enum class PacketAnomaly : uint8_t {
+      // The packet carried more than one TIMESTAMP frame; maybeTimestamp is
+      // the value of the last.
+      MultipleTimestampFrames = 0,
+    };
+    // PacketAnomalies holds values below 8
+    static_assert(
+        static_cast<uint8_t>(PacketAnomaly::MultipleTimestampFrames) < 8);
+
+    /**
+     * Set of values of an enum whose values are below 8: bit N of bits() is
+     * set when the set contains the value N. Each enum it holds asserts the
+     * bound next to its last value.
+     */
+    template <typename Enum>
+    class EnumSet {
+     public:
+      void add(Enum value) {
+        bits_ |= bit(value);
+      }
+
+      [[nodiscard]] bool contains(Enum value) const {
+        return (bits_ & bit(value)) != 0;
+      }
+
+      [[nodiscard]] uint8_t bits() const {
+        return bits_;
+      }
+
+      bool operator==(const EnumSet& rhs) const {
+        return bits_ == rhs.bits_;
+      }
+
+     private:
+      static constexpr uint8_t bit(Enum value) {
+        return static_cast<uint8_t>(1U << static_cast<uint8_t>(value));
+      }
+
+      uint8_t bits_{0};
+    };
+
+    using FrameKinds = EnumSet<FrameKind>;
+    using PacketAnomalies = EnumSet<PacketAnomaly>;
+
+    /**
+     * STREAM data a packet carried for one stream; the receive-side
+     * counterpart of OutstandingPacketMetadata::StreamDetails.
+     *
+     * A byte is new if the stream had not received it before, so a byte
+     * repeated within the packet is new at most once. Data that the transport
+     * discards, for a stream that is closed for receiving or whose ingress the
+     * application retired, is never new.
+     */
+    struct StreamDetails {
+      template <class T>
+      using IntervalSetVec = SmallVec<T, 1 /* stack size */>;
+      using StreamIntervals = IntervalSet<uint64_t, 1, IntervalSetVec>;
+
+      // Stream offsets carried by the packet, as inclusive intervals.
+      StreamIntervals streamIntervals;
+
+      // Stream bytes carried by the packet, counting repeats.
+      uint64_t streamBytesReceived{0};
+
+      // Stream bytes carried by the packet that were new.
+      uint64_t newStreamBytesReceived{0};
+
+      // Offset of the packet's first new stream byte.
+      OptionalIntegral<uint64_t> maybeFirstNewStreamByteOffset;
+    };
+
+    using DetailsPerStream = InlineMap<StreamId, StreamDetails, 1>;
+
+    /**
+     * Bytes of a STREAM frame that its stream had not received before the
+     * frame.
+     */
+    struct NewStreamBytes {
+      uint64_t numBytes{0};
+
+      // Lowest offset among the new bytes.
+      OptionalIntegral<uint64_t> maybeFirstOffset;
+    };
+
+    /**
+     * Per-frame details, recorded in packet order only when an observer
+     * enables Events::packetsReceivedFrameDetails. Kinds without details of
+     * their own, such as CRYPTO and PING, are OtherFrameDetails.
+     */
+    struct AckFrameDetails {
+      explicit AckFrameDetails(const quic::FrameType frameTypeIn)
+          : frameType(frameTypeIn) {}
+
+      // Wire frame type, such as ACK, ACK_ECN or ACK_RECEIVE_TIMESTAMPS.
+      const quic::FrameType frameType;
+    };
+
+    struct StreamFrameDetails {
+      explicit StreamFrameDetails(
+          const StreamId streamIdIn,
+          const uint64_t offsetIn,
+          const uint64_t lengthIn,
+          const bool finIn)
+          : streamId(streamIdIn),
+            offset(offsetIn),
+            length(lengthIn),
+            fin(finIn) {}
+
+      const StreamId streamId;
+      const uint64_t offset;
+      const uint64_t length;
+      const bool fin;
+    };
+
+    struct PaddingFrameDetails {
+      explicit PaddingFrameDetails(const uint16_t numBytesIn)
+          : numBytes(numBytesIn) {}
+
+      // Size of a run of consecutive PADDING frames, which are one byte each.
+      const uint16_t numBytes;
+    };
+
+    struct TimestampFrameDetails {
+      explicit TimestampFrameDetails(ScaledMicroseconds timestampIn)
+          : timestamp(timestampIn) {}
+
+      const ScaledMicroseconds timestamp;
+    };
+
+    struct OtherFrameDetails {
+      explicit OtherFrameDetails(
+          QuicFrame::Type frameTypeIn,
+          Optional<QuicSimpleFrame::Type> maybeSimpleFrameTypeIn)
+          : frameType(frameTypeIn),
+            maybeSimpleFrameType(maybeSimpleFrameTypeIn) {}
+
+      const QuicFrame::Type frameType;
+
+      // Set when frameType is QuicSimpleFrame.
+      Optional<QuicSimpleFrame::Type> maybeSimpleFrameType;
+    };
+
+    using FrameDetails = std::variant<
+        AckFrameDetails,
+        StreamFrameDetails,
+        TimestampFrameDetails,
+        PaddingFrameDetails,
+        OtherFrameDetails>;
+
+    // Most packets carry a few frames, which then need no allocation.
+    using FrameDetailsVec = SmallVec<FrameDetails, 4 /* stack size */>;
+
+    /**
+     * Identity and arrival of a received QUIC packet.
+     */
+    struct PacketInfo {
+      const PacketNum packetNum;
+      const PacketNumberSpace packetNumberSpace;
+
+      // Datagram that carried the packet: the read that reported it in a
+      // UdpPacketsReceivedEvent and its index among that event's packets.
+      const quic::ReceivedUdpPacket::ReadPosition datagram;
+
+      // Timings of that datagram.
+      quic::ReceivedUdpPacket::Timings timings;
+
+      struct BuilderFields {
+        Optional<PacketNum> maybePacketNum;
+        Optional<PacketNumberSpace> maybePacketNumberSpace;
+        Optional<quic::ReceivedUdpPacket::ReadPosition> maybeDatagram;
+        Optional<quic::ReceivedUdpPacket::Timings> maybeTimings;
+        explicit BuilderFields() = default;
+      };
+
+      struct Builder : public BuilderFields {
+        Builder&& setPacketNum(const PacketNum packetNumIn);
+        Builder&& setPacketNumberSpace(
+            const PacketNumberSpace packetNumberSpaceIn);
+        Builder&& setDatagram(
+            const quic::ReceivedUdpPacket::ReadPosition datagramIn);
+        Builder&& setTimings(const quic::ReceivedUdpPacket::Timings& timingsIn);
+        PacketInfo build() &&;
+        explicit Builder() = default;
+      };
+
+      // Use builder to construct.
+      explicit PacketInfo(BuilderFields&& builderFields);
+    };
+
+    /**
+     * QUIC packet that the transport decrypted, decoded and processed.
+     *
+     * A CONNECTION_CLOSE frame ends the packet's processing, so nothing after
+     * it in the packet is recorded.
+     *
+     * ACK frame contents are in the AckEvent with the same packetNumberSpace
+     * whose ackFramePacketNum is this packet's packetNum. acksProcessed does
+     * not deliver that AckEvent when the read closes the connection.
+     */
+    struct ProcessedPacket {
+      PacketInfo packetInfo;
+
+      // Kinds of frames the packet carried.
+      const FrameKinds frameKinds;
+
+      // Value of the packet's TIMESTAMP frame, the last if it carried several.
+      Optional<ScaledMicroseconds> maybeTimestamp;
+
+      // STREAM data, by stream.
+      DetailsPerStream detailsPerStream;
+
+      // Every frame in packet order, if any observer enabled
+      // Events::packetsReceivedFrameDetails.
+      Optional<FrameDetailsVec> maybeFrameDetails;
+
+      const PacketAnomalies anomalies;
+
+      struct BuilderFields {
+        Optional<PacketInfo> maybePacketInfo;
+        FrameKinds frameKinds;
+        Optional<ScaledMicroseconds> maybeTimestamp;
+        DetailsPerStream detailsPerStream;
+        Optional<FrameDetailsVec> maybeFrameDetails;
+        PacketAnomalies anomalies;
+        explicit BuilderFields() = default;
+      };
+
+      struct Builder : public BuilderFields {
+        Builder&& setPacketInfo(PacketInfo&& packetInfoIn);
+
+        // Records each frame added afterwards in maybeFrameDetails.
+        Builder&& enableFrameDetails();
+
+        // Adds a frame other than STREAM and TIMESTAMP, which carry data the
+        // frame alone does not give: use addStreamFrame and addTimestampFrame.
+        Builder&& addFrame(const QuicFrame& frame);
+
+        Builder&& addStreamFrame(
+            const ReadStreamFrame& frame,
+            const NewStreamBytes& newBytes);
+
+        // The codec has already decoded frame.timestamp with the peer's
+        // exponent.
+        Builder&& addTimestampFrame(
+            const TimestampFrame& frame,
+            const uint8_t exponent);
+
+        ProcessedPacket build() &&;
+        explicit Builder() = default;
+      };
+
+      // Use builder to construct.
+      explicit ProcessedPacket(BuilderFields&& builderFields);
+    };
+
+    /**
+     * QUIC packet that the transport decrypted but then ignored without
+     * closing the connection, such as a duplicate.
+     */
+    struct IgnoredPacket {
+      PacketInfo packetInfo;
+
+      // Why the transport ignored the packet.
+      const PacketDropReason dropReason;
+
+      struct BuilderFields {
+        Optional<PacketInfo> maybePacketInfo;
+        Optional<PacketDropReason> maybeDropReason;
+        explicit BuilderFields() = default;
+      };
+
+      struct Builder : public BuilderFields {
+        Builder&& setPacketInfo(PacketInfo&& packetInfoIn);
+        Builder&& setDropReason(const PacketDropReason dropReasonIn);
+        IgnoredPacket build() &&;
+        explicit Builder() = default;
+      };
+
+      // Use builder to construct.
+      explicit IgnoredPacket(BuilderFields&& builderFields);
+    };
+
+    using ReceivedPacket = std::variant<ProcessedPacket, IgnoredPacket>;
+
+    // Count of the read in which the transport handled these packets.
+    const uint64_t readCount;
+
+    // Packets in the order the transport handled them.
+    std::vector<ReceivedPacket> receivedPackets;
+
+    struct BuilderFields {
+      Optional<uint64_t> maybeReadCount;
+      std::vector<ReceivedPacket> receivedPackets;
+      explicit BuilderFields() = default;
+    };
+
+    struct Builder : public BuilderFields {
+      Builder&& setReadCount(const uint64_t readCountIn);
+      // Builds the packet in place.
+      Builder&& addReceivedPacket(ProcessedPacket::Builder&& packetIn);
+      Builder&& addReceivedPacket(IgnoredPacket::Builder&& packetIn);
+      PacketsReceivedEvent build() &&;
+      explicit Builder() = default;
+    };
+
+    // Use builder to construct.
+    explicit PacketsReceivedEvent(BuilderFields&& builderFields);
   };
 
   struct AcksProcessedEvent {
@@ -606,6 +971,22 @@ class SocketObserverInterface {
   virtual void udpPacketsReceived(
       QuicSocketLite* /* socket */,
       const UdpPacketsReceivedEvent& /* event */) {}
+
+  /**
+   * packetsReceived() is invoked after the transport handles the QUIC packets
+   * decrypted from the UDP packets of a read, with one entry for each packet:
+   * processed, or ignored without closing the connection.
+   *
+   * A packet whose processing fails gets no entry, nor does any packet that a
+   * closed server decrypts. A read with no entries invokes no
+   * packetsReceived(), so the read counts of these events can skip values.
+   *
+   * @param socket   Socket for which packets were received.
+   * @param event    PacketsReceivedEvent with details.
+   */
+  virtual void packetsReceived(
+      QuicSocketLite* /* socket */,
+      const PacketsReceivedEvent& /* event */) {}
 
   /**
    * acksProcessed() is invoked when ACKs from remote are processed.

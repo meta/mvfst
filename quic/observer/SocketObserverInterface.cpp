@@ -9,6 +9,7 @@
 #include <quic/observer/SocketObserverInterface.h>
 
 #include <algorithm>
+#include <type_traits>
 #include <utility>
 
 namespace quic {
@@ -418,6 +419,276 @@ SocketObserverInterface::UdpPacketsReceivedEvent::UdpPacketsReceivedEvent(
       receivedPackets(std::move(builderFields.receivedPackets)) {
   MVCHECK_EQ(numPacketsReceived, receivedPackets.size());
 }
+
+SocketObserverInterface::PacketsReceivedEvent::PacketInfo::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::PacketInfo::Builder::
+    setPacketNum(const PacketNum packetNumIn) {
+  maybePacketNum = packetNumIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::PacketInfo::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::PacketInfo::Builder::
+    setPacketNumberSpace(const PacketNumberSpace packetNumberSpaceIn) {
+  maybePacketNumberSpace = packetNumberSpaceIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::PacketInfo::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::PacketInfo::Builder::setDatagram(
+    const ReceivedUdpPacket::ReadPosition datagramIn) {
+  maybeDatagram = datagramIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::PacketInfo::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::PacketInfo::Builder::setTimings(
+    const ReceivedUdpPacket::Timings& timingsIn) {
+  maybeTimings = timingsIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::PacketInfo
+SocketObserverInterface::PacketsReceivedEvent::PacketInfo::Builder::build() && {
+  return PacketInfo(std::move(*this));
+}
+
+SocketObserverInterface::PacketsReceivedEvent::PacketInfo::PacketInfo(
+    SocketObserverInterface::PacketsReceivedEvent::PacketInfo::BuilderFields&&
+        builderFields)
+    : packetNum([&]() {
+        MVCHECK(builderFields.maybePacketNum.has_value());
+        return builderFields.maybePacketNum.value();
+      }()),
+      packetNumberSpace([&]() {
+        MVCHECK(builderFields.maybePacketNumberSpace.has_value());
+        return builderFields.maybePacketNumberSpace.value();
+      }()),
+      datagram([&]() {
+        MVCHECK(builderFields.maybeDatagram.has_value());
+        return builderFields.maybeDatagram.value();
+      }()),
+      timings([&]() {
+        MVCHECK(builderFields.maybeTimings.has_value());
+        return std::move(builderFields.maybeTimings.value());
+      }()) {}
+
+namespace {
+
+void addOtherFrameDetails(
+    Optional<SocketObserverInterface::PacketsReceivedEvent::FrameDetailsVec>&
+        maybeFrameDetails,
+    const QuicFrame& frame) {
+  if (!maybeFrameDetails) {
+    return;
+  }
+  const auto* simpleFrame = frame.asQuicSimpleFrame();
+  maybeFrameDetails->emplace_back(
+      SocketObserverInterface::PacketsReceivedEvent::OtherFrameDetails(
+          frame.type(),
+          simpleFrame ? Optional<QuicSimpleFrame::Type>(simpleFrame->type())
+                      : std::nullopt));
+}
+
+} // namespace
+
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::Builder::
+    setPacketInfo(PacketInfo&& packetInfoIn) {
+  maybePacketInfo.emplace(std::move(packetInfoIn));
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::Builder::
+    enableFrameDetails() {
+  if (!maybeFrameDetails) {
+    maybeFrameDetails.emplace();
+  }
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::Builder::
+    addFrame(const QuicFrame& frame) {
+  switch (frame.type()) {
+    case QuicFrame::Type::PaddingFrame:
+      frameKinds.add(FrameKind::Padding);
+      if (maybeFrameDetails) {
+        maybeFrameDetails->emplace_back(
+            PaddingFrameDetails(frame.asPaddingFrame()->numFrames));
+      }
+      break;
+    case QuicFrame::Type::ReadAckFrame:
+      frameKinds.add(FrameKind::Ack);
+      if (maybeFrameDetails) {
+        maybeFrameDetails->emplace_back(
+            AckFrameDetails(frame.asReadAckFrame()->frameType));
+      }
+      break;
+    case QuicFrame::Type::ReadCryptoFrame:
+      frameKinds.add(FrameKind::Crypto);
+      addOtherFrameDetails(maybeFrameDetails, frame);
+      break;
+    case QuicFrame::Type::PingFrame:
+      frameKinds.add(FrameKind::Ping);
+      addOtherFrameDetails(maybeFrameDetails, frame);
+      break;
+    case QuicFrame::Type::RstStreamFrame:
+    case QuicFrame::Type::ConnectionCloseFrame:
+    case QuicFrame::Type::MaxDataFrame:
+    case QuicFrame::Type::MaxStreamDataFrame:
+    case QuicFrame::Type::DataBlockedFrame:
+    case QuicFrame::Type::StreamDataBlockedFrame:
+    case QuicFrame::Type::StreamsBlockedFrame:
+    case QuicFrame::Type::ReadNewTokenFrame:
+    case QuicFrame::Type::QuicSimpleFrame:
+    case QuicFrame::Type::NoopFrame:
+    case QuicFrame::Type::DatagramFrame:
+    case QuicFrame::Type::ImmediateAckFrame:
+      frameKinds.add(FrameKind::Other);
+      addOtherFrameDetails(maybeFrameDetails, frame);
+      break;
+    case QuicFrame::Type::ReadStreamFrame:
+    case QuicFrame::Type::TimestampFrame:
+      MVCHECK(false, "use addStreamFrame or addTimestampFrame");
+  }
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::Builder::
+    addStreamFrame(
+        const ReadStreamFrame& frame,
+        const NewStreamBytes& newBytes) {
+  frameKinds.add(FrameKind::Stream);
+  const uint64_t len = frame.data ? frame.data->computeChainDataLength() : 0;
+  auto& details = detailsPerStream[frame.streamId];
+  if (len > 0) {
+    (void)details.streamIntervals.tryInsert(
+        frame.offset, frame.offset + len - 1);
+  }
+  details.streamBytesReceived += len;
+  details.newStreamBytesReceived += newBytes.numBytes;
+  if (newBytes.maybeFirstOffset &&
+      (!details.maybeFirstNewStreamByteOffset ||
+       *newBytes.maybeFirstOffset < *details.maybeFirstNewStreamByteOffset)) {
+    details.maybeFirstNewStreamByteOffset = *newBytes.maybeFirstOffset;
+  }
+  if (maybeFrameDetails) {
+    maybeFrameDetails->emplace_back(
+        StreamFrameDetails(frame.streamId, frame.offset, len, frame.fin));
+  }
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::Builder::
+    addTimestampFrame(const TimestampFrame& frame, const uint8_t exponent) {
+  frameKinds.add(FrameKind::Timestamp);
+  if (maybeTimestamp) {
+    anomalies.add(PacketAnomaly::MultipleTimestampFrames);
+  }
+  const ScaledMicroseconds timestamp(
+      std::chrono::microseconds(frame.timestamp), exponent);
+  maybeTimestamp.emplace(timestamp);
+  if (maybeFrameDetails) {
+    maybeFrameDetails->emplace_back(TimestampFrameDetails(timestamp));
+  }
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::Builder::
+    build() && {
+  return ProcessedPacket(std::move(*this));
+}
+
+SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::ProcessedPacket(
+    SocketObserverInterface::PacketsReceivedEvent::ProcessedPacket::
+        BuilderFields&& builderFields)
+    : packetInfo([&]() {
+        MVCHECK(builderFields.maybePacketInfo.has_value());
+        return std::move(builderFields.maybePacketInfo.value());
+      }()),
+      frameKinds(builderFields.frameKinds),
+      maybeTimestamp(builderFields.maybeTimestamp),
+      detailsPerStream(std::move(builderFields.detailsPerStream)),
+      maybeFrameDetails(std::move(builderFields.maybeFrameDetails)),
+      anomalies(builderFields.anomalies) {}
+
+SocketObserverInterface::PacketsReceivedEvent::IgnoredPacket::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::IgnoredPacket::Builder::
+    setPacketInfo(PacketInfo&& packetInfoIn) {
+  maybePacketInfo.emplace(std::move(packetInfoIn));
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::IgnoredPacket::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::IgnoredPacket::Builder::
+    setDropReason(const PacketDropReason dropReasonIn) {
+  maybeDropReason = dropReasonIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::IgnoredPacket
+SocketObserverInterface::PacketsReceivedEvent::IgnoredPacket::Builder::
+    build() && {
+  return IgnoredPacket(std::move(*this));
+}
+
+SocketObserverInterface::PacketsReceivedEvent::IgnoredPacket::IgnoredPacket(
+    SocketObserverInterface::PacketsReceivedEvent::IgnoredPacket::
+        BuilderFields&& builderFields)
+    : packetInfo([&]() {
+        MVCHECK(builderFields.maybePacketInfo.has_value());
+        return std::move(builderFields.maybePacketInfo.value());
+      }()),
+      dropReason([&]() {
+        MVCHECK(builderFields.maybeDropReason.has_value());
+        return builderFields.maybeDropReason.value();
+      }()) {}
+
+// moving a packet, as the event and its builder do, must not copy its details
+static_assert(std::is_nothrow_move_constructible_v<
+              SocketObserverInterface::PacketsReceivedEvent::ReceivedPacket>);
+
+SocketObserverInterface::PacketsReceivedEvent::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::Builder::setReadCount(
+    const uint64_t readCountIn) {
+  maybeReadCount = readCountIn;
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::Builder::addReceivedPacket(
+    ProcessedPacket::Builder&& packetIn) {
+  receivedPackets.emplace_back(
+      std::in_place_type<ProcessedPacket>, std::move(packetIn));
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent::Builder&&
+SocketObserverInterface::PacketsReceivedEvent::Builder::addReceivedPacket(
+    IgnoredPacket::Builder&& packetIn) {
+  receivedPackets.emplace_back(
+      std::in_place_type<IgnoredPacket>, std::move(packetIn));
+  return std::move(*this);
+}
+
+SocketObserverInterface::PacketsReceivedEvent
+SocketObserverInterface::PacketsReceivedEvent::Builder::build() && {
+  return PacketsReceivedEvent(std::move(*this));
+}
+
+SocketObserverInterface::PacketsReceivedEvent::PacketsReceivedEvent(
+    SocketObserverInterface::PacketsReceivedEvent::BuilderFields&&
+        builderFields)
+    : readCount([&]() {
+        MVCHECK(builderFields.maybeReadCount.has_value());
+        return builderFields.maybeReadCount.value();
+      }()),
+      receivedPackets(std::move(builderFields.receivedPackets)) {}
 
 SocketObserverInterface::AcksProcessedEvent::Builder&&
 SocketObserverInterface::AcksProcessedEvent::Builder::setAckEvents(
