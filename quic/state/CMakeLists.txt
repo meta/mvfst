@@ -230,11 +230,16 @@ mvfst_add_library(mvfst_state_received_packet_observer_functions
   SRCS
     ReceivedPacketObserverFunctions.cpp
   DEPS
+    mvfst_logging_oops_logger
+    mvfst_state_connection_oops_fields
     mvfst_state_quic_stream_utilities
   EXPORTED_DEPS
     mvfst_codec_types
+    mvfst_common_network_data
     mvfst_observer_socket_observer_interface
+    mvfst_observer_socket_observer_macros
     mvfst_state_quic_state_machine
+    mvfst_state_read_context
 )
 
 mvfst_add_library(mvfst_state_read_context

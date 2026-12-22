@@ -7,6 +7,8 @@
 
 #include <quic/state/ReceivedPacketObserverFunctions.h>
 
+#include <quic/logging/oops_logger/OopsLogger.h>
+#include <quic/state/ConnectionOopsFields.h>
 #include <quic/state/QuicStreamUtilities.h>
 
 #include <algorithm>
@@ -99,7 +101,83 @@ Event::NewStreamBytes getNewStreamBytes(
   return newBytes;
 }
 
+Event::PacketInfo buildPacketInfo(
+    PacketNum packetNum,
+    PacketNumberSpace pnSpace,
+    const ReceivedUdpPacket& udpPacket) {
+  return Event::PacketInfo::Builder()
+      .setPacketNum(packetNum)
+      .setPacketNumberSpace(pnSpace)
+      .setDatagram(*udpPacket.maybeReadPosition)
+      .setTimings(udpPacket.timings)
+      .build();
+}
+
+/**
+ * Whether a datagram can be recorded. onNetworkData() gives every datagram it
+ * reads a read position, so a datagram without one is a bug, and the packets
+ * it carries are not recorded.
+ */
+bool hasReadPosition(
+    const QuicConnectionStateBase& conn,
+    const ReceivedUdpPacket& udpPacket) {
+  PROTO_OOPS_LOG_BUILDER_IF(
+      !udpPacket.maybeReadPosition.has_value(),
+      conn.oopsLogger,
+      proto_oops::makeConnectionSpecificOopsFieldsBuilder(conn),
+      "quic_received_packet_observer",
+      "invariant_violation: received packet from a datagram without a read "
+      "position");
+  MVDCHECK(
+      udpPacket.maybeReadPosition.has_value(),
+      "recording a packet from a datagram without a read position");
+  return udpPacket.maybeReadPosition.has_value();
+}
+
 } // namespace
+
+Optional<ProcessedPacketBuilder> startProcessedPacket(
+    const QuicConnectionStateBase& conn,
+    const ReadContext::PacketsReceivedCollection& collection,
+    PacketNum packetNum,
+    PacketNumberSpace pnSpace,
+    const ReceivedUdpPacket& udpPacket) {
+  if (!hasReadPosition(conn, udpPacket)) {
+    return std::nullopt;
+  }
+  Optional<ProcessedPacketBuilder> maybeBuilder;
+  maybeBuilder.emplace().setPacketInfo(
+      buildPacketInfo(packetNum, pnSpace, udpPacket));
+  if (collection.recordFrameDetails) {
+    maybeBuilder->enableFrameDetails();
+  }
+  return maybeBuilder;
+}
+
+void addProcessedPacket(
+    ReadContext& readContext,
+    ProcessedPacketBuilder&& builder) {
+  if (readContext.maybePacketsReceived) {
+    readContext.maybePacketsReceived->eventBuilder.addReceivedPacket(
+        std::move(builder));
+  }
+}
+
+void addIgnoredPacket(
+    const QuicConnectionStateBase& conn,
+    ReadContext::PacketsReceivedCollection& collection,
+    PacketNum packetNum,
+    PacketNumberSpace pnSpace,
+    const ReceivedUdpPacket& udpPacket,
+    PacketDropReason dropReason) {
+  if (!hasReadPosition(conn, udpPacket)) {
+    return;
+  }
+  collection.eventBuilder.addReceivedPacket(
+      Event::IgnoredPacket::Builder()
+          .setPacketInfo(buildPacketInfo(packetNum, pnSpace, udpPacket))
+          .setDropReason(dropReason));
+}
 
 void recordReceivedFrame(
     QuicConnectionStateBase& conn,

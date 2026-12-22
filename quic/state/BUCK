@@ -381,12 +381,17 @@ mvfst_cpp_library(
         "ReceivedPacketObserverFunctions.h",
     ],
     deps = [
+        "fbsource//xplat/quic/logging/oops_logger:oops_logger",
+        ":connection_oops_fields",
         ":quic_stream_utilities",
     ],
     exported_deps = [
         "fbsource//xplat/quic/codec:types",
+        "fbsource//xplat/quic/common:network_data",
         "fbsource//xplat/quic/observer:socket_observer_interface",
+        "fbsource//xplat/quic/observer:socket_observer_macros",
         ":quic_state_machine",
+        ":read_context",
     ],
 )
 
