@@ -8691,6 +8691,133 @@ TEST(LegacyAckProcessing, DecodesTwoRangesTheEncoderWould) {
       out, timestampsByPacketNum({{98, 500}, {97, 490}, {92, 450}, {91, 430}}));
 }
 
+// A delta larger than the previous timestamp would wrap it, so parsing stops
+// there, keeps the timestamps before it, and soft-reports the frame.
+TEST(LegacyAckProcessing, StopsBeforeDeltaWraps) {
+  RecordingOopsLogger oopsLogger;
+  QuicServerConnectionState conn(
+      FizzServerQuicHandshakeContext::Builder().build());
+  conn.oopsLogger = &oopsLogger;
+  setReceiveTimestampsConfig(conn, 10);
+  auto frame = makeLegacyAckFrame(
+      {.largestAcked = 9,
+       .latestRecvdPacketNum = 9,
+       .ranges = {
+           {.gap = 0,
+            .timestamp_delta_count = 4,
+            .deltas = {500, 100, 1000, 50}}}});
+  UnorderedMap<PacketNum, uint64_t> out;
+  auto res = parseAckReceiveTimestamps(conn, frame, out, /*firstPacketNum=*/0);
+  ASSERT_FALSE(res.hasError());
+  EXPECT_EQ(out, timestampsByPacketNum({{9, 500}, {8, 400}}));
+  ASSERT_EQ(1, oopsLogger.logged.size());
+  EXPECT_THAT(
+      oopsLogger.logged.front().errorMessage,
+      HasSubstr("ACK receive timestamps wrap"));
+}
+
+// A range with more timestamps than packets down to packet 0 would walk the
+// packet number past 0, so parsing stops at packet 0.
+TEST(LegacyAckProcessing, StopsBeforeRangeWalksPastZero) {
+  RecordingOopsLogger oopsLogger;
+  QuicServerConnectionState conn(
+      FizzServerQuicHandshakeContext::Builder().build());
+  conn.oopsLogger = &oopsLogger;
+  setReceiveTimestampsConfig(conn, 10);
+  // three timestamps for packets 1 and 0
+  auto frame = makeLegacyAckFrame(
+      {.largestAcked = 1,
+       .latestRecvdPacketNum = 1,
+       .ranges = {
+           {.gap = 0, .timestamp_delta_count = 3, .deltas = {10, 1, 1}}}});
+  UnorderedMap<PacketNum, uint64_t> out;
+  auto res = parseAckReceiveTimestamps(conn, frame, out, /*firstPacketNum=*/0);
+  ASSERT_FALSE(res.hasError());
+  EXPECT_EQ(out, timestampsByPacketNum({{1, 10}, {0, 9}}));
+  ASSERT_EQ(1, oopsLogger.logged.size());
+  EXPECT_THAT(
+      oopsLogger.logged.front().errorMessage,
+      HasSubstr("ACK receive timestamps wrap"));
+}
+
+// A gap past packet 0 would wrap the packet number, so parsing stops there
+// and keeps the timestamps before it.
+TEST(LegacyAckProcessing, StopsBeforeGapWraps) {
+  RecordingOopsLogger oopsLogger;
+  QuicServerConnectionState conn(
+      FizzServerQuicHandshakeContext::Builder().build());
+  conn.oopsLogger = &oopsLogger;
+  setReceiveTimestampsConfig(conn, 10);
+  // the first range covers packets 9 and 8; the second starts 20 below 6
+  auto frame = makeLegacyAckFrame(
+      {.largestAcked = 9,
+       .latestRecvdPacketNum = 9,
+       .ranges = {
+           {.gap = 0, .timestamp_delta_count = 2, .deltas = {500, 100}},
+           {.gap = 20, .timestamp_delta_count = 1, .deltas = {10}}}});
+  UnorderedMap<PacketNum, uint64_t> out;
+  auto res = parseAckReceiveTimestamps(conn, frame, out, /*firstPacketNum=*/0);
+  ASSERT_FALSE(res.hasError());
+  EXPECT_EQ(out, timestampsByPacketNum({{9, 500}, {8, 400}}));
+  ASSERT_EQ(1, oopsLogger.logged.size());
+  EXPECT_THAT(
+      oopsLogger.logged.front().errorMessage,
+      HasSubstr("ACK receive timestamps wrap"));
+}
+
+// A range that ends exactly at packet 0 is well formed and reports nothing.
+TEST(LegacyAckProcessing, RangeEndingAtPacketZeroIsNotSoftReported) {
+  RecordingOopsLogger oopsLogger;
+  QuicServerConnectionState conn(
+      FizzServerQuicHandshakeContext::Builder().build());
+  conn.oopsLogger = &oopsLogger;
+  setReceiveTimestampsConfig(conn, 10);
+  auto frame = makeLegacyAckFrame(
+      {.largestAcked = 1,
+       .latestRecvdPacketNum = 1,
+       .ranges = {{.gap = 0, .timestamp_delta_count = 2, .deltas = {10, 1}}}});
+  UnorderedMap<PacketNum, uint64_t> out;
+  auto res = parseAckReceiveTimestamps(conn, frame, out, /*firstPacketNum=*/0);
+  ASSERT_FALSE(res.hasError());
+  EXPECT_EQ(out, timestampsByPacketNum({{1, 10}, {0, 9}}));
+  EXPECT_TRUE(oopsLogger.logged.empty());
+}
+
+// A draft-02 range with more timestamps than packets down to packet 0 is
+// malformed, like the frames the draft-02 parser already rejects.
+TEST(Draft02AckProcessing, RejectsRangeWalkingPastPacketZero) {
+  QuicServerConnectionState conn(
+      FizzServerQuicHandshakeContext::Builder().build());
+  setReceiveTimestampsConfig(conn, 10);
+  // three timestamps for packets 1 and 0
+  auto frame = makeDraft02AckFrame(
+      1,
+      {{.deltaLargestAcknowledged = 0,
+        .timestamp_delta_count = 3,
+        .deltas = {10, 1, 1}}});
+  UnorderedMap<PacketNum, uint64_t> out;
+  auto res = parseAckReceiveTimestamps(conn, frame, out, /*firstPacketNum=*/0);
+  ASSERT_TRUE(res.hasError());
+  EXPECT_EQ(res.error().code, TransportErrorCode::FRAME_ENCODING_ERROR);
+}
+
+// A draft-02 range that ends exactly at packet 0 is well formed.
+TEST(Draft02AckProcessing, AcceptsRangeEndingAtPacketZero) {
+  QuicServerConnectionState conn(
+      FizzServerQuicHandshakeContext::Builder().build());
+  setReceiveTimestampsConfig(conn, 10);
+  // two timestamps for packets 1 and 0
+  auto frame = makeDraft02AckFrame(
+      1,
+      {{.deltaLargestAcknowledged = 0,
+        .timestamp_delta_count = 2,
+        .deltas = {10, 1}}});
+  UnorderedMap<PacketNum, uint64_t> out;
+  auto res = parseAckReceiveTimestamps(conn, frame, out, /*firstPacketNum=*/0);
+  ASSERT_FALSE(res.hasError());
+  EXPECT_EQ(out, timestampsByPacketNum({{1, 10}, {0, 9}}));
+}
+
 class AckEventUndeliveredStreamFrameTest
     : public AckEventForAppDataTest,
       public WithParamInterface<bool /* useUnifiedSendBuffer */> {

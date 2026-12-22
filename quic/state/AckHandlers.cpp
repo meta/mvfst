@@ -886,10 +886,8 @@ void parseAckReceiveTimestampsLegacy(
   // chain off the previous range's start. Unlike draft-02, which anchors every
   // range on Largest Acknowledged independently. See
   // `fillFrameWithPacketReceiveTimestamps()` in QuicWriteCodec.cpp.
-  auto receivedPacketNum = frame.largestAcked;
-
   if (!firstPacketNum.has_value() ||
-      receivedPacketNum < firstPacketNum.value()) {
+      frame.largestAcked < firstPacketNum.value()) {
     return;
   }
 
@@ -899,14 +897,41 @@ void parseAckReceiveTimestampsLegacy(
 
   // Peer's connection start time is unknown, so timestamps are stored as
   // deltas relative to the previous packet's receive time. The first delta
-  // is relative to the peer's connection start; collapse it to itself via
-  // `T0 = 2*D0 - D0 = D0` so the per-delta loop body is uniform.
-  // `Tn = Tn-1 - Dn` for subsequent timestamps.
-  auto receiveTimeStamp = 2 * frame.recvdPacketsTimestampRanges[0].deltas[0];
+  // is relative to the peer's connection start; `Tn = Tn-1 - Dn` for
+  // subsequent timestamps.
+  //
+  // Packet numbers and timestamps are unsigned, so a walk below packet 0 or a
+  // delta larger than the previous timestamp would wrap them. Parsing stops
+  // there, as it does past the requested limit.
+  auto logWrap = [&](const char* what) {
+    PROTO_OOPS_LOG_BUILDER_IF(
+        conn.nodeType == QuicNodeType::Server,
+        conn.oopsLogger,
+        proto_oops::makeConnectionSpecificOopsFieldsBuilder(conn),
+        "quic_ack_handlers",
+        "protocol_violation: ACK receive timestamps wrap");
+    MVLOG_ERROR << "ACK receive timestamps " << what
+                << " would wrap; largest PN " << frame.largestAcked;
+  };
+  // the walk's packet number; empty once the walk steps below packet 0
+  Optional<PacketNum> maybeReceivedPacketNum = frame.largestAcked;
+  auto stepBack = [&](uint64_t numPackets) {
+    if (maybeReceivedPacketNum && *maybeReceivedPacketNum >= numPackets) {
+      *maybeReceivedPacketNum -= numPackets;
+    } else {
+      maybeReceivedPacketNum.reset();
+    }
+  };
+  Optional<uint64_t> maybePreviousTimeStamp;
   for (auto& timeStampRange : frame.recvdPacketsTimestampRanges) {
-    receivedPacketNum -= timeStampRange.gap;
+    stepBack(timeStampRange.gap);
 
     for (const auto& delta : timeStampRange.deltas) {
+      if (!maybeReceivedPacketNum) {
+        logWrap("packet number");
+        return;
+      }
+      const auto receivedPacketNum = *maybeReceivedPacketNum;
       if (!firstPacketNum.has_value() ||
           receivedPacketNum < firstPacketNum.value()) {
         return;
@@ -927,14 +952,20 @@ void parseAckReceiveTimestampsLegacy(
                     << " deltas  " << timeStampRange.deltas.size();
         return;
       }
-      receiveTimeStamp -= delta;
+      if (maybePreviousTimeStamp && delta > *maybePreviousTimeStamp) {
+        logWrap("delta");
+        return;
+      }
+      const uint64_t receiveTimeStamp =
+          maybePreviousTimeStamp ? *maybePreviousTimeStamp - delta : delta;
+      maybePreviousTimeStamp = receiveTimeStamp;
       packetReceiveTimeStamps[receivedPacketNum] = receiveTimeStamp;
-      receivedPacketNum = decrementPacketNum(receivedPacketNum);
+      stepBack(1);
     }
     // Extra packet-number decrement between ranges: legacy `gap` semantics
     // assume descending packet number with an implicit -1 across the range
     // boundary.
-    receivedPacketNum = decrementPacketNum(receivedPacketNum);
+    stepBack(1);
   }
 }
 
@@ -969,6 +1000,15 @@ quic::Expected<void, QuicError> parseAckReceiveTimestampsDraft02(
     }
     PacketNum currentPacketNum =
         frame.largestAcked - range.deltaLargestAcknowledged;
+    // the range's timestamps are for currentPacketNum and the packets below it
+    if (range.deltas.size() > currentPacketNum + 1) {
+      return quic::make_unexpected(QuicError(
+          TransportErrorCode::FRAME_ENCODING_ERROR,
+          fmt::format(
+              "draft-02 range of {} timestamps from packet {} passes packet 0",
+              range.deltas.size(),
+              currentPacketNum)));
+    }
     for (const auto& delta : range.deltas) {
       totalCount++;
       if (totalCount > maxRequested) {
