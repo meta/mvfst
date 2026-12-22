@@ -170,6 +170,7 @@ mvfst_cpp_library(
         "fbsource//xplat/quic/handshake:transport_parameters",
         "fbsource//xplat/quic/observer:socket_observer_container",
         "fbsource//xplat/quic/state:quic_state_machine",
+        "fbsource//xplat/quic/state:read_context",
         ":quic_batch_writer",
         ":quic_callbacks",
         ":transport_helpers",

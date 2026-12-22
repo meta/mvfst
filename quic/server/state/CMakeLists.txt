@@ -42,6 +42,7 @@ mvfst_add_library(mvfst_server_state_server
     mvfst_server_state_server_connection_id_rejector
     mvfst_state_ack_handler
     mvfst_state_quic_state_machine
+    mvfst_state_read_context
     mvfst_state_simple_frame_functions
     mvfst_state_state_functions
     mvfst_state_stream_functions

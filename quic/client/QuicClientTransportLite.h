@@ -178,7 +178,8 @@ class QuicClientTransportLite
   // From QuicTransportBase
   quic::Expected<void, QuicError> onReadData(
       const quic::SocketAddress& localAddress,
-      ReceivedUdpPacket&& udpPacket) override;
+      ReceivedUdpPacket&& udpPacket,
+      ReadContext& readContext) override;
   quic::Expected<void, QuicError> writeData() override;
   void closeTransport() override;
   void unbindConnection() override;
@@ -346,10 +347,12 @@ class QuicClientTransportLite
    *
    * @param localAddress      The local address the socket was bound to.
    * @param networkData       UDP packet (peer address is on udpPacket).
+   * @param readContext       State of the read that the packet is part of.
    */
   quic::Expected<void, QuicError> processUdpPacket(
       const quic::SocketAddress& localAddress,
-      ReceivedUdpPacket&& udpPacket);
+      ReceivedUdpPacket&& udpPacket,
+      ReadContext& readContext);
 
   /**
    * Process data within a single UDP packet.
@@ -366,10 +369,12 @@ class QuicClientTransportLite
    * @param localAddress  The address of the local socket.
    * @param udpPacket     The data received from the UDP socket along with
    *                      timings (peer address is on udpPacket).
+   * @param readContext   State of the read that the packet is part of.
    */
   quic::Expected<void, QuicError> processUdpPacketData(
       const quic::SocketAddress& localAddress,
-      ReceivedUdpPacket& udpPacket);
+      ReceivedUdpPacket& udpPacket,
+      ReadContext& readContext);
 
   [[nodiscard]] quic::Expected<void, QuicError> startCryptoHandshake();
 

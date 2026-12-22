@@ -353,7 +353,22 @@ void QuicTransportBaseLite::onNetworkData(
     const quic::SocketAddress& localAddress,
     NetworkData&& networkData) noexcept {
   [[maybe_unused]] auto self = sharedGuard();
+  // A read that starts during another on the same transport would interleave
+  // its packets and observer events with those of the other read.
+  PROTO_OOPS_LOG_BUILDER_IF(
+      currentReadContext_ != nullptr,
+      conn_->oopsLogger,
+      proto_oops::makeConnectionSpecificOopsFieldsBuilder(*conn_),
+      "mvfst_transport",
+      "invariant_violation: onNetworkData called while processing a read");
+  MVDCHECK(!currentReadContext_);
   conn_->readCount++;
+  ReadContext readContext(conn_->readCount);
+  auto* const outerReadContext = currentReadContext_;
+  currentReadContext_ = &readContext;
+  SCOPE_EXIT {
+    currentReadContext_ = outerReadContext;
+  };
   SCOPE_EXIT {
     if (!conn_->transportSettings.networkDataPerSocketRead) {
       checkForClosedStream();
@@ -380,7 +395,7 @@ void QuicTransportBaseLite::onNetworkData(
         getSocketObserverContainer(),
         SocketObserverInterface::Events::udpPacketsReceivedEvents) {
       auto builder = SocketObserverInterface::UdpPacketsReceivedEvent::Builder()
-                         .setReadCount(conn_->readCount)
+                         .setReadCount(readContext.readCount)
                          .setReceiveLoopTime(TimePoint::clock::now())
                          .setNumPacketsReceived(networkData.getPackets().size())
                          .setNumBytesReceived(networkData.getTotalData());
@@ -416,12 +431,12 @@ void QuicTransportBaseLite::onNetworkData(
       }
       if (!packet.maybeReadPosition) {
         packet.maybeReadPosition = ReceivedUdpPacket::ReadPosition{
-            .readCount = conn_->readCount, .index = numPacketsRead++};
+            .readCount = readContext.readCount, .index = numPacketsRead++};
       }
       for (const auto& pp : conn_->packetProcessors) {
         pp->onPacketRead(packet);
       }
-      auto res = onReadData(localAddress, std::move(packet));
+      auto res = onReadData(localAddress, std::move(packet), readContext);
       if (!res.has_value()) {
         MVVLOG(4) << __func__ << " " << res.error().message << " " << *this;
         exceptionCloseWhat_ = res.error().message;

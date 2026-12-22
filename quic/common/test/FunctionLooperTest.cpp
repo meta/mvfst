@@ -67,7 +67,8 @@ class MockTransportForLooperTest : public QuicTransportBaseLite {
 
   quic::Expected<void, QuicError> onReadData(
       const quic::SocketAddress& /* localAddress */,
-      ReceivedUdpPacket&& /* udpPacket */) override {
+      ReceivedUdpPacket&& /* udpPacket */,
+      ReadContext& /* readContext */) override {
     return {};
   }
 

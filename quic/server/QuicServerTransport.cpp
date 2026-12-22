@@ -160,7 +160,8 @@ void QuicServerTransport::setServerConnectionIdRejector(
 
 quic::Expected<void, QuicError> QuicServerTransport::onReadData(
     const quic::SocketAddress& localAddress,
-    ReceivedUdpPacket&& udpPacket) {
+    ReceivedUdpPacket&& udpPacket,
+    ReadContext& readContext) {
   ServerEvents::ReadData readData;
   MVCHECK(udpPacket.peerAddress.has_value());
   readData.peerAddress = *udpPacket.peerAddress;
@@ -170,7 +171,7 @@ quic::Expected<void, QuicError> QuicServerTransport::onReadData(
   uint64_t prevWritableBytes = serverConn_->writableBytesLimit
       ? *serverConn_->writableBytesLimit
       : std::numeric_limits<uint64_t>::max();
-  auto readDataResult = onServerReadData(*serverConn_, readData);
+  auto readDataResult = onServerReadData(*serverConn_, readData, readContext);
   if (readDataResult.hasError()) {
     return quic::make_unexpected(readDataResult.error());
   }

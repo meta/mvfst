@@ -177,7 +177,8 @@ class QuicServerTransport
   // From QuicTransportBase
   quic::Expected<void, QuicError> onReadData(
       const quic::SocketAddress& localAddress,
-      ReceivedUdpPacket&& udpPacket) override;
+      ReceivedUdpPacket&& udpPacket,
+      ReadContext& readContext) override;
   quic::Expected<void, QuicError> writeData() override;
   void closeTransport() override;
   void unbindConnection() override;

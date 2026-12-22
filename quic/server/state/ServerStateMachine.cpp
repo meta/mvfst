@@ -995,10 +995,11 @@ quic::Expected<void, QuicError> onConnectionMigration(
 
 quic::Expected<void, QuicError> onServerReadData(
     QuicServerConnectionState& conn,
-    ServerEvents::ReadData& readData) {
+    ServerEvents::ReadData& readData,
+    ReadContext& readContext) {
   switch (conn.state) {
     case ServerState::Open:
-      return onServerReadDataFromOpen(conn, readData);
+      return onServerReadDataFromOpen(conn, readData, readContext);
     case ServerState::Closed:
       return onServerReadDataFromClosed(conn, readData);
   }
@@ -1075,7 +1076,8 @@ static void handleCipherUnavailable(
 
 quic::Expected<void, QuicError> onServerReadDataFromOpen(
     QuicServerConnectionState& conn,
-    ServerEvents::ReadData& readData) {
+    ServerEvents::ReadData& readData,
+    [[maybe_unused]] ReadContext& readContext) {
   PROTO_OOPS_LOG_BUILDER_IF(
       conn.state != ServerState::Open,
       conn.oopsLogger,

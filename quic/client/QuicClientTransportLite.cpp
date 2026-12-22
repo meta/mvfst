@@ -126,7 +126,8 @@ QuicClientTransportLite::~QuicClientTransportLite() {
 
 quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacket(
     const quic::SocketAddress& localAddress,
-    ReceivedUdpPacket&& udpPacket) {
+    ReceivedUdpPacket&& udpPacket,
+    ReadContext& readContext) {
   MVCHECK(udpPacket.peerAddress.has_value());
   // Process the arriving UDP packet, which may have coalesced QUIC packets.
   {
@@ -179,7 +180,7 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacket(
          !udpData.empty() && processedPackets < kMaxNumCoalescedPackets;
          processedPackets++) {
       bool hadPendingScone = pendingSconeRateSignal_.has_value();
-      auto res = processUdpPacketData(localAddress, udpPacket);
+      auto res = processUdpPacketData(localAddress, udpPacket, readContext);
       if (!res.has_value()) {
         return res;
       }
@@ -225,7 +226,7 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacket(
       pendingPacket.udpPacket.peerAddress = pendingPacket.peerAddress;
 
       auto res = processUdpPacketData(
-          pendingPacket.localAddress, pendingPacket.udpPacket);
+          pendingPacket.localAddress, pendingPacket.udpPacket, readContext);
       if (!res.has_value()) {
         return res;
       }
@@ -241,7 +242,7 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacket(
       pendingPacket.udpPacket.peerAddress = pendingPacket.peerAddress;
 
       auto res = processUdpPacketData(
-          pendingPacket.localAddress, pendingPacket.udpPacket);
+          pendingPacket.localAddress, pendingPacket.udpPacket, readContext);
       if (!res.has_value()) {
         return res;
       }
@@ -253,7 +254,8 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacket(
 
 quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
     const quic::SocketAddress& localAddress,
-    ReceivedUdpPacket& udpPacket) {
+    ReceivedUdpPacket& udpPacket,
+    [[maybe_unused]] ReadContext& readContext) {
   MVCHECK(udpPacket.peerAddress.has_value());
   const auto& peerAddress = *udpPacket.peerAddress;
   auto packetSize = udpPacket.buf.chainLength();
@@ -1130,7 +1132,8 @@ quic::Expected<void, QuicError> QuicClientTransportLite::processUdpPacketData(
 
 quic::Expected<void, QuicError> QuicClientTransportLite::onReadData(
     const quic::SocketAddress& localAddress,
-    ReceivedUdpPacket&& udpPacket) {
+    ReceivedUdpPacket&& udpPacket,
+    ReadContext& readContext) {
   if (closeState_ == CloseState::CLOSED) {
     // If we are closed, then we shouldn't process new network data.
     QUIC_STATS(
@@ -1139,7 +1142,7 @@ quic::Expected<void, QuicError> QuicClientTransportLite::onReadData(
     return {};
   }
   bool waitingForFirstPacket = !hasReceivedUdpPackets(*conn_);
-  auto res = processUdpPacket(localAddress, std::move(udpPacket));
+  auto res = processUdpPacket(localAddress, std::move(udpPacket), readContext);
   if (!res.has_value()) {
     return res;
   }

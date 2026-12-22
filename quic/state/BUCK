@@ -391,6 +391,17 @@ mvfst_cpp_library(
 )
 
 mvfst_cpp_library(
+    name = "read_context",
+    headers = [
+        "ReadContext.h",
+    ],
+    exported_deps = [
+        "fbsource//xplat/quic/common:optional",
+        "fbsource//xplat/quic/observer:socket_observer_interface",
+    ],
+)
+
+mvfst_cpp_library(
     name = "quic_connection_stats",
     srcs = [],
     headers = [

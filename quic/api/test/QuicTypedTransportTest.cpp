@@ -24,6 +24,7 @@
 #include <quic/codec/Types.h>
 #include <quic/congestion_control/StaticCwndCongestionController.h>
 #include <quic/fizz/client/test/QuicClientTransportTestUtil.h>
+#include <quic/logging/oops_logger/OopsLogger.h>
 #include <quic/priority/HTTPPriorityQueue.h>
 #include <quic/priority/HTTPPriorityQueueWithBroker.h>
 #include <quic/server/test/QuicServerTransportTestUtil.h>
@@ -6801,6 +6802,63 @@ TYPED_TEST(QuicTypedTransportAfterStartTest, DatagramsNameTheirReadPosition) {
   EXPECT_EQ(0, positions[0]->index);
   EXPECT_EQ(readCount, positions[1]->readCount);
   EXPECT_EQ(1, positions[1]->index);
+
+  this->destroyTransport();
+}
+
+namespace {
+
+class RecordingOopsLogger : public proto_oops::OopsLogger {
+ public:
+  using proto_oops::OopsLogger::log;
+
+  void log(proto_oops::OopsFields fields) override {
+    logged.push_back(std::move(fields));
+  }
+
+  std::vector<proto_oops::OopsFields> logged;
+};
+
+} // namespace
+
+TYPED_TEST(QuicTypedTransportAfterStartTest, NestedReadIsInvariantViolation) {
+  const auto streamId = this->getNextPeerBidirectionalStreamId();
+  auto pkt1 =
+      this->buildPeerPacketWithStreamData(streamId, buildRandomInputData(10));
+  auto pkt2 = this->buildPeerPacketWithStreamDataAt(
+      streamId, buildRandomInputData(10), 10 /* offset */, false /* eof */);
+
+  // a packet processor delivers pkt2 while the transport reads pkt1
+  auto mockPacketProcessor = std::make_unique<NiceMock<MockPacketProcessor>>();
+  auto rawPacketProcessor = mockPacketProcessor.get();
+  this->getNonConstConn().packetProcessors.push_back(
+      std::move(mockPacketProcessor));
+  ON_CALL(*rawPacketProcessor, onPacketRead(_)).WillByDefault([&](auto&&) {
+    if (pkt2) {
+      this->deliverPacket(
+          std::move(pkt2),
+          TimePoint::clock::now(),
+          0 /* tosValue */,
+          false /* loopForWrites */);
+    }
+  });
+
+#if !defined(NDEBUG) && !defined(_WIN32) && !defined(__APPLE__) && \
+    !defined(__ANDROID__)
+  // MVDCHECK aborts only on Linux debug builds; Android, Apple and Windows
+  // builds compile it out
+  EXPECT_DEATH(this->deliverPacket(std::move(pkt1)), "currentReadContext_");
+#else
+  // elsewhere the nested read is soft-reported
+  RecordingOopsLogger oopsLogger;
+  this->getNonConstConn().oopsLogger = &oopsLogger;
+  this->deliverPacket(std::move(pkt1));
+  this->getNonConstConn().oopsLogger = nullptr;
+  ASSERT_THAT(oopsLogger.logged, SizeIs(1));
+  EXPECT_THAT(
+      oopsLogger.logged.front().errorMessage,
+      HasSubstr("onNetworkData called while processing a read"));
+#endif
 
   this->destroyTransport();
 }

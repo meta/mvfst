@@ -55,6 +55,7 @@ mvfst_cpp_library(
         "fbsource//xplat/quic/server/handshake:server_handshake",
         "fbsource//xplat/quic/state:ack_handler",
         "fbsource//xplat/quic/state:quic_state_machine",
+        "fbsource//xplat/quic/state:read_context",
         "fbsource//xplat/quic/state:simple_frame_functions",
         "fbsource//xplat/quic/state:state_functions",
         "fbsource//xplat/quic/state:stream_functions",

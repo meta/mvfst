@@ -110,6 +110,7 @@ mvfst_add_library(mvfst_api_transport_lite
     mvfst_handshake_transport_parameters
     mvfst_observer_socket_observer_container
     mvfst_state_quic_state_machine
+    mvfst_state_read_context
     fizz::fizz
     Folly::folly_io_async_delayed_destruction
     Folly::folly_maybe_managed_ptr

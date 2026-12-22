@@ -285,7 +285,8 @@ class TestQuicTransport
 
   quic::Expected<void, QuicError> onReadData(
       const quic::SocketAddress&,
-      ReceivedUdpPacket&& udpPacket) override {
+      ReceivedUdpPacket&& udpPacket,
+      ReadContext& /* readContext */) override {
     if (udpPacket.buf.empty()) {
       return {};
     }

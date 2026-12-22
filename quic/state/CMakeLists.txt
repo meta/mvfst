@@ -237,6 +237,12 @@ mvfst_add_library(mvfst_state_received_packet_observer_functions
     mvfst_state_quic_state_machine
 )
 
+mvfst_add_library(mvfst_state_read_context
+  EXPORTED_DEPS
+    mvfst_common_optional
+    mvfst_observer_socket_observer_interface
+)
+
 mvfst_add_library(mvfst_state_quic_connection_stats
   EXPORTED_DEPS
     mvfst_config

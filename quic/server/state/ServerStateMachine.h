@@ -24,6 +24,7 @@
 #include <quic/state/AckHandlers.h>
 #include <quic/state/QuicStateFunctions.h>
 #include <quic/state/QuicStreamFunctions.h>
+#include <quic/state/ReadContext.h>
 #include <quic/state/SimpleFrameFunctions.h>
 #include <quic/state/StateData.h>
 
@@ -193,11 +194,13 @@ void ServerInvalidStateHandler(QuicServerConnectionState& state);
 
 [[nodiscard]] quic::Expected<void, QuicError> onServerReadData(
     QuicServerConnectionState& conn,
-    ServerEvents::ReadData& readData);
+    ServerEvents::ReadData& readData,
+    ReadContext& readContext);
 
 [[nodiscard]] quic::Expected<void, QuicError> onServerReadDataFromOpen(
     QuicServerConnectionState& conn,
-    ServerEvents::ReadData& readData);
+    ServerEvents::ReadData& readData,
+    ReadContext& readContext);
 
 [[nodiscard]] quic::Expected<void, QuicError> onServerReadDataFromClosed(
     QuicServerConnectionState& conn,

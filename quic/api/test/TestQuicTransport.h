@@ -78,7 +78,8 @@ class TestQuicTransport
 
   quic::Expected<void, QuicError> onReadData(
       const quic::SocketAddress& /* localAddress */,
-      ReceivedUdpPacket&& /* udpPacket */) noexcept override {
+      ReceivedUdpPacket&& /* udpPacket */,
+      ReadContext& /* readContext */) noexcept override {
     return {};
   }
 

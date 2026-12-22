@@ -13,6 +13,7 @@
 #include <quic/common/FunctionRef.h>
 #include <quic/common/events/QuicEventBase.h>
 #include <quic/common/events/QuicTimer.h>
+#include <quic/state/ReadContext.h>
 
 #include <folly/io/async/DelayedDestruction.h>
 
@@ -84,10 +85,13 @@ class QuicTransportBaseLite : virtual public QuicSocketLite,
    * Invoked when a new packet is read from the network.
    * The sub-class may throw an exception if there was an error in processing
    * the packet in which case the connection will be closed.
+   *
+   * readContext is the state of the read that the packet is part of.
    */
   virtual quic::Expected<void, QuicError> onReadData(
       const quic::SocketAddress& localAddress,
-      ReceivedUdpPacket&& udpPacket) = 0;
+      ReceivedUdpPacket&& udpPacket,
+      ReadContext& readContext) = 0;
 
   void close(Optional<QuicError> error) override;
 
@@ -1026,6 +1030,9 @@ class QuicTransportBaseLite : virtual public QuicSocketLite,
 
   bool transportReadyNotified_{false};
   bool writeCipherAvailableNotified_{false};
+
+  // Context of the read that onNetworkData() is processing, if any.
+  ReadContext* currentReadContext_{nullptr};
 
   struct ReadCallbackData {
     ReadCallback* readCb;
