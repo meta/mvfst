@@ -172,7 +172,7 @@ mvfst_cpp_library(
                 "ovr_config//runtime/constraints:android-host-test": _CONSTANTS_SERVER_HEADERS,
             }),
         }),
-        "fbsource//tools/build_defs/config/apps/shared:constraint-value-quic-typealiases-mobile": _CONSTANTS_TYPEALIASES_MOBILE_HEADERS,
+        "fbsource//tools/build_defs/config/apps/shared:constraint-quic-typealiases[mobile]": _CONSTANTS_TYPEALIASES_MOBILE_HEADERS,
     }),
     deps = [
         "fbsource//xplat/folly/lang:assume",
@@ -194,7 +194,7 @@ mvfst_cpp_library(
                 "ovr_config//runtime/constraints:android-host-test": _CONSTANTS_SERVER_DEPS,
             }),
         }),
-        "fbsource//tools/build_defs/config/apps/shared:constraint-value-quic-typealiases-mobile": _CONSTANTS_TYPEALIASES_MOBILE_DEPS,
+        "fbsource//tools/build_defs/config/apps/shared:constraint-quic-typealiases[mobile]": _CONSTANTS_TYPEALIASES_MOBILE_DEPS,
     }),
 )
 
