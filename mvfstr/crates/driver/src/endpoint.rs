@@ -517,7 +517,10 @@ impl<A: QuicApplication, B: Backend> EndpointHandle<A, B> {
 
     /// Replaces what decides whether the driver's endpoint turns a new connection away, as
     /// [`Endpoint::set_new_connection_gate`] describes; the next connection attempt is checked
-    /// with it. Does nothing once the driver has stopped.
+    /// with it. An attempt kept for a later turn is not asked about again, nor is the rest of its
+    /// ClientHello. In a group from [`Steering::new`], an attempt can be asked about on each worker
+    /// it reaches: the worker that receives an Initial asks before it hands the Initial over, and
+    /// the worker it goes to asks again. Does nothing once the driver has stopped.
     pub fn set_new_connection_gate(&self, gate: Option<Box<dyn NewConnectionGate>>) {
         if let Some(core) = self.core.upgrade() {
             core.set_new_connection_gate(gate);

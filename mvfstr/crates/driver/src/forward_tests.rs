@@ -14,6 +14,7 @@ use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use mvfstr_io::Backend;
@@ -27,6 +28,7 @@ use mvfstr_proto::EndpointConfig;
 use mvfstr_proto::InlineSealer;
 use mvfstr_proto::Inputs;
 use mvfstr_proto::MvfstV2Fields;
+use mvfstr_proto::NewConnectionGate;
 use mvfstr_proto::PacketDrop;
 use mvfstr_proto::Random;
 use mvfstr_proto::RxMeta;
@@ -526,6 +528,46 @@ fn a_forwarded_initial_waits_for_a_connection_attempt_and_counts_once_as_a_clien
         initials,
         [1, 0],
         "only worker 0, whose socket received it, counts the client Initial"
+    );
+}
+
+/// A new connection gate that lets every client in and notes whom it is asked about.
+struct Noting(Arc<Mutex<Vec<SocketAddr>>>);
+
+impl NewConnectionGate for Noting {
+    fn rejects(&self, client: SocketAddr) -> bool {
+        self.0
+            .lock()
+            .expect("no test thread panicked holding it")
+            .push(client);
+        false
+    }
+}
+
+#[test]
+fn a_forwarded_initial_is_asked_about_once_on_the_worker_it_waits_on() {
+    let group = Group::new(2, |_| Limits::default());
+    let asked = Arc::default();
+    for index in 0..2 {
+        group
+            .worker(index)
+            .set_new_connection_gate(Some(Box::new(Noting(Arc::clone(&asked)))));
+    }
+    // A client chose an ID of this host that names worker 1, and its Initial reached worker 0.
+    let initial = forged_initial_to(200, naming(1));
+    let from = initial.src;
+    group.lab.net.inject(addr(0), initial);
+    group.lab.settle();
+    assert_eq!(group.worker(1).stats().forwarded_in, 1);
+    assert_eq!(
+        accepted_after(&group, 1, 0),
+        [from],
+        "worker 1 takes the attempt up after it waited there"
+    );
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [from],
+        "worker 1 asks once, as the Initial joins its queue, and worker 0 not at all"
     );
 }
 

@@ -4389,10 +4389,11 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
     }
 
     /// Routes a datagram another worker forwarded, at `now`. One for another connection of this
-    /// worker is delivered to it, and an Initial waits for a turn's connection attempt as any
-    /// other does. 0-RTT for a connection of this worker that does not exist yet is offered to the
-    /// endpoint's buffer, as mvfst buffers it on the worker it was forwarded to. One for a third
-    /// worker is dropped, never forwarded again.
+    /// worker is delivered to it, and an Initial waits for a turn's connection attempt as a kept
+    /// one does, so the new connection gate is asked about it only here. 0-RTT for a connection of
+    /// this worker that does not exist yet is offered to the endpoint's buffer, as mvfst buffers
+    /// it on the worker it was forwarded to. One for a third worker is dropped, never forwarded
+    /// again.
     fn route_forwarded(
         &self,
         now: Instant,
@@ -4408,10 +4409,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             Route::Existing(key) => {
                 self.deliver_one(key, now, &waiting.meta, &mut waiting.datagram)
             }
-            Route::Accept(_) => {
+            Route::Accept(incoming) => {
                 waiting.entered = now;
                 waiting.forwarded = false;
-                self.queue_waiting(waiting);
+                if self.queue_waiting(waiting) {
+                    self.endpoint.borrow_mut().hold_admitted(&incoming);
+                }
             }
             Route::Stateless(reply) => replies.push(reply),
             Route::Drop(RxDropReason::UnknownConnection) => {
@@ -4445,9 +4448,9 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
 
     /// Takes the Initials kept from earlier turns, oldest first, while this turn's connection
     /// attempts last, at `reading` if the receive phase took one since its last unit of work. Each
-    /// is routed again: one may now belong to a connection an earlier one created, as the second
-    /// datagram of a client's first flight does. A stop before an accept keeps the attempt for the
-    /// next receive phase.
+    /// is routed again, which ends the hold on its attempt: one may now belong to a connection an
+    /// earlier one created, as the second datagram of a client's first flight does. A stop before
+    /// an accept keeps the attempt for the next receive phase.
     fn serve_waiting(
         &self,
         server: &Server<B>,
@@ -4475,11 +4478,12 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
             let mut peaks = self.waiting_peaks.get();
             peaks.longest = peaks.longest.max(waited);
             self.waiting_peaks.set(peaks);
-            // Routed again, so that its Initial is not counted twice.
+            // Routed again, so that its Initial is not counted twice, nor asked about again if
+            // the gate let its attempt in.
             let route =
                 self.endpoint
                     .borrow_mut()
-                    .route_again(now, &waiting.meta, &waiting.datagram);
+                    .route_kept(now, &waiting.meta, &waiting.datagram);
             match route {
                 Route::Existing(key) => {
                     self.deliver_one(key, now, &waiting.meta, &mut waiting.datagram);
@@ -4513,32 +4517,33 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
 
     /// Keeps for a later turn, waiting from `now`, an Initial that came after this turn's
     /// connection attempts ran out, or drops it when it does not fit the bytes left for waiting
-    /// Initials; its client sends it again.
-    fn keep_waiting(&self, now: Instant, meta: &RxMeta, datagram: &[u8]) {
+    /// Initials; its client sends it again. Returns whether it kept the Initial.
+    fn keep_waiting(&self, now: Instant, meta: &RxMeta, datagram: &[u8]) -> bool {
         let bound = self.limits.waiting_initial_bytes;
         if !self.sched.borrow().waiting.fits(datagram.len(), bound) {
             self.dropped_initials.set(self.dropped_initials.get() + 1);
-            return;
+            return false;
         }
         self.queue_waiting(Waiting {
             meta: *meta,
             datagram: datagram.to_vec(),
             entered: now,
             forwarded: false,
-        });
+        })
     }
 
     /// Queues `waiting` to be routed again in a later turn, or drops it when it does not fit the
-    /// bytes left for waiting Initials.
-    fn queue_waiting(&self, waiting: Waiting) {
+    /// bytes left for waiting Initials. Returns whether it queued the datagram.
+    fn queue_waiting(&self, waiting: Waiting) -> bool {
         let bound = self.limits.waiting_initial_bytes;
         let mut sched = self.sched.borrow_mut();
         if !sched.waiting.fits(waiting.datagram.len(), bound) {
             self.dropped_initials.set(self.dropped_initials.get() + 1);
-            return;
+            return false;
         }
         sched.waiting.push_back(waiting);
         self.raise_waiting_peaks(&sched.waiting);
+        true
     }
 
     /// Raises the byte and datagram peaks to what `waiting`, the queue just pushed to, holds.
@@ -4602,7 +4607,10 @@ impl<A: QuicApplication, B: Backend> Core<A, B> {
                             incoming = Some(new);
                             break 'buffers;
                         }
-                        self.keep_waiting(now, meta, datagram);
+                        // The gate let the attempt in, so it is not asked again while it waits.
+                        if self.keep_waiting(now, meta, datagram) {
+                            endpoint.hold_admitted(&new);
+                        }
                     }
                     Route::Stateless(reply) => replies.push(reply),
                     Route::Drop(RxDropReason::UnknownConnection) => {

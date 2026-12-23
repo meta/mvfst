@@ -39,6 +39,7 @@
 //! hops each ID it issued to the worker the ID names before it checks the host.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::marker::PhantomData;
 use std::net::IpAddr;
@@ -189,6 +190,9 @@ pub enum RxDropReason {
     /// A short-header packet for an unknown connection ID of this worker and process, too small
     /// for a stateless reset or with a zero-length connection ID.
     NotFound,
+    /// A client Initial that the new connection gate decided to drop, as [`GateDecision::Drop`]
+    /// describes.
+    GateDropped,
 }
 
 /// The source ports a server does not accept connections from or move connections to: every port
@@ -424,8 +428,8 @@ impl EndpointCounters {
                 RxDropReason::UnsupportedVersion => &mut self.unsupported_version,
                 RxDropReason::NotListening => &mut self.not_listening,
                 RxDropReason::RateLimited => &mut self.replies_rate_limited,
-                // SrcPortDrops counts these.
-                RxDropReason::InvalidSrcPort => return,
+                // SrcPortDrops counts the first; a gate counts the Initials it drops.
+                RxDropReason::InvalidSrcPort | RxDropReason::GateDropped => return,
                 // The route miss counts these as it classifies the connection ID.
                 RxDropReason::UnknownCidVersion
                 | RxDropReason::WrongHost
@@ -544,6 +548,30 @@ impl SrcPortState {
 pub trait NewConnectionGate: Send {
     /// Returns whether to refuse a new connection from `client`.
     fn rejects(&self, client: SocketAddr) -> bool;
+
+    /// Decides about a new connection from `client`. By default it rejects a client that
+    /// [`rejects`](Self::rejects) refuses and admits the rest; a gate that drops some Initials
+    /// without an answer overrides it.
+    fn decide(&self, client: SocketAddr) -> GateDecision {
+        if self.rejects(client) {
+            GateDecision::Reject
+        } else {
+            GateDecision::Admit
+        }
+    }
+}
+
+/// What a [`NewConnectionGate`] decides about a new connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateDecision {
+    /// The connection attempt goes on.
+    Admit,
+    /// The server answers the client's Initial with Version Negotiation that lists only
+    /// [`MVFST_INVALID`].
+    Reject,
+    /// The server drops the client's Initial without an answer, as an mvfst server does when its
+    /// callback throws. The endpoint does not count the drop.
+    Drop,
 }
 
 /// Says whether a connection ID routes elsewhere than this endpoint, such as on a predecessor
@@ -809,8 +837,12 @@ pub struct Endpoint<P: Prioritizer = MvfstOrder> {
     /// The same list and the drop count, shared with the server connections, which check the list
     /// when their peer moves.
     shared_src_ports: Arc<SrcPortState>,
-    /// What decides whether to turn a new connection away, asked about each client Initial.
+    /// What decides whether to turn a new connection away, asked about each client Initial that
+    /// would start a connection.
     gate: Option<Box<dyn NewConnectionGate>>,
+    /// The connection attempts the gate let in that wait for a later accept, by client address
+    /// and first Destination Connection ID ([`hold_admitted`](Self::hold_admitted)).
+    held: HashSet<(SocketAddr, ConnectionId)>,
     /// What else routes connection IDs, asked about each new local ID and each miss it would
     /// otherwise reset, drop or accept.
     chain: Option<Box<dyn CidChain>>,
@@ -1078,6 +1110,7 @@ impl<P: Prioritizer> Endpoint<P> {
             src_ports: None,
             shared_src_ports: Arc::default(),
             gate: None,
+            held: HashSet::new(),
             chain: None,
             linked: false,
             health_checks_off: false,
@@ -1094,12 +1127,13 @@ impl<P: Prioritizer> Endpoint<P> {
     /// packet. A server routes a datagram led by a SCONE packet (draft-ietf-scone-protocol) by
     /// the version 1 long header type bits of its first byte, without reading its rate signal,
     /// and never negotiates a version for it. The only answer one gets is the new connection
-    /// gate's: as for any client Initial, a SCONE packet with an Initial's type bits from a client
-    /// the gate refuses is answered with Version Negotiation that lists only [`MVFST_INVALID`].
+    /// gate's: as for a client Initial that would start a connection, a SCONE packet with an
+    /// Initial's type bits from a client the gate rejects is answered with Version Negotiation
+    /// that lists only [`MVFST_INVALID`].
     pub fn route(&mut self, now: Instant, meta: &RxMeta, datagram: &[u8]) -> Route {
         let header = Header::parse(datagram, self.config.local_cid_len());
-        // A short header has no version. mvfst asks the gate about long headers only, so a 1-RTT
-        // packet for a known connection pays nothing for it.
+        // A short header has no version. A long header for a known connection may be a client
+        // Initial to count, so only a 1-RTT packet for one routes here.
         if let Ok(Header::Protected(h)) = &header
             && h.version().is_none()
             && let Some(key) = self.routed(h.dcid())
@@ -1122,8 +1156,10 @@ impl<P: Prioritizer> Endpoint<P> {
         key
     }
 
-    /// Routes a datagram a second time, such as an Initial kept for a later turn, without
-    /// counting it as a client Initial again.
+    /// Routes a datagram a second time, such as an Initial forwarded from another worker, without
+    /// counting it as a client Initial again. An Initial kept for a later turn whose attempt
+    /// [`hold_admitted`](Self::hold_admitted) holds goes through [`route_kept`](Self::route_kept)
+    /// instead, which ends the hold.
     pub fn route_again(&mut self, now: Instant, meta: &RxMeta, datagram: &[u8]) -> Route {
         let header = Header::parse(datagram, self.config.local_cid_len());
         if let Ok(Header::Protected(h)) = &header
@@ -1133,6 +1169,33 @@ impl<P: Prioritizer> Endpoint<P> {
             return Route::Existing(key);
         }
         self.route_rest(now, meta, datagram, header, false)
+    }
+
+    /// Holds the connection attempt of `incoming`, which the new connection gate let in, while
+    /// the caller keeps its Initial for a later turn, until [`route_kept`](Self::route_kept)
+    /// routes that Initial again. Meanwhile the gate is not asked about an Initial from the same
+    /// client address to the same Destination Connection ID, such as the rest of its ClientHello,
+    /// which mvfst routes to the transport that the first Initial made. Without a gate it holds
+    /// nothing.
+    pub fn hold_admitted(&mut self, incoming: &Incoming) {
+        if self.gate.is_some() {
+            self.held.insert((incoming.meta.src, incoming.dcid));
+        }
+    }
+
+    /// Routes an Initial kept for a later turn again, as [`route_again`](Self::route_again)
+    /// does, and ends the hold that [`hold_admitted`](Self::hold_admitted) put on its connection
+    /// attempt: the gate is not asked about the attempt again until then. A caller that holds
+    /// attempts routes each Initial it keeps this way, so that no hold outlasts the Initials kept.
+    pub fn route_kept(&mut self, now: Instant, meta: &RxMeta, datagram: &[u8]) -> Route {
+        let route = self.route_again(now, meta, datagram);
+        if !self.held.is_empty()
+            && let Ok(header) = Header::parse(datagram, self.config.local_cid_len())
+            && let Ok(dcid) = ConnectionId::new(header.dcid())
+        {
+            self.held.remove(&(meta.src, dcid));
+        }
+        route
     }
 
     /// Keeps a 0-RTT datagram for a connection ID the server does not know yet, which
@@ -1224,11 +1287,6 @@ impl<P: Prioritizer> Endpoint<P> {
             {
                 return Route::Drop(drop);
             }
-            // mvfst asks about each client Initial before it routes one, so the rest of a
-            // ClientHello that arrives once the gate turns clients away is refused too.
-            if let Some(refusal) = self.gate_initial(meta, datagram, header) {
-                return refusal;
-            }
             return Route::Existing(key);
         }
         // A stateless reset need not parse with our ID length; the connection confirms it.
@@ -1258,11 +1316,7 @@ impl<P: Prioritizer> Endpoint<P> {
                     return Route::Drop(RxDropReason::NotListening);
                 };
                 let version = h.version().unwrap_or(Version::NEGOTIATION);
-                let takes = server.versions().contains(&version);
-                if let Some(refusal) = self.gate_initial(meta, datagram, &header) {
-                    return refusal;
-                }
-                if !takes {
+                if !server.versions().contains(&version) {
                     return self.negotiate(now, meta, datagram.len(), h.dcid(), h.scid());
                 }
                 // A server drops an Initial in a datagram under 1,200 bytes, as RFC 9000 requires.
@@ -1284,6 +1338,9 @@ impl<P: Prioritizer> Endpoint<P> {
                 if let Some(member) = self.chain_owner(h.dcid()) {
                     return Route::Predecessor(member);
                 }
+                if let Some(answer) = self.ask_gate(meta, h.dcid(), h.scid()) {
+                    return answer;
+                }
                 // Only the token's place is recorded here: the driver checks it once, at its accept
                 // point, where it has the Unix time.
                 let token = h.token();
@@ -1301,9 +1358,6 @@ impl<P: Prioritizer> Endpoint<P> {
                 })
             }
             Header::UnsupportedVersion(h) => {
-                if let Some(refusal) = self.gate_initial(meta, datagram, &header) {
-                    return refusal;
-                }
                 self.negotiate(now, meta, datagram.len(), h.dcid(), h.scid())
             }
             Header::Scone(h) if self.server.is_some() => self.scone_miss(meta, datagram, h),
@@ -1362,10 +1416,10 @@ impl<P: Prioritizer> Endpoint<P> {
     /// Routes, on a server, a SCONE packet (draft-ietf-scone-protocol) that leads `datagram` and
     /// whose connection ID routes to no connection. No version is negotiated for it. Only the new
     /// connection gate answers one, if it has an Initial's type bits and comes from a client the
-    /// gate refuses, as for any client Initial. As mvfst's server does, it fails the long header
-    /// parse with a connection ID over 20 bytes, and otherwise routes as a version 1 packet with
-    /// its type bits would, except that one with an Initial's bits starts no connection, whatever
-    /// follows it.
+    /// gate rejects, as for a client Initial that would start a connection. As mvfst's server
+    /// does, it fails the long header parse with a connection ID over 20 bytes, and otherwise
+    /// routes as a version 1 packet with its type bits would, except that one with an Initial's
+    /// bits starts no connection, whatever follows it.
     fn scone_miss(&mut self, meta: &RxMeta, datagram: &[u8], h: SconeHeader<'_>) -> Route {
         if h.dcid().len() > ConnectionId::MAX_LEN || h.scid().len() > ConnectionId::MAX_LEN {
             return Route::Drop(RxDropReason::Malformed);
@@ -1373,13 +1427,16 @@ impl<P: Prioritizer> Endpoint<P> {
         // Version 1's type bits: Initial, 0-RTT, then Handshake and Retry.
         match datagram[0] & 0x30 {
             0x00 => {
-                if let Some(refusal) = self.ask_gate(meta, datagram.len(), h.dcid(), h.scid()) {
-                    return refusal;
-                }
                 if datagram.len() < usize::from(MIN_DATAGRAM) {
                     return Route::Drop(RxDropReason::ShortInitial);
                 }
-                self.client_chosen_miss(h.dcid())
+                let route = self.client_chosen_miss(h.dcid());
+                // The gate is asked only where a version 1 Initial would start a connection: with
+                // a Destination Connection ID of 8 bytes or more that routes nowhere else.
+                if matches!(route, Route::Drop(_)) && h.dcid().len() >= 8 {
+                    return self.ask_gate(meta, h.dcid(), h.scid()).unwrap_or(route);
+                }
+                route
             }
             0x10 => self.client_chosen_miss(h.dcid()),
             _ => self.long_miss(h.dcid()),
@@ -1552,51 +1609,38 @@ impl<P: Prioritizer> Endpoint<P> {
         }
     }
 
-    /// Turns away a client Initial from a client the new connection gate refuses, as mvfst servers
-    /// do when told to reject new connections. mvfst takes a long header with version 1's Initial
-    /// type bits as a client Initial in any version but Version Negotiation's, and asks about each
-    /// before it routes it, whether or not it is for a connection the server knows. Returns `None`
-    /// to let the packet through.
-    #[inline]
-    fn gate_initial(
-        &mut self,
-        meta: &RxMeta,
-        datagram: &[u8],
-        header: &Header<'_>,
-    ) -> Option<Route> {
-        let (dcid, scid) = match header {
-            Header::Protected(h) if h.ty() == PacketType::Initial => (h.dcid(), h.scid()),
-            Header::UnsupportedVersion(h)
-                if datagram.first().is_some_and(|first| first & 0x30 == 0) =>
-            {
-                (h.dcid(), h.scid())
-            }
-            Header::Scone(h) if datagram.first().is_some_and(|first| first & 0x30 == 0) => {
-                (h.dcid(), h.scid())
-            }
-            _ => return None,
-        };
-        self.ask_gate(meta, datagram.len(), dcid, scid)
-    }
-
-    /// Asks the new connection gate about a client Initial, and answers one from a client it
-    /// refuses with Version Negotiation that lists only [`MVFST_INVALID`]. As mvfst servers do, it
-    /// answers every one, without the stateless reply rate limit: the answer is smaller than the
-    /// Initial, so it cannot amplify, and a client left unanswered would keep trying. Returns
-    /// `None` to let the Initial through: one in a datagram under 1,200 bytes, which starts no
-    /// connection, is not checked.
-    fn ask_gate(&mut self, meta: &RxMeta, len: usize, dcid: &[u8], scid: &[u8]) -> Option<Route> {
+    /// Asks the new connection gate about a client Initial that would start a connection, and
+    /// answers one from a client it rejects with Version Negotiation that lists only
+    /// [`MVFST_INVALID`]. As mvfst servers do, it answers every one, without the stateless reply
+    /// rate limit: the answer is smaller than the Initial, so it cannot amplify, and a client left
+    /// unanswered would keep trying. Returns `None` to let the Initial through, which it does
+    /// unasked for an Initial of an attempt the gate already let in
+    /// ([`hold_admitted`](Self::hold_admitted)).
+    fn ask_gate(&mut self, meta: &RxMeta, dcid: &[u8], scid: &[u8]) -> Option<Route> {
         let gate = self.gate.as_ref()?;
-        if len < usize::from(MIN_DATAGRAM) || !gate.rejects(meta.src) {
+        if self.is_held(meta.src, dcid) {
             return None;
         }
-        bump(&mut self.counters.gate_refusals);
-        Some(
-            match version_negotiation(meta, dcid, scid, &[MVFST_INVALID]) {
-                Some(reply) => Route::Stateless(reply),
-                None => Route::Drop(RxDropReason::Malformed),
-            },
-        )
+        match gate.decide(meta.src) {
+            GateDecision::Admit => None,
+            GateDecision::Drop => Some(Route::Drop(RxDropReason::GateDropped)),
+            GateDecision::Reject => {
+                bump(&mut self.counters.gate_refusals);
+                Some(
+                    match version_negotiation(meta, dcid, scid, &[MVFST_INVALID]) {
+                        Some(reply) => Route::Stateless(reply),
+                        None => Route::Drop(RxDropReason::Malformed),
+                    },
+                )
+            }
+        }
+    }
+
+    /// Returns whether [`hold_admitted`](Self::hold_admitted) holds the attempt of `client` to
+    /// `dcid`.
+    fn is_held(&self, client: SocketAddr, dcid: &[u8]) -> bool {
+        !self.held.is_empty()
+            && ConnectionId::new(dcid).is_ok_and(|dcid| self.held.contains(&(client, dcid)))
     }
 
     /// Answers a long-header packet of a version this server does not accept with Version
@@ -1681,12 +1725,15 @@ impl<P: Prioritizer> Endpoint<P> {
     }
 
     /// Replaces what decides whether the server turns a new connection away; `None`, the default,
-    /// turns none away. As mvfst servers do, it is asked about each client Initial in a datagram of
-    /// 1,200 bytes or more, also one for a connection the endpoint knows, such as the rest of a
-    /// ClientHello, and a client it refuses hears Version Negotiation that lists only
-    /// [`MVFST_INVALID`]. A packet of any other type is never asked about. It is meant for an
-    /// endpoint that only serves: on one that also connects, the Initials of the servers it
-    /// connects to would be asked about too.
+    /// turns none away. As with mvfst servers, it is asked only about a client Initial that would
+    /// start a connection: one of a version the server takes, in a datagram of 1,200 bytes or
+    /// more, with a Destination Connection ID of 8 to 20 bytes, that routes to no connection,
+    /// other worker or chain member, and not of an attempt it let in that waits for a later
+    /// accept ([`hold_admitted`](Self::hold_admitted)). So the rest of a ClientHello reaches its
+    /// connection, and a version the server does not take gets the usual Version Negotiation.
+    /// It is asked in the same way about a SCONE packet with an Initial's type bits, as
+    /// [`route`](Self::route) describes. An Initial the gate rejects is answered with Version
+    /// Negotiation that lists only [`MVFST_INVALID`].
     pub fn set_new_connection_gate(&mut self, gate: Option<Box<dyn NewConnectionGate>>) {
         self.gate = gate;
     }
@@ -4953,7 +5000,12 @@ mod tests {
     /// Returns a server endpoint whose gate refuses every client if `refuse` holds, and the
     /// clients the gate is asked about.
     fn gated(setup: &Setup, refuse: bool) -> (Endpoint, Arc<Mutex<Vec<SocketAddr>>>) {
-        let mut endpoint = server(setup);
+        with_gate(server(setup), refuse)
+    }
+
+    /// Returns `endpoint` with a gate that refuses every client if `refuse` holds, and the clients
+    /// the gate is asked about.
+    fn with_gate(mut endpoint: Endpoint, refuse: bool) -> (Endpoint, Arc<Mutex<Vec<SocketAddr>>>) {
         let asked = Arc::default();
         endpoint.set_new_connection_gate(Some(Box::new(Gate {
             refuse,
@@ -5022,12 +5074,117 @@ mod tests {
     }
 
     #[test]
+    fn a_held_attempt_and_the_rest_of_its_client_hello_go_on_unasked_once_the_gate_rejects() {
+        let now = test_epoch();
+        let (mut endpoint, admitted) = gated(&Setup::default(), false);
+        let first = initial(1200, 8);
+        let kept = incoming(endpoint.route(now, &meta(now), &first));
+        endpoint.hold_admitted(&kept);
+        assert_eq!(*admitted.lock().unwrap(), [client_addr()]);
+        let asked = Arc::default();
+        endpoint.set_new_connection_gate(Some(Box::new(Gate {
+            refuse: true,
+            asked: Arc::clone(&asked),
+        })));
+        // The rest of its ClientHello: another Initial from the same address to the same ID.
+        incoming(endpoint.route(now, &meta(now), &initial(1252, 8)));
+        let scone = scone_padded(0x10, &[1; 8], &[2; 8], 1200);
+        let route = endpoint.route(now, &meta(now), &scone);
+        assert!(
+            matches!(route, Route::Drop(RxDropReason::UnknownConnection)),
+            "{route:?}"
+        );
+        assert!(asked.lock().unwrap().is_empty());
+        // The same ID from another address starts another attempt, which the gate is asked about.
+        let elsewhere = RxMeta {
+            src: SocketAddr::new(client_addr().ip(), 50_001),
+            ..meta(now)
+        };
+        let refusal = reply(endpoint.route(now, &elsewhere, &first));
+        assert_eq!(negotiated(&refusal), [MVFST_INVALID]);
+        assert_eq!(*asked.lock().unwrap(), [elsewhere.src]);
+        // The kept Initial is routed again unasked, which ends the hold.
+        incoming(endpoint.route_kept(now, &meta(now), &first));
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        let refusal = reply(endpoint.route(now, &meta(now), &first));
+        assert_eq!(negotiated(&refusal), [MVFST_INVALID]);
+        assert_eq!(*asked.lock().unwrap(), [elsewhere.src, client_addr()]);
+    }
+
+    /// A new connection gate that drops every Initial it is asked about, as an mvfst server does
+    /// when its callback throws.
+    struct DropsAll;
+
+    impl NewConnectionGate for DropsAll {
+        fn rejects(&self, _client: SocketAddr) -> bool {
+            true
+        }
+
+        fn decide(&self, _client: SocketAddr) -> GateDecision {
+            GateDecision::Drop
+        }
+    }
+
+    #[test]
+    fn an_initial_the_gate_drops_gets_no_answer_and_counts_no_refusal() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let mut endpoint = server(&setup);
+        endpoint.set_new_connection_gate(Some(Box::new(DropsAll)));
+        let (_, datagram) = client(&setup, now);
+        let route = endpoint.route(now, &meta(now), &datagram);
+        assert!(
+            matches!(route, Route::Drop(RxDropReason::GateDropped)),
+            "{route:?}"
+        );
+        let counters = endpoint.take_counters();
+        assert_eq!(
+            (counters.gate_refusals, counters.version_negotiations),
+            (0, 0)
+        );
+    }
+
+    #[test]
     fn an_initial_too_short_to_start_a_connection_is_dropped_before_the_gate_is_asked() {
         let now = test_epoch();
         let (mut endpoint, asked) = gated(&Setup::default(), true);
         let route = endpoint.route(now, &meta(now), &initial(1199, 8));
         assert!(
             matches!(route, Route::Drop(RxDropReason::ShortInitial)),
+            "{route:?}"
+        );
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_initial_whose_destination_connection_id_is_not_8_to_20_bytes_is_dropped_unasked() {
+        let now = test_epoch();
+        let (mut endpoint, asked) = gated(&Setup::default(), true);
+        for len in [0, 7, 21] {
+            let route = endpoint.route(now, &meta(now), &initial(1200, len));
+            assert!(
+                matches!(route, Route::Drop(RxDropReason::Malformed)),
+                "{len}: {route:?}"
+            );
+        }
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_initial_for_another_worker_or_a_chain_member_goes_there_unasked() {
+        let now = test_epoch();
+        let mut for_worker_1 = initial(1200, 8);
+        for_worker_1[6..14].copy_from_slice(&v2_cid(HOST, 1, false));
+        let (mut endpoint, asked) = with_gate(v2_worker(), true);
+        let route = endpoint.route(now, &meta(now), &for_worker_1);
+        assert!(matches!(route, Route::OtherWorker(1)), "{route:?}");
+        assert!(asked.lock().unwrap().is_empty());
+
+        let (mut endpoint, asked) = gated(&Setup::default(), true);
+        endpoint.set_cid_chain(Some(Box::new(Claims(ConnectionId::new(&[1; 8]).unwrap()))));
+        let route = endpoint.route(now, &meta(now), &initial(1200, 8));
+        assert!(
+            matches!(route, Route::Predecessor(member) if member.get() == 7),
             "{route:?}"
         );
         assert!(asked.lock().unwrap().is_empty());
@@ -5042,19 +5199,23 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_client_offering_a_version_the_server_leaves_out_hears_only_the_invalid_one() {
+    fn a_client_offering_a_version_the_server_leaves_out_hears_its_versions_while_the_gate_rejects()
+    {
         let now = test_epoch();
-        let (mut endpoint, asked) = gated(&Setup::default(), true);
+        let setup = Setup::default();
+        let versions = setup.pair().server.versions().to_vec();
+        let (mut endpoint, asked) = gated(&setup, true);
         let unknown = reply(endpoint.route(now, &meta(now), &unknown_version(1200)));
-        assert_eq!(negotiated(&unknown), [MVFST_INVALID]);
+        assert_eq!(negotiated(&unknown), versions);
         let mvfst = Setup {
             client_versions: vec![Version::MVFST],
             ..Setup::default()
         };
         let (_, datagram) = client(&mvfst, now);
         let left_out = reply(endpoint.route(now, &meta(now), &datagram));
-        assert_eq!(negotiated(&left_out), [MVFST_INVALID]);
-        assert_eq!(*asked.lock().unwrap(), [client_addr(), client_addr()]);
+        assert_eq!(negotiated(&left_out), versions);
+        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(endpoint.take_counters().gate_refusals, 0);
     }
 
     #[test]
@@ -5097,6 +5258,37 @@ mod tests {
     }
 
     #[test]
+    fn a_scone_packet_with_initial_type_bits_is_dropped_or_steered_unasked_as_an_initial_would_be()
+    {
+        let now = test_epoch();
+        let (mut endpoint, asked) = gated(&Setup::default(), true);
+        let got = endpoint.route(now, &meta(now), &scone_packet(0x10, 1199));
+        assert!(
+            matches!(got, Route::Drop(RxDropReason::ShortInitial)),
+            "{got:?}"
+        );
+        // A Destination Connection ID under 8 bytes starts no connection either.
+        let got = endpoint.route(now, &meta(now), &scone_padded(0x10, &[1; 7], &[2; 8], 1200));
+        assert!(
+            matches!(got, Route::Drop(RxDropReason::UnknownConnection)),
+            "{got:?}"
+        );
+        endpoint.set_cid_chain(Some(Box::new(Claims(ConnectionId::new(&[1; 8]).unwrap()))));
+        let got = endpoint.route(now, &meta(now), &scone_packet(0x10, 1200));
+        assert!(
+            matches!(got, Route::Predecessor(member) if member.get() == 7),
+            "{got:?}"
+        );
+        assert!(asked.lock().unwrap().is_empty());
+
+        let (mut endpoint, asked) = with_gate(v2_worker(), true);
+        let datagram = scone_padded(0x10, &v2_cid(HOST, 1, false), &[2; 8], 1200);
+        let got = endpoint.route(now, &meta(now), &datagram);
+        assert!(matches!(got, Route::OtherWorker(1)), "{got:?}");
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn refusals_by_the_gate_are_not_rate_limited() {
         let now = test_epoch();
         let (mut endpoint, asked) = gated(&Setup::default(), true);
@@ -5117,7 +5309,7 @@ mod tests {
 
     #[cfg(feature = "aws-lc-rs")]
     #[test]
-    fn the_rest_of_a_client_hello_is_refused_once_the_gate_turns_clients_away() {
+    fn the_rest_of_a_client_hello_reaches_its_connection_once_the_gate_turns_clients_away() {
         let now = test_epoch();
         // A post-quantum ClientHello takes two Initials.
         let setup = Setup {
@@ -5127,6 +5319,10 @@ mod tests {
         let (mut endpoint, admitted) = gated(&setup, false);
         let (mut conn, first) = client(&setup, now);
         let second = next_datagram(&mut conn, now);
+        let Ok(Header::Protected(rest)) = Header::parse(&second, 8) else {
+            panic!("not a long header");
+        };
+        assert_eq!(rest.ty(), PacketType::Initial);
         let incoming = incoming(endpoint.route(now, &meta(now), &first));
         let mut rng = TestRng::new(2);
         let mut cx = Inputs {
@@ -5150,11 +5346,9 @@ mod tests {
             asked: Arc::clone(&asked),
         })));
         let route = endpoint.route(now, &meta(now), &second);
-        let Route::Stateless(refusal) = route else {
-            panic!("the second Initial is refused, not routed: {route:?}");
-        };
-        assert_eq!(negotiated(&refusal), [MVFST_INVALID]);
-        assert_eq!(*asked.lock().unwrap(), [client_addr()]);
+        assert!(matches!(route, Route::Existing(KEY)), "{route:?}");
+        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(endpoint.take_counters().gate_refusals, 0);
     }
 
     #[test]
@@ -5193,6 +5387,43 @@ mod tests {
             endpoint.route(now, &from_port(now, 80), &initial(1200, 8)),
             Route::Drop(RxDropReason::InvalidSrcPort)
         ));
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    /// mvfst keys this route by the client's address too, so it would ask its gate.
+    #[test]
+    fn an_initial_from_another_address_to_a_handshakes_first_id_reaches_it_unasked() {
+        let now = test_epoch();
+        let setup = Setup::default();
+        let (mut endpoint, _) = gated(&setup, false);
+        let (_, datagram) = client(&setup, now);
+        let incoming = incoming(endpoint.route(now, &meta(now), &datagram));
+        let mut rng = TestRng::new(2);
+        let mut cx = Inputs {
+            now,
+            unix_now: unix_now(),
+            rng: &mut rng,
+        };
+        endpoint
+            .accept(
+                &mut cx,
+                KEY,
+                incoming,
+                &setup.pair().server,
+                ConnOptions::default(),
+            )
+            .unwrap();
+        let asked = Arc::default();
+        endpoint.set_new_connection_gate(Some(Box::new(Gate {
+            refuse: true,
+            asked: Arc::clone(&asked),
+        })));
+        let elsewhere = RxMeta {
+            src: SocketAddr::new(client_addr().ip(), 50_001),
+            ..meta(now)
+        };
+        let route = endpoint.route(now, &elsewhere, &datagram);
+        assert!(matches!(route, Route::Existing(KEY)), "{route:?}");
         assert!(asked.lock().unwrap().is_empty());
     }
 

@@ -14,12 +14,14 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use mvfstr_io::Backend;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::DatagramSize;
+use mvfstr_proto::NewConnectionGate;
 use mvfstr_proto::PacketDrop;
 use mvfstr_proto::TransportConfig;
 use rustls::pki_types::ServerName;
@@ -354,6 +356,53 @@ fn each_first_flight_takes_its_own_bytes_and_a_kept_second_datagram_takes_no_att
     let attempts = burst.serve(flights.into_iter().flatten());
     assert_eq!(attempts, in_turns(&[(1, 0..1), (2, 1..2), (3, 2..3)]));
     assert_eq!(burst.server.stats().dropped_initials, 1);
+    assert_eq!(burst.server.waiting(), (0, false));
+}
+
+/// A new connection gate that lets in the first `admits` clients it is asked about and turns the
+/// rest away, and notes whom it is asked about.
+struct AdmitsFirst {
+    admits: usize,
+    asked: Arc<Mutex<Vec<SocketAddr>>>,
+}
+
+impl NewConnectionGate for AdmitsFirst {
+    fn rejects(&self, client: SocketAddr) -> bool {
+        let mut asked = self
+            .asked
+            .lock()
+            .expect("no test thread panicked holding it");
+        asked.push(client);
+        asked.len() > self.admits
+    }
+}
+
+#[test]
+fn an_attempt_kept_waiting_and_the_rest_of_its_client_hello_are_not_asked_about_again() {
+    let burst = Burst::new(|server| server.limits(handshakes(1)));
+    let asked = Arc::default();
+    burst
+        .server
+        .set_new_connection_gate(Some(Box::new(AdmitsFirst {
+            admits: 2,
+            asked: Arc::clone(&asked),
+        })));
+    let flights = burst.first_flights(&[Arc::clone(&burst.client_config), two_datagram_hello()]);
+    assert_eq!(
+        flights.iter().map(Vec::len).collect::<Vec<_>>(),
+        [1, 2],
+        "the second client's ClientHello takes two datagrams"
+    );
+    // The first turn takes up the first client's attempt and keeps the second client's, which the
+    // gate lets in before it turns clients away. The rest of that ClientHello waits with it, and
+    // the second turn takes the attempt up; the gate is asked about neither again.
+    let attempts = burst.serve(flights.into_iter().flatten());
+    assert_eq!(attempts, in_turns(&[(1, 0..1), (2, 1..2)]));
+    assert_eq!(*asked.lock().unwrap(), [nth_socket(0), nth_socket(1)]);
+    assert_eq!(burst.accepted.get(), 2);
+    let mut delta = StatsDelta::default();
+    burst.server.take_stats(&mut delta);
+    assert_eq!(delta.counters.gate_refusals, 0);
     assert_eq!(burst.server.waiting(), (0, false));
 }
 

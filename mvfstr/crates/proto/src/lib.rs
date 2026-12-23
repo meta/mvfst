@@ -131,6 +131,7 @@ pub use endpoint::ConnectError;
 pub use endpoint::Endpoint;
 pub use endpoint::EndpointCounters;
 pub use endpoint::EndpointPools;
+pub use endpoint::GateDecision;
 pub use endpoint::INITIAL_VERSIONS;
 pub use endpoint::Incoming;
 pub use endpoint::Inputs;

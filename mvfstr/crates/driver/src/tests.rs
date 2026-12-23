@@ -2184,6 +2184,65 @@ fn a_client_the_new_connection_gate_refuses_finds_no_common_version() {
     harness.shutdown();
 }
 
+/// A new connection gate that lets in the first client it is asked about and refuses the rest.
+struct AdmitsFirst(AtomicBool);
+
+impl NewConnectionGate for AdmitsFirst {
+    fn rejects(&self, _client: SocketAddr) -> bool {
+        self.0.swap(true, Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn a_client_hello_split_over_two_initials_completes_when_the_gate_turns_clients_away_after_the_first()
+ {
+    let mut harness = Harness::new();
+    let (tx, rx) = mpsc::channel();
+    let addr = harness.serve({
+        let tx = tx.clone();
+        move || recording_server(tx)
+    });
+    let (done, applied) = mpsc::channel();
+    harness
+        .server
+        .handle()
+        .submit(move |_| {
+            with_handle::<Recorder, _>(|handle| {
+                handle.set_new_connection_gate(Some(Box::new(AdmitsFirst(AtomicBool::new(false)))));
+            });
+            let _ = done.send(());
+        })
+        .expect("the server worker takes commands");
+    applied
+        .recv_timeout(WAIT)
+        .expect("the server worker answers");
+    // A ClientHello that offers a long list of protocols takes two Initial datagrams.
+    let mut tls = rustls::ClientConfig::clone(
+        harness
+            .client_config
+            .tls()
+            .rustls()
+            .expect("a rustls client"),
+    );
+    tls.alpn_protocols
+        .extend((b'a'..b'g').map(|letter| vec![letter; 200]));
+    harness.client_config = ClientConfig::builder(Arc::new(tls))
+        .build()
+        .expect("a client config");
+    let _conn = harness.connect(addr, move || Recorder {
+        name: "client",
+        reports: tx,
+    });
+    await_reports(
+        &rx,
+        vec![
+            Report::Event("client", ConnEvent::Connected),
+            Report::Event("server", ConnEvent::Connected),
+        ],
+    );
+    harness.shutdown();
+}
+
 #[test]
 fn a_source_port_blocklist_applies_from_the_next_connection_attempt() {
     let harness = Harness::new();
