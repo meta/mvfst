@@ -26,8 +26,7 @@ struct Bandwidth {
   UnitType unitType{UnitType::BYTES};
   bool isAppLimited{false};
 
-  explicit Bandwidth()
-      : units(0), interval(std::chrono::microseconds::zero()) {}
+  explicit Bandwidth() : interval(std::chrono::microseconds::zero()) {}
 
   explicit Bandwidth(
       uint64_t unitsDelievered,
