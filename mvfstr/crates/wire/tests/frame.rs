@@ -537,18 +537,62 @@ fn legacy_walk_maps_nothing_without_an_outstanding_packet_at_or_below_largest_ac
 }
 
 #[test]
-fn legacy_timestamps_wrap_as_mvfst_computes_them() {
-    // Deltas larger than the first wrap below zero in mvfst's unsigned arithmetic.
+fn a_legacy_delta_above_the_previous_timestamp_stops_the_walk() {
+    // The second delta, 11, would take the timestamp below 0, so only packet 5 maps.
     assert_eq!(
         walk("40b0 05 00 00 05  05 00 01  00 02 0a 0b", 0, 10, Some(0)),
-        Ok(vec![(5, 10), (4, u64::MAX)])
+        Ok(vec![(5, 10)])
+    );
+    // Packets 9 and 8 map at 500 and 400, and the third delta, 1000, is above 400.
+    assert_eq!(
+        walk(
+            "40b0 09 00 00 09  09 00 01  00 04 41f4 4064 43e8 32",
+            0,
+            10,
+            Some(0)
+        ),
+        Ok(vec![(9, 500), (8, 400)])
+    );
+    // A delta equal to the previous timestamp takes it to 0.
+    assert_eq!(
+        walk("40b0 05 00 00 05  05 00 01  00 02 0a 0a", 0, 10, Some(0)),
+        Ok(vec![(5, 10), (4, 0)])
+    );
+    // The deltas after the stop are still checked.
+    assert_eq!(
+        walk(
+            "40b0 05 00 00 05  05 00 01  00 03 0a 0b e000000000000000",
+            3,
+            10,
+            Some(0)
+        ),
+        Err((0xb0, TransportErrorCode::FRAME_ENCODING_ERROR))
     );
 }
 
 #[test]
-fn a_legacy_gap_below_packet_number_0_ends_the_walk() {
-    // Packets 2 and 1 map; the walk stays at 0 after the step between ranges, and a Gap of 5
-    // would go below 0, which ends it. mvfst wraps the packet number and keeps mapping.
+fn a_legacy_walk_stops_where_its_packet_number_would_go_below_0() {
+    // Three deltas from packet 1: the third would name packet -1.
+    assert_eq!(
+        walk("40b0 01 00 00 01  01 00 01  00 03 0a 01 01", 0, 10, Some(0)),
+        Ok(vec![(1, 10), (0, 9)])
+    );
+    // Two deltas from packet 1 end the range at packet 0.
+    assert_eq!(
+        walk("40b0 01 00 00 01  01 00 01  00 02 0a 01", 0, 10, Some(0)),
+        Ok(vec![(1, 10), (0, 9)])
+    );
+    // After a range that ends at packet 1, the step between ranges would go below 0, whatever
+    // the next Gap.
+    assert_eq!(
+        walk(
+            "40b0 02 00 00 02  02 00 02  00 02 0a 01  00 01 01",
+            0,
+            10,
+            Some(0)
+        ),
+        Ok(vec![(2, 10), (1, 9)])
+    );
     assert_eq!(
         walk(
             "40b0 03 00 00 03  03 00 02  01 02 4064 01  05 01 01",
@@ -557,6 +601,21 @@ fn a_legacy_gap_below_packet_number_0_ends_the_walk() {
             Some(0)
         ),
         Ok(vec![(2, 100), (1, 99)])
+    );
+    // A Gap of 20 below packet 6, after the step that ends a range at packet 8, and a first Gap
+    // of 5 below Largest Acknowledged 3.
+    assert_eq!(
+        walk(
+            "40b0 09 00 00 09  09 00 02  00 02 41f4 4064  14 01 0a",
+            0,
+            10,
+            Some(0)
+        ),
+        Ok(vec![(9, 500), (8, 400)])
+    );
+    assert_eq!(
+        walk("40b0 03 00 00 03  03 00 01  05 02 0a 01", 0, 10, Some(0)),
+        Ok(vec![])
     );
 }
 
@@ -694,6 +753,34 @@ fn draft_02_walk_errors_are_frame_encoding_errors_that_name_the_frame_type() {
         encoding(0x0317_8307)
     );
     assert!(walk("83178307 32 00 00 0a  01  32 01 07", 0, 10, Some(0)).is_ok());
+    // A range with more deltas than packets down to packet 0, whether or not a packet is
+    // outstanding.
+    let past_0 = "83178307 01 00 00 01  01  00 03 0a 01 01";
+    assert_eq!(walk(past_0, 0, 10, Some(0)), encoding(0x0317_8307));
+    assert_eq!(walk(past_0, 0, 10, None), encoding(0x0317_8307));
+    assert_eq!(
+        walk("83178307 01 00 00 01  01  00 02 0a 01", 0, 10, Some(0)),
+        Ok(vec![(1, 10), (0, 9)])
+    );
+    // The same for a later range, which starts at packet 2, with ECN counts.
+    assert_eq!(
+        walk(
+            "83178308 32 00 00 32  01 02 03  02  00 01 47d0  30 04 0a 01 01 01",
+            0,
+            10,
+            Some(0)
+        ),
+        encoding(0x0317_8308)
+    );
+    assert_eq!(
+        walk(
+            "83178308 32 00 00 32  01 02 03  02  00 01 47d0  30 03 0a 01 01",
+            0,
+            10,
+            Some(0)
+        ),
+        Ok(vec![(50, 2000), (2, 1990), (1, 1989), (0, 1988)])
+    );
 }
 
 #[test]
@@ -721,6 +808,10 @@ fn checking_timestamps_finds_what_mvfst_finds_while_decoding_them() {
     assert_eq!(check("83178307 32 00 00 0a  01  33 01 07", 0, 10), Ok(()));
     assert_eq!(
         check("83178307 32 00 00 0a  01  00 02 0a 0b", 0, 10),
+        Ok(())
+    );
+    assert_eq!(
+        check("83178307 01 00 00 01  01  00 03 0a 01 01", 0, 10),
         Ok(())
     );
     // A form without timestamps has nothing to check.

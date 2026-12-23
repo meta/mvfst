@@ -157,24 +157,22 @@ pub struct TimestampRules {
 /// no packet is outstanding, or when Largest Acknowledged is below the first outstanding packet.
 /// Otherwise the walk starts at Largest Acknowledged, not at the Latest Received Packet Number.
 /// Each range drops the packet number by its Gap, each delta names the packet number and steps it
-/// down by one, and each range ends with one more step; a step stops at 0. The first timestamp is
-/// the first delta, and each later one is the previous less its delta, wrapping as mvfst's unsigned
-/// arithmetic does. The walk stops, without an error, at a packet below the first outstanding one
-/// or once it has yielded `max` pairs.
+/// down by one, and each range ends with one more step. The first timestamp is the first delta,
+/// and each later one is the previous less its delta. The walk stops, without an error, at a
+/// packet below the first outstanding one, once it has yielded `max` pairs, at a step or Gap that
+/// would take the packet number below 0, or at a delta above the previous timestamp.
 ///
 /// A draft-02 section skips each range without deltas whole, unchecked. Its counts summed over the
 /// other ranges must not exceed `max`. Each range starts at Largest Acknowledged less its Delta
 /// Largest Acknowledged, which must not exceed Largest Acknowledged, and steps down by one per
-/// delta, with no step between ranges. The first timestamp is the first delta, and each later one,
+/// delta, with no step between ranges. A range must not hold more deltas than there are packets
+/// from its start down to packet 0. The first timestamp is the first delta, and each later one,
 /// across ranges, is the previous less its delta, which must not exceed it. A packet below the
 /// first outstanding one is skipped and the walk goes on.
 ///
 /// Each error is a FRAME_ENCODING_ERROR that names the frame's type, and ends the walk. The walk
-/// departs from mvfst twice. A legacy Gap that would take the packet number below 0 ends the walk,
-/// where mvfst wraps the packet number and keeps mapping. And the walk yields a pair for each
-/// timestamp, where mvfst keeps one per packet number, so a frame that names one packet twice
-/// (draft-02 ranges that overlap, or a legacy walk held at packet 0) yields more pairs than mvfst
-/// counts.
+/// departs from mvfst once: it yields a pair for each timestamp, where mvfst keeps one per packet
+/// number, so draft-02 ranges that overlap yield more pairs than mvfst counts.
 #[derive(Clone, Debug)]
 pub struct TimestampWalk<'a> {
     /// The section's bytes still to read.
@@ -306,7 +304,7 @@ impl<'a> TimestampWalk<'a> {
         match self.layout {
             TimestampLayout::Legacy if self.left > 0 => {
                 // The step that ends the previous range, then the Gap.
-                match self.pn.saturating_sub(1).checked_sub(offset) {
+                match self.pn.checked_sub(1).and_then(|pn| pn.checked_sub(offset)) {
                     Some(pn) => self.pn = pn,
                     None => self.left = 0,
                 }
@@ -325,6 +323,10 @@ impl<'a> TimestampWalk<'a> {
                     let Some(pn) = self.largest.checked_sub(offset) else {
                         return Err(self.fail("timestamp range above Largest Acknowledged"));
                     };
+                    // Largest Acknowledged is a varint, so `pn + 1` does not overflow.
+                    if count > pn + 1 {
+                        return Err(self.fail("receive timestamp range passes packet 0"));
+                    }
                     self.pn = pn;
                 }
             }
@@ -363,8 +365,7 @@ impl<'a> TimestampWalk<'a> {
                 Some(Ok(delta)) => delta,
                 Some(Err(e)) => return f(acc, Err(e)),
             };
-            // T0 = 2 * D0 - D0, as mvfst computes it.
-            if let Some(pair) = self.map_legacy(delta.wrapping_mul(2), delta) {
+            if let Some(pair) = self.map_legacy(delta) {
                 acc = f(acc, Ok(pair))?;
             }
         }
@@ -376,7 +377,11 @@ impl<'a> TimestampWalk<'a> {
                     Some(Ok(delta)) => delta,
                     Some(Err(e)) => return f(acc, Err(e)),
                 };
-                if let Some(pair) = self.map_legacy(self.ts, delta) {
+                let Some(ts) = self.ts.checked_sub(delta) else {
+                    self.left = 0;
+                    continue;
+                };
+                if let Some(pair) = self.map_legacy(ts) {
                     acc = f(acc, Ok(pair))?;
                 }
             }
@@ -397,19 +402,23 @@ impl<'a> TimestampWalk<'a> {
         }
     }
 
-    /// Maps a legacy delta to the pair for the packet number the walk stands at, given the
-    /// previous timestamp, or stops mapping at a packet below the first outstanding one.
+    /// Takes the timestamp `ts` for the packet number a legacy walk stands at and returns the
+    /// pair, or stops mapping at a packet below the first outstanding one. Mapping also stops
+    /// after packet 0.
     #[inline]
-    fn map_legacy(&mut self, previous: u64, delta: u64) -> Option<(u64, u64)> {
+    fn map_legacy(&mut self, ts: u64) -> Option<(u64, u64)> {
         if self.pn < self.first {
             self.left = 0;
             return None;
         }
-        let pair = (self.pn, previous.wrapping_sub(delta));
-        self.ts = pair.1;
+        let pair = (self.pn, ts);
+        self.ts = ts;
         self.started = true;
-        self.pn = self.pn.saturating_sub(1);
         self.left -= 1;
+        match self.pn.checked_sub(1) {
+            Some(pn) => self.pn = pn,
+            None => self.left = 0,
+        }
         Some(pair)
     }
 

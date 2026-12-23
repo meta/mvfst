@@ -415,6 +415,8 @@ fn a_malformed_form_that_was_advertised_is_a_frame_encoding_error_naming_its_typ
     // Every server here sends the same packet numbers.
     let largest = *Server::new(everything()).sent.end();
     let ones = [1; 5];
+    // Deltas from Largest Acknowledged for every packet down to packet 0, and one more.
+    let past_0 = [vec![1_000], vec![1; largest as usize + 1]].concat();
     // Each case: its name, config and form, the malformed ranges, and its well-formed twin's.
     let cases: [(
         &str,
@@ -422,7 +424,7 @@ fn a_malformed_form_that_was_advertised_is_a_frame_encoding_error_naming_its_typ
         AckForm,
         &[TimestampRange<'_>],
         &[TimestampRange<'_>],
-    ); 6] = [
+    ); 7] = [
         (
             "bit 0x02 when the mask is 0x01",
             ReceiveTimestamps {
@@ -444,8 +446,8 @@ fn a_malformed_form_that_was_advertised_is_a_frame_encoding_error_naming_its_typ
             "a draft-02 total of 11 when 10 were requested",
             at(10, 0),
             AckForm::Draft02,
-            &[(0, &[100, 1, 1, 1, 1]), (2, &[50, 1, 1, 1, 1, 1])],
-            &[(0, &[100, 1, 1, 1, 1]), (2, &ones)],
+            &[(0, &[100, 1, 1, 1, 1]), (0, &[50, 1, 1, 1, 1, 1])],
+            &[(0, &[100, 1, 1, 1, 1]), (0, &ones)],
         ),
         (
             "Delta Largest Acknowledged above Largest Acknowledged",
@@ -453,6 +455,13 @@ fn a_malformed_form_that_was_advertised_is_a_frame_encoding_error_naming_its_typ
             AckForm::Draft02,
             &[(largest + 1, &[1])],
             &[(largest, &[1])],
+        ),
+        (
+            "a draft-02 range that passes packet 0",
+            everything(),
+            AckForm::Draft02,
+            &[(0, &past_0)],
+            &[(0, &past_0[..past_0.len() - 1])],
         ),
         (
             "a delta above the previous timestamp",
