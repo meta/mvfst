@@ -75,9 +75,14 @@ void FollyQuicEventBase::loopForever() {
   return backingEvb_->loopForever();
 }
 
+FOLLY_PUSH_WARNING
+FOLLY_GNU_DISABLE_WARNING("-Wdeprecated-declarations")
+
 bool FollyQuicEventBase::loopIgnoreKeepAlive() {
   return backingEvb_->loopIgnoreKeepAlive();
 }
+
+FOLLY_POP_WARNING
 
 void FollyQuicEventBase::terminateLoopSoon() {
   return backingEvb_->terminateLoopSoon();
