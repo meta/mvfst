@@ -304,7 +304,6 @@ class SocketObserverInterface {
     };
 
     struct Builder : public BuilderFields {
-      // Without it, readCount is 0, which no read has.
       Builder&& setReadCount(const uint64_t readCountIn);
       Builder&& setReceiveLoopTime(const TimePoint receiveLoopTimeIn);
       Builder&& setNumPacketsReceived(const uint64_t numPacketsReceivedIn);

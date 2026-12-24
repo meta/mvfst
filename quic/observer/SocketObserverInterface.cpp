@@ -411,7 +411,10 @@ SocketObserverInterface::UdpPacketsReceivedEvent::Builder::build() && {
 SocketObserverInterface::UdpPacketsReceivedEvent::UdpPacketsReceivedEvent(
     SocketObserverInterface::UdpPacketsReceivedEvent::BuilderFields&&
         builderFields)
-    : readCount(builderFields.maybeReadCount.value_or(0)),
+    : readCount([&]() {
+        MVCHECK(builderFields.maybeReadCount.has_value());
+        return builderFields.maybeReadCount.value();
+      }()),
       receiveLoopTime([&]() {
         MVCHECK(builderFields.maybeReceiveLoopTime.has_value());
         return builderFields.maybeReceiveLoopTime.value();
