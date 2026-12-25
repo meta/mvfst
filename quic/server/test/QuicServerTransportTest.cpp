@@ -19,6 +19,7 @@
 #include <quic/state/QuicStreamFunctions.h>
 #include <quic/state/test/Mocks.h>
 
+#include <numeric>
 #include <variant>
 
 using namespace testing;
@@ -4357,6 +4358,53 @@ TEST_P(
   EXPECT_EQ(server->getConn().pendingOneRttData, nullptr);
   EXPECT_EQ(
       server->getConn().qLogger->scid, server->getConn().serverConnectionId);
+}
+
+TEST_P(
+    QuicServerTransportPendingDataTest,
+    PendingOneRttDataReportedAndCountedOnce) {
+  recvClientHello();
+
+  LegacyObserver::EventSet eventSet;
+  eventSet.enable(SocketObserverInterface::Events::udpPacketsReceivedEvents);
+  auto obs = std::make_unique<NiceMock<MockLegacyObserver>>(eventSet);
+  server->addObserver(obs.get());
+  std::vector<uint64_t> reportedNumBytes;
+  EXPECT_CALL(*obs, udpPacketsReceived(_, _))
+      .WillRepeatedly([&](auto, const auto& event) {
+        reportedNumBytes.push_back(event.numBytesReceived);
+      });
+
+  // a 1-RTT packet that arrives before the server can decrypt it is buffered
+  auto data = IOBuf::copyBuffer("data");
+  auto packetData = packetToBuf(createStreamPacket(
+      *clientConnectionId,
+      *server->getConn().serverConnectionId,
+      clientNextAppDataPacketNum++,
+      2 /* streamId */,
+      *data,
+      0 /* cipherOverhead */,
+      0 /* largestAcked */,
+      std::nullopt,
+      false));
+  const auto packetNumBytes = packetData->computeChainDataLength();
+  const auto bytesRecvdBefore = server->getConn().lossState.totalBytesRecvd;
+  deliverData(std::move(packetData));
+  EXPECT_EQ(server->getConn().pendingOneRttData->size(), 1);
+
+  // the client finished brings the keys, and the server replays the packet
+  EXPECT_CALL(handshakeFinishedCallback, onHandshakeFinished());
+  recvClientFinished();
+  EXPECT_EQ(server->getConn().streamManager->streamCount(), 1);
+
+  // only the two datagrams the server read are reported and counted
+  EXPECT_THAT(reportedNumBytes, ElementsAre(packetNumBytes, _));
+  EXPECT_EQ(
+      std::accumulate(
+          reportedNumBytes.begin(), reportedNumBytes.end(), uint64_t{0}),
+      server->getConn().lossState.totalBytesRecvd - bytesRecvdBefore);
+
+  server->removeObserver(obs.get());
 }
 
 TEST_P(

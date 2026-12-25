@@ -279,7 +279,9 @@ class SocketObserverInterface {
     };
 
     // Count of the read, the onNetworkData() call, that reported the packets;
-    // see QuicConnectionStateBase::readCount.
+    // see QuicConnectionStateBase::readCount. A read that only replays
+    // datagrams the server buffered has no UdpPacketsReceivedEvent, so the
+    // counts in these events can skip values.
     const uint64_t readCount;
 
     // Receive loop timestamp.
@@ -1019,6 +1021,10 @@ class SocketObserverInterface {
   /**
    * udpPacketsReceived() is invoked when UDP packets are read from the socket,
    * before they are decrypted and processed.
+   *
+   * Each datagram is reported once, by the read that received it; a datagram
+   * the transport buffers until it can decrypt it is not reported again when
+   * it is processed.
    *
    * @param socket   Socket for which packets were received.
    * @param event    UdpPacketsReceivedEvent with details.

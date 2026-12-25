@@ -683,6 +683,7 @@ void QuicServerTransport::processPendingData(bool async) {
     auto func = [pendingData = std::move(pendingData), this](auto) {
       for (auto& pendingPacket : *pendingData) {
         pendingPacket.udpPacket.peerAddress = pendingPacket.peerAddress;
+        pendingPacket.udpPacket.replayed = true;
         onNetworkData(
             pendingPacket.localAddress,
             NetworkData(std::move(pendingPacket.udpPacket)));

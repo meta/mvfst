@@ -378,6 +378,21 @@ void QuicTransportBaseLite::onNetworkData(
     }
   };
   try {
+    // The read that buffered a replayed datagram already counted it and
+    // reported it, so only the datagrams this read received are counted.
+    uint64_t numReplayedPackets = 0;
+    uint64_t numReplayedBytes = 0;
+    for (const auto& packet : networkData.getPackets()) {
+      if (packet.replayed) {
+        numReplayedPackets++;
+        numReplayedBytes += packet.buf.chainLength();
+      }
+    }
+    const uint64_t numReceivedPackets =
+        networkData.getPackets().size() - numReplayedPackets;
+    const uint64_t numReceivedBytes =
+        networkData.getTotalData() - numReplayedBytes;
+
     for (const auto& pp : conn_->packetProcessors) {
       pp->preread();
     }
@@ -387,40 +402,46 @@ void QuicTransportBaseLite::onNetworkData(
       }
     };
 
-    conn_->lossState.totalBytesRecvd += networkData.getTotalData();
+    conn_->lossState.totalBytesRecvd += numReceivedBytes;
     auto originalAckVersion = currentAckStateVersion(*conn_);
 
     // handle UdpPacketsReceivedEvent if requested by observers
-    SOCKET_OBSERVER_IF(
-        getSocketObserverContainer(),
-        SocketObserverInterface::Events::udpPacketsReceivedEvents) {
-      auto builder = SocketObserverInterface::UdpPacketsReceivedEvent::Builder()
-                         .setReadCount(readContext.readCount)
-                         .setReceiveLoopTime(TimePoint::clock::now())
-                         .setNumPacketsReceived(networkData.getPackets().size())
-                         .setNumBytesReceived(networkData.getTotalData());
-      for (auto& packet : networkData.getPackets()) {
-        auto receivedUdpPacketBuilder =
-            SocketObserverInterface::UdpPacketsReceivedEvent::
-                ReceivedUdpPacket::Builder()
-                    .setPacketReceiveTime(packet.timings.receiveTimePoint)
-                    .setPacketNumBytes(packet.buf.chainLength())
-                    .setPacketTos(packet.tosValue);
-        if (packet.timings.maybeSoftwareTs) {
-          receivedUdpPacketBuilder.setPacketSoftwareRxTimestamp(
-              packet.timings.maybeSoftwareTs->systemClock.raw);
+    if (numReceivedPackets > 0) {
+      SOCKET_OBSERVER_IF(
+          getSocketObserverContainer(),
+          SocketObserverInterface::Events::udpPacketsReceivedEvents) {
+        auto builder =
+            SocketObserverInterface::UdpPacketsReceivedEvent::Builder()
+                .setReadCount(readContext.readCount)
+                .setReceiveLoopTime(TimePoint::clock::now())
+                .setNumPacketsReceived(numReceivedPackets)
+                .setNumBytesReceived(numReceivedBytes);
+        for (auto& packet : networkData.getPackets()) {
+          if (packet.replayed) {
+            continue;
+          }
+          auto receivedUdpPacketBuilder =
+              SocketObserverInterface::UdpPacketsReceivedEvent::
+                  ReceivedUdpPacket::Builder()
+                      .setPacketReceiveTime(packet.timings.receiveTimePoint)
+                      .setPacketNumBytes(packet.buf.chainLength())
+                      .setPacketTos(packet.tosValue);
+          if (packet.timings.maybeSoftwareTs) {
+            receivedUdpPacketBuilder.setPacketSoftwareRxTimestamp(
+                packet.timings.maybeSoftwareTs->systemClock.raw);
+          }
+          builder.addReceivedUdpPacket(
+              std::move(receivedUdpPacketBuilder).build());
         }
-        builder.addReceivedUdpPacket(
-            std::move(receivedUdpPacketBuilder).build());
-      }
 
-      getSocketObserverContainer()
-          ->invokeInterfaceMethod<
-              SocketObserverInterface::Events::udpPacketsReceivedEvents>(
-              [event = std::move(builder).build()](
-                  auto observer, auto observed) {
-                observer->udpPacketsReceived(observed, event);
-              });
+        getSocketObserverContainer()
+            ->invokeInterfaceMethod<
+                SocketObserverInterface::Events::udpPacketsReceivedEvents>(
+                [event = std::move(builder).build()](
+                    auto observer, auto observed) {
+                  observer->udpPacketsReceived(observed, event);
+                });
+      }
     }
 
     // collect decrypted packets for PacketsReceivedEvent if requested by

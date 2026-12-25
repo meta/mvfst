@@ -133,6 +133,11 @@ struct ReceivedUdpPacket {
   // Set by the transport when it first reads the datagram, and kept when it
   // buffers the datagram.
   Optional<ReadPosition> maybeReadPosition;
+
+  // Whether the transport is processing this datagram a second time, after
+  // buffering it until it could decrypt it. The read that buffered the
+  // datagram already counted it and reported it to observers.
+  bool replayed{false};
 };
 
 struct NetworkData {
