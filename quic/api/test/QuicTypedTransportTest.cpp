@@ -2191,6 +2191,179 @@ TYPED_TEST(
   this->destroyTransport();
 }
 
+/**
+ * Verify PacketProcessor preread, onPacketRead, and postread are all skipped
+ * for a read containing only replayed datagrams, while the transport still
+ * processes the replayed datagrams.
+ */
+TYPED_TEST(
+    QuicTypedTransportAfterStartTest,
+    PacketProcessorSkipsReplayOnlyRead) {
+  this->getNonConstConn().outstandings.reset();
+
+  auto mockPacketProcessor1 =
+      std::make_unique<StrictMock<MockPacketProcessor>>();
+  auto* rawPacketProcessor1 = mockPacketProcessor1.get();
+  this->getNonConstConn().packetProcessors.push_back(
+      std::move(mockPacketProcessor1));
+
+  auto mockPacketProcessor2 =
+      std::make_unique<StrictMock<MockPacketProcessor>>();
+  auto* rawPacketProcessor2 = mockPacketProcessor2.get();
+  this->getNonConstConn().packetProcessors.push_back(
+      std::move(mockPacketProcessor2));
+
+  EXPECT_CALL(*rawPacketProcessor1, preread()).Times(0);
+  EXPECT_CALL(*rawPacketProcessor1, onPacketRead(_)).Times(0);
+  EXPECT_CALL(*rawPacketProcessor1, postread()).Times(0);
+  EXPECT_CALL(*rawPacketProcessor2, preread()).Times(0);
+  EXPECT_CALL(*rawPacketProcessor2, onPacketRead(_)).Times(0);
+  EXPECT_CALL(*rawPacketProcessor2, postread()).Times(0);
+
+  const auto streamId = this->getNextPeerBidirectionalStreamId();
+  const auto* path =
+      this->getConn().pathManager->getPath(this->getConn().currentPathId);
+  ASSERT_NE(nullptr, path);
+
+  constexpr std::string_view kReplayedPayload = "replayed";
+  ReceivedUdpPacket replayedPacket(this->buildPeerPacketWithStreamData(
+      streamId, IOBuf::copyBuffer(kReplayedPayload)));
+  replayedPacket.replayed = true;
+
+  NetworkData networkData;
+  networkData.addPacket(std::move(replayedPacket));
+  networkData.setPeerAddressForAllPackets(path->peerAddress);
+  this->getTransport()->onNetworkData(
+      path->localAddress, std::move(networkData));
+
+  testing::Mock::VerifyAndClearExpectations(rawPacketProcessor1);
+  testing::Mock::VerifyAndClearExpectations(rawPacketProcessor2);
+  this->getNonConstConn().packetProcessors.clear();
+
+  auto readResult = this->getTransport()->read(streamId, 0);
+  ASSERT_FALSE(readResult.hasError());
+  ASSERT_NE(readResult->first, nullptr);
+  EXPECT_EQ(readResult->first->moveToFbString(), kReplayedPayload);
+  this->destroyTransport();
+}
+
+/**
+ * Verify a read containing both replayed and freshly received datagrams
+ * invokes preread/postread once and passes only the freshly received datagram
+ * to onPacketRead, while still processing all datagrams.
+ */
+TYPED_TEST(
+    QuicTypedTransportAfterStartTest,
+    PacketProcessorMixedReplayedAndFreshReadReportsOnlyFresh) {
+  this->getNonConstConn().outstandings.reset();
+
+  auto mockPacketProcessor =
+      std::make_unique<StrictMock<MockPacketProcessor>>();
+  auto* rawPacketProcessor = mockPacketProcessor.get();
+  this->getNonConstConn().packetProcessors.push_back(
+      std::move(mockPacketProcessor));
+
+  const auto streamId = this->getNextPeerBidirectionalStreamId();
+  const auto* path =
+      this->getConn().pathManager->getPath(this->getConn().currentPathId);
+  ASSERT_NE(nullptr, path);
+
+  constexpr std::string_view kReplayedFirst = "replayed-first-payload";
+  constexpr std::string_view kFresh = "fresh";
+  constexpr std::string_view kReplayedSecond = "replayed-second-payload-longer";
+
+  ReceivedUdpPacket replayedFirstPacket(this->buildPeerPacketWithStreamDataAt(
+      streamId, IOBuf::copyBuffer(kReplayedFirst), 0, false));
+  replayedFirstPacket.replayed = true;
+
+  auto freshBuf = this->buildPeerPacketWithStreamDataAt(
+      streamId, IOBuf::copyBuffer(kFresh), kReplayedFirst.size(), false);
+  const auto freshPacketBytes = freshBuf->computeChainDataLength();
+  ReceivedUdpPacket freshPacket(std::move(freshBuf));
+
+  ReceivedUdpPacket replayedSecondPacket(this->buildPeerPacketWithStreamDataAt(
+      streamId,
+      IOBuf::copyBuffer(kReplayedSecond),
+      kReplayedFirst.size() + kFresh.size(),
+      false));
+  replayedSecondPacket.replayed = true;
+
+  ASSERT_NE(replayedFirstPacket.buf.chainLength(), freshPacketBytes);
+  ASSERT_NE(replayedSecondPacket.buf.chainLength(), freshPacketBytes);
+
+  {
+    InSequence seq;
+    EXPECT_CALL(*rawPacketProcessor, preread()).Times(1);
+    EXPECT_CALL(*rawPacketProcessor, onPacketRead(_))
+        .Times(1)
+        .WillOnce([&](const ReceivedUdpPacket& packet) {
+          EXPECT_FALSE(packet.replayed);
+          EXPECT_EQ(packet.buf.chainLength(), freshPacketBytes);
+        });
+    EXPECT_CALL(*rawPacketProcessor, postread()).Times(1);
+  }
+
+  NetworkData networkData;
+  networkData.addPacket(std::move(replayedFirstPacket));
+  networkData.addPacket(std::move(freshPacket));
+  networkData.addPacket(std::move(replayedSecondPacket));
+  networkData.setPeerAddressForAllPackets(path->peerAddress);
+  this->getTransport()->onNetworkData(
+      path->localAddress, std::move(networkData));
+
+  testing::Mock::VerifyAndClearExpectations(rawPacketProcessor);
+  this->getNonConstConn().packetProcessors.clear();
+
+  auto readResult = this->getTransport()->read(streamId, 0);
+  ASSERT_FALSE(readResult.hasError());
+  ASSERT_NE(readResult->first, nullptr);
+  EXPECT_EQ(
+      readResult->first->moveToFbString(),
+      std::string(kReplayedFirst) + std::string(kFresh) +
+          std::string(kReplayedSecond));
+  this->destroyTransport();
+}
+
+/**
+ * Verify a replay-only read that triggers connection close still skips
+ * preread, onPacketRead, and postread (including the SCOPE_EXIT guard).
+ */
+TYPED_TEST(
+    QuicTypedTransportAfterStartTest,
+    PacketProcessorReplayOnlyReadOnCloseSkipsPostread) {
+  this->getNonConstConn().outstandings.reset();
+
+  auto mockPacketProcessor =
+      std::make_unique<StrictMock<MockPacketProcessor>>();
+  auto* rawPacketProcessor = mockPacketProcessor.get();
+  this->getNonConstConn().packetProcessors.push_back(
+      std::move(mockPacketProcessor));
+
+  EXPECT_CALL(*rawPacketProcessor, preread()).Times(0);
+  EXPECT_CALL(*rawPacketProcessor, onPacketRead(_)).Times(0);
+  EXPECT_CALL(*rawPacketProcessor, postread()).Times(0);
+
+  const auto* path =
+      this->getConn().pathManager->getPath(this->getConn().currentPathId);
+  ASSERT_NE(nullptr, path);
+
+  ReceivedUdpPacket replayedClosePacket(
+      this->buildPeerPacketWithConnectionCloseFrame(
+          QuicErrorCode(TransportErrorCode::NO_ERROR), "closing"));
+  replayedClosePacket.replayed = true;
+
+  NetworkData networkData;
+  networkData.addPacket(std::move(replayedClosePacket));
+  networkData.setPeerAddressForAllPackets(path->peerAddress);
+  this->getTransport()->onNetworkData(
+      path->localAddress, std::move(networkData));
+
+  EXPECT_TRUE(this->getConn().peerConnectionError.has_value());
+  testing::Mock::VerifyAndClearExpectations(rawPacketProcessor);
+  this->getNonConstConn().packetProcessors.clear();
+  this->destroyTransport();
+}
+
 TYPED_TEST(
     QuicTypedTransportAfterStartTest,
     StreamAckedIntervalsDeliveryCallbacks) {
