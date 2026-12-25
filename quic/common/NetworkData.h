@@ -136,7 +136,8 @@ struct ReceivedUdpPacket {
 
   // Whether the transport is processing this datagram a second time, after
   // buffering it until it could decrypt it. The read that buffered the
-  // datagram already counted it and reported it to observers.
+  // datagram already counted it and reported it to observers and packet
+  // processors.
   bool replayed{false};
 };
 

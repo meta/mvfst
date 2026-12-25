@@ -27,17 +27,26 @@ class PacketProcessor {
   virtual ~PacketProcessor() = default;
 
   /**
-   * Called before processing received network data.
+   * Called before processing the datagrams a read received. Not called for a
+   * server read that only replays datagrams it buffered until it could decrypt
+   * them, which the read that received them already reported, so processing
+   * those datagrams falls outside every preread()/postread() pair. A client
+   * processes the datagrams it buffered within the read that made them
+   * decryptable.
    */
   virtual void preread() {}
 
   /**
    * Called for each received UDP packet during network data processing.
+   *
+   * Called once per datagram: not again when the transport processes a
+   * datagram that it buffered until it could decrypt it.
    */
   virtual void onPacketRead(const ReceivedUdpPacket& /* packet */) {}
 
   /**
-   * Called after processing received network data.
+   * Called after processing the datagrams a read received, for each read
+   * that preread() was called for.
    */
   virtual void postread() {}
 

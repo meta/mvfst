@@ -393,12 +393,19 @@ void QuicTransportBaseLite::onNetworkData(
     const uint64_t numReceivedBytes =
         networkData.getTotalData() - numReplayedBytes;
 
-    for (const auto& pp : conn_->packetProcessors) {
-      pp->preread();
+    // Packet processors measure each read against the datagrams it received,
+    // so a read that only replays buffered datagrams is not reported to them.
+    const bool reportReadToPacketProcessors = numReceivedPackets > 0;
+    if (reportReadToPacketProcessors) {
+      for (const auto& pp : conn_->packetProcessors) {
+        pp->preread();
+      }
     }
     SCOPE_EXIT {
-      for (const auto& pp : conn_->packetProcessors) {
-        pp->postread();
+      if (reportReadToPacketProcessors) {
+        for (const auto& pp : conn_->packetProcessors) {
+          pp->postread();
+        }
       }
     };
 
@@ -470,8 +477,10 @@ void QuicTransportBaseLite::onNetworkData(
         packet.maybeReadPosition = ReceivedUdpPacket::ReadPosition{
             .readCount = readContext.readCount, .index = numPacketsRead++};
       }
-      for (const auto& pp : conn_->packetProcessors) {
-        pp->onPacketRead(packet);
+      if (!packet.replayed) {
+        for (const auto& pp : conn_->packetProcessors) {
+          pp->onPacketRead(packet);
+        }
       }
       auto res = onReadData(localAddress, std::move(packet), readContext);
       if (!res.has_value()) {

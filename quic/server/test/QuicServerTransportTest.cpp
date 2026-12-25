@@ -4375,6 +4375,19 @@ TEST_P(
         reportedNumBytes.push_back(event.numBytesReceived);
       });
 
+  auto packetProcessor = std::make_unique<NiceMock<MockPacketProcessor>>();
+  std::vector<uint64_t> processorNumBytes;
+  EXPECT_CALL(*packetProcessor, onPacketRead(_))
+      .WillRepeatedly([&](const ReceivedUdpPacket& packet) {
+        EXPECT_FALSE(packet.replayed);
+        processorNumBytes.push_back(packet.buf.chainLength());
+      });
+  // one bracket per read that received a datagram; the replay gets none
+  EXPECT_CALL(*packetProcessor, preread()).Times(2);
+  EXPECT_CALL(*packetProcessor, postread()).Times(2);
+  server->getNonConstConn().packetProcessors.push_back(
+      std::move(packetProcessor));
+
   // a 1-RTT packet that arrives before the server can decrypt it is buffered
   auto data = IOBuf::copyBuffer("data");
   auto packetData = packetToBuf(createStreamPacket(
@@ -4399,6 +4412,7 @@ TEST_P(
 
   // only the two datagrams the server read are reported and counted
   EXPECT_THAT(reportedNumBytes, ElementsAre(packetNumBytes, _));
+  EXPECT_EQ(reportedNumBytes, processorNumBytes);
   EXPECT_EQ(
       std::accumulate(
           reportedNumBytes.begin(), reportedNumBytes.end(), uint64_t{0}),
