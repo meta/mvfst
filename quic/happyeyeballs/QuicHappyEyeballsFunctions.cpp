@@ -250,14 +250,19 @@ void happyEyeballsOnDataReceived(
   if (connection.happyEyeballsState.finished) {
     return;
   }
+  const bool firstSocketStillActive =
+      connection.happyEyeballsState.shouldWriteToFirstSocket;
+  const quic::SocketAddress firstPeerAddress = connection.peerAddress;
   connAttemptDelayTimeout.cancelTimerCallback();
   connection.happyEyeballsState.finished = true;
   connection.happyEyeballsState.shouldWriteToFirstSocket = true;
   connection.happyEyeballsState.shouldWriteToSecondSocket = false;
 
+  bool firstAddressSuperseded = false;
   // If second socket won, update main socket, peer address and pathId
   if (connection.peerAddress.getFamily() != peerAddress.getFamily()) {
     MVCHECK(connection.happyEyeballsState.secondSocket);
+    firstAddressSuperseded = firstSocketStillActive;
     socket.swap(connection.happyEyeballsState.secondSocket);
     connection.originalPeerAddress = peerAddress;
     connection.peerAddress = peerAddress;
@@ -279,6 +284,11 @@ void happyEyeballsOnDataReceived(
   connection.happyEyeballsState.secondSocket->pauseRead();
   (void)connection.happyEyeballsState.secondSocket->close();
   connection.happyEyeballsState.secondSocket.reset();
+  if (firstAddressSuperseded &&
+      connection.happyEyeballsState.firstAddressSupersededCallback) {
+    connection.happyEyeballsState.firstAddressSupersededCallback(
+        firstPeerAddress);
+  }
 }
 
 } // namespace quic

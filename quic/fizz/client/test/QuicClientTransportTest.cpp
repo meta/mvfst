@@ -2030,6 +2030,33 @@ TEST_F(QuicClientTransportTest, CheckQLoggerRefCount) {
   client->closeNow(std::nullopt);
 }
 
+#ifdef FOLLY_HAVE_MSG_ERRQUEUE
+void deliverErrMessage(
+    QuicClientTransportLite& transport,
+    sa_family_t family,
+    int errNo) {
+  union {
+    struct cmsghdr hdr;
+    unsigned char buf[CMSG_SPACE(
+        sizeof(sock_extended_err))]; // NOLINT(modernize-avoid-c-arrays)
+  } cmsgbuf{};
+
+  if (family == AF_INET6) {
+    cmsgbuf.hdr.cmsg_level = SOL_IPV6;
+    cmsgbuf.hdr.cmsg_type = IPV6_RECVERR;
+  } else {
+    cmsgbuf.hdr.cmsg_level = SOL_IP;
+    cmsgbuf.hdr.cmsg_type = IP_RECVERR;
+  }
+
+  struct sock_extended_err err{};
+  err.ee_errno = errNo;
+  auto dest = (struct sock_extended_err*)CMSG_DATA(&cmsgbuf.hdr);
+  *dest = err;
+  transport.errMessage(cmsgbuf.hdr);
+}
+#endif
+
 enum class ServerFirstPacketType : uint8_t { ServerHello, Retry };
 
 class QuicClientTransportHappyEyeballsTest
@@ -2246,6 +2273,16 @@ class QuicClientTransportHappyEyeballsTest
     auto firstPacketType = GetParam();
     setupInitialDcidForRetry();
 
+    int firstAddressFailures = 0;
+    int firstAddressSuperseded = 0;
+    client->setHappyEyeballsFirstAddressFailureCallback(
+        [&](const SocketAddress&) { ++firstAddressFailures; });
+    client->setHappyEyeballsFirstAddressSupersededCallback(
+        [&](const SocketAddress& supersededAddress) {
+          ++firstAddressSuperseded;
+          EXPECT_EQ(supersededAddress, firstAddress);
+        });
+
     EXPECT_CALL(*sock, write(firstAddress, _, _))
         .WillRepeatedly(Invoke([&](const SocketAddress&,
                                    const struct iovec* vec,
@@ -2322,7 +2359,113 @@ class QuicClientTransportHappyEyeballsTest
         client->getConn().happyEyeballsState.shouldWriteToSecondSocket);
     EXPECT_EQ(client->getConn().originalPeerAddress, secondAddress);
     EXPECT_EQ(client->getConn().peerAddress, secondAddress);
+    // A silent first socket is superseded, never reported as a proven failure.
+    EXPECT_EQ(firstAddressFailures, 0);
+    EXPECT_EQ(firstAddressSuperseded, 1);
   }
+
+  void secondWinAfterFirstWriteFailure(
+      const SocketAddress& firstAddress,
+      const SocketAddress& secondAddress) {
+    auto& conn = client->getConn();
+    auto firstPacketType = GetParam();
+    setupInitialDcidForRetry();
+
+    int firstAddressFailures = 0;
+    int firstAddressSuperseded = 0;
+    client->setHappyEyeballsFirstAddressFailureCallback(
+        [&](const SocketAddress& failedAddress) {
+          ++firstAddressFailures;
+          EXPECT_EQ(failedAddress, firstAddress);
+        });
+    client->setHappyEyeballsFirstAddressSupersededCallback(
+        [&](const SocketAddress&) { ++firstAddressSuperseded; });
+
+    EXPECT_CALL(*sock, write(firstAddress, _, _))
+        .WillOnce(SetErrnoAndReturn(EBADF, -1));
+    EXPECT_CALL(*secondSock, write(secondAddress, _, _))
+        .WillRepeatedly(Invoke([&](const SocketAddress&,
+                                   const struct iovec* vec,
+                                   size_t iovec_len) {
+          socketWrites.push_back(
+              copyChain(folly::IOBuf::wrapIov(vec, iovec_len)));
+          return getTotalIovecLen(vec, iovec_len);
+        }));
+    client->start(&clientConnSetupCallback, &clientConnCallback);
+    setConnectionIds();
+    EXPECT_EQ(firstAddressFailures, 1);
+    EXPECT_FALSE(conn.happyEyeballsState.shouldWriteToFirstSocket);
+    EXPECT_TRUE(conn.happyEyeballsState.shouldWriteToSecondSocket);
+
+    if (firstPacketType == ServerFirstPacketType::ServerHello) {
+      EXPECT_CALL(clientConnSetupCallback, onTransportReady());
+      EXPECT_CALL(clientConnSetupCallback, onReplaySafe());
+    }
+    EXPECT_CALL(*sock, pauseRead()).Times(AtLeast(1));
+    EXPECT_CALL(*sock, close());
+    if (firstPacketType == ServerFirstPacketType::Retry) {
+      recvServerRetry(secondAddress);
+    } else {
+      performFakeHandshake(secondAddress);
+    }
+    EXPECT_TRUE(client->getConn().happyEyeballsState.finished);
+    EXPECT_EQ(client->getConn().peerAddress, secondAddress);
+    EXPECT_EQ(firstAddressFailures, 1);
+    EXPECT_EQ(firstAddressSuperseded, 0);
+  }
+
+#ifdef FOLLY_HAVE_MSG_ERRQUEUE
+  void secondWinAfterFirstErrMessageFailure(
+      const SocketAddress& firstAddress,
+      const SocketAddress& secondAddress) {
+    auto& conn = client->getConn();
+    auto firstPacketType = GetParam();
+    setupInitialDcidForRetry();
+
+    int firstAddressFailures = 0;
+    int firstAddressSuperseded = 0;
+    client->setHappyEyeballsFirstAddressFailureCallback(
+        [&](const SocketAddress& failedAddress) {
+          ++firstAddressFailures;
+          EXPECT_EQ(failedAddress, firstAddress);
+        });
+    client->setHappyEyeballsFirstAddressSupersededCallback(
+        [&](const SocketAddress&) { ++firstAddressSuperseded; });
+
+    EXPECT_CALL(*sock, write(firstAddress, _, _));
+    EXPECT_CALL(*secondSock, write(secondAddress, _, _))
+        .WillRepeatedly(Invoke([&](const SocketAddress&,
+                                   const struct iovec* vec,
+                                   size_t iovec_len) {
+          socketWrites.push_back(
+              copyChain(folly::IOBuf::wrapIov(vec, iovec_len)));
+          return getTotalIovecLen(vec, iovec_len);
+        }));
+    client->start(&clientConnSetupCallback, &clientConnCallback);
+    setConnectionIds();
+
+    deliverErrMessage(*client, firstAddress.getFamily(), EBADF);
+    EXPECT_EQ(firstAddressFailures, 1);
+    EXPECT_FALSE(conn.happyEyeballsState.shouldWriteToFirstSocket);
+    EXPECT_TRUE(conn.happyEyeballsState.shouldWriteToSecondSocket);
+
+    if (firstPacketType == ServerFirstPacketType::ServerHello) {
+      EXPECT_CALL(clientConnSetupCallback, onTransportReady());
+      EXPECT_CALL(clientConnSetupCallback, onReplaySafe());
+    }
+    EXPECT_CALL(*sock, pauseRead()).Times(AtLeast(1));
+    EXPECT_CALL(*sock, close());
+    if (firstPacketType == ServerFirstPacketType::Retry) {
+      recvServerRetry(secondAddress);
+    } else {
+      performFakeHandshake(secondAddress);
+    }
+    EXPECT_TRUE(client->getConn().happyEyeballsState.finished);
+    EXPECT_EQ(client->getConn().peerAddress, secondAddress);
+    EXPECT_EQ(firstAddressFailures, 1);
+    EXPECT_EQ(firstAddressSuperseded, 0);
+  }
+#endif
 
   void secondBindFailure(
       const SocketAddress& firstAddress,
@@ -2922,6 +3065,16 @@ TEST_P(QuicClientTransportHappyEyeballsTest, V6FirstAndV4Win) {
   secondWin(serverAddrV6, serverAddrV4);
 }
 
+TEST_P(QuicClientTransportHappyEyeballsTest, V6FirstFailedThenV4Win) {
+  secondWinAfterFirstWriteFailure(serverAddrV6, serverAddrV4);
+}
+
+#ifdef FOLLY_HAVE_MSG_ERRQUEUE
+TEST_P(QuicClientTransportHappyEyeballsTest, V6FirstErrQueueFailedThenV4Win) {
+  secondWinAfterFirstErrMessageFailure(serverAddrV6, serverAddrV4);
+}
+#endif
+
 TEST_P(QuicClientTransportHappyEyeballsTest, V6FirstAndV4BindFailure) {
   secondBindFailure(serverAddrV6, serverAddrV4);
 }
@@ -3025,6 +3178,11 @@ TEST_P(QuicClientTransportHappyEyeballsTest, V4FirstAndV4WinAfterV6Start) {
 TEST_P(QuicClientTransportHappyEyeballsTest, V4FirstAndV6Win) {
   client->setHappyEyeballsCachedFamily(AF_INET);
   secondWin(serverAddrV4, serverAddrV6);
+}
+
+TEST_P(QuicClientTransportHappyEyeballsTest, V4FirstFailedThenV6Win) {
+  client->setHappyEyeballsCachedFamily(AF_INET);
+  secondWinAfterFirstWriteFailure(serverAddrV4, serverAddrV6);
 }
 
 TEST_P(QuicClientTransportHappyEyeballsTest, V4FirstAndV6BindFailure) {

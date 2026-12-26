@@ -113,6 +113,8 @@ struct QuicClientConnectionState : public QuicConnectionStateBase {
     bool finished{false};
 
     std::function<void(const quic::SocketAddress&)> firstAddressFailureCallback;
+    std::function<void(const quic::SocketAddress&)>
+        firstAddressSupersededCallback;
   };
 
   HappyEyeballsState happyEyeballsState;

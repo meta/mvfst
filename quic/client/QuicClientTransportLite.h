@@ -175,6 +175,16 @@ class QuicClientTransportLite
         std::move(callback);
   }
 
+  // Called with the first address when Happy Eyeballs finishes on the second
+  // socket while the first socket had no proven write or socket error. Runs
+  // synchronously from the read path and must not throw or close/destroy the
+  // transport.
+  void setHappyEyeballsFirstAddressSupersededCallback(
+      std::function<void(const quic::SocketAddress&)> callback) {
+    clientConn_->happyEyeballsState.firstAddressSupersededCallback =
+        std::move(callback);
+  }
+
   // From QuicTransportBase
   quic::Expected<void, QuicError> onReadData(
       const quic::SocketAddress& localAddress,
