@@ -95,7 +95,7 @@ pub(crate) struct Started {
 
 #[derive(Default)]
 struct State {
-    /// The next flush meets the simulated EAGAIN.
+    /// The next flush with datagrams queued meets the simulated EAGAIN.
     block_next_flush: bool,
     /// The simulated EAGAIN ends at the next poll for writability, which sends the backlog.
     writable_at_poll: bool,
@@ -161,14 +161,17 @@ impl Valve {
         self.state().events.push(event);
     }
 
-    /// Makes the next flush meet the simulated EAGAIN: it does not send, and the sockets refuse
-    /// segments until [`open`](Self::open).
+    /// Makes the next flush with datagrams queued meet the simulated EAGAIN: it does not send, and
+    /// the sockets refuse segments until [`open`](Self::open). A flush with nothing to send, such as
+    /// the one that ends the phase of an earlier attempt, passes, as it makes no call that could
+    /// return EAGAIN.
     pub(crate) fn block_next_flush(&self) {
         self.state().block_next_flush = true;
     }
 
-    /// Makes the next flush meet the simulated EAGAIN, and the poll for writability after it find
-    /// the socket writable again and send the backlog itself, as the real backends' polls do.
+    /// Makes the next flush with datagrams queued meet the simulated EAGAIN, and the poll for
+    /// writability after it find the socket writable again and send the backlog itself, as the real
+    /// backends' polls do.
     pub(crate) fn block_next_flush_until_polled(&self) {
         let mut state = self.state();
         state.block_next_flush = true;
@@ -435,9 +438,10 @@ impl TxBackend for Gated {
     }
 
     fn flush(&mut self, now: Instant) -> FlushOutcome {
+        let queued = self.inner.queued_datagrams() > 0;
         {
             let mut state = self.valve().state();
-            if mem::take(&mut state.block_next_flush) {
+            if queued && mem::take(&mut state.block_next_flush) {
                 state.blocked = true;
             }
             if state.blocked {
