@@ -1305,6 +1305,14 @@ TEST_F(DecodeTest, NewTokenIncorrectDataLength) {
   EXPECT_EQ(result.error().code, TransportErrorCode::FRAME_ENCODING_ERROR);
 }
 
+TEST_F(DecodeTest, NewTokenEmpty) {
+  auto newTokenFrame = createNewTokenFrame(QuicInteger(0));
+  ContiguousReadCursor cursor(newTokenFrame->data(), newTokenFrame->length());
+  auto result = decodeNewTokenFrame(cursor);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_EQ(result.error().code, TransportErrorCode::FRAME_ENCODING_ERROR);
+}
+
 TEST_F(DecodeTest, ParsePlaintextNewToken) {
   folly::IPAddress clientIp("127.0.0.1");
   uint64_t timestampInMs =
