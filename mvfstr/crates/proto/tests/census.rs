@@ -154,7 +154,7 @@ const CHAIN_IDLE_CLIENT: usize = 13_901;
 /// a heap box of its own, the allocator's size class for that box, such as jemalloc's, would decide
 /// the real cost. The bound includes the 8 bytes of the hysteresis that holds a busy flow's grown
 /// sent-packet rings, the loss recovery's `drain_pn` and `busy_drain_ms`, the 32 bytes of the
-/// SCONE packets a server sends: whether it sends them, when the next is due and their count, and
+/// SCONE packets a server sends: whether it sends them, when the last one went and their count, and
 /// the 24 bytes that the counters of scans, ACK-only datagrams and PING-only probes add.
 const CONNECTION_INLINE: usize = 8_152;
 

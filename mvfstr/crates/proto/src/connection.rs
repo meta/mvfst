@@ -487,8 +487,8 @@ struct SconeSend {
     /// Whether the connection sends them: a server configured with an interval does, to a client
     /// that sent scone_supported.
     armed: bool,
-    /// When the next one is due; `None` means at the first chance.
-    due: Option<Instant>,
+    /// When the last one went; `None` before the first and after the client moves.
+    last_sent: Option<Instant>,
 }
 
 /// One QUIC connection, client or server, created by

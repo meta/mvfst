@@ -1152,7 +1152,11 @@ impl<P: Prioritizer> Connection<P> {
             && start.space == Space::Data
             && start.path == PathId(0)
             && self.state == State::Open
-            && self.scone.due.is_none_or(|due| times.now >= due)
+            && self.scone.last_sent.is_none_or(|last| {
+                self.config
+                    .scone_send_interval()
+                    .is_some_and(|interval| times.now.saturating_duration_since(last) >= interval)
+            })
         {
             prefix = self.write_scone(times, start, buf);
         }
@@ -1433,11 +1437,9 @@ impl<P: Prioritizer> Connection<P> {
             });
         }
         if let Some(Built { prefix: 1.., .. }) = built[Space::Data.index()]
-            && let Some(interval) = self.config.scone_send_interval()
+            && self.config.scone_send_interval().is_some()
         {
-            // A due time past the clock's range never comes.
-            self.scone.due = times.now.checked_add(interval);
-            self.scone.armed = self.scone.due.is_some();
+            self.scone.last_sent = Some(times.now);
             bump(&mut self.counters.scone_packets_sent);
         }
         // A send can change the pacing rate (BBR3's restart from idle), which the pacer takes
@@ -1775,7 +1777,7 @@ impl<P: Prioritizer> Connection<P> {
             self.idle.base,
             self.idle.sent_since_receive,
             self.scone.armed,
-            self.scone.due,
+            self.scone.last_sent,
         )
             .hash(&mut h);
         let _ = write!(HashWriter(&mut h), "{:?}", self.state);

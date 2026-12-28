@@ -2129,6 +2129,34 @@ fn after_a_rebinding_the_new_address_gets_a_scone_packet_and_the_challenge_to_th
 }
 
 #[test]
+fn with_the_longest_interval_a_rebinding_still_gets_a_scone_packet_on_the_new_address() {
+    let mut pair = settled(&sending_scone(Some(Duration::MAX)));
+    let before = pair
+        .server
+        .sent
+        .iter()
+        .filter(|(_, datagram)| prefix_len(&datagram.data) > 0)
+        .count();
+    assert_eq!(before, 1, "one SCONE packet before the move");
+    let now = pair.now;
+    let moved = from_client(&pair, 10, &[Frame::Ping, Frame::Padding { len: 1200 }]);
+    let server = pair.server.conn_mut();
+    deliver(server, now, rebound_port(), moved);
+    assert_eq!(server.remote_address(), rebound_port());
+    let sent = transmit(server, now);
+    let to_new = sent
+        .iter()
+        .find(|datagram| datagram.meta.dst == rebound_port())
+        .expect("a datagram to the new address");
+    check_scone_led(server, &to_new.data);
+    let after = sent
+        .iter()
+        .filter(|datagram| prefix_len(&datagram.data) > 0)
+        .count();
+    assert_eq!(after, 1, "one SCONE packet after the move");
+}
+
+#[test]
 fn returning_to_the_previous_address_after_a_failed_validation_sends_no_scone_packet_again() {
     let mut pair = settled(&sending_scone(Some(SCONE_INTERVAL)));
     let now = pair.now;

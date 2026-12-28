@@ -132,7 +132,7 @@ impl<P: Prioritizer> Connection<P> {
             self.remote = src;
             self.peer_changes.mark(PeerChanges::IDS);
             bump(&mut self.counters.migrations);
-            self.scone.due = None;
+            self.scone.last_sent = None;
             self.path = alt.credit;
             self.rx_dcid = dcid;
             self.sources.path.slots = [alt_slot, current_slot];
@@ -170,7 +170,7 @@ impl<P: Prioritizer> Connection<P> {
             self.remote = src;
             self.peer_changes.mark(PeerChanges::IDS_AND_RETIRED);
             bump(&mut self.counters.migrations);
-            self.scone.due = None;
+            self.scone.last_sent = None;
             bump(&mut self.counters.paths_added);
             self.rx_dcid = dcid;
             self.path = PathCredit {
