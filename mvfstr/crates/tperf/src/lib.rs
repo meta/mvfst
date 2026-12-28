@@ -23,6 +23,10 @@
 //! counted. Under `--phase_meter` its driver calls a meter around sampled receive and transmit
 //! phases, and the line ends with the meter's counts.
 //!
+//! A client connection that closes before its window ends counts as failed. The client names the
+//! first ten on stderr with their reasons, then their total. Its summary line covers the
+//! connections that measured and ends with `conns_failed`, and it fails only when none measured.
+//!
 //! Under `--handshakes` the client measures handshakes instead: it makes that many connections one
 //! after another, each with a request and an answer of 64 bytes, as full, resumed or 0-RTT
 //! handshakes (`--handshake_kind`), and prints a `tperf_handshake_summary` line. A server given

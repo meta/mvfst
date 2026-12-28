@@ -96,6 +96,10 @@ const MAX_WORKERS: usize = 256;
 /// How long the client waits for its closed connection to drain before stopping its worker.
 const DRAIN_WAIT: Duration = Duration::from_secs(1);
 
+/// The most connections that closed early a client names one by one; a line with their total
+/// follows.
+const LISTED_CLOSES: usize = 10;
+
 /// The fastest the server is taken to pace, in bytes per second, when sizing for `--txtime`:
 /// 10 Gbit/s, for one connection and for all of them on the socket. That is above a 1 Gbit/s
 /// connection paced at BBR's Startup gain of 2.77.
@@ -676,7 +680,7 @@ pub(crate) fn run_client(flags: &Flags, out: &mut impl Write) -> Result<(), RunE
     let client = config::client_config(flags, remote.ip())?;
     match flags.handshakes {
         Some(measured) => run_handshakes(flags, measured, remote, client, out),
-        None => run_client_with(flags, remote, client, out).map(drop),
+        None => run_client_with(flags, remote, client, out, &mut io::stderr()).map(drop),
     }
 }
 
@@ -804,12 +808,16 @@ fn start_handshakes<B: TperfBackend>(
 }
 
 /// Runs a client that connects to `remote` with the config `client` and every other setting from
-/// `flags`, and returns what each of its connections received.
+/// `flags`, writes its result lines to `out` and the connections that close early to `err`, and
+/// returns what each of its measured connections received. A connection that closes before its
+/// window does counts as failed, and the others are still measured; the run fails, with the first
+/// close's reason, only when none measured.
 fn run_client_with(
     flags: &Flags,
     remote: SocketAddr,
     client: Arc<ClientConfig>,
     out: &mut impl Write,
+    err: &mut impl Write,
 ) -> Result<Vec<ConnTally>, RunError> {
     let endpoint = config::endpoint_config(flags)?;
     let options = backend_options(flags);
@@ -851,14 +859,40 @@ fn run_client_with(
     // A connection drains after it reports, possibly before another one reports.
     let mut drained = 0;
     let mut measured = Vec::with_capacity(conns);
+    let mut failed = 0;
+    let mut first_close = None;
+    // A report that cannot be written to `err` does not end the run.
     let result = loop {
-        if measured.len() == conns {
-            break write_results(out, flags, &mut measured).map_err(RunError::Output);
+        if measured.len() + failed == conns {
+            if failed > 0 {
+                let _ = writeln!(
+                    err,
+                    "mvfstr-tperf: {failed} of {conns} connections closed early"
+                );
+            }
+            break match first_close {
+                Some(reason) if measured.is_empty() => Err(RunError::Closed(reason)),
+                _ => write_results(out, flags, &mut measured, failed).map_err(RunError::Output),
+            };
         }
         match outcomes.recv() {
             Ok(Outcome::Measured(report)) => measured.push(report),
             Ok(Outcome::Drained) => drained += 1,
-            Ok(Outcome::Closed(reason)) => break Err(RunError::Closed(reason)),
+            Ok(Outcome::Closed {
+                index,
+                reason,
+                initiator,
+            }) => {
+                failed += 1;
+                if failed <= LISTED_CLOSES {
+                    let _ = writeln!(
+                        err,
+                        "mvfstr-tperf: connection {index} closed early by {initiator:?}: \
+                         {reason:?}"
+                    );
+                }
+                first_close.get_or_insert(reason);
+            }
             Err(_) => break Err(RunError::WorkerGone),
         }
     };
@@ -1024,12 +1058,14 @@ fn connect<B: TperfBackend>(
 }
 
 /// Writes the result lines for what the connections in `reports` received, which tperf's lines
-/// total, then each connection's stats line under `--stats`, then the summary line. Returns what
-/// each connection received, in the order the connections opened.
+/// total, then each connection's stats line under `--stats`, then the summary line, which ends
+/// with `failed`, the connections that closed early. Returns what each connection received, in
+/// the order the connections opened.
 fn write_results(
     out: &mut impl Write,
     flags: &Flags,
     reports: &mut [ConnReport],
+    failed: usize,
 ) -> io::Result<Vec<ConnTally>> {
     reports.sort_unstable_by_key(|report| report.index);
     let total = Measurement {
@@ -1056,9 +1092,10 @@ fn write_results(
         .iter_mut()
         .map(|report| mem::take(&mut report.received))
         .collect();
+    // Last, so that parsers of the keys before it keep working.
     writeln!(
         out,
-        "{}",
+        "{} conns_failed={failed}",
         summary_line(
             write_mode(flags),
             flags.duration_secs,
@@ -1163,7 +1200,8 @@ pub enum RunError {
     Loop(io::Error),
     /// The driver or the connection could not start.
     Start(String),
-    /// The connection closed before the measured window ended.
+    /// A connection closed early: in handshake mode one that closed before its answer, otherwise
+    /// the first of the client's connections, which all closed before their windows ended.
     Closed(CloseReason),
     /// The worker stopped without reporting.
     WorkerGone,
@@ -1263,6 +1301,7 @@ mod tests {
     use crate::report;
     use crate::report::format_g;
     use crate::server::ExternalTlsHost;
+    use crate::server::ServerSession;
 
     /// Returns flags for a `mode` side on IPv4 loopback at `port`, 0 for an ephemeral port.
     fn loopback(mode: Mode, port: u16) -> Flags {
@@ -1633,7 +1672,7 @@ mod tests {
             .build()
             .unwrap();
         let mut out = Vec::new();
-        run_client_with(&flags, server.addr(), client, &mut out).unwrap();
+        run_client_with(&flags, server.addr(), client, &mut out, &mut io::sink()).unwrap();
         let output = String::from_utf8(out).unwrap();
         let parsed =
             report::parse(&output).unwrap_or_else(|| panic!("no result lines in {output:?}"));
@@ -2051,7 +2090,7 @@ mod tests {
         assert!(!stats.contains("recv_packets=0 "), "{output}");
     }
 
-    /// The keys of the client's summary line, in order.
+    /// The keys that start the client's summary line in every mode, in order.
     const SUMMARY_KEYS: [&str; 15] = [
         "stack",
         "mode",
@@ -2070,7 +2109,7 @@ mod tests {
         "stream_spread_max",
     ];
 
-    /// The keys that a paced run adds to the client's summary line, in order.
+    /// The keys that a paced run adds to the client's summary line after those, in order.
     const PACED_KEYS: [&str; 13] = [
         "objects",
         "bad_objects",
@@ -2086,6 +2125,9 @@ mod tests {
         "lat_us_min",
         "latency_clock",
     ];
+
+    /// The key that ends the client's summary line in every mode.
+    const FAILED_KEYS: [&str; 1] = ["conns_failed"];
 
     /// The keys of the server's summary line, in order: those of every mode, those that paced
     /// mode adds, the driver's counters, and the workers, which end the line unless `--tap` adds
@@ -2222,9 +2264,19 @@ mod tests {
         Summary { line, fields }
     }
 
+    /// Returns the keys of a saturate client summary line.
+    fn saturate_keys() -> Vec<&'static str> {
+        SUMMARY_KEYS.iter().chain(&FAILED_KEYS).copied().collect()
+    }
+
     /// Returns the keys of a paced client summary line.
     fn paced_keys() -> Vec<&'static str> {
-        SUMMARY_KEYS.iter().chain(&PACED_KEYS).copied().collect()
+        SUMMARY_KEYS
+            .iter()
+            .chain(&PACED_KEYS)
+            .chain(&FAILED_KEYS)
+            .copied()
+            .collect()
     }
 
     /// Returns megabits of 10^6 bits per second as the summary lines print them.
@@ -2247,7 +2299,7 @@ mod tests {
         let parsed = report::parse(&lines[..3].join("\n"))
             .unwrap_or_else(|| panic!("no result lines first in {output:?}"));
         assert!(parsed.bytes > 0, "{output}");
-        let summary = read_summary(lines[3], "tperf_summary", &SUMMARY_KEYS);
+        let summary = read_summary(lines[3], "tperf_summary", &saturate_keys());
         assert_eq!(
             [summary.get("stack"), summary.get("mode")],
             ["mvfstr", "saturate"],
@@ -2292,7 +2344,7 @@ mod tests {
         let lines: Vec<&str> = output.lines().collect();
         assert_eq!(lines.len(), 5, "{output}");
         assert!(lines[3].starts_with("Stats: sent_packets="), "{output}");
-        read_summary(lines[4], "tperf_summary", &SUMMARY_KEYS);
+        read_summary(lines[4], "tperf_summary", &saturate_keys());
     }
 
     #[test]
@@ -2313,7 +2365,7 @@ mod tests {
             assert!(line.starts_with("Stats: sent_packets="), "{output}");
             assert!(!line.contains("recv_packets=0 "), "{output}");
         }
-        let summary = read_summary(lines[5], "tperf_summary", &SUMMARY_KEYS);
+        let summary = read_summary(lines[5], "tperf_summary", &saturate_keys());
         assert_eq!(summary.int("conns"), 2, "{output}");
     }
 
@@ -2339,6 +2391,7 @@ mod tests {
             server.addr(),
             config::client_config(&flags, server.addr().ip()).unwrap(),
             &mut out,
+            &mut io::sink(),
         )
         .unwrap();
         let output = String::from_utf8(out).unwrap();
@@ -2374,7 +2427,7 @@ mod tests {
 
         spreads.sort_by(f64::total_cmp);
         let [lower, upper] = [spreads[0], spreads[1]].map(|spread| format!("{spread:.3}"));
-        let summary = read_summary(&output, "tperf_summary", &SUMMARY_KEYS);
+        let summary = read_summary(&output, "tperf_summary", &saturate_keys());
         assert_eq!(
             summary.get("stream_spread_p50"),
             lower,
@@ -2403,6 +2456,7 @@ mod tests {
             server.addr(),
             config::client_config(&flags, server.addr().ip()).unwrap(),
             &mut out,
+            &mut io::sink(),
         )
         .unwrap();
         let output = String::from_utf8(out).unwrap();
@@ -2425,7 +2479,7 @@ mod tests {
             stats[0].ends_with(" stream_spread=inf"),
             "the third stream counts with 0 bytes: {output}"
         );
-        let summary = read_summary(&output, "tperf_summary", &SUMMARY_KEYS);
+        let summary = read_summary(&output, "tperf_summary", &saturate_keys());
         assert_eq!(summary.int("streams_per_conn"), 3, "{output}");
         assert_eq!(
             [
@@ -2522,6 +2576,7 @@ mod tests {
             server.addr(),
             config::client_config(&flags, server.addr().ip()).unwrap(),
             &mut out,
+            &mut io::sink(),
         )
         .unwrap();
         let output = String::from_utf8(out).unwrap();
@@ -2531,7 +2586,7 @@ mod tests {
             parsed.streams, 64,
             "tperf's lines count the streams of every connection: {output}"
         );
-        let summary = read_summary(&output, "tperf_summary", &SUMMARY_KEYS);
+        let summary = read_summary(&output, "tperf_summary", &saturate_keys());
         assert_eq!(summary.get("mode"), "saturate", "{output}");
         assert_eq!(
             ["conns", "streams_per_conn", "duration_s", "streams_opened"]
@@ -2861,7 +2916,7 @@ mod tests {
             stats: ConnStats::default(),
         }];
         let mut out = Vec::new();
-        write_results(&mut out, &flags, &mut reports).unwrap();
+        write_results(&mut out, &flags, &mut reports, 0).unwrap();
         let output = String::from_utf8(out).unwrap();
         let summary = read_summary(&output, "tperf_summary", &paced_keys());
         assert_eq!(
@@ -2905,7 +2960,7 @@ mod tests {
                 ..Flags::default()
             };
             let mut out = Vec::new();
-            write_results(&mut out, &flags, &mut [report.clone()]).unwrap();
+            write_results(&mut out, &flags, &mut [report.clone()], 0).unwrap();
             let output = String::from_utf8(out).unwrap();
             let summary = read_summary(&output, "tperf_summary", &paced_keys());
             assert_eq!(summary.get("latency_clock"), name, "{output}");
@@ -2916,6 +2971,303 @@ mod tests {
                 "{output}"
             );
         }
+    }
+
+    #[test]
+    fn the_clients_summary_line_ends_with_the_connections_that_closed_early_after_its_other_keys() {
+        // At 100 ticks a second the one stream received ticks 0 and 1.
+        let tick = |k: u64| 9_000_000_000 + k * 10_000_000;
+        let report = ConnReport {
+            index: 0,
+            measurement: Measurement {
+                bytes: 2400,
+                duration_secs: 1,
+                streams: 1,
+            },
+            received: ConnTally {
+                stream_bytes: vec![2400],
+                latencies_us: vec![300, 400],
+                tick_latencies_us: vec![(tick(0), 300), (tick(1), 400)],
+                bad_objects: 0,
+                window_end_ns: tick(1) + 5_000_000,
+            },
+            stats: ConnStats::default(),
+        };
+        let saturate = Flags {
+            mode: Mode::Client,
+            duration_secs: 1,
+            ..Flags::default()
+        };
+        let paced = Flags {
+            object_rate: 100,
+            object_size: 1200,
+            ..saturate.clone()
+        };
+        for (flags, keys) in [(saturate, saturate_keys()), (paced, paced_keys())] {
+            let mode = write_mode(&flags);
+            let before = summary_line(
+                mode,
+                flags.duration_secs,
+                flags.num_streams,
+                std::slice::from_ref(&report.received),
+            );
+            for failed in [0, 3] {
+                let mut out = Vec::new();
+                write_results(&mut out, &flags, &mut [report.clone()], failed).unwrap();
+                let output = String::from_utf8(out).unwrap();
+                let summary = read_summary(&output, "tperf_summary", &keys);
+                assert_eq!(
+                    summary.get("conns_failed"),
+                    failed.to_string(),
+                    "{mode:?}: {output}"
+                );
+                assert_eq!(
+                    summary.int("conns"),
+                    1,
+                    "{mode:?}: the line covers the measured connection: {output}"
+                );
+                assert_eq!(
+                    summary.line,
+                    format!("{before} conns_failed={failed}"),
+                    "{mode:?}: every other key keeps its place and its value"
+                );
+            }
+        }
+    }
+
+    /// A server application that turns down, with `refusal`, every attempt from the first
+    /// `refused` client addresses it hears from, and serves the other connections as tperf's
+    /// server does.
+    struct Picky {
+        served: ServerApp<MmsgBackend>,
+        refusal: Refusal,
+        refused: usize,
+        turned_down: Vec<SocketAddr>,
+    }
+
+    impl QuicApplication for Picky {
+        type Session = ServerSession<MmsgBackend>;
+
+        fn accept(
+            &mut self,
+            info: &ConnInfo,
+            options: &mut ConnOptions,
+        ) -> Result<ServerSession<MmsgBackend>, Refusal> {
+            // Each client connection sends from a port of its own, and one turned down silently
+            // tries again with each retransmission of its Initial.
+            let known = self.turned_down.contains(&info.remote);
+            if !known && self.turned_down.len() == self.refused {
+                return self.served.accept(info, options);
+            }
+            if !known {
+                self.turned_down.push(info.remote);
+            }
+            Err(self.refusal)
+        }
+    }
+
+    /// Starts a tperf server configured by `flags` whose application is a [`Picky`] that turns
+    /// down the first `refused` clients with `refusal`, on a worker of its own. Returns the worker,
+    /// which stops the server when dropped, and the server's address.
+    fn start_picky_server(
+        flags: &Flags,
+        refusal: Refusal,
+        refused: usize,
+    ) -> (ManagedWorker, SocketAddr) {
+        let ServerSetup {
+            addr,
+            endpoint,
+            server,
+            settings,
+            ..
+        } = ServerSetup::new(flags, 1).unwrap();
+        let options = backend_options(flags);
+        let worker = ManagedWorker::new(WORKER_COMMANDS).unwrap();
+        let (started_tx, started) = mpsc::channel();
+        worker
+            .handle()
+            .submit(move |context| {
+                let picky = Picky {
+                    served: ServerApp::new(settings, Driver::default()),
+                    refusal,
+                    refused,
+                    turned_down: Vec::new(),
+                };
+                let backend = MmsgBackend::bind(addr, &options).expect("the server binds");
+                let driver = EndpointDriver::<_, MmsgBackend>::builder(endpoint, picky)
+                    .serve(backend, server)
+                    .spawn(context)
+                    .expect("the server's driver starts");
+                let _ = started_tx.send(driver.local_addr());
+            })
+            .unwrap();
+        let addr = started
+            .recv()
+            .unwrap()
+            .expect("the server's driver has a socket");
+        (worker, addr)
+    }
+
+    /// Returns tperf's client config for `flags` and the server at `server`, with an idle timeout
+    /// of `idle`, which also ends a connection whose handshake is never answered that long after
+    /// it opens.
+    fn idling_client(flags: &Flags, server: SocketAddr, idle: Duration) -> Arc<ClientConfig> {
+        let tperf = config::client_config(flags, server.ip()).unwrap();
+        let transport = tperf
+            .transport()
+            .to_builder()
+            .idle_timeout(Some(idle))
+            .build()
+            .unwrap();
+        ClientConfig::builder(tperf.tls().clone())
+            .transport(transport)
+            .versions(tperf.versions().to_vec())
+            .alpn(tperf.alpn())
+            .build()
+            .unwrap()
+    }
+
+    /// Returns the lines of `err`, a client's stderr, after checking that each is one of tperf's,
+    /// split into those that name `initiator`, the closes, and the others.
+    fn early_close_lines<'a>(err: &'a str, initiator: &str) -> (Vec<&'a str>, Vec<&'a str>) {
+        let lines: Vec<&str> = err.lines().collect();
+        assert!(
+            lines.iter().all(|line| line.starts_with("mvfstr-tperf: ")),
+            "{err}"
+        );
+        lines.into_iter().partition(|line| line.contains(initiator))
+    }
+
+    /// Checks that `others`, the lines of a client's stderr `err` that name no close, are at most
+    /// one, which counts the `total` connections that closed early.
+    fn check_total(others: &[&str], total: usize, err: &str) {
+        let total = total.to_string();
+        assert!(
+            others.len() <= 1
+                && others
+                    .iter()
+                    .all(|line| line.split(' ').any(|word| word == total)),
+            "at most one more line, with the total of {total}: {err}"
+        );
+    }
+
+    #[test]
+    fn connections_whose_handshakes_go_unanswered_count_as_failed_and_the_others_are_reported() {
+        // The server never answers two of the four connections, as a fan-out server that drops
+        // their Initials. They close on the client's idle timeout of 2.5 s, after the windows of
+        // the others have closed; an initial RTT of 10 ms keeps three PTOs below it.
+        let (_server, addr) = start_picky_server(&loopback(Mode::Server, 0), Refusal::Ignore, 2);
+        let flags = Flags {
+            duration_secs: 1,
+            num_conns: 4,
+            initial_rtt_ms: Some(10),
+            port: addr.port(),
+            ..loopback(Mode::Client, 0)
+        };
+        let client = idling_client(&flags, addr, Duration::from_millis(2500));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = run_client_with(&flags, addr, client, &mut out, &mut err);
+        let output = String::from_utf8(out).unwrap();
+        let errors = String::from_utf8(err).unwrap();
+        let conns = result.unwrap_or_else(|error| {
+            panic!("the run succeeds with two measured: {error}\n{output}{errors}")
+        });
+        assert_eq!(conns.len(), 2, "{output}");
+        let parsed =
+            report::parse(&output).unwrap_or_else(|| panic!("no result lines in {output:?}"));
+        assert_eq!(
+            parsed.streams, 2,
+            "tperf's lines count the measured connections' streams: {output}"
+        );
+        let summary = read_summary(&output, "tperf_summary", &saturate_keys());
+        assert_eq!(
+            ["conns", "streams_opened", "conns_failed"].map(|key| summary.int(key)),
+            [2, 2, 2],
+            "the summary covers the measured connections and counts the failed: {output}"
+        );
+        assert!(summary.int("stream_bytes_min") > 0, "{output}");
+        let (closes, others) = early_close_lines(&errors, "IdleTimeout");
+        assert_eq!(closes.len(), 2, "a line for each close: {errors}");
+        assert!(
+            closes.iter().all(|line| line.contains("Silent")),
+            "each with its reason: {errors}"
+        );
+        check_total(&others, 2, &errors);
+    }
+
+    #[test]
+    fn the_client_names_the_first_ten_early_closes_with_their_initiator_and_then_their_total() {
+        // The server refuses twelve of thirteen connections at once, while the one it serves
+        // measures.
+        let (_server, addr) = start_picky_server(&loopback(Mode::Server, 0), Refusal::Refuse, 12);
+        let flags = Flags {
+            duration_secs: 1,
+            num_conns: 13,
+            port: addr.port(),
+            ..loopback(Mode::Client, 0)
+        };
+        let client = config::client_config(&flags, addr.ip()).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = run_client_with(&flags, addr, client, &mut out, &mut err);
+        let output = String::from_utf8(out).unwrap();
+        let errors = String::from_utf8(err).unwrap();
+        let conns = result.unwrap_or_else(|error| {
+            panic!("the run succeeds with one measured: {error}\n{output}{errors}")
+        });
+        assert_eq!(conns.len(), 1, "{output}");
+        let summary = read_summary(&output, "tperf_summary", &saturate_keys());
+        assert_eq!(
+            ["conns", "streams_opened", "conns_failed"].map(|key| summary.int(key)),
+            [1, 1, 12],
+            "{output}"
+        );
+        let (closes, others) = early_close_lines(&errors, "Peer");
+        assert_eq!(
+            closes.len(),
+            10,
+            "a line for each of the first ten: {errors}"
+        );
+        assert!(
+            closes.iter().all(|line| line.contains("Transport")),
+            "each with the peer's CONNECTION_CLOSE: {errors}"
+        );
+        assert_eq!(others.len(), 1, "then one line with the total: {errors}");
+        check_total(&others, 12, &errors);
+    }
+
+    #[test]
+    fn a_client_whose_every_connection_closes_early_reports_each_close_and_fails_as_before() {
+        // The server never answers any of the three connections, which close on the client's
+        // idle timeout of 400 ms.
+        let (_server, addr) = start_picky_server(&loopback(Mode::Server, 0), Refusal::Ignore, 3);
+        let flags = Flags {
+            duration_secs: 1,
+            num_conns: 3,
+            initial_rtt_ms: Some(10),
+            port: addr.port(),
+            ..loopback(Mode::Client, 0)
+        };
+        let client = idling_client(&flags, addr, Duration::from_millis(400));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = run_client_with(&flags, addr, client, &mut out, &mut err);
+        let output = String::from_utf8(out).unwrap();
+        let errors = String::from_utf8(err).unwrap();
+        assert!(
+            matches!(result, Err(RunError::Closed(CloseReason::Silent))),
+            "the error that exits 1 when no connection measured: {result:?}\n{errors}"
+        );
+        assert_eq!(output, "", "no result lines and no summary line");
+        let (closes, others) = early_close_lines(&errors, "IdleTimeout");
+        assert_eq!(
+            closes.len(),
+            3,
+            "every connection's close, not only the first: {errors}"
+        );
+        assert!(
+            closes.iter().all(|line| line.contains("Silent")),
+            "each with its reason: {errors}"
+        );
+        check_total(&others, 3, &errors);
     }
 
     #[test]
@@ -2965,7 +3317,7 @@ mod tests {
             ..loopback(Mode::Client, 0)
         };
         let output = client_output(&server(50), client(0));
-        let summary = read_summary(&output, "tperf_summary", &SUMMARY_KEYS);
+        let summary = read_summary(&output, "tperf_summary", &saturate_keys());
         assert_eq!(summary.get("mode"), "saturate", "{output}");
 
         let output = client_output(&server(0), client(50));
@@ -3022,7 +3374,7 @@ mod tests {
                 ..loopback(Mode::Client, 0)
             },
         );
-        let summary = read_summary(&output, "tperf_summary", &SUMMARY_KEYS);
+        let summary = read_summary(&output, "tperf_summary", &saturate_keys());
         assert_eq!(summary.get("mode"), "saturate", "{output}");
         assert_eq!(summary.int("streams_per_conn"), 2, "{output}");
         assert!(
@@ -3332,7 +3684,7 @@ mod tests {
                         ..loopback(Mode::Client, 0)
                     },
                 );
-                let summary = read_summary(&output, "tperf_summary", &SUMMARY_KEYS);
+                let summary = read_summary(&output, "tperf_summary", &saturate_keys());
                 assert_eq!(summary.int("conns"), 32, "{case}: {output}");
                 assert!(
                     summary.float("conn_mbps_min") > 0.0,

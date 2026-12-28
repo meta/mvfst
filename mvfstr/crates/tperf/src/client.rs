@@ -31,6 +31,7 @@ use mvfstr_proto::CloseReason;
 use mvfstr_proto::ConnEvent;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::ConnStats;
+use mvfstr_proto::Initiator;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
 
@@ -45,8 +46,12 @@ use crate::report::Measurement;
 pub(crate) enum Outcome {
     /// The window closed and the client closed the connection.
     Measured(ConnReport),
-    /// The connection closed before the window did.
-    Closed(CloseReason),
+    /// Connection `index` closed before its window did, for `reason`, closed by `initiator`.
+    Closed {
+        index: usize,
+        reason: CloseReason,
+        initiator: Initiator,
+    },
     /// The connection is drained.
     Drained,
 }
@@ -141,9 +146,13 @@ impl ClientSession {
 impl QuicSession for ClientSession {
     fn on_event(&mut self, _conn: &mut Conn<'_>, event: ConnEvent) {
         match event {
-            ConnEvent::Closed { reason, .. } if !self.reported => {
+            ConnEvent::Closed { reason, initiator } if !self.reported => {
                 self.reported = true;
-                let _ = self.outcomes.send(Outcome::Closed(reason));
+                let _ = self.outcomes.send(Outcome::Closed {
+                    index: self.index,
+                    reason,
+                    initiator,
+                });
             }
             ConnEvent::Drained => {
                 let _ = self.outcomes.send(Outcome::Drained);
