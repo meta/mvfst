@@ -23,8 +23,8 @@ pub(crate) struct ObjectHeader {
     pub(crate) len: u32,
     /// The object's sequence number on its stream.
     pub(crate) seq: u32,
-    /// When the server's tick that made the object started, in nanoseconds of the host's
-    /// CLOCK_MONOTONIC.
+    /// When the server's tick that made the object started, in nanoseconds of the latency clock:
+    /// the host's CLOCK_MONOTONIC or CLOCK_REALTIME.
     pub(crate) sent_ns: u64,
 }
 
@@ -52,16 +52,27 @@ impl ObjectHeader {
 }
 
 /// Returns the host's CLOCK_MONOTONIC in nanoseconds, which every process on the host shares.
-#[expect(unsafe_code, reason = "clock_gettime(2) through libc")]
 pub(crate) fn monotonic_ns() -> u64 {
+    clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+/// Returns the host's CLOCK_REALTIME in nanoseconds since the Unix epoch, which hosts whose clocks
+/// are synchronized share to within the synchronization error.
+pub(crate) fn realtime_ns() -> u64 {
+    clock_ns(libc::CLOCK_REALTIME)
+}
+
+/// Returns clock `id` in nanoseconds.
+#[expect(unsafe_code, reason = "clock_gettime(2) through libc")]
+fn clock_ns(id: libc::clockid_t) -> u64 {
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `now` is a writable `timespec`.
-    let status = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-    // CLOCK_MONOTONIC exists on every Linux kernel, so the call fails only on a bad pointer.
-    debug_assert_eq!(status, 0, "clock_gettime(CLOCK_MONOTONIC) failed");
+    let status = unsafe { libc::clock_gettime(id, &mut now) };
+    // Both clocks exist on every Linux kernel, so the call fails only on a bad pointer.
+    debug_assert_eq!(status, 0, "clock_gettime({id}) failed");
     let secs = u64::try_from(now.tv_sec).unwrap_or(0);
     let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
     secs * 1_000_000_000 + nanos

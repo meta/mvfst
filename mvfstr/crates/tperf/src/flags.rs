@@ -25,6 +25,8 @@ use mvfstr_proto::recovery::RecoveryConfig;
 use mvfstr_proto::tap;
 
 use crate::object::HEADER_LEN;
+use crate::object::monotonic_ns;
+use crate::object::realtime_ns;
 
 /// Which side of the benchmark to run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,6 +118,34 @@ impl Tap {
     }
 }
 
+/// The clock of the objects' send times and of what is compared with them under `--object_rate`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LatencyClock {
+    /// CLOCK_MONOTONIC.
+    #[default]
+    Monotonic,
+    /// CLOCK_REALTIME.
+    Realtime,
+}
+
+impl LatencyClock {
+    /// Returns the clock's name, as `--latency_clock` and the client's summary line spell it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Monotonic => "monotonic",
+            Self::Realtime => "realtime",
+        }
+    }
+
+    /// Returns the clock's time in nanoseconds.
+    pub(crate) fn now_ns(self) -> u64 {
+        match self {
+            Self::Monotonic => monotonic_ns(),
+            Self::Realtime => realtime_ns(),
+        }
+    }
+}
+
 /// The parsed flags.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Flags {
@@ -176,12 +206,14 @@ pub struct Flags {
     pub(crate) num_conns: u32,
     /// Objects per second that the server writes to each stream; 0 writes as fast as it can.
     /// A client given the server's value reads the objects and measures each one's latency
-    /// against the send time in its header, which is valid only when client and server run on
-    /// the same host.
+    /// against the send time in its header, on `latency_clock`.
     pub(crate) object_rate: u32,
     /// The length of each object when `object_rate` is set, its 16-byte header included. The
     /// client counts an object of another length as bad.
     pub(crate) object_size: u32,
+    /// The clock of the objects' send times and of the client's read times. `--help` prints when
+    /// each clock holds (`LATENCY_CLOCK_HELP`).
+    pub(crate) latency_clock: LatencyClock,
     /// This side's initial RTT in milliseconds, from 1 to an hour: the RTT assumed before the first
     /// sample. Without it the transport's default applies.
     pub(crate) initial_rtt_ms: Option<u32>,
@@ -247,6 +279,20 @@ const OBJECT_SIZE: u32 = 1200;
 /// The default `--phase_meter_seed`.
 pub(crate) const PHASE_METER_SEED: u64 = 0x7470_6572_665f_6d74;
 
+/// What `--help` says about `--latency_clock`.
+const LATENCY_CLOCK_HELP: &str = "  --latency_clock=<monotonic|realtime>  (default: monotonic)
+      The clock of the server's send stamps on paced objects (--object_rate)
+      and of the client's read times. Both sides must be given the same value:
+      a mismatch shows as absurd latencies and is not detected.
+      monotonic is valid only when client and server run on one host.
+      realtime needs the clocks of both hosts synchronized, by PTP or NTP. The
+      client's lat_us_min then shows the synchronization floor: near the
+      one-way delay when the clocks agree, and below 0 when the client's clock
+      is behind the server's by more than that delay.";
+
+/// The width `--help` wraps its lists of flags at.
+const HELP_WIDTH: usize = 80;
+
 impl Default for Flags {
     /// The defaults of mvfst's tperf.
     fn default() -> Self {
@@ -287,6 +333,7 @@ impl Default for Flags {
             num_conns: 1,
             object_rate: 0,
             object_size: OBJECT_SIZE,
+            latency_clock: LatencyClock::Monotonic,
             initial_rtt_ms: None,
             loss_recovery: LossRecoveryRules::Rfc9002,
             release_hold: None,
@@ -340,6 +387,9 @@ impl Flags {
             let Some(body) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
                 return Err(FlagError::Unknown(arg));
             };
+            if body == "help" {
+                return Err(FlagError::Help);
+            }
             if let Some((name, value)) = body.split_once('=') {
                 flags.set(name, value)?;
                 bbr3_config_given |= name == "bbr3_config";
@@ -574,6 +624,13 @@ impl Flags {
             }
             "num_conns" => self.num_conns = positive(value).ok_or_else(bad)?,
             "object_rate" => self.object_rate = value.parse().map_err(|_| bad())?,
+            "latency_clock" => {
+                self.latency_clock = match value {
+                    "monotonic" => LatencyClock::Monotonic,
+                    "realtime" => LatencyClock::Realtime,
+                    _ => return Err(bad()),
+                }
+            }
             // An object holds at least its header.
             "object_size" => {
                 self.object_size = value
@@ -693,7 +750,7 @@ const BOOL_FLAGS: [&str; 12] = [
 ];
 
 /// The flags that take a value, which gflags also takes from the next argument.
-const VALUE_FLAGS: [&str; 43] = [
+const VALUE_FLAGS: [&str; 44] = [
     "mode",
     "host",
     "port",
@@ -720,6 +777,7 @@ const VALUE_FLAGS: [&str; 43] = [
     "num_conns",
     "object_rate",
     "object_size",
+    "latency_clock",
     "initial_rtt_ms",
     "loss_recovery",
     "release_hold_us",
@@ -803,9 +861,11 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
-/// Why the arguments were refused.
+/// Why the arguments start no run: they were refused, or they ask for the help text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlagError {
+    /// `--help` asked for the help text, which this displays, instead of a run.
+    Help,
     /// An unknown flag.
     Unknown(String),
     /// A flag that needs a value is the last argument.
@@ -871,9 +931,45 @@ pub enum FlagError {
     },
 }
 
+/// Writes `heading`, then `flags` on lines of up to `HELP_WIDTH` columns.
+fn write_flags<'a>(
+    f: &mut fmt::Formatter<'_>,
+    heading: &str,
+    flags: impl Iterator<Item = &'a &'a str>,
+) -> fmt::Result {
+    write!(f, "{heading}\n ")?;
+    let mut column = 1;
+    for flag in flags {
+        let width = flag.len() + 3;
+        if column + width > HELP_WIDTH {
+            write!(f, "\n ")?;
+            column = 1;
+        }
+        write!(f, " --{flag}")?;
+        column += width;
+    }
+    Ok(())
+}
+
 impl fmt::Display for FlagError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Help => {
+                write!(
+                    f,
+                    "usage: mvfstr-tperf [--flag=value ...]\n\n{LATENCY_CLOCK_HELP}\n\n"
+                )?;
+                write_flags(
+                    f,
+                    "Other flags, as --flag=value or --flag value:",
+                    VALUE_FLAGS.iter().filter(|&&flag| flag != "latency_clock"),
+                )?;
+                write_flags(
+                    f,
+                    "\n\nBoolean flags, also as --flag or --noflag:",
+                    BOOL_FLAGS.iter(),
+                )
+            }
             Self::Unknown(flag) => write!(f, "unknown command line flag '{flag}'"),
             Self::MissingValue(flag) => write!(f, "flag '{flag}' is missing its argument"),
             Self::ServerOnly(flag) => write!(f, "{flag} option is server only"),
@@ -955,6 +1051,8 @@ impl std::error::Error for FlagError {}
 
 #[cfg(test)]
 mod tests {
+    use std::process::ExitCode;
+
     use super::*;
 
     #[test]
@@ -999,6 +1097,7 @@ mod tests {
             num_conns: 1,
             object_rate: 0,
             object_size: 1200,
+            latency_clock: LatencyClock::Monotonic,
             initial_rtt_ms: None,
             loss_recovery: LossRecoveryRules::Rfc9002,
             release_hold: None,
@@ -1220,6 +1319,7 @@ mod tests {
                 num_conns: 1,
                 object_rate: 0,
                 object_size: 1200,
+                latency_clock: LatencyClock::Monotonic,
                 initial_rtt_ms: Some(100),
                 loss_recovery: LossRecoveryRules::Rfc9002,
                 release_hold: None,
@@ -2426,6 +2526,137 @@ mod tests {
         assert_eq!(
             parse(&["--object_size=16", "--object_size=4294967295"]).map(|flags| flags.object_size),
             Ok(u32::MAX)
+        );
+    }
+
+    #[test]
+    fn the_latency_clock_is_monotonic_by_default_and_either_side_takes_realtime() {
+        assert_eq!(Flags::default().latency_clock, LatencyClock::Monotonic);
+        for mode in ["--mode=server", "--mode=client"] {
+            assert_eq!(
+                parse(&[mode]).map(|flags| flags.latency_clock),
+                Ok(LatencyClock::Monotonic),
+                "{mode} without the flag"
+            );
+            for args in [
+                [mode, "--latency_clock=realtime"].as_slice(),
+                &[mode, "--latency_clock", "realtime"],
+                &[
+                    mode,
+                    "--latency_clock=monotonic",
+                    "--latency_clock=realtime",
+                ],
+            ] {
+                assert_eq!(
+                    parse(args).map(|flags| flags.latency_clock),
+                    Ok(LatencyClock::Realtime),
+                    "{args:?}"
+                );
+            }
+            assert_eq!(
+                parse(&[
+                    mode,
+                    "--latency_clock=realtime",
+                    "--latency_clock=monotonic"
+                ])
+                .map(|flags| flags.latency_clock),
+                Ok(LatencyClock::Monotonic),
+                "{mode}: the last value wins"
+            );
+        }
+        let paced = parse(&[
+            "--mode=client",
+            "--object_rate=50",
+            "--latency_clock=realtime",
+        ])
+        .unwrap();
+        assert_eq!(
+            paced,
+            Flags {
+                mode: Mode::Client,
+                object_rate: 50,
+                latency_clock: LatencyClock::Realtime,
+                ..Flags::default()
+            },
+            "the clock changes no other flag"
+        );
+    }
+
+    #[test]
+    fn a_latency_clock_other_than_monotonic_or_realtime_is_a_usage_error_naming_the_flag() {
+        for mode in ["--mode=server", "--mode=client"] {
+            for value in ["wall", ""] {
+                let arg = format!("--latency_clock={value}");
+                let error = parse(&[mode, &arg]).expect_err(&arg);
+                assert_eq!(
+                    error,
+                    FlagError::BadValue {
+                        flag: "latency_clock".to_owned(),
+                        value: value.to_owned(),
+                    },
+                    "{mode} {arg}: a known flag with a value it refuses"
+                );
+                assert!(
+                    error.to_string().contains("latency_clock"),
+                    "{mode} {arg}: {error}"
+                );
+                // After the parse check: a run that started would not return.
+                assert_eq!(
+                    crate::run_cli([mode.to_owned(), arg.clone()]),
+                    ExitCode::FAILURE,
+                    "{mode} {arg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn help_says_when_each_latency_clock_holds_and_what_lat_us_min_shows() {
+        for args in [
+            ["--help"].as_slice(),
+            &["-help"],
+            &["--mode=client", "--object_rate=50", "--help"],
+            &["--help", "--latency_clock=wall"],
+        ] {
+            let error = parse(args).expect_err("--help starts no run");
+            let help = error
+                .to_string()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            for says in [
+                "--latency_clock=<monotonic|realtime>",
+                "default: monotonic",
+                "Both sides must be given the same value",
+                "monotonic is valid only when client and server run on one host",
+                "realtime needs the clocks of both hosts synchronized, by PTP or NTP",
+                "lat_us_min then shows the synchronization floor: near the one-way delay when \
+                 the clocks agree, and below 0 when the client's clock is behind",
+            ] {
+                assert!(help.contains(says), "{args:?}: no '{says}' in {help}");
+            }
+        }
+    }
+
+    #[test]
+    fn help_prints_instead_of_starting_a_run_and_succeeds() {
+        for mode in ["--mode=server", "--mode=client"] {
+            // After the parse check: a run that started would not return.
+            assert_eq!(
+                crate::run_cli([mode.to_owned(), "--help".to_owned()]),
+                ExitCode::SUCCESS,
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_prints_instead_of_starting_a_server_with_a_supplied_tls_host() {
+        let args = ["--mode=server", "--tls_backend=external", "--help"].map(str::to_owned);
+        // After the parse check: a run that started would not return.
+        assert_eq!(
+            crate::run_cli_with(args, || unreachable!("--help makes no TLS host")),
+            ExitCode::SUCCESS
         );
     }
 

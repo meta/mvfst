@@ -14,12 +14,14 @@
 //! `--object_rate` the server writes an object to every stream on each tick of a clock rather than
 //! as fast as the streams take data. The client takes the server's `--num_streams`,
 //! `--object_rate` and `--object_size` too, and its summary line reports them rather than what it
-//! infers from the streams. Under `--object_rate` it reports each object's latency, which holds
-//! only when both run on one host, and counts the objects that do not match its flags as bad. The
-//! server prints a `tperf_server_summary` line when SIGINT or SIGTERM ends it. Under
-//! `--num_server_worker` the server runs several workers, each with its own socket on the server's
-//! port, and that line adds up what they counted. Under `--phase_meter` its driver calls a meter
-//! around sampled receive and transmit phases, and the line ends with the meter's counts.
+//! infers from the streams. Under `--object_rate` it reports each object's latency, and counts the
+//! objects that do not match its flags as bad. Latency is measured on `--latency_clock`, which
+//! both sides must be given: `monotonic` holds only when both run on one host, and `realtime`
+//! holds across hosts whose clocks are synchronized. The server prints a `tperf_server_summary`
+//! line when SIGINT or SIGTERM ends it. Under `--num_server_worker` the server runs several
+//! workers, each with its own socket on the server's port, and that line adds up what they
+//! counted. Under `--phase_meter` its driver calls a meter around sampled receive and transmit
+//! phases, and the line ends with the meter's counts.
 //!
 //! Under `--handshakes` the client measures handshakes instead: it makes that many connections one
 //! after another, each with a request and an answer of 64 bytes, as full, resumed or 0-RTT
@@ -70,9 +72,14 @@ use crate::server::MakeHost;
 use crate::signal::SignalSet;
 
 /// Runs tperf with `args`, the arguments after the program name, and returns its exit status.
+/// Under `--help` it prints the help text instead.
 pub fn run_cli(args: impl IntoIterator<Item = String>) -> ExitCode {
     match Flags::parse(args) {
         Ok(flags) => run(&flags, None),
+        Err(help @ FlagError::Help) => {
+            println!("{help}");
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("mvfstr-tperf: {error}");
             ExitCode::FAILURE
@@ -90,6 +97,10 @@ pub fn run_cli_with(
 ) -> ExitCode {
     let flags = match Flags::parse(args) {
         Ok(flags) => flags,
+        Err(help @ FlagError::Help) => {
+            println!("{help}");
+            return ExitCode::SUCCESS;
+        }
         Err(error) => {
             eprintln!("mvfstr-tperf: {error}");
             return ExitCode::FAILURE;

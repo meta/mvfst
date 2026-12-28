@@ -85,12 +85,12 @@ use mvfstr_proto::tap::TapRecord;
 use mvfstr_tls::testing::RustlsHost;
 
 use crate::flags::Flags;
+use crate::flags::LatencyClock;
 use crate::flags::Tap;
 use crate::handshake;
 use crate::object::HEADER_LEN;
 use crate::object::ObjectHeader;
 use crate::object::ObjectQueue;
-use crate::object::monotonic_ns;
 use crate::report::MeterTally;
 use crate::report::PhaseTally;
 use crate::report::ServerTally;
@@ -246,6 +246,8 @@ pub(crate) struct Settings {
     object_rate: u32,
     /// The length of each object, header included.
     object_size: u32,
+    /// The clock of each object's send time.
+    latency_clock: LatencyClock,
     /// The payload after each object's header: zeros that every object shares, under
     /// `--object_rate`.
     payload: Bytes,
@@ -299,6 +301,7 @@ impl Settings {
             }),
             object_rate: flags.object_rate,
             object_size: flags.object_size,
+            latency_clock: flags.latency_clock,
             payload: if flags.object_rate > 0 {
                 Bytes::from(vec![
                     0;
@@ -384,7 +387,11 @@ impl<B: Backend> ServerApp<B> {
     /// Creates an application whose connections run with `settings` on `driver`.
     pub(crate) fn new(settings: Settings, driver: Driver<B>) -> Self {
         let pace = (settings.object_rate > 0).then(|| {
-            let ticks = Ticks::new(Instant::now(), monotonic_ns(), settings.object_rate);
+            let ticks = Ticks::new(
+                Instant::now(),
+                settings.latency_clock.now_ns(),
+                settings.object_rate,
+            );
             Rc::new(Pace::new(ticks, settings.counters()))
         });
         Self {
@@ -953,14 +960,14 @@ pub(crate) const NANOS_PER_SEC: u128 = 1_000_000_000;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Ticks {
     epoch: Instant,
-    /// The epoch on the host's CLOCK_MONOTONIC, in nanoseconds.
+    /// The epoch on the latency clock, in nanoseconds.
     epoch_ns: u64,
     rate: u32,
 }
 
 impl Ticks {
     /// Creates the clock of `rate` ticks per second, which must not be 0, from `epoch`, which
-    /// is `epoch_ns` on the host's CLOCK_MONOTONIC.
+    /// is `epoch_ns` on the latency clock.
     pub(crate) fn new(epoch: Instant, epoch_ns: u64, rate: u32) -> Self {
         Self {
             epoch,
@@ -974,8 +981,8 @@ impl Ticks {
         self.epoch + Duration::from_nanos(u64::try_from(self.offset(tick)).unwrap_or(u64::MAX))
     }
 
-    /// Returns when tick `tick` starts on the host's CLOCK_MONOTONIC, in nanoseconds: the send
-    /// time of its objects.
+    /// Returns when tick `tick` starts on the latency clock, in nanoseconds: the send time of its
+    /// objects.
     pub(crate) fn sent_ns(&self, tick: u64) -> u64 {
         u64::try_from(u128::from(self.epoch_ns) + self.offset(tick)).unwrap_or(u64::MAX)
     }
@@ -1434,7 +1441,10 @@ impl Pace {
 mod tests {
     use std::array;
     use std::num::NonZeroU32;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
 
+    use mvfstr_io::MmsgBackend;
     use mvfstr_proto::Side;
     use mvfstr_proto::tap::GroupHeader;
 
@@ -1444,6 +1454,7 @@ mod tests {
     use crate::flags::PHASE_METER_SEED;
     use crate::object::Found;
     use crate::object::ObjectReader;
+    use crate::object::monotonic_ns;
     use crate::report;
     use crate::run::run_client;
     use crate::run::start_server;
@@ -1803,7 +1814,7 @@ mod tests {
         assert_eq!(
             [0, 1, 3, 300].map(|tick| ticks.sent_ns(tick)),
             [5_000_000_000, 5_333_333_333, 6_000_000_000, 105_000_000_000],
-            "the same starts on CLOCK_MONOTONIC"
+            "the same starts on the latency clock"
         );
         assert_eq!(ticks.first_from(epoch), 0);
         assert_eq!(ticks.first_from(epoch + ns(1)), 1);
@@ -2356,6 +2367,111 @@ mod tests {
             [0, 20, 40, 60, 80].map(|ms| EPOCH_NS + ms * 1_000_000),
             "on the host's CLOCK_MONOTONIC, from the epoch"
         );
+    }
+
+    /// Returns the host's CLOCK_REALTIME in ns, which `SystemTime` reads.
+    fn realtime_ns() -> u64 {
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("after 1970");
+        u64::try_from(since.as_nanos()).expect("before 2554")
+    }
+
+    /// Creates the application of a server that writes 50 objects a second stamped on
+    /// `latency_clock`, and returns the send times of the objects it writes on ticks 0 to 3 to a
+    /// connection of one stream, between `read`'s readings of a clock just before and just after
+    /// the application was created.
+    fn first_stamps(latency_clock: LatencyClock, read: impl Fn() -> u64) -> (u64, Vec<u64>, u64) {
+        let flags = Flags {
+            object_rate: 50,
+            object_size: 100,
+            latency_clock,
+            ..Flags::default()
+        };
+        let (closed, _) = mpsc::channel();
+        let settings = Settings::new(&flags, closed, mpsc::channel().0);
+        let start = Instant::now();
+        let before = read();
+        let app = ServerApp::<MmsgBackend>::new(settings, Driver::default());
+        let after = read();
+        let end = Instant::now();
+        let pace = app.pace.as_ref().expect("a paced server");
+        let epoch = pace.ticks.at(0);
+        assert!(
+            start <= epoch && epoch <= end,
+            "the ticks start when the application is created"
+        );
+        let mut writer = PacedWriter::new(Rc::clone(pace), 1);
+        let mut conn = FakeStreams::with_room(usize::MAX);
+        writer.start(epoch);
+        writer.run_due(&mut conn, epoch + Duration::from_millis(70), &app.settings);
+        assert_eq!(
+            writer.deadline(),
+            Some(epoch + Duration::from_millis(80)),
+            "the timers follow the same schedule on either clock"
+        );
+        let sent = conn.objects(100)[0]
+            .0
+            .iter()
+            .map(|header| header.sent_ns)
+            .collect();
+        (before, sent, after)
+    }
+
+    #[test]
+    fn under_the_realtime_clock_each_stamp_is_the_realtime_epoch_plus_its_ticks_offset() {
+        let (before, sent, after) = first_stamps(LatencyClock::Realtime, realtime_ns);
+        let epoch_ns = sent[0];
+        assert!(
+            before <= epoch_ns && epoch_ns <= after,
+            "tick 0 is stamped with CLOCK_REALTIME as the server starts: \
+             {before} <= {epoch_ns} <= {after}"
+        );
+        assert_eq!(
+            sent,
+            [0, 20, 40, 60].map(|ms| epoch_ns + ms * 1_000_000),
+            "tick k is stamped k / 50 s after the epoch"
+        );
+    }
+
+    #[test]
+    fn under_the_monotonic_clock_the_stamps_stay_on_clock_monotonic() {
+        let (before, sent, after) = first_stamps(LatencyClock::Monotonic, monotonic_ns);
+        let epoch_ns = sent[0];
+        assert!(
+            before <= epoch_ns && epoch_ns <= after,
+            "tick 0 is stamped with CLOCK_MONOTONIC as the server starts: \
+             {before} <= {epoch_ns} <= {after}"
+        );
+        assert_eq!(
+            sent,
+            [0, 20, 40, 60].map(|ms| epoch_ns + ms * 1_000_000),
+            "tick k is stamped k / 50 s after the epoch"
+        );
+    }
+
+    #[test]
+    fn every_worker_of_a_server_stamps_on_the_servers_latency_clock() {
+        let flags = Flags {
+            object_rate: 50,
+            latency_clock: LatencyClock::Realtime,
+            ..Flags::default()
+        };
+        let (closed, _) = mpsc::channel();
+        let settings = Settings::new(&flags, closed, mpsc::channel().0).with_workers(2);
+        for worker in 0..2 {
+            let before = realtime_ns();
+            let app = ServerApp::<MmsgBackend>::new(settings.of_worker(worker), Driver::default());
+            let after = realtime_ns();
+            let ticks = app.pace.as_ref().expect("a paced worker").ticks;
+            let epoch_ns = ticks.sent_ns(0);
+            assert!(
+                before <= epoch_ns && epoch_ns <= after,
+                "worker {worker} stamps tick 0 with CLOCK_REALTIME as it starts: \
+                 {before} <= {epoch_ns} <= {after}"
+            );
+            assert_eq!(ticks.sent_ns(3), epoch_ns + 60_000_000, "worker {worker}");
+        }
     }
 
     #[test]

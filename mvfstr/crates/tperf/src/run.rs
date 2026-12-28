@@ -819,6 +819,7 @@ fn run_client_with(
     let conns = usize::try_from(flags.num_conns).unwrap_or(usize::MAX);
     let object_size =
         matches!(write_mode(flags), WriteMode::Paced { .. }).then_some(flags.object_size);
+    let latency_clock = flags.latency_clock;
     let worker = Worker::new(flags.host_loop)?;
     let (outcomes_tx, outcomes) = mpsc::channel();
     let (started_tx, started) = mpsc::channel();
@@ -829,7 +830,15 @@ fn run_client_with(
             HostLoop::Manual => connect::<HostBackend<ManualHost>>,
         };
         let sessions = (0..conns)
-            .map(|index| ClientSession::new(index, duration_secs, object_size, outcomes_tx.clone()))
+            .map(|index| {
+                ClientSession::new(
+                    index,
+                    duration_secs,
+                    object_size,
+                    latency_clock,
+                    outcomes_tx.clone(),
+                )
+            })
             .collect();
         let _ = started_tx.send(connect(
             worker, endpoint, options, remote, name, client, sessions,
@@ -1079,6 +1088,7 @@ fn write_mode(flags: &Flags) -> WriteMode {
     if flags.object_rate > 0 {
         WriteMode::Paced {
             object_rate: flags.object_rate,
+            latency_clock: flags.latency_clock,
         }
     } else {
         WriteMode::Saturate
@@ -1246,6 +1256,7 @@ mod tests {
 
     use super::*;
     use crate::flags::CidFormat;
+    use crate::flags::LatencyClock;
     use crate::flags::QuicVersion;
     use crate::flags::TlsBackend;
     use crate::object::HEADER_LEN;
@@ -2060,7 +2071,7 @@ mod tests {
     ];
 
     /// The keys that a paced run adds to the client's summary line, in order.
-    const PACED_KEYS: [&str; 11] = [
+    const PACED_KEYS: [&str; 13] = [
         "objects",
         "bad_objects",
         "lat_us_p50",
@@ -2072,6 +2083,8 @@ mod tests {
         "fanout_us_p99",
         "fanout_us_p999",
         "fanout_incomplete",
+        "lat_us_min",
+        "latency_clock",
     ];
 
     /// The keys of the server's summary line, in order: those of every mode, those that paced
@@ -2151,6 +2164,13 @@ mod tests {
         }
 
         fn int(&self, key: &str) -> u64 {
+            let value = self.get(key);
+            value
+                .parse()
+                .unwrap_or_else(|_| panic!("{key}={value} is not an integer in {}", self.line))
+        }
+
+        fn signed(&self, key: &str) -> i64 {
             let value = self.get(key);
             value
                 .parse()
@@ -2852,6 +2872,83 @@ mod tests {
     }
 
     #[test]
+    fn the_clients_summary_ends_with_its_signed_minimum_latency_and_its_latency_clock() {
+        // At 100 ticks a second the one stream received ticks 0 and 1, the first ahead of the
+        // client's clock.
+        let tick = |k: u64| 9_000_000_000 + k * 10_000_000;
+        let report = ConnReport {
+            index: 0,
+            measurement: Measurement {
+                bytes: 2400,
+                duration_secs: 1,
+                streams: 1,
+            },
+            received: ConnTally {
+                stream_bytes: vec![2400],
+                latencies_us: vec![-40, 300],
+                tick_latencies_us: vec![(tick(0), -40), (tick(1), 300)],
+                bad_objects: 0,
+                window_end_ns: tick(1) + 5_000_000,
+            },
+            stats: ConnStats::default(),
+        };
+        for (latency_clock, name) in [
+            (Flags::default().latency_clock, "monotonic"),
+            (LatencyClock::Realtime, "realtime"),
+        ] {
+            let flags = Flags {
+                mode: Mode::Client,
+                duration_secs: 1,
+                object_rate: 100,
+                object_size: 1200,
+                latency_clock,
+                ..Flags::default()
+            };
+            let mut out = Vec::new();
+            write_results(&mut out, &flags, &mut [report.clone()]).unwrap();
+            let output = String::from_utf8(out).unwrap();
+            let summary = read_summary(&output, "tperf_summary", &paced_keys());
+            assert_eq!(summary.get("latency_clock"), name, "{output}");
+            assert_eq!(summary.signed("lat_us_min"), -40, "{output}");
+            assert_eq!(
+                [summary.signed("lat_us_p50"), summary.signed("lat_us_max")],
+                [-40, 300],
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_paced_loopback_run_on_the_realtime_clock_reports_a_small_non_negative_minimum_latency() {
+        // One host's CLOCK_REALTIME on both sides, as two hosts whose clocks agree would have.
+        let paced = |mode| Flags {
+            num_streams: 2,
+            object_rate: 50,
+            latency_clock: LatencyClock::Realtime,
+            ..loopback(mode, 0)
+        };
+        let server = start_server(&paced(Mode::Server)).unwrap();
+        let output = client_output(
+            &server,
+            Flags {
+                duration_secs: 1,
+                num_conns: 2,
+                ..paced(Mode::Client)
+            },
+        );
+        let summary = read_summary(&output, "tperf_summary", &paced_keys());
+        assert_eq!(summary.get("latency_clock"), "realtime", "{output}");
+        assert!(summary.int("objects") > 0, "{output}");
+        assert_eq!(summary.int("bad_objects"), 0, "{output}");
+        let min = summary.signed("lat_us_min");
+        assert!(
+            (0..50_000).contains(&min),
+            "at least 0 and under 50 ms on loopback: {output}"
+        );
+        assert!(min <= summary.signed("lat_us_p50"), "{output}");
+    }
+
+    #[test]
     fn the_clients_object_rate_and_not_what_the_server_writes_sets_its_mode() {
         let server = |object_rate| {
             start_server(&Flags {
@@ -3345,6 +3442,53 @@ mod tests {
         assert!(
             served.int("objects_sent") >= objects,
             "the server sent at least what the client received: {line}"
+        );
+    }
+
+    #[test]
+    fn both_workers_of_a_paced_server_stamp_their_objects_on_the_realtime_clock() {
+        // One host's CLOCK_REALTIME on both sides. The connections land on both workers, and an
+        // object that either worker stamped on CLOCK_MONOTONIC would show a latency of decades.
+        let paced = |mode| Flags {
+            object_rate: 50,
+            latency_clock: LatencyClock::Realtime,
+            ..loopback(mode, 0)
+        };
+        let server = start_workers(
+            &Flags {
+                num_server_worker: 2,
+                forward_group: 2,
+                ..paced(Mode::Server)
+            },
+            2,
+        );
+        let output = client_output(
+            &server,
+            Flags {
+                duration_secs: 1,
+                num_conns: 32,
+                ..paced(Mode::Client)
+            },
+        );
+        let line = server.summary_line();
+        let served = read_summary(&line, "tperf_server_summary", &server_paced_keys());
+        let per_worker = served.ints("worker_conns");
+        assert!(
+            per_worker.len() == 2 && per_worker.iter().all(|&conns| conns > 0),
+            "both workers accept connections: {line}"
+        );
+        let summary = read_summary(&output, "tperf_summary", &paced_keys());
+        assert_eq!(summary.get("latency_clock"), "realtime", "{output}");
+        assert!(summary.int("objects") > 0, "{output}");
+        assert_eq!(summary.int("bad_objects"), 0, "{output}");
+        assert!(
+            summary.signed("lat_us_max") < 10_000_000,
+            "every object, whichever worker sent it, under 10 s: {output}"
+        );
+        let min = summary.signed("lat_us_min");
+        assert!(
+            (0..50_000).contains(&min),
+            "at least 0 and under 50 ms on loopback: {output}"
         );
     }
 

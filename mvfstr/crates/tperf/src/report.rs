@@ -18,6 +18,7 @@ use mvfstr_proto::CongestionControl;
 use mvfstr_proto::ConnStats;
 use mvfstr_proto::TransportConfig;
 
+use crate::flags::LatencyClock;
 use crate::server::NANOS_PER_SEC;
 
 /// Bytes per megabit in mvfst tperf's unit, which is really a mebibit (2^20 bits).
@@ -109,8 +110,12 @@ const STACK: &str = "mvfstr";
 pub(crate) enum WriteMode {
     /// As much as each stream takes, with `--object_rate` 0.
     Saturate,
-    /// One object per stream on each tick, `object_rate` ticks a second.
-    Paced { object_rate: u32 },
+    /// One object per stream on each tick, `object_rate` ticks a second, stamped on
+    /// `latency_clock`.
+    Paced {
+        object_rate: u32,
+        latency_clock: LatencyClock,
+    },
 }
 
 impl WriteMode {
@@ -129,14 +134,14 @@ pub(crate) struct ConnTally {
     /// The bytes of each stream that arrived, in the order the server opened them.
     pub(crate) stream_bytes: Vec<u64>,
     /// The latency of each object received, in µs, in any order.
-    pub(crate) latencies_us: Vec<u64>,
+    pub(crate) latencies_us: Vec<i64>,
     /// The tick of each object received, named by the send time in its header in ns, with the
     /// object's latency in µs, in any order.
-    pub(crate) tick_latencies_us: Vec<(u64, u64)>,
+    pub(crate) tick_latencies_us: Vec<(u64, i64)>,
     /// Objects whose length was not the object size, or that their stream ended inside.
     pub(crate) bad_objects: u64,
-    /// When the window closed, on the host's CLOCK_MONOTONIC in ns, the clock of the objects'
-    /// send times; 0 if it never opened.
+    /// When the window closed, in ns on the latency clock, the clock of the objects' send times;
+    /// 0 if it never opened.
     pub(crate) window_end_ns: u64,
 }
 
@@ -370,6 +375,35 @@ pub(crate) fn percentile<T: Copy>(sorted: &[T], per_mille: u32) -> Option<T> {
     sorted.get(usize::try_from(rank - 1).ok()?).copied()
 }
 
+/// The latencies of a paced run's objects, in signed µs: the minimum, the percentiles of
+/// [`percentile`] and the maximum.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LatencyStats {
+    pub(crate) min: i64,
+    pub(crate) p50: i64,
+    pub(crate) p90: i64,
+    pub(crate) p99: i64,
+    pub(crate) p999: i64,
+    pub(crate) max: i64,
+}
+
+impl LatencyStats {
+    /// Returns the stats of `latencies_us`, in any order, which it sorts; every field 0 if it is
+    /// empty.
+    pub(crate) fn of(latencies_us: &mut [i64]) -> LatencyStats {
+        latencies_us.sort_unstable();
+        let at = |per_mille| percentile(latencies_us, per_mille).unwrap_or(0);
+        LatencyStats {
+            min: latencies_us.first().copied().unwrap_or(0),
+            p50: at(500),
+            p90: at(900),
+            p99: at(990),
+            p999: at(999),
+            max: at(1000),
+        }
+    }
+}
+
 /// Sorts `spreads`, the stream spreads of a client's connections, with infinity above every
 /// number and every NaN last, and returns their median and their max by rank; NaN for both if
 /// `spreads` is empty.
@@ -385,7 +419,9 @@ pub(crate) fn stream_spread_p50_and_max(spreads: &mut [f64]) -> (f64, f64) {
 /// megabits of 10^6 bits per second over the whole window, and the stream spreads are the median
 /// and the max of the connections' [`ConnTally::stream_spread`]. In paced mode the line adds the
 /// objects and their latency percentiles, then the percentiles of the ticks' fan-out completions
-/// and the count of the run's ticks that some stream did not receive in its window.
+/// and the count of the run's ticks that some stream did not receive in its window, then the
+/// lowest latency and the clock of the send times. Latencies are signed, since across hosts the
+/// two clocks can disagree by more than the one-way delay.
 pub(crate) fn summary_line(
     mode: WriteMode,
     duration_secs: u32,
@@ -428,31 +464,38 @@ pub(crate) fn summary_line(
         streams().min().unwrap_or(0),
         streams().max().unwrap_or(0),
     );
-    if let WriteMode::Paced { object_rate } = mode {
-        let mut latencies: Vec<u64> = conns
+    if let WriteMode::Paced {
+        object_rate,
+        latency_clock,
+    } = mode
+    {
+        let mut latencies: Vec<i64> = conns
             .iter()
             .flat_map(|conn| conn.latencies_us.iter().copied())
             .collect();
-        latencies.sort_unstable();
-        let at = |per_mille| percentile(&latencies, per_mille).unwrap_or(0);
+        let LatencyStats {
+            min,
+            p50,
+            p90,
+            p99,
+            p999,
+            max,
+        } = LatencyStats::of(&mut latencies);
         let bad_objects: u64 = conns.iter().map(|conn| conn.bad_objects).sum();
         line.push_str(&format!(
-            " objects={} bad_objects={bad_objects} lat_us_p50={} lat_us_p90={} lat_us_p99={} \
-             lat_us_p999={} lat_us_max={}",
+            " objects={} bad_objects={bad_objects} lat_us_p50={p50} lat_us_p90={p90} \
+             lat_us_p99={p99} lat_us_p999={p999} lat_us_max={max}",
             latencies.len(),
-            at(500),
-            at(900),
-            at(990),
-            at(999),
-            at(1000),
         ));
         let (fanout, incomplete) = fanout_completions(conns, streams_per_conn, object_rate);
         let fanout_at = |per_mille| percentile(&fanout, per_mille).unwrap_or(0);
         line.push_str(&format!(
-            " fanout_us_p50={} fanout_us_p99={} fanout_us_p999={} fanout_incomplete={incomplete}",
+            " fanout_us_p50={} fanout_us_p99={} fanout_us_p999={} fanout_incomplete={incomplete} \
+             lat_us_min={min} latency_clock={}",
             fanout_at(500),
             fanout_at(990),
             fanout_at(999),
+            latency_clock.name(),
         ));
     }
     line
@@ -467,14 +510,14 @@ fn fanout_completions(
     conns: &[ConnTally],
     streams_per_conn: u32,
     object_rate: u32,
-) -> (Vec<u64>, u64) {
-    let mut objects: Vec<(u64, u64)> = conns
+) -> (Vec<i64>, u64) {
+    let mut objects: Vec<(u64, i64)> = conns
         .iter()
         .flat_map(|conn| conn.tick_latencies_us.iter().copied())
         .collect();
     objects.sort_unstable();
     let streams = conns.len() as u64 * u64::from(streams_per_conn);
-    let mut completions: Vec<u64> = objects
+    let mut completions: Vec<i64> = objects
         .chunk_by(|a, b| a.0 == b.0)
         .filter_map(|tick| match tick {
             // Sorted by latency within a tick, so the last object arrived last.
@@ -493,7 +536,7 @@ fn fanout_completions(
 /// closed, so ticks that no stream received count too. Tick k starts k / `object_rate` seconds
 /// after the server's epoch, rounded down to the ns, so the ticks between two send times are
 /// rounded to the nearest.
-fn run_ticks(conns: &[ConnTally], objects: &[(u64, u64)], object_rate: u32) -> u64 {
+fn run_ticks(conns: &[ConnTally], objects: &[(u64, i64)], object_rate: u32) -> u64 {
     let (Some(&(first, _)), Some(&(last, _))) = (objects.first(), objects.last()) else {
         return 0;
     };
@@ -751,7 +794,15 @@ mod tests {
     use crate::flags::Flags;
 
     /// Paced mode, for lines whose objects name no tick.
-    const PACED: WriteMode = WriteMode::Paced { object_rate: 50 };
+    const PACED: WriteMode = paced(50);
+
+    /// Paced mode at `object_rate` ticks a second, on the default clock.
+    const fn paced(object_rate: u32) -> WriteMode {
+        WriteMode::Paced {
+            object_rate,
+            latency_clock: LatencyClock::Monotonic,
+        }
+    }
 
     #[test]
     fn doubles_print_as_cpp_streams_print_them() {
@@ -1187,7 +1238,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
 
     /// Returns a paced tally of streams that received `stream_bytes`, whose objects arrived at
     /// `ticks`, each a tick's send time in ns and the object's latency in µs.
-    fn ticked(stream_bytes: &[u64], ticks: &[(u64, u64)]) -> ConnTally {
+    fn ticked(stream_bytes: &[u64], ticks: &[(u64, i64)]) -> ConnTally {
         ConnTally {
             stream_bytes: stream_bytes.to_vec(),
             latencies_us: ticks.iter().map(|&(_, latency)| latency).collect(),
@@ -1227,17 +1278,15 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             ),
         ];
         // Ticks 1 µs apart.
-        let paced = WriteMode::Paced {
-            object_rate: 1_000_000,
-        };
         assert_eq!(
-            summary_line(paced, 1, 2, &conns),
+            summary_line(paced(1_000_000), 1, 2, &conns),
             "tperf_summary stack=mvfstr mode=paced conns=2 streams_per_conn=2 duration_s=1 \
              bytes=14400 mbps=0.115 conn_mbps_min=0.048 conn_mbps_p50=0.048 \
              conn_mbps_max=0.067 stream_bytes_min=2400 stream_bytes_max=4800 streams_opened=4 \
              stream_spread_p50=1.333 stream_spread_max=1.500 objects=12 bad_objects=0 \
              lat_us_p50=100 lat_us_p90=300 lat_us_p99=400 lat_us_p999=400 lat_us_max=400 \
-             fanout_us_p50=300 fanout_us_p99=400 fanout_us_p999=400 fanout_incomplete=2"
+             fanout_us_p50=300 fanout_us_p99=400 fanout_us_p999=400 fanout_incomplete=2 \
+             lat_us_min=50 latency_clock=monotonic"
         );
         assert!(
             !summary_line(WriteMode::Saturate, 1, 2, &conns).contains("fanout"),
@@ -1249,19 +1298,20 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
     fn fanout_completion_takes_the_nearest_rank_of_each_ticks_last_object() {
         // Ticks 1 to 1,000 reach two connections of one stream, the first at the tick's number in
         // µs and the second at half of it, in the other order; tick 1,001 reaches only the second.
-        let tick = |k: u64| 5_000_000_000 + k * 20_000_000;
-        let first: Vec<(u64, u64)> = (1..=1000).map(|k| (tick(k), k)).collect();
-        let mut second: Vec<(u64, u64)> = (1..=1001).rev().map(|k| (tick(k), k / 2)).collect();
+        let tick = |k: i64| 5_000_000_000 + k.unsigned_abs() * 20_000_000;
+        let first: Vec<(u64, i64)> = (1..=1000).map(|k| (tick(k), k)).collect();
+        let mut second: Vec<(u64, i64)> = (1..=1001).rev().map(|k| (tick(k), k / 2)).collect();
         second.rotate_left(1);
         let line = summary_line(
-            WriteMode::Paced { object_rate: 50 },
+            paced(50),
             1,
             1,
             &[ticked(&[1_200_000], &first), ticked(&[1_201_200], &second)],
         );
         assert!(
             line.ends_with(
-                " fanout_us_p50=500 fanout_us_p99=990 fanout_us_p999=999 fanout_incomplete=1"
+                " fanout_us_p50=500 fanout_us_p99=990 fanout_us_p999=999 fanout_incomplete=1 \
+                 lat_us_min=0 latency_clock=monotonic"
             ),
             "{line}"
         );
@@ -1292,12 +1342,12 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
                     ..ticked(&[3600], &[(tick(0), 200), (tick(1), 110), (tick(3), 95)])
                 },
             ];
-            summary_line(WriteMode::Paced { object_rate: 1000 }, 1, 1, &conns)
+            summary_line(paced(1000), 1, 1, &conns)
         };
         let tail = |incomplete| {
             format!(
                 " fanout_us_p50=120 fanout_us_p99=200 fanout_us_p999=200 \
-                 fanout_incomplete={incomplete}"
+                 fanout_incomplete={incomplete} lat_us_min=90 latency_clock=monotonic"
             )
         };
         let later = line(tick(6) + 200_000);
@@ -1322,12 +1372,12 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
                 window_end_ns,
                 ..ticked(&[2400], &[(tick(1), 10), (tick(5), 20)])
             };
-            summary_line(WriteMode::Paced { object_rate: 3 }, 2, 1, &[conn])
+            summary_line(paced(3), 2, 1, &[conn])
         };
         let tail = |incomplete| {
             format!(
                 " fanout_us_p50=10 fanout_us_p99=20 fanout_us_p999=20 \
-                 fanout_incomplete={incomplete}"
+                 fanout_incomplete={incomplete} lat_us_min=10 latency_clock=monotonic"
             )
         };
         assert!(
@@ -1367,6 +1417,67 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
         assert_eq!(percentile(&[7], 999), Some(7));
         assert_eq!(percentile(&[1.5, 2.5], 500), Some(1.5));
         assert_eq!(percentile::<u64>(&[], 500), None);
+    }
+
+    #[test]
+    fn latency_stats_are_the_signed_minimum_nearest_rank_percentiles_and_maximum() {
+        // 1,000 latencies of -300 to 699 µs, unsorted, so rank r holds -301 + r.
+        let mut thousand: Vec<i64> = (-300..700).rev().collect();
+        thousand.rotate_left(377);
+        assert_eq!(
+            LatencyStats::of(&mut thousand),
+            LatencyStats {
+                min: -300,
+                p50: 199,
+                p90: 599,
+                p99: 689,
+                p999: 698,
+                max: 699,
+            }
+        );
+        // Ranks round up: 0.5 * 7 = 3.5 is rank 4, and 0.9 * 7 = 6.3 is rank 7.
+        let mut seven = [-40, 15, -5, 120, 0, -1000, 7];
+        assert_eq!(
+            LatencyStats::of(&mut seven),
+            LatencyStats {
+                min: -1000,
+                p50: 0,
+                p90: 120,
+                p99: 120,
+                p999: 120,
+                max: 120,
+            }
+        );
+        // As when the client's clock is behind the server's by more than the one-way delay.
+        let mut behind = [-3, -1, -2];
+        assert_eq!(
+            LatencyStats::of(&mut behind),
+            LatencyStats {
+                min: -3,
+                p50: -2,
+                p90: -1,
+                p99: -1,
+                p999: -1,
+                max: -1,
+            },
+            "nothing is clamped to 0"
+        );
+        assert_eq!(
+            LatencyStats::of(&mut [-7]),
+            LatencyStats {
+                min: -7,
+                p50: -7,
+                p90: -7,
+                p99: -7,
+                p999: -7,
+                max: -7,
+            }
+        );
+        assert_eq!(
+            LatencyStats::of(&mut []),
+            LatencyStats::default(),
+            "every field 0 without objects, as the summary line prints them"
+        );
     }
 
     #[test]
@@ -1583,7 +1694,8 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
              conn_mbps_max=4.800 stream_bytes_min=600000 stream_bytes_max=600000 \
              streams_opened=2 stream_spread_p50=1.000 stream_spread_max=1.000 objects=1000 \
              bad_objects=0 lat_us_p50=500 lat_us_p90=900 lat_us_p99=990 lat_us_p999=999 \
-             lat_us_max=1000 fanout_us_p50=0 fanout_us_p99=0 fanout_us_p999=0 fanout_incomplete=0"
+             lat_us_max=1000 fanout_us_p50=0 fanout_us_p99=0 fanout_us_p999=0 fanout_incomplete=0 \
+             lat_us_min=1 latency_clock=monotonic"
         );
         let none = [ConnTally {
             stream_bytes: vec![0],
@@ -1597,7 +1709,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
                 " streams_opened=1 stream_spread_p50=NaN stream_spread_max=NaN objects=0 \
                  bad_objects=0 lat_us_p50=0 lat_us_p90=0 lat_us_p99=0 lat_us_p999=0 \
                  lat_us_max=0 fanout_us_p50=0 fanout_us_p99=0 fanout_us_p999=0 \
-                 fanout_incomplete=0"
+                 fanout_incomplete=0 lat_us_min=0 latency_clock=monotonic"
             ),
             "a paced line keeps its fields without objects"
         );
@@ -1628,11 +1740,61 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
              conn_mbps_max=0.019 stream_bytes_min=1200 stream_bytes_max=2400 streams_opened=2 \
              stream_spread_p50=1.000 stream_spread_max=1.000 objects=3 bad_objects=3 \
              lat_us_p50=200 lat_us_p90=300 lat_us_p99=300 lat_us_p999=300 lat_us_max=300 \
-             fanout_us_p50=0 fanout_us_p99=0 fanout_us_p999=0 fanout_incomplete=0"
+             fanout_us_p50=0 fanout_us_p99=0 fanout_us_p999=0 fanout_incomplete=0 \
+             lat_us_min=100 latency_clock=monotonic"
         );
         assert!(
             !summary_line(WriteMode::Saturate, 1, 1, &conns).contains("objects"),
             "a saturate line has no object fields"
+        );
+    }
+
+    #[test]
+    fn a_paced_summary_line_ends_with_the_signed_minimum_latency_and_the_latency_clock() {
+        // Two connections of one stream each receive ticks 0 to 2, 1 ms apart, two objects of
+        // them ahead of the client's clock. Sorted, the latencies are -120, -15, 35, 40, 80 and
+        // 210 µs, and the ticks complete at 40, 35 and 210 µs.
+        let tick = |k: u64| 3_000_000_000 + k * 1_000_000;
+        let conns = [
+            ticked(&[3600], &[(tick(0), -120), (tick(1), 35), (tick(2), 80)]),
+            ticked(&[3600], &[(tick(0), 40), (tick(1), -15), (tick(2), 210)]),
+        ];
+        let line = |latency_clock| {
+            summary_line(
+                WriteMode::Paced {
+                    object_rate: 1000,
+                    latency_clock,
+                },
+                1,
+                1,
+                &conns,
+            )
+        };
+        assert_eq!(
+            line(LatencyClock::Monotonic),
+            "tperf_summary stack=mvfstr mode=paced conns=2 streams_per_conn=1 duration_s=1 \
+             bytes=7200 mbps=0.058 conn_mbps_min=0.029 conn_mbps_p50=0.029 conn_mbps_max=0.029 \
+             stream_bytes_min=3600 stream_bytes_max=3600 streams_opened=2 stream_spread_p50=1.000 \
+             stream_spread_max=1.000 objects=6 bad_objects=0 lat_us_p50=35 lat_us_p90=210 \
+             lat_us_p99=210 lat_us_p999=210 lat_us_max=210 fanout_us_p50=40 fanout_us_p99=210 \
+             fanout_us_p999=210 fanout_incomplete=0 lat_us_min=-120 latency_clock=monotonic"
+        );
+        assert_eq!(
+            line(LatencyClock::Realtime),
+            "tperf_summary stack=mvfstr mode=paced conns=2 streams_per_conn=1 duration_s=1 \
+             bytes=7200 mbps=0.058 conn_mbps_min=0.029 conn_mbps_p50=0.029 conn_mbps_max=0.029 \
+             stream_bytes_min=3600 stream_bytes_max=3600 streams_opened=2 stream_spread_p50=1.000 \
+             stream_spread_max=1.000 objects=6 bad_objects=0 lat_us_p50=35 lat_us_p90=210 \
+             lat_us_p99=210 lat_us_p999=210 lat_us_max=210 fanout_us_p50=40 fanout_us_p99=210 \
+             fanout_us_p999=210 fanout_incomplete=0 lat_us_min=-120 latency_clock=realtime"
+        );
+        assert_eq!(
+            summary_line(WriteMode::Saturate, 1, 1, &conns),
+            "tperf_summary stack=mvfstr mode=saturate conns=2 streams_per_conn=1 duration_s=1 \
+             bytes=7200 mbps=0.058 conn_mbps_min=0.029 conn_mbps_p50=0.029 conn_mbps_max=0.029 \
+             stream_bytes_min=3600 stream_bytes_max=3600 streams_opened=2 stream_spread_p50=1.000 \
+             stream_spread_max=1.000",
+            "the saturate line is unchanged"
         );
     }
 
@@ -1702,6 +1864,35 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
                  turns=0 {NO_SEND_PATH} workers=1 worker_conns=4"
             )
         );
+    }
+
+    #[test]
+    fn the_servers_summary_line_does_not_name_the_latency_clock() {
+        let tally = ServerTally {
+            conns: 8,
+            objects_sent: 1600,
+            objects_dropped: 3,
+            late_ticks: 2,
+            ..ServerTally::default()
+        };
+        for latency_clock in [LatencyClock::Monotonic, LatencyClock::Realtime] {
+            assert_eq!(
+                server_summary_line(
+                    WriteMode::Paced {
+                        object_rate: 50,
+                        latency_clock,
+                    },
+                    &tally,
+                    &[8]
+                ),
+                format!(
+                    "tperf_server_summary stack=mvfstr mode=paced conns=8 objects_sent=1600 \
+                     objects_dropped=3 late_ticks=2 dropped_initials=0 turns=0 {NO_SEND_PATH} \
+                     workers=1 worker_conns=8"
+                ),
+                "{latency_clock:?}"
+            );
+        }
     }
 
     #[test]

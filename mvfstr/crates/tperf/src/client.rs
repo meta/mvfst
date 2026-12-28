@@ -34,9 +34,9 @@ use mvfstr_proto::ConnStats;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
 
+use crate::flags::LatencyClock;
 use crate::object::Found;
 use crate::object::ObjectReader;
-use crate::object::monotonic_ns;
 use crate::report::ConnTally;
 use crate::report::Measurement;
 
@@ -93,17 +93,19 @@ pub(crate) struct ClientSession {
 
 impl ClientSession {
     /// Returns connection `index` of a client, which measures for `duration_secs` seconds,
-    /// reads objects of `object_size` bytes under `--object_rate`, and reports to `outcomes`.
+    /// reads objects of `object_size` bytes under `--object_rate` and compares their send times
+    /// with `latency_clock`, and reports to `outcomes`.
     pub(crate) fn new(
         index: usize,
         duration_secs: u32,
         object_size: Option<u32>,
+        latency_clock: LatencyClock,
         outcomes: mpsc::Sender<Outcome>,
     ) -> Self {
         Self {
             index,
             meter: Meter::new(duration_secs),
-            streams: Streams::new(object_size),
+            streams: Streams::new(object_size, latency_clock),
             outcomes,
             reported: false,
         }
@@ -128,7 +130,7 @@ impl ClientSession {
             index: self.index,
             measurement: self.meter.measurement(),
             received: ConnTally {
-                window_end_ns: self.meter.end_ns(),
+                window_end_ns: self.meter.end_ns(self.streams.latency_clock),
                 ..self.streams.received()
             },
             stats,
@@ -235,16 +237,15 @@ impl Meter {
         self.deadline
     }
 
-    /// Returns when the window closes on the host's CLOCK_MONOTONIC, in ns, the clock of the
-    /// objects' send times; 0 before it opens.
-    pub(crate) fn end_ns(&self) -> u64 {
+    /// Returns when the window closes on `clock`, the clock of the objects' send times, in ns; 0
+    /// before it opens.
+    pub(crate) fn end_ns(&self, clock: LatencyClock) -> u64 {
         let Some(deadline) = self.deadline else {
             return 0;
         };
-        // `Instant` reads the same clock on Linux but does not expose its value, so this pairs
-        // a reading of each.
+        // `Instant` does not expose its value, so this pairs a reading of it with one of `clock`.
         let now = Instant::now();
-        let now_ns = monotonic_ns();
+        let now_ns = clock.now_ns();
         let nanos = |duration: Duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
         match deadline.checked_duration_since(now) {
             Some(ahead) => now_ns.saturating_add(nanos(ahead)),
@@ -272,11 +273,13 @@ impl Meter {
 struct Streams {
     /// The length of the objects the streams carry, under `--object_rate`.
     object_size: Option<u32>,
+    /// The clock of the objects' send times, on which they are read.
+    latency_clock: LatencyClock,
     /// Each stream by its index among the server's unidirectional streams.
     streams: Vec<StreamTally>,
     /// The tick of each object completed in the window, named by the send time in its header in
     /// ns, with the object's latency in µs.
-    tick_latencies_us: Vec<(u64, u64)>,
+    tick_latencies_us: Vec<(u64, i64)>,
     /// The bad objects found in the window: of another length than `object_size`, or that their
     /// stream's FIN cut short.
     bad_objects: u64,
@@ -316,10 +319,11 @@ fn stream_of(
 
 impl Streams {
     /// Creates the streams of a connection, which carry objects of `object_size` bytes under
-    /// `--object_rate`.
-    fn new(object_size: Option<u32>) -> Self {
+    /// `--object_rate`, sent on `latency_clock`.
+    fn new(object_size: Option<u32>, latency_clock: LatencyClock) -> Self {
         Self {
             object_size,
+            latency_clock,
             streams: Vec::new(),
             tick_latencies_us: Vec::new(),
             bad_objects: 0,
@@ -333,7 +337,7 @@ impl Streams {
 
     /// Reads `readable`, the next bytes of stream `id`, and counts them and the objects they
     /// complete if `counted`. The latency of an object runs from the send time in its header to
-    /// when its last byte is read, on the clock that both sides read on one host.
+    /// when its last byte is read, on the latency clock, which both sides must use.
     fn read(&mut self, id: StreamId, readable: &BufQueue, counted: bool) {
         let stream = stream_of(&mut self.streams, id, self.object_size);
         if counted {
@@ -350,8 +354,8 @@ impl Streams {
                 }
                 match found {
                     Found::Object(header) => {
-                        let now = *now_ns.get_or_insert_with(monotonic_ns);
-                        let latency_us = now.saturating_sub(header.sent_ns) / 1000;
+                        let now = *now_ns.get_or_insert_with(|| self.latency_clock.now_ns());
+                        let latency_us = latency_us(now, header.sent_ns);
                         self.tick_latencies_us.push((header.sent_ns, latency_us));
                     }
                     Found::Bad => self.bad_objects += 1,
@@ -395,13 +399,25 @@ impl Streams {
     }
 }
 
+/// Returns the time from `sent_ns` to `read_ns` in µs, rounded down, so negative when the send
+/// time is later.
+fn latency_us(read_ns: u64, sent_ns: u64) -> i64 {
+    let us = (i128::from(read_ns) - i128::from(sent_ns)).div_euclid(1000);
+    // Two u64 values lie less than 2^64 ns, so less than 2^55 µs, apart.
+    i64::try_from(us).expect("a difference of u64 ns fits i64 µs")
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
+
     use mvfstr_proto::Dir;
     use mvfstr_proto::Side;
 
     use super::*;
     use crate::object::ObjectHeader;
+    use crate::object::monotonic_ns;
 
     /// Returns the server's unidirectional stream `index`.
     fn id(index: u64) -> StreamId {
@@ -428,7 +444,7 @@ mod tests {
 
     #[test]
     fn a_replacement_whose_data_comes_before_its_predecessors_fin_counts_as_a_stream_of_its_own() {
-        let mut streams = Streams::new(None);
+        let mut streams = Streams::new(None, LatencyClock::Monotonic);
         streams.opened(id(0));
         streams.read(id(0), &readable(&[0; 100]), true);
         streams.opened(id(1));
@@ -442,7 +458,7 @@ mod tests {
 
     #[test]
     fn a_stream_that_ends_before_the_others_open_still_counts() {
-        let mut streams = Streams::new(None);
+        let mut streams = Streams::new(None, LatencyClock::Monotonic);
         streams.opened(id(0));
         streams.read(id(0), &readable(&[0; 100]), true);
         streams.finished(id(0), true);
@@ -455,7 +471,7 @@ mod tests {
 
     #[test]
     fn a_stream_counts_once_it_arrives_even_after_a_later_stream() {
-        let mut streams = Streams::new(None);
+        let mut streams = Streams::new(None, LatencyClock::Monotonic);
         streams.opened(id(0));
         streams.read(id(0), &readable(&[0; 100]), true);
         // Stream 2's first bytes arrive before stream 1's.
@@ -470,7 +486,7 @@ mod tests {
 
     #[test]
     fn a_client_without_an_object_rate_reads_no_objects_whatever_its_streams_carry() {
-        let mut streams = Streams::new(None);
+        let mut streams = Streams::new(None, LatencyClock::Monotonic);
         streams.opened(id(0));
         let objects = [object(1200, 0), object(1200, 1)].concat();
         streams.read(id(0), &readable(&objects[..1800]), true);
@@ -481,7 +497,7 @@ mod tests {
 
     #[test]
     fn a_paced_stream_counts_an_object_of_another_length_as_bad_and_reads_no_further() {
-        let mut streams = Streams::new(Some(1200));
+        let mut streams = Streams::new(Some(1200), LatencyClock::Monotonic);
         streams.opened(id(0));
         let objects = [object(1200, 0), object(1000, 1), object(1200, 2)].concat();
         streams.read(id(0), &readable(&objects), true);
@@ -515,7 +531,7 @@ mod tests {
 
     #[test]
     fn a_paced_stream_keeps_the_tick_of_each_counted_object_with_its_latency() {
-        let mut streams = Streams::new(Some(1200));
+        let mut streams = Streams::new(Some(1200), LatencyClock::Monotonic);
         streams.opened(id(0));
         let two = [object_of_tick(1200, 10), object_of_tick(1200, 20)].concat();
         streams.read(id(0), &readable(&two[..1800]), true);
@@ -551,7 +567,7 @@ mod tests {
 
     #[test]
     fn a_paced_stream_whose_fin_comes_inside_an_object_counts_that_object_as_bad() {
-        let mut streams = Streams::new(Some(1200));
+        let mut streams = Streams::new(Some(1200), LatencyClock::Monotonic);
         let objects = [object(1200, 0), object(1200, 1)].concat();
         streams.opened(id(0));
         streams.read(id(0), &readable(&objects[..1800]), true);
@@ -609,13 +625,20 @@ mod tests {
 
     #[test]
     fn the_window_closes_on_the_clock_of_the_objects_send_times() {
-        assert_eq!(Meter::new(2).end_ns(), 0, "not opened");
+        assert_eq!(
+            Meter::new(2).end_ns(LatencyClock::Monotonic),
+            0,
+            "not opened"
+        );
         let before = monotonic_ns();
         let mut ahead = Meter::new(2);
         ahead.stream_opened(Instant::now());
         let mut past = Meter::new(0);
         past.stream_opened(Instant::now());
-        let (ahead_end, past_end) = (ahead.end_ns(), past.end_ns());
+        let (ahead_end, past_end) = (
+            ahead.end_ns(LatencyClock::Monotonic),
+            past.end_ns(LatencyClock::Monotonic),
+        );
         let after = monotonic_ns();
         assert!(
             before + 2_000_000_000 <= ahead_end && ahead_end <= after + 2_000_000_000,
@@ -630,7 +653,7 @@ mod tests {
     #[test]
     fn a_connections_report_says_when_its_window_closed() {
         let (outcomes, _) = mpsc::channel();
-        let mut session = ClientSession::new(3, 0, Some(1200), outcomes);
+        let mut session = ClientSession::new(3, 0, Some(1200), LatencyClock::Monotonic, outcomes);
         assert_eq!(
             session.report(ConnStats::default()).received.window_end_ns,
             0,
@@ -654,6 +677,104 @@ mod tests {
             report.received.tick_latencies_us.len(),
             1,
             "with what its streams received"
+        );
+    }
+
+    /// Returns the host's CLOCK_REALTIME in ns, which `SystemTime` reads.
+    fn realtime_ns() -> u64 {
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("after 1970");
+        u64::try_from(since.as_nanos()).expect("before 2554")
+    }
+
+    #[test]
+    fn an_objects_latency_is_signed_so_a_send_time_after_the_read_gives_a_negative_latency() {
+        let (outcomes, _) = mpsc::channel();
+        let mut session = ClientSession::new(0, 10, Some(1200), LatencyClock::Monotonic, outcomes);
+        let ahead = monotonic_ns() + 10_000_000_000;
+        session.streams.opened(id(0));
+        session
+            .streams
+            .read(id(0), &readable(&object_of_tick(1200, ahead)), true);
+        let tally = session.report(ConnStats::default()).received;
+        let [latency] = tally.latencies_us[..] else {
+            panic!("one object: {:?}", tally.latencies_us);
+        };
+        assert!(
+            (-10_000_000..-9_000_000).contains(&latency),
+            "sent 10 s after the read on CLOCK_MONOTONIC: {latency} µs"
+        );
+        assert_eq!(tally.tick_latencies_us, [(ahead, latency)]);
+    }
+
+    #[test]
+    fn a_latency_rounds_down_to_the_microsecond_on_either_side_of_the_send_time() {
+        assert_eq!(latency_us(10_999, 10_000), 0);
+        assert_eq!(latency_us(11_000, 10_000), 1);
+        assert_eq!(
+            latency_us(9_999, 10_000),
+            -1,
+            "a read 1 ns before the send time is below 0"
+        );
+        assert_eq!(latency_us(9_000, 10_000), -1);
+        assert_eq!(latency_us(8_999, 10_000), -2);
+        // Whatever send time a header carries, its latency fits.
+        assert_eq!(latency_us(u64::MAX, 0), 18_446_744_073_709_551);
+        assert_eq!(latency_us(0, u64::MAX), -18_446_744_073_709_552);
+    }
+
+    #[test]
+    fn under_the_realtime_clock_a_paced_stream_reads_its_objects_on_clock_realtime() {
+        let (outcomes, _) = mpsc::channel();
+        let mut session = ClientSession::new(0, 10, Some(1200), LatencyClock::Realtime, outcomes);
+        let now = realtime_ns();
+        let (past, ahead) = (now - 5_000_000, now + 10_000_000_000);
+        session.streams.opened(id(0));
+        let objects = [object_of_tick(1200, past), object_of_tick(1200, ahead)].concat();
+        session.streams.read(id(0), &readable(&objects), true);
+        let tally = session.report(ConnStats::default()).received;
+        let [after_5_ms, ahead_10_s] = tally.latencies_us[..] else {
+            panic!("two objects: {:?}", tally.latencies_us);
+        };
+        assert!(
+            (5_000..1_005_000).contains(&after_5_ms),
+            "sent 5 ms before the read on CLOCK_REALTIME: {after_5_ms} µs"
+        );
+        assert!(
+            (-10_000_000..-9_000_000).contains(&ahead_10_s),
+            "sent 10 s after the read on CLOCK_REALTIME: {ahead_10_s} µs"
+        );
+        assert_eq!(
+            tally.tick_latencies_us,
+            [(past, after_5_ms), (ahead, ahead_10_s)]
+        );
+    }
+
+    #[test]
+    fn under_the_realtime_clock_the_window_closes_on_clock_realtime() {
+        let (outcomes, _) = mpsc::channel();
+        let mut past =
+            ClientSession::new(0, 0, Some(1200), LatencyClock::Realtime, outcomes.clone());
+        let mut ahead = ClientSession::new(1, 2, Some(1200), LatencyClock::Realtime, outcomes);
+        assert_eq!(
+            past.report(ConnStats::default()).received.window_end_ns,
+            0,
+            "not opened"
+        );
+        let before = realtime_ns();
+        past.meter.stream_opened(Instant::now());
+        ahead.meter.stream_opened(Instant::now());
+        let past_end = past.report(ConnStats::default()).received.window_end_ns;
+        let ahead_end = ahead.report(ConnStats::default()).received.window_end_ns;
+        let after = realtime_ns();
+        assert!(
+            before <= past_end && past_end <= after,
+            "a window of 0 s closed as it opened: {before} <= {past_end} <= {after}"
+        );
+        assert!(
+            before + 2_000_000_000 <= ahead_end && ahead_end <= after + 2_000_000_000,
+            "2 s after it opened: {before} + 2 s <= {ahead_end} <= {after} + 2 s"
         );
     }
 }
