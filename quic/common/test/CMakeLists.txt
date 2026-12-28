@@ -56,8 +56,6 @@ target_link_libraries(
   mvfst_state_quic_state_machine
   mvfst_common_string_utils
   mvfst_api_transport
-  PRIVATE
-  ${BOOST_LIBRARIES}
 )
 
 quic_add_test(TARGET QuicCommonUtilTest SOURCES
@@ -84,5 +82,4 @@ quic_add_test(TARGET QuicCommonUtilTest SOURCES
   mvfst_server_server
   mvfst_state_quic_state_machine
   mvfst_test_utils
-  ${BOOST_LIBRARIES}
 )

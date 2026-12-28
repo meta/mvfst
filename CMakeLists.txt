@@ -47,8 +47,6 @@ fb_activate_static_library_option()
 set(QUIC_FBCODE_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 
 # Dependencies
-# Boost headers only (iterator_facade.hpp in QuicPacketScheduler.h)
-find_package(Boost 1.69 REQUIRED)
 find_package(fmt REQUIRED)
 # If folly/fizz are being built from source (FetchContent), skip find_package
 if (NOT DEFINED folly_SOURCE_DIR)
