@@ -7,7 +7,8 @@
 
 //! `--pin`: best effort, the server pins itself to the first CPU it may run on and the client to
 //! the first one on another physical core of the same package, so the two run on distinct cores
-//! when started with the same affinity mask, as mvfst's tperf does.
+//! when started with the same affinity mask, as mvfst's tperf does. A server of several workers
+//! pins each worker to a CPU of its own, on distinct physical cores while there are any.
 
 use std::fs;
 use std::io;
@@ -43,6 +44,54 @@ pub(crate) fn select_cpu(
         })
     });
     Some(another_core.or(allowed.get(1).copied()).unwrap_or(server))
+}
+
+/// Returns the CPUs that the `workers` workers of a server pin to among `allowed`, which is in
+/// ascending order, given each CPU's topology where known: one per worker, in worker order. The
+/// first is the server's CPU, `allowed[0]`. Then come the CPUs of physical cores not taken yet,
+/// those in the first CPU's package before those in other packages, and then the rest, each group
+/// in ascending order. Without the first CPU's topology the order is ascending. More workers than
+/// CPUs take the same order again.
+pub(crate) fn select(
+    workers: usize,
+    allowed: &[usize],
+    topology: impl Fn(usize) -> Option<Topology>,
+) -> Vec<usize> {
+    let topologies: Vec<Option<Topology>> = allowed.iter().map(|&cpu| topology(cpu)).collect();
+    let mut order = Vec::with_capacity(allowed.len());
+    if let Some(&Some(first)) = topologies.first() {
+        // A physical core is a package and a core within it.
+        let mut taken = vec![first];
+        order.push(0);
+        for same_package in [true, false] {
+            for (index, cpu) in topologies.iter().enumerate() {
+                if let Some(cpu) = cpu
+                    && (cpu.package == first.package) == same_package
+                    && !taken.contains(cpu)
+                {
+                    taken.push(*cpu);
+                    order.push(index);
+                }
+            }
+        }
+    }
+    let rest: Vec<usize> = (0..allowed.len())
+        .filter(|index| !order.contains(index))
+        .collect();
+    order.extend(rest);
+    order
+        .iter()
+        .cycle()
+        .take(workers)
+        .map(|&index| allowed[index])
+        .collect()
+}
+
+/// Returns the CPUs that [`select`] picks for the `workers` workers of a server among `allowed`,
+/// with the topology that sysfs reports.
+pub(crate) fn worker_cpus(workers: usize, allowed: &[usize]) -> Vec<usize> {
+    let root = Path::new(SYSFS_CPUS);
+    select(workers, allowed, |cpu| topology_in(root, cpu))
 }
 
 /// Reads the topology of `cpu` from the sysfs CPU directory `root` ([`SYSFS_CPUS`] on a live
@@ -149,6 +198,87 @@ mod tests {
         );
         assert_eq!(select_cpu(Mode::Client, &[5], siblings_in_pairs), Some(5));
         assert_eq!(select_cpu(Mode::Server, &[], siblings_in_pairs), None);
+    }
+
+    #[test]
+    fn workers_take_distinct_physical_cores_before_smt_siblings() {
+        let allowed: Vec<usize> = (0..16).collect();
+        assert_eq!(select(4, &allowed, siblings_in_pairs), [0, 2, 4, 6]);
+        assert_eq!(
+            select(4, &[0, 1, 2, 3], siblings_in_pairs),
+            [0, 2, 1, 3],
+            "then the siblings of the cores taken, in ascending order"
+        );
+        assert_eq!(
+            select(3, &[9, 10, 11, 12, 13], siblings_in_pairs),
+            [9, 10, 12],
+            "from the first CPU allowed, whatever its position in its core"
+        );
+    }
+
+    #[test]
+    fn workers_take_the_cores_of_the_first_cpus_package_before_those_of_other_packages() {
+        // Packages alternate, even CPUs on package 0 and odd ones on 1, one CPU per core; the
+        // cores of each package are numbered from 0, so CPUs 0 and 1 have the same core number.
+        let alternating = |cpu: usize| {
+            Some(Topology {
+                package: (cpu % 2) as u32,
+                core: (cpu / 2) as u32,
+            })
+        };
+        let allowed: Vec<usize> = (0..8).collect();
+        assert_eq!(select(3, &allowed, alternating), [0, 2, 4]);
+        assert_eq!(select(6, &allowed, alternating), [0, 2, 4, 6, 1, 3]);
+        assert_eq!(
+            select(4, &[5, 6, 7, 8], alternating),
+            [5, 7, 6, 8],
+            "the package of the first CPU allowed comes first"
+        );
+        // Two packages of four cores of two SMT siblings: CPUs 0 to 7 on package 0, 8 to 15 on 1.
+        let two_packages = |cpu: usize| {
+            Some(Topology {
+                package: (cpu / 8) as u32,
+                core: ((cpu % 8) / 2) as u32,
+            })
+        };
+        let allowed: Vec<usize> = (0..16).collect();
+        assert_eq!(select(6, &allowed, two_packages), [0, 2, 4, 6, 8, 10]);
+        assert_eq!(
+            select(16, &allowed, two_packages),
+            [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15],
+            "every physical core before any sibling"
+        );
+    }
+
+    #[test]
+    fn without_a_topology_workers_take_the_cpus_in_ascending_order_and_wrap_around() {
+        assert_eq!(select(3, &[4, 5, 6, 7], |_| None), [4, 5, 6]);
+        assert_eq!(
+            select(5, &[4, 5], |_| None),
+            [4, 5, 4, 5, 4],
+            "more workers than CPUs"
+        );
+        assert_eq!(
+            select(5, &[0, 1, 2, 3], siblings_in_pairs),
+            [0, 2, 1, 3, 0],
+            "more workers than CPUs, in the order of the first round"
+        );
+    }
+
+    #[test]
+    fn one_worker_takes_the_servers_cpu() {
+        for allowed in [&[8, 9, 10, 11][..], &[3], &[0, 5, 9]] {
+            assert_eq!(
+                select(1, allowed, siblings_in_pairs),
+                [select_cpu(Mode::Server, allowed, siblings_in_pairs).unwrap()],
+                "{allowed:?}"
+            );
+            assert_eq!(
+                select(1, allowed, |_| None),
+                [select_cpu(Mode::Server, allowed, |_| None).unwrap()],
+                "{allowed:?} without a topology"
+            );
+        }
     }
 
     #[test]

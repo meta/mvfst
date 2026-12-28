@@ -161,9 +161,16 @@ pub struct Flags {
     pub(crate) work_budget_us: u32,
     /// The layout of the connection IDs this side issues.
     pub(crate) cid_format: CidFormat,
-    /// The workers of the server's forward-only group, which must be the server's worker count;
-    /// 0 builds no group.
+    /// The workers of the server's forward-only group, which every worker's driver joins: 0
+    /// builds no group, and any other value must be the server's worker count. Under
+    /// `--num_server_worker=0` the server checks it at start, once it has counted its CPUs.
     pub(crate) forward_group: u16,
+    /// The server's workers, each with its own thread, event loop and SO_REUSEPORT socket on the
+    /// server's port, over which the kernel spreads connections by their addresses; 0 runs one
+    /// per CPU the process may run on. The server runs at most one per such CPU and at most 256,
+    /// as mvfst's tperf does. Under `--pin` each worker pins to a CPU of its own; mvfst's tperf
+    /// pins before it creates its workers and so runs one, while mvfstr-tperf keeps the count.
+    pub(crate) num_server_worker: u32,
     pub(crate) tls_backend: TlsBackend,
     /// The connections a client opens to the server.
     pub(crate) num_conns: u32,
@@ -275,6 +282,7 @@ impl Default for Flags {
             work_budget_us: 0,
             cid_format: CidFormat::Random,
             forward_group: 0,
+            num_server_worker: 1,
             tls_backend: TlsBackend::Inline,
             num_conns: 1,
             object_rate: 0,
@@ -352,12 +360,13 @@ impl Flags {
             }
         }
         // Only the server opens and ends streams, as in mvfst tperf, and only it takes
-        // `--tls_backend`, `--tickets`, a forward-only group, `--tap`, `--ack_receive_timestamps`,
-        // a release hold, since the client never builds ahead, and the cap, program and bucket it
-        // sets on its connections. Only the client takes `--handshake_kind`, the handshakes it
-        // makes. The client takes `--num_streams`, `--object_rate` and `--object_size` too, with
-        // the server's values, to read what it receives and label its summary line. Only the
-        // server takes a phase meter, since TRC, which the meter serves, runs on the server.
+        // `--tls_backend`, `--tickets`, several workers, a forward-only group, `--tap`,
+        // `--ack_receive_timestamps`, a release hold, since the client never builds ahead, and the
+        // cap, program and bucket it sets on its connections. Only the client takes
+        // `--handshake_kind`, the handshakes it makes. The client takes `--num_streams`,
+        // `--object_rate` and `--object_size` too, with the server's values, to read what it
+        // receives and label its summary line. Only the server takes a phase meter, since TRC,
+        // which the meter serves, runs on the server.
         if flags.mode == Mode::Client {
             if flags.bytes_per_stream != 0 {
                 return Err(FlagError::ServerOnly("bytes_per_stream"));
@@ -373,6 +382,9 @@ impl Flags {
             }
             if flags.forward_group != 0 {
                 return Err(FlagError::ServerOnly("forward_group"));
+            }
+            if flags.num_server_worker != 1 {
+                return Err(FlagError::ServerOnly("num_server_worker"));
             }
             if flags.tickets {
                 return Err(FlagError::ServerOnly("tickets"));
@@ -403,9 +415,23 @@ impl Flags {
         } else if flags.handshake_kind.is_some() {
             return Err(FlagError::ClientOnly("handshake_kind"));
         }
-        // The server runs one worker.
-        if flags.forward_group > 1 {
-            return Err(FlagError::ForwardGroupNotWorkerCount(flags.forward_group));
+        if flags.num_server_worker != 1 {
+            // Those servers run one TLS host and read one worker's driver counters.
+            if flags.tls_backend == TlsBackend::External {
+                return Err(FlagError::NeedsOneWorker("tls_backend=external"));
+            }
+            if flags.handshakes.is_some() {
+                return Err(FlagError::NeedsOneWorker("handshakes"));
+            }
+        }
+        if flags.forward_group != 0
+            && flags.num_server_worker != 0
+            && u32::from(flags.forward_group) != flags.num_server_worker
+        {
+            return Err(FlagError::ForwardGroupNotWorkerCount {
+                forward_group: flags.forward_group,
+                workers: flags.num_server_worker,
+            });
         }
         if flags.congestion == CongestionControl::Bbr3 && !flags.pacing {
             return Err(FlagError::Bbr3NeedsPacing);
@@ -538,6 +564,7 @@ impl Flags {
                 }
             }
             "forward_group" => self.forward_group = value.parse().map_err(|_| bad())?,
+            "num_server_worker" => self.num_server_worker = value.parse().map_err(|_| bad())?,
             "tls_backend" => {
                 self.tls_backend = match value {
                     "inline" => TlsBackend::Inline,
@@ -666,7 +693,7 @@ const BOOL_FLAGS: [&str; 12] = [
 ];
 
 /// The flags that take a value, which gflags also takes from the next argument.
-const VALUE_FLAGS: [&str; 42] = [
+const VALUE_FLAGS: [&str; 43] = [
     "mode",
     "host",
     "port",
@@ -688,6 +715,7 @@ const VALUE_FLAGS: [&str; 42] = [
     "work_budget_us",
     "cid_format",
     "forward_group",
+    "num_server_worker",
     "tls_backend",
     "num_conns",
     "object_rate",
@@ -816,8 +844,15 @@ pub enum FlagError {
         /// The minimum burst.
         min_burst: u16,
     },
-    /// `--forward_group` is neither 0 nor the server's worker count, 1.
-    ForwardGroupNotWorkerCount(u16),
+    /// `--forward_group` is neither 0 nor the server's worker count.
+    ForwardGroupNotWorkerCount {
+        /// `--forward_group`.
+        forward_group: u16,
+        /// The server's worker count.
+        workers: u32,
+    },
+    /// A flag whose server runs one worker was set with `--num_server_worker` other than 1.
+    NeedsOneWorker(&'static str),
     /// `--handshake_kind` was set without `--handshakes`.
     HandshakeKindNeedsHandshakes,
     /// The value does not parse or is out of the flag's range.
@@ -872,10 +907,15 @@ impl fmt::Display for FlagError {
                 "with --pacing, --writes_per_loop={writes_per_loop} caps each pacing burst below \
                  the minimum burst of {min_burst}"
             ),
-            Self::ForwardGroupNotWorkerCount(workers) => write!(
+            Self::ForwardGroupNotWorkerCount {
+                forward_group,
+                workers,
+            } => write!(
                 f,
-                "--forward_group={workers} must be 0 or the server's worker count, which is 1"
+                "--forward_group={forward_group} must be 0 or the server's worker count, which is \
+                 {workers}"
             ),
+            Self::NeedsOneWorker(flag) => write!(f, "--{flag} needs --num_server_worker=1"),
             Self::BadValue { flag, value } => {
                 write!(f, "illegal value '{value}' specified for flag '{flag}'")
             }
@@ -954,6 +994,7 @@ mod tests {
             work_budget_us: 0,
             cid_format: CidFormat::Random,
             forward_group: 0,
+            num_server_worker: 1,
             tls_backend: TlsBackend::Inline,
             num_conns: 1,
             object_rate: 0,
@@ -1174,6 +1215,7 @@ mod tests {
                 work_budget_us: 0,
                 cid_format: CidFormat::Random,
                 forward_group: 0,
+                num_server_worker: 1,
                 tls_backend: TlsBackend::Inline,
                 num_conns: 1,
                 object_rate: 0,
@@ -2102,24 +2144,170 @@ mod tests {
     }
 
     #[test]
-    fn forward_group_takes_the_servers_one_worker_or_none() {
+    fn forward_group_takes_the_servers_worker_count_or_none() {
         assert_eq!(Flags::default().forward_group, 0);
+        assert_eq!(
+            parse(&["--num_server_worker=2", "--forward_group=2"]),
+            Ok(Flags {
+                num_server_worker: 2,
+                forward_group: 2,
+                ..Flags::default()
+            })
+        );
+        assert_eq!(
+            parse(&["--num_server_worker", "2", "--forward_group", "0"])
+                .map(|flags| flags.forward_group),
+            Ok(0)
+        );
         assert_eq!(
             parse(&["--forward_group=1"]).map(|flags| flags.forward_group),
             Ok(1)
         );
+        let one = parse(&["--forward_group=2"]);
         assert_eq!(
-            parse(&["--forward_group", "0"]).map(|flags| flags.forward_group),
-            Ok(0)
+            one,
+            Err(FlagError::ForwardGroupNotWorkerCount {
+                forward_group: 2,
+                workers: 1,
+            }),
+            "the server runs one worker by default"
         );
         assert_eq!(
-            parse(&["--forward_group=2"]),
-            Err(FlagError::ForwardGroupNotWorkerCount(2)),
-            "the server runs one worker"
+            one.unwrap_err().to_string(),
+            "--forward_group=2 must be 0 or the server's worker count, which is 1"
+        );
+        for group in ["--forward_group=3", "--forward_group=1"] {
+            let two = parse(&["--num_server_worker=2", group]);
+            let forward_group = group["--forward_group=".len()..].parse().unwrap();
+            assert_eq!(
+                two,
+                Err(FlagError::ForwardGroupNotWorkerCount {
+                    forward_group,
+                    workers: 2,
+                }),
+                "{group}"
+            );
+            assert_eq!(
+                two.unwrap_err().to_string(),
+                format!(
+                    "--forward_group={forward_group} must be 0 or the server's worker count, \
+                     which is 2"
+                )
+            );
+        }
+        assert_eq!(
+            parse(&["--num_server_worker=0", "--forward_group=4"]),
+            Ok(Flags {
+                num_server_worker: 0,
+                forward_group: 4,
+                ..Flags::default()
+            }),
+            "one worker per CPU: the server checks the group once it has counted its CPUs"
         );
         assert_eq!(
             parse(&["--mode=client", "--forward_group=1"]),
             Err(FlagError::ServerOnly("forward_group"))
+        );
+    }
+
+    #[test]
+    fn num_server_worker_defaults_to_one_and_takes_both_forms() {
+        assert_eq!(Flags::default().num_server_worker, 1);
+        assert_eq!(
+            parse(&["--num_server_worker=4"]),
+            Ok(Flags {
+                num_server_worker: 4,
+                ..Flags::default()
+            })
+        );
+        assert_eq!(
+            parse(&["--num_server_worker", "3"]).map(|flags| flags.num_server_worker),
+            Ok(3)
+        );
+        assert_eq!(
+            parse(&["--num_server_worker=4", "--num_server_worker=1"]),
+            Ok(Flags::default()),
+            "the last value wins"
+        );
+    }
+
+    #[test]
+    fn num_server_worker_zero_runs_one_worker_per_cpu() {
+        assert_eq!(
+            parse(&["--num_server_worker=0"]).map(|flags| flags.num_server_worker),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn num_server_worker_refuses_a_negative_or_non_numeric_value() {
+        for value in ["-1", "many", "4294967296"] {
+            assert_eq!(
+                parse(&[&format!("--num_server_worker={value}")]),
+                Err(FlagError::BadValue {
+                    flag: "num_server_worker".to_owned(),
+                    value: value.to_owned(),
+                }),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_refuses_num_server_worker_other_than_one_and_takes_one() {
+        assert_eq!(
+            parse(&["--mode=client", "--num_server_worker=2"]),
+            Err(FlagError::ServerOnly("num_server_worker"))
+        );
+        assert_eq!(
+            parse(&["--num_server_worker=0", "--mode=client"]),
+            Err(FlagError::ServerOnly("num_server_worker")),
+            "checked once every flag is read"
+        );
+        assert_eq!(
+            parse(&["--mode=client", "--num_server_worker=1"]),
+            Ok(Flags {
+                mode: Mode::Client,
+                ..Flags::default()
+            }),
+            "1 on either side, as the server takes --num_conns=1"
+        );
+    }
+
+    #[test]
+    fn several_workers_refuse_the_external_tls_backend_and_handshakes_naming_both_flags() {
+        // Those servers run one TLS host and read one worker's driver counters.
+        for workers in ["--num_server_worker=2", "--num_server_worker=0"] {
+            for (other, flag, name) in [
+                (
+                    "--tls_backend=external",
+                    "tls_backend=external",
+                    "--tls_backend",
+                ),
+                ("--handshakes=5", "handshakes", "--handshakes"),
+            ] {
+                for args in [[workers, other], [other, workers]] {
+                    let error = parse(&args).unwrap_err();
+                    assert_eq!(error, FlagError::NeedsOneWorker(flag), "{args:?}");
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("--num_server_worker") && message.contains(name),
+                        "{args:?}: {message}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            parse(&[
+                "--num_server_worker=1",
+                "--tls_backend=external",
+                "--handshakes=5"
+            ]),
+            Ok(Flags {
+                tls_backend: TlsBackend::External,
+                handshakes: Some(5),
+                ..Flags::default()
+            })
         );
     }
 

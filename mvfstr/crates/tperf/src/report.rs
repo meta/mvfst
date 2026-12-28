@@ -9,6 +9,7 @@
 //! sending setup. The result lines keep the format and unit of mvfst's tperf, so the parser reads
 //! the output of either tool.
 
+use std::ops::AddAssign;
 use std::time::Duration;
 
 use mvfstr_io::ReleaseSupport;
@@ -169,14 +170,14 @@ pub(crate) struct ServerTally {
     pub(crate) objects_dropped: u64,
     /// Ticks that started while an object of the tick before was still queued.
     pub(crate) late_ticks: u64,
-    /// The driver's [`EndpointStats::dropped_initials`](mvfstr_driver::EndpointStats), as of the
-    /// last accept or close.
+    /// The drivers' [`EndpointStats::dropped_initials`](mvfstr_driver::EndpointStats), added over
+    /// the workers, each as of its last accept or close.
     pub(crate) dropped_initials: u64,
-    /// The driver's [`EndpointStats::turns`](mvfstr_driver::EndpointStats), as of the last accept
-    /// or close.
+    /// The drivers' [`EndpointStats::turns`](mvfstr_driver::EndpointStats), added over the
+    /// workers, each as of its last accept or close.
     pub(crate) turns: u64,
-    // The rest are the driver's `EndpointStats` fields of the same names, as of the last accept
-    // or close.
+    // The rest are the drivers' `EndpointStats` fields of the same names, added over the workers,
+    // each as of its last accept or close.
     /// `sendmmsg` calls on the server's sockets.
     pub(crate) sendmmsg_calls: u64,
     /// Messages of those calls that the kernel accepted.
@@ -232,9 +233,10 @@ pub(crate) struct TapTally {
     pub(crate) records: u64,
     /// Their bytes, group headers included.
     pub(crate) bytes: u64,
-    /// The most bytes one drain took: the driver buffer's high-water mark.
+    /// The most bytes one drain took: the highest of the drivers' buffers' high-water marks.
     pub(crate) high_water: u64,
-    /// The driver's `tap_overflows`, as of the last take of its stats.
+    /// The drivers' `tap_overflows`, added over the workers, each as of the last take of its
+    /// stats.
     pub(crate) overflows: u64,
     /// The driver's `tap_late_starts`, as of the last take of its stats.
     pub(crate) late_starts: u64,
@@ -257,6 +259,105 @@ pub(crate) struct PhaseTally {
     pub(crate) stops: u64,
     pub(crate) packets: u64,
     pub(crate) bytes: u64,
+}
+
+impl AddAssign<&ServerTally> for ServerTally {
+    /// Adds every count of `other`, each histogram bucket by bucket, and keeps the higher of the
+    /// two null drains' high-water marks and of their step log high-water marks.
+    fn add_assign(&mut self, other: &ServerTally) {
+        // Destructured whole, so that a field added later cannot be left out.
+        let ServerTally {
+            conns,
+            objects_sent,
+            objects_dropped,
+            late_ticks,
+            dropped_initials,
+            turns,
+            sendmmsg_calls,
+            sendmmsg_messages,
+            multi_connection_calls,
+            sent_datagrams,
+            release_attempts,
+            release_lateness,
+            messages_per_call,
+            hold_flushes_age,
+            hold_flushes_stamp,
+            hold_stop_flushes,
+            hold_late,
+            hold_blocked,
+            hold_carried_flushes,
+            pacing_wake_lateness,
+            server_rx_batches,
+            server_rx_datagrams,
+            server_rx_probes,
+            server_rx_probes_empty,
+            server_rx_bound_hits,
+            empty_app_visits,
+            tap,
+            meter,
+        } = other;
+        self.conns += conns;
+        self.objects_sent += objects_sent;
+        self.objects_dropped += objects_dropped;
+        self.late_ticks += late_ticks;
+        self.dropped_initials += dropped_initials;
+        self.turns += turns;
+        self.sendmmsg_calls += sendmmsg_calls;
+        self.sendmmsg_messages += sendmmsg_messages;
+        self.multi_connection_calls += multi_connection_calls;
+        self.sent_datagrams += sent_datagrams;
+        add_buckets(&mut self.release_attempts, release_attempts);
+        add_buckets(&mut self.release_lateness, release_lateness);
+        add_buckets(&mut self.messages_per_call, messages_per_call);
+        self.hold_flushes_age += hold_flushes_age;
+        self.hold_flushes_stamp += hold_flushes_stamp;
+        self.hold_stop_flushes += hold_stop_flushes;
+        self.hold_late += hold_late;
+        self.hold_blocked += hold_blocked;
+        self.hold_carried_flushes += hold_carried_flushes;
+        add_buckets(&mut self.pacing_wake_lateness, pacing_wake_lateness);
+        self.server_rx_batches += server_rx_batches;
+        self.server_rx_datagrams += server_rx_datagrams;
+        self.server_rx_probes += server_rx_probes;
+        self.server_rx_probes_empty += server_rx_probes_empty;
+        self.server_rx_bound_hits += server_rx_bound_hits;
+        self.empty_app_visits += empty_app_visits;
+        self.tap = match (self.tap, *tap) {
+            (Some(total), Some(other)) => Some(TapTally {
+                records: total.records + other.records,
+                bytes: total.bytes + other.bytes,
+                high_water: total.high_water.max(other.high_water),
+                overflows: total.overflows + other.overflows,
+                late_starts: total.late_starts + other.late_starts,
+                step_log_high_water: total.step_log_high_water.max(other.step_log_high_water),
+            }),
+            (total, other) => total.or(other),
+        };
+        self.meter = match (self.meter, *meter) {
+            (Some(total), Some(other)) => Some(MeterTally {
+                receive: add_phases(total.receive, other.receive),
+                transmit: add_phases(total.transmit, other.transmit),
+            }),
+            (total, other) => total.or(other),
+        };
+    }
+}
+
+/// Adds the counts of two phase tallies.
+fn add_phases(total: PhaseTally, other: PhaseTally) -> PhaseTally {
+    PhaseTally {
+        starts: total.starts + other.starts,
+        stops: total.stops + other.stops,
+        packets: total.packets + other.packets,
+        bytes: total.bytes + other.bytes,
+    }
+}
+
+/// Adds the counts of histogram `other` to those of `total`, bucket by bucket.
+fn add_buckets<const N: usize>(total: &mut [u64; N], other: &[u64; N]) {
+    for (total, count) in total.iter_mut().zip(other) {
+        *total += count;
+    }
 }
 
 /// Returns the value at `per_mille` thousandths of `sorted`, by nearest rank: the smallest value
@@ -416,11 +517,16 @@ fn comma_list(counts: &[u64]) -> String {
         .join(",")
 }
 
-/// Returns the server's summary line, for a server in `mode` that has done what `tally` counts.
-/// The driver's counters follow in every mode, each histogram as its counts in bucket order, and
-/// under `--tap` what the null drain took; the phase meter's counts end it when the server has a
-/// meter.
-pub(crate) fn server_summary_line(mode: WriteMode, tally: &ServerTally) -> String {
+/// Returns the server's summary line, for a server in `mode` that has done what `tally` counts,
+/// whose workers accepted `worker_conns` connections each, in worker order. The drivers' counters
+/// follow in every mode, each histogram as its counts in bucket order, then the worker count and
+/// the connections of each worker, and under `--tap` what the null drain took; the phase meter's
+/// counts end it when the server has a meter.
+pub(crate) fn server_summary_line(
+    mode: WriteMode,
+    tally: &ServerTally,
+    worker_conns: &[u64],
+) -> String {
     let mut line = format!(
         "tperf_server_summary stack={STACK} mode={} conns={}",
         mode.name(),
@@ -461,6 +567,11 @@ pub(crate) fn server_summary_line(mode: WriteMode, tally: &ServerTally) -> Strin
         tally.server_rx_probes_empty,
         tally.server_rx_bound_hits,
         tally.empty_app_visits,
+    ));
+    line.push_str(&format!(
+        " workers={} worker_conns={}",
+        worker_conns.len(),
+        comma_list(worker_conns)
     ));
     if let Some(tap) = tally.tap {
         line.push_str(&format!(
@@ -1548,7 +1659,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             }),
             ..ServerTally::default()
         };
-        let line = server_summary_line(WriteMode::Saturate, &tally);
+        let line = server_summary_line(WriteMode::Saturate, &tally, &[0]);
         assert!(
             line.ends_with(
                 " meter_rx_starts=1 meter_rx_stops=1 meter_rx_packets=10 meter_rx_bytes=12000 \
@@ -1556,7 +1667,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             ),
             "{line}"
         );
-        let line = server_summary_line(WriteMode::Saturate, &ServerTally::default());
+        let line = server_summary_line(WriteMode::Saturate, &ServerTally::default(), &[0]);
         assert!(!line.contains("meter_"), "{line}");
     }
 
@@ -1570,10 +1681,11 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             ..ServerTally::default()
         };
         assert_eq!(
-            server_summary_line(PACED, &tally),
+            server_summary_line(PACED, &tally, &[8]),
             format!(
                 "tperf_server_summary stack=mvfstr mode=paced conns=8 objects_sent=1600 \
-                 objects_dropped=3 late_ticks=2 dropped_initials=0 turns=0 {NO_SEND_PATH}"
+                 objects_dropped=3 late_ticks=2 dropped_initials=0 turns=0 {NO_SEND_PATH} \
+                 workers=1 worker_conns=8"
             )
         );
         assert_eq!(
@@ -1582,11 +1694,12 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
                 &ServerTally {
                     conns: 4,
                     ..ServerTally::default()
-                }
+                },
+                &[4]
             ),
             format!(
                 "tperf_server_summary stack=mvfstr mode=saturate conns=4 dropped_initials=0 \
-                 turns=0 {NO_SEND_PATH}"
+                 turns=0 {NO_SEND_PATH} workers=1 worker_conns=4"
             )
         );
     }
@@ -1603,23 +1716,24 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             ..ServerTally::default()
         };
         assert_eq!(
-            server_summary_line(WriteMode::Saturate, &tally),
+            server_summary_line(WriteMode::Saturate, &tally, &[1000]),
             format!(
                 "tperf_server_summary stack=mvfstr mode=saturate conns=1000 dropped_initials=811 \
-                 turns=52377 {NO_SEND_PATH}"
+                 turns=52377 {NO_SEND_PATH} workers=1 worker_conns=1000"
             )
         );
         assert_eq!(
-            server_summary_line(PACED, &tally),
+            server_summary_line(PACED, &tally, &[1000]),
             format!(
                 "tperf_server_summary stack=mvfstr mode=paced conns=1000 objects_sent=1600 \
-                 objects_dropped=3 late_ticks=2 dropped_initials=811 turns=52377 {NO_SEND_PATH}"
+                 objects_dropped=3 late_ticks=2 dropped_initials=811 turns=52377 {NO_SEND_PATH} \
+                 workers=1 worker_conns=1000"
             )
         );
     }
 
     #[test]
-    fn the_server_summary_line_ends_with_the_drivers_empty_app_visits_in_both_modes() {
+    fn the_server_summary_line_has_the_drivers_empty_app_visits_in_both_modes() {
         let tally = ServerTally {
             pacing_wake_lateness: [51, 52, 53, 54, 55, 56, 57, 58],
             server_rx_batches: 61,
@@ -1631,12 +1745,12 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             ..ServerTally::default()
         };
         for mode in [WriteMode::Saturate, PACED] {
-            let line = server_summary_line(mode, &tally);
+            let line = server_summary_line(mode, &tally, &[0]);
             assert!(
                 line.ends_with(
                     " pacing_wake_lateness=51,52,53,54,55,56,57,58 server_rx_batches=61 \
                      server_rx_datagrams=62 server_rx_probes=63 server_rx_probes_empty=64 \
-                     server_rx_bound_hits=65 empty_app_visits=66"
+                     server_rx_bound_hits=65 empty_app_visits=66 workers=1 worker_conns=0"
                 ),
                 "{line}"
             );
@@ -1644,7 +1758,7 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
     }
 
     #[test]
-    fn the_server_summary_line_ends_with_the_drivers_send_path_counters_in_both_modes() {
+    fn the_server_summary_line_has_the_drivers_send_path_counters_in_both_modes() {
         // Every counter takes its own value, so a counter printed in another's place shows.
         let tally = ServerTally {
             conns: 1024,
@@ -1686,18 +1800,220 @@ I1120 16:02:21.125300 1234 TperfClient.cpp:73] Average per Stream throughput: 41
             server_rx_batches=61 server_rx_datagrams=62 server_rx_probes=63 \
             server_rx_probes_empty=64 server_rx_bound_hits=65 empty_app_visits=66";
         assert_eq!(
-            server_summary_line(WriteMode::Saturate, &tally),
+            server_summary_line(WriteMode::Saturate, &tally, &[1024]),
             format!(
                 "tperf_server_summary stack=mvfstr mode=saturate conns=1024 dropped_initials=7 \
-                 turns=52377 {send_path}"
+                 turns=52377 {send_path} workers=1 worker_conns=1024"
             )
         );
         assert_eq!(
-            server_summary_line(PACED, &tally),
+            server_summary_line(PACED, &tally, &[1024]),
             format!(
                 "tperf_server_summary stack=mvfstr mode=paced conns=1024 objects_sent=1600 \
-                 objects_dropped=3 late_ticks=2 dropped_initials=7 turns=52377 {send_path}"
+                 objects_dropped=3 late_ticks=2 dropped_initials=7 turns=52377 {send_path} \
+                 workers=1 worker_conns=1024"
             )
         );
+    }
+
+    #[test]
+    fn the_server_summary_line_ends_with_its_workers_and_the_connections_each_accepted() {
+        let tally = ServerTally {
+            conns: 32,
+            objects_sent: 3200,
+            objects_dropped: 1,
+            late_ticks: 7,
+            ..ServerTally::default()
+        };
+        let saturate = "tperf_server_summary stack=mvfstr mode=saturate conns=32 \
+            dropped_initials=0 turns=0";
+        let paced = "tperf_server_summary stack=mvfstr mode=paced conns=32 objects_sent=3200 \
+            objects_dropped=1 late_ticks=7 dropped_initials=0 turns=0";
+        for (worker_conns, workers) in [
+            (&[32][..], "workers=1 worker_conns=32"),
+            (&[15, 17], "workers=2 worker_conns=15,17"),
+            (&[0, 32], "workers=2 worker_conns=0,32"),
+            (&[8, 9, 7, 8], "workers=4 worker_conns=8,9,7,8"),
+        ] {
+            assert_eq!(
+                server_summary_line(WriteMode::Saturate, &tally, worker_conns),
+                format!("{saturate} {NO_SEND_PATH} {workers}")
+            );
+            assert_eq!(
+                server_summary_line(PACED, &tally, worker_conns),
+                format!("{paced} {NO_SEND_PATH} {workers}")
+            );
+        }
+    }
+
+    #[test]
+    fn under_the_tap_the_null_drains_counts_end_the_server_summary_line_after_the_workers() {
+        let tally = ServerTally {
+            conns: 2,
+            tap: Some(TapTally {
+                records: 71,
+                bytes: 72,
+                high_water: 73,
+                overflows: 74,
+                late_starts: 75,
+                step_log_high_water: 76,
+            }),
+            ..ServerTally::default()
+        };
+        assert_eq!(
+            server_summary_line(WriteMode::Saturate, &tally, &[1, 1]),
+            format!(
+                "tperf_server_summary stack=mvfstr mode=saturate conns=2 dropped_initials=0 \
+                 turns=0 {NO_SEND_PATH} workers=2 worker_conns=1,1 tap_records=71 tap_bytes=72 \
+                 tap_high_water=73 tap_overflows=74 tap_late_starts=75 tap_step_log_high_water=76"
+            )
+        );
+    }
+
+    #[test]
+    fn adding_tallies_adds_the_null_drains_counts_and_keeps_the_higher_high_water() {
+        let tap = |base: u64, high_water| TapTally {
+            records: base + 1,
+            bytes: base + 2,
+            high_water,
+            overflows: base + 3,
+            late_starts: base + 4,
+            step_log_high_water: high_water + 5,
+        };
+        let mut total = ServerTally {
+            empty_app_visits: 5,
+            tap: Some(tap(100, 900)),
+            ..ServerTally::default()
+        };
+        total += &ServerTally {
+            empty_app_visits: 7,
+            tap: Some(tap(200, 400)),
+            ..ServerTally::default()
+        };
+        assert_eq!(total.empty_app_visits, 12);
+        assert_eq!(
+            total.tap,
+            Some(TapTally {
+                records: 302,
+                bytes: 304,
+                high_water: 900,
+                overflows: 306,
+                late_starts: 308,
+                step_log_high_water: 905,
+            })
+        );
+        total += &ServerTally::default();
+        assert_eq!(total.tap.map(|tap| tap.records), Some(302), "without a tap");
+        let mut none = ServerTally::default();
+        none += &ServerTally::default();
+        assert_eq!(none.tap, None);
+        none += &ServerTally {
+            tap: Some(tap(0, 9)),
+            ..ServerTally::default()
+        };
+        assert_eq!(none.tap, Some(tap(0, 9)));
+    }
+
+    #[test]
+    fn adding_tallies_adds_the_late_starts_and_keeps_either_sides_higher_step_log_high_water() {
+        // The higher step log high-water mark is on the side with the lower drain high-water mark,
+        // so a step log mark kept from the wrong side shows.
+        let first = TapTally {
+            high_water: 900,
+            late_starts: 3,
+            step_log_high_water: 40,
+            ..TapTally::default()
+        };
+        let second = TapTally {
+            high_water: 400,
+            late_starts: 5,
+            step_log_high_water: 70,
+            ..TapTally::default()
+        };
+        for (total, other) in [(first, second), (second, first)] {
+            let mut sum = ServerTally {
+                tap: Some(total),
+                ..ServerTally::default()
+            };
+            sum += &ServerTally {
+                tap: Some(other),
+                ..ServerTally::default()
+            };
+            assert_eq!(
+                sum.tap,
+                Some(TapTally {
+                    high_water: 900,
+                    late_starts: 8,
+                    step_log_high_water: 70,
+                    ..TapTally::default()
+                }),
+                "{total:?} + {other:?}"
+            );
+        }
+    }
+
+    /// Returns a phase meter tally in which each count is `base` plus an offset of its own, so that
+    /// a count added into another's place shows.
+    fn meter_tally(base: u64) -> MeterTally {
+        let phase = |base| PhaseTally {
+            starts: base + 1,
+            stops: base + 2,
+            packets: base + 3,
+            bytes: base + 4,
+        };
+        MeterTally {
+            receive: phase(base),
+            transmit: phase(base + 4),
+        }
+    }
+
+    #[test]
+    fn adding_tallies_adds_the_phase_meters_counts_phase_by_phase() {
+        let mut total = ServerTally {
+            meter: Some(meter_tally(100)),
+            ..ServerTally::default()
+        };
+        total += &ServerTally {
+            meter: Some(meter_tally(200)),
+            ..ServerTally::default()
+        };
+        assert_eq!(
+            total.meter,
+            Some(MeterTally {
+                receive: PhaseTally {
+                    starts: 302,
+                    stops: 304,
+                    packets: 306,
+                    bytes: 308,
+                },
+                transmit: PhaseTally {
+                    starts: 310,
+                    stops: 312,
+                    packets: 314,
+                    bytes: 316,
+                },
+            }),
+            "each count the sum of the two at its place"
+        );
+    }
+
+    #[test]
+    fn adding_tallies_keeps_the_phase_meter_of_the_one_side_that_has_one() {
+        let metered = ServerTally {
+            meter: Some(meter_tally(100)),
+            ..ServerTally::default()
+        };
+        let mut total = ServerTally::default();
+        total += &metered;
+        assert_eq!(
+            total.meter,
+            Some(meter_tally(100)),
+            "the added tally's meter"
+        );
+        total += &ServerTally::default();
+        assert_eq!(total.meter, Some(meter_tally(100)), "the total's own meter");
+        let mut none = ServerTally::default();
+        none += &ServerTally::default();
+        assert_eq!(none.meter, None);
     }
 }

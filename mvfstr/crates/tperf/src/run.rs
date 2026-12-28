@@ -5,8 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Running either side: one Roxygen worker per side with one endpoint driver on it, on the event
-//! loop `--host_loop` chooses.
+//! Running either side on Roxygen workers, each with one endpoint driver, on the event loop
+//! `--host_loop` chooses: one worker for the client, and `--num_server_worker` for the server.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -29,7 +29,6 @@ use mvfstr_driver::HostTimers;
 use mvfstr_driver::QuicApplication;
 use mvfstr_driver::StatsBlock;
 use mvfstr_driver::StatsDelta;
-use mvfstr_driver::Steering;
 use mvfstr_driver::WorkBudget;
 use mvfstr_io::Backend;
 use mvfstr_io::HostBackend;
@@ -69,6 +68,7 @@ use crate::handshake::HandshakeSession;
 use crate::handshake::HandshakeTally;
 use crate::manual::ManualWorker;
 use crate::manual::io_host;
+use crate::pin;
 use crate::report::ConnTally;
 use crate::report::Measurement;
 use crate::report::WriteMode;
@@ -87,8 +87,11 @@ use crate::server::Settings;
 use crate::server::rustls_host;
 use crate::signal::SignalSet;
 
-/// The capacity of a worker's command queue; each side submits one command.
+/// The capacity of a worker's command queue; each side submits a few commands at a time.
 const WORKER_COMMANDS: usize = 64;
+
+/// The most workers a server runs: the most an endpoint config allows, and mvfst's cap.
+const MAX_WORKERS: usize = 256;
 
 /// How long the client waits for its closed connection to drain before stopping its worker.
 const DRAIN_WAIT: Duration = Duration::from_secs(1);
@@ -154,9 +157,10 @@ impl Worker {
     }
 }
 
-/// A server running on its own worker until dropped.
+/// A server running on its own workers until dropped.
 pub(crate) struct RunningServer {
-    worker: Worker,
+    /// In worker order; never empty.
+    workers: Vec<Worker>,
     addr: SocketAddr,
     startup: String,
     closed: mpsc::Receiver<Closed>,
@@ -174,7 +178,11 @@ pub(crate) struct ServerSummary {
 impl ServerSummary {
     /// Returns the server's summary line for what it has done so far.
     pub(crate) fn line(&self) -> String {
-        server_summary_line(self.mode, &self.counters.tally())
+        server_summary_line(
+            self.mode,
+            &self.counters.tally(),
+            &self.counters.worker_conns(),
+        )
     }
 }
 
@@ -201,6 +209,24 @@ impl RunningServer {
         self.summary.line()
     }
 
+    /// Returns the CPUs that each worker's thread may run on, in worker order, as the worker
+    /// reads them.
+    #[cfg(test)]
+    pub(crate) fn worker_cpus(&self) -> Result<Vec<Vec<usize>>, RunError> {
+        self.workers
+            .iter()
+            .map(|worker| {
+                let (cpus_tx, cpus) = mpsc::channel();
+                worker.submit(move |_| {
+                    let _ = cpus_tx.send(pin::allowed_cpus());
+                })?;
+                cpus.recv()
+                    .map_err(|_| RunError::WorkerGone)?
+                    .map_err(|error| RunError::Start(error.to_string()))
+            })
+            .collect()
+    }
+
     /// Returns what reads the server's summary line, which may move to another thread.
     pub(crate) fn summary(&self) -> ServerSummary {
         self.summary.clone()
@@ -216,7 +242,7 @@ impl RunningServer {
     /// Returns what the server has counted in handshake mode, as [`handshake_tally`] reads it.
     #[cfg(test)]
     pub(crate) fn handshake_tally(&self) -> Result<HandshakeServerTally, RunError> {
-        handshake_tally(&self.worker, &self.summary)
+        handshake_tally(&self.workers, &self.summary)
     }
 
     /// Waits until the server has finished with `conns` connections in handshake mode, or until
@@ -228,7 +254,7 @@ impl RunningServer {
         signals: SignalSet,
     ) -> Result<(HandshakeStop, HandshakeServerTally), RunError> {
         let Self {
-            worker,
+            workers,
             summary,
             finished,
             ..
@@ -246,7 +272,7 @@ impl RunningServer {
             let _ = stop_tx.send(all.then_some(HandshakeStop::Finished));
         });
         let stopped = stop.recv().ok().flatten().ok_or(RunError::WorkerGone)?;
-        Ok((stopped, handshake_tally(&worker, &summary)?))
+        Ok((stopped, handshake_tally(&workers, &summary)?))
     }
 }
 
@@ -259,13 +285,15 @@ pub(crate) enum HandshakeStop {
     Signal(libc::c_int),
 }
 
-/// Returns what the server on `worker` with `summary` has counted in handshake mode: its
+/// Returns what the server on `workers` with `summary` has counted in handshake mode: its
 /// connections, and what its driver counted of their early data since the last call, read on its
-/// worker. The driver counts a connection whole once it has finished with it.
+/// worker, the first, since a server in handshake mode runs one. The driver counts a connection
+/// whole once it has finished with it.
 fn handshake_tally(
-    worker: &Worker,
+    workers: &[Worker],
     summary: &ServerSummary,
 ) -> Result<HandshakeServerTally, RunError> {
+    let worker = workers.first().ok_or(RunError::WorkerGone)?;
     let (counted_tx, counted) = mpsc::channel();
     worker.submit(move |_| {
         let mut delta = StatsDelta::default();
@@ -394,7 +422,12 @@ pub fn start_hosted_server_with<B: Backend>(
             "a hosted server needs server flags".to_owned(),
         ));
     }
-    let setup = ServerSetup::new(flags)?;
+    if flags.num_server_worker != 1 {
+        return Err(RunError::Start(
+            "a hosted server runs on one worker, so it takes only --num_server_worker=1".to_owned(),
+        ));
+    }
+    let setup = ServerSetup::new(flags, 1)?;
     let counters = setup.settings.counters();
     let (backend, timers) = open(setup.addr, &backend_options(flags))
         .map_err(|error| RunError::Start(error.to_string()))?;
@@ -438,7 +471,8 @@ struct ServerSetup {
 }
 
 impl ServerSetup {
-    fn new(flags: &Flags) -> Result<Self, RunError> {
+    /// Builds the parts of a server of `workers` workers.
+    fn new(flags: &Flags, workers: u16) -> Result<Self, RunError> {
         let addr = resolve(flags)?;
         let endpoint = config::endpoint_config(flags)?;
         let build_horizon = endpoint.build_horizon();
@@ -446,7 +480,7 @@ impl ServerSetup {
         let transport = Arc::clone(server.transport());
         let (closed_tx, closed) = mpsc::channel();
         let (finished_tx, finished) = mpsc::channel();
-        let settings = Settings::new(flags, closed_tx, finished_tx);
+        let settings = Settings::new(flags, closed_tx, finished_tx).with_workers(workers);
         let summary = ServerSummary {
             mode: write_mode(flags),
             counters: settings.counters(),
@@ -468,10 +502,56 @@ impl ServerSetup {
     }
 }
 
-/// Starts a server configured by `flags`.
+/// Starts a server configured by `flags`, as the command line starts it.
 #[cfg(test)]
 pub(crate) fn start_server(flags: &Flags) -> Result<RunningServer, RunError> {
-    start_server_with(flags, backend_options(flags), None)
+    start_server_supplied(flags, None, ServerWorkers::resolve(flags)?)
+}
+
+/// Returns the workers of a server given `--num_server_worker=requested` whose process may run on
+/// `cpus` CPUs: `requested`, or one per CPU for 0, at most `cpus` and at most 256, and at least 1.
+pub(crate) fn worker_count(requested: u32, cpus: usize) -> usize {
+    uncapped_workers(requested, cpus).clamp(1, MAX_WORKERS)
+}
+
+/// Returns [`worker_count`] before its cap of [`MAX_WORKERS`].
+fn uncapped_workers(requested: u32, cpus: usize) -> usize {
+    match usize::try_from(requested).unwrap_or(usize::MAX) {
+        0 => cpus,
+        requested => requested.min(cpus),
+    }
+}
+
+/// The workers of a server and, under `--pin`, the CPU of each.
+#[derive(Clone, Debug)]
+pub(crate) struct ServerWorkers {
+    count: usize,
+    cpus: Option<Vec<usize>>,
+}
+
+impl ServerWorkers {
+    /// Resolves the workers of a server configured by `flags` from the CPUs that the calling
+    /// thread may run on, which must be read before anything pins it. Prints a line on stderr
+    /// when the cap of 256 workers applies, as mvfst logs a warning.
+    pub(crate) fn resolve(flags: &Flags) -> Result<Self, RunError> {
+        let allowed = pin::allowed_cpus()
+            .map_err(|error| RunError::Start(format!("cannot read the CPUs to run on: {error}")))?;
+        let uncapped = uncapped_workers(flags.num_server_worker, allowed.len());
+        if uncapped > MAX_WORKERS {
+            eprintln!(
+                "mvfstr-tperf: the server runs at most {MAX_WORKERS} workers; capping requested \
+                 {uncapped}"
+            );
+        }
+        let count = worker_count(flags.num_server_worker, allowed.len());
+        let cpus = flags.pin.then(|| pin::worker_cpus(count, &allowed));
+        Ok(Self { count, cpus })
+    }
+
+    /// Returns the CPU of each worker, in worker order, under `--pin`.
+    pub(crate) fn cpus(&self) -> Option<&[usize]> {
+        self.cpus.as_deref()
+    }
 }
 
 /// Starts a server configured by `flags`, which must name the External TLS backend, whose
@@ -481,25 +561,50 @@ pub(crate) fn start_server_with_host(
     flags: &Flags,
     make_host: MakeHost,
 ) -> Result<RunningServer, RunError> {
-    start_server_supplied(flags, Some(make_host))
+    start_server_supplied(flags, Some(make_host), ServerWorkers::resolve(flags)?)
 }
 
-/// Starts a server configured by `flags`, whose External handshakes run on the host that
-/// `make_host` makes on the server's worker, if given, and otherwise on tperf's rustls host.
+/// Starts a server configured by `flags` on `workers`, whose External handshakes run on the host
+/// that `make_host` makes on the server's worker, if given, and otherwise on tperf's rustls host.
 pub(crate) fn start_server_supplied(
     flags: &Flags,
     make_host: Option<MakeHost>,
+    workers: ServerWorkers,
 ) -> Result<RunningServer, RunError> {
-    start_server_with(flags, backend_options(flags), make_host)
+    start_server_with(
+        flags,
+        backend_options(flags),
+        make_host,
+        workers.count,
+        workers.cpus,
+    )
 }
 
-/// Starts a server configured by `flags`, with the socket settings `options`, and with the TLS
-/// host `make_host` makes, if given, for `--tls_backend=external`.
+/// A server worker that has started, with the address and the capabilities of its socket.
+type StartedWorker = (Worker, SocketAddr, TxCaps);
+
+/// Starts a server configured by `flags` on `workers` workers, with the socket settings
+/// `options`, and with the TLS host `make_host` makes, if given, for `--tls_backend=external`.
+/// With `pins`, each worker first pins its own thread to its CPU in that list, in worker order.
+///
+/// Worker 0 binds `--host` and `--port`, and each later worker binds worker 0's address once the
+/// worker before it has reported its own. If a worker fails to start, the server stops those
+/// already started and fails with that worker's error. A `--forward_group` other than 0 or the
+/// worker count fails before any socket opens.
 fn start_server_with(
     flags: &Flags,
     options: MmsgOptions,
     make_host: Option<MakeHost>,
+    workers: usize,
+    pins: Option<Vec<usize>>,
 ) -> Result<RunningServer, RunError> {
+    let count = u16::try_from(workers.clamp(1, MAX_WORKERS)).unwrap_or(1);
+    if flags.forward_group != 0 && flags.forward_group != count {
+        return Err(RunError::Flag(FlagError::ForwardGroupNotWorkerCount {
+            forward_group: flags.forward_group,
+            workers: u32::from(count),
+        }));
+    }
     let ServerSetup {
         addr,
         endpoint,
@@ -512,26 +617,45 @@ fn start_server_with(
         summary,
         finished,
         host,
-    } = ServerSetup::new(flags)?;
-    let host = make_host.or(host);
-    let worker = Worker::new(flags.host_loop)?;
-    let (started_tx, started) = mpsc::channel();
-    let host_loop = flags.host_loop;
-    worker.submit(move |worker| {
-        let serve = match host_loop {
-            HostLoop::Tokio => serve::<MmsgBackend>,
-            HostLoop::Manual => serve::<HostBackend<ManualHost>>,
-        };
-        let _ = started_tx.send(serve(
-            worker, endpoint, settings, addr, server, options, segments, host,
-        ));
-    })?;
-    let (addr, caps) = started
-        .recv()
-        .map_err(|_| RunError::WorkerGone)?
-        .map_err(RunError::Start)?;
+    } = ServerSetup::new(flags, count)?;
+    let mut host = make_host.or(host);
+    let mut start = |index: u16, addr: SocketAddr| -> Result<StartedWorker, RunError> {
+        let worker = Worker::new(flags.host_loop)?;
+        if let Some(&cpu) = pins.as_ref().and_then(|cpus| cpus.get(usize::from(index))) {
+            worker.submit(move |_| {
+                if let Err(error) = pin::pin_to(cpu) {
+                    eprintln!("Worker {index} not pinned: {error}");
+                }
+            })?;
+        }
+        let (started_tx, started) = mpsc::channel();
+        let (endpoint, server) = (Arc::clone(&endpoint), Arc::clone(&server));
+        let (settings, options, host) = (settings.of_worker(index), options.clone(), host.take());
+        let host_loop = flags.host_loop;
+        worker.submit(move |worker| {
+            let serve = match host_loop {
+                HostLoop::Tokio => serve::<MmsgBackend>,
+                HostLoop::Manual => serve::<HostBackend<ManualHost>>,
+            };
+            let _ = started_tx.send(serve(
+                worker, endpoint, settings, addr, server, options, segments, host,
+            ));
+        })?;
+        let (addr, caps) = started
+            .recv()
+            .map_err(|_| RunError::WorkerGone)?
+            .map_err(RunError::Start)?;
+        Ok((worker, addr, caps))
+    };
+    let (first, addr, caps) = start(0, addr)?;
+    let mut workers = vec![first];
+    for index in 1..count {
+        // Dropping the workers started so far stops them.
+        let (worker, _, _) = start(index, addr)?;
+        workers.push(worker);
+    }
     Ok(RunningServer {
-        worker,
+        workers,
         addr,
         startup: startup_line(
             &transport,
@@ -812,20 +936,24 @@ fn spawn_server<B: Backend>(
     let budget = settings.work_budget;
     let hold = settings.release_hold;
     let (rx_calls, rx_probe) = (settings.server_rx_calls, settings.rx_probe);
-    let forward_group = settings.forward_group;
+    let (index, workers) = settings.worker;
+    let forward_group = settings.forward_group.clone();
+    #[cfg(test)]
+    let counters = settings.counters();
     let tap = (settings.tap != Tap::Off).then(|| (settings.counters(), Rc::clone(&driver)));
     let meter = settings
         .phase_meter
         .map(|sampling| (CountingMeter::new(settings.counters()), sampling));
     let app = ServerApp::new(settings, Rc::clone(&driver));
-    // tperf's one worker, the endpoint config's default.
     let mut builder = socket(EndpointDriver::<_, B>::builder(endpoint, app))
-        .worker(0, 1)
+        .worker(index, workers)
         .max_segments(segments)
         .server_receive_calls(rx_calls)
         .receive_probe(rx_probe);
-    if let Some(workers) = forward_group {
-        builder = builder.steering(Steering::forward_only(workers));
+    if let Some(group) = forward_group {
+        #[cfg(test)]
+        counters.gave_group(&group);
+        builder = builder.steering(group);
     }
     if let Some(slice) = budget {
         builder = builder.work_budget(WorkBudget::per_poll(slice));
@@ -1541,7 +1669,7 @@ mod tests {
             max_unsent: 1500,
             ..backend_options(&flags)
         };
-        let server = start_server_with(&flags, options, None).unwrap();
+        let server = start_server_with(&flags, options, None, 1, None).unwrap();
         client_output(
             &server,
             Flags {
@@ -1947,7 +2075,8 @@ mod tests {
     ];
 
     /// The keys of the server's summary line, in order: those of every mode, those that paced
-    /// mode adds, and the driver's counters, which end the line in every mode.
+    /// mode adds, the driver's counters, and the workers, which end the line unless `--tap` adds
+    /// the null drain's counts after them.
     const SERVER_KEYS: [&str; 3] = ["stack", "mode", "conns"];
     const SERVER_PACED_KEYS: [&str; 3] = ["objects_sent", "objects_dropped", "late_ticks"];
     const SERVER_DRIVER_KEYS: [&str; 22] = [
@@ -1974,6 +2103,7 @@ mod tests {
         "server_rx_bound_hits",
         "empty_app_visits",
     ];
+    const SERVER_WORKER_KEYS: [&str; 2] = ["workers", "worker_conns"];
 
     /// The release hold's counters in the server's summary line, which stay 0 without a hold.
     const HOLD_KEYS: [&str; 6] = [
@@ -1990,6 +2120,7 @@ mod tests {
         SERVER_KEYS
             .iter()
             .chain(&SERVER_DRIVER_KEYS)
+            .chain(&SERVER_WORKER_KEYS)
             .copied()
             .collect()
     }
@@ -2000,6 +2131,7 @@ mod tests {
             .iter()
             .chain(&SERVER_PACED_KEYS)
             .chain(&SERVER_DRIVER_KEYS)
+            .chain(&SERVER_WORKER_KEYS)
             .copied()
             .collect()
     }
@@ -2413,12 +2545,7 @@ mod tests {
             "tperf's lines count the bytes of every connection: {output}"
         );
         let line = server.summary_line();
-        let keys: Vec<&str> = SERVER_KEYS
-            .iter()
-            .chain(&SERVER_DRIVER_KEYS)
-            .copied()
-            .collect();
-        let served = read_summary(&line, "tperf_server_summary", &keys);
+        let served = read_summary(&line, "tperf_server_summary", &server_saturate_keys());
         assert_eq!(
             [served.get("stack"), served.get("mode"), served.get("conns")],
             ["mvfstr", "saturate", "4"]
@@ -2438,12 +2565,7 @@ mod tests {
             },
         );
         let line = server.summary_line();
-        let keys: Vec<&str> = SERVER_KEYS
-            .iter()
-            .chain(&SERVER_DRIVER_KEYS)
-            .copied()
-            .collect();
-        let served = read_summary(&line, "tperf_server_summary", &keys);
+        let served = read_summary(&line, "tperf_server_summary", &server_saturate_keys());
         assert_eq!(served.int("conns"), 2, "{line}");
         assert_eq!(
             served.int("dropped_initials"),
@@ -2453,6 +2575,11 @@ mod tests {
         assert!(
             served.int("turns") > 0,
             "the server's driver ran turns to accept them: {line}"
+        );
+        assert_eq!(
+            (served.int("workers"), served.ints("worker_conns")),
+            (1, vec![2]),
+            "one worker by default, which accepted both: {line}"
         );
     }
 
@@ -2531,11 +2658,7 @@ mod tests {
                     .expect("the client connects");
             })
             .unwrap();
-        let keys: Vec<&str> = SERVER_KEYS
-            .iter()
-            .chain(&SERVER_DRIVER_KEYS)
-            .copied()
-            .collect();
+        let keys = server_saturate_keys();
 
         // The server accepted the connection before it sent the flight that completes the
         // client's handshake, and it has not closed it.
@@ -3030,6 +3153,289 @@ mod tests {
         );
         for key in HOLD_KEYS {
             assert_eq!(served.int(key), 0, "{key} without a hold: {line}");
+        }
+    }
+
+    #[test]
+    fn the_worker_count_is_the_flag_or_one_per_cpu_and_at_most_the_cpus_and_256() {
+        for ((requested, cpus), workers) in [
+            ((1, 8), 1),
+            ((4, 8), 4),
+            ((0, 8), 8),
+            ((16, 4), 4),
+            ((4, 1), 1),
+            ((0, 300), 256),
+            ((300, 400), 256),
+            ((0, 1), 1),
+        ] {
+            assert_eq!(
+                worker_count(requested, cpus),
+                workers,
+                "--num_server_worker={requested} on {cpus} CPUs"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_of_one_worker_per_cpu_checks_its_forward_group_against_that_count_before_binding() {
+        let workers = crate::pin::allowed_cpus().unwrap().len().min(256);
+        let forward_group = u16::try_from(workers + 1).unwrap();
+        // A socket without SO_REUSEPORT holds the port, so a server that binds before the check
+        // fails with a bind error instead.
+        let taken = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let error = start_server(&Flags {
+            num_server_worker: 0,
+            forward_group,
+            ..loopback(Mode::Server, taken.local_addr().unwrap().port())
+        })
+        .expect_err("a group of another count");
+        let expected = FlagError::ForwardGroupNotWorkerCount {
+            forward_group,
+            workers: u32::try_from(workers).unwrap(),
+        };
+        assert!(
+            matches!(&error, RunError::Flag(flag) if *flag == expected),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .ends_with(&format!("the server's worker count, which is {workers}")),
+            "{error}"
+        );
+    }
+
+    /// Starts a server of `workers` workers configured by `flags`, however many CPUs the test may
+    /// run on.
+    fn start_workers(flags: &Flags, workers: usize) -> RunningServer {
+        start_server_with(flags, backend_options(flags), None, workers, None)
+            .unwrap_or_else(|error| panic!("{workers} workers: {error}"))
+    }
+
+    #[test]
+    fn two_workers_serve_connections_that_land_on_both_on_either_loop_with_or_without_a_group() {
+        for host_loop in [HostLoop::Tokio, HostLoop::Manual] {
+            for forward_group in [2, 0] {
+                let case = format!("{host_loop:?}, --forward_group={forward_group}");
+                let server = start_workers(
+                    &Flags {
+                        num_server_worker: 2,
+                        forward_group,
+                        host_loop,
+                        ..loopback(Mode::Server, 0)
+                    },
+                    2,
+                );
+                let output = client_output(
+                    &server,
+                    Flags {
+                        duration_secs: 1,
+                        num_conns: 32,
+                        host_loop,
+                        ..loopback(Mode::Client, 0)
+                    },
+                );
+                let summary = read_summary(&output, "tperf_summary", &SUMMARY_KEYS);
+                assert_eq!(summary.int("conns"), 32, "{case}: {output}");
+                assert!(
+                    summary.float("conn_mbps_min") > 0.0,
+                    "{case}: every connection moved bytes: {output}"
+                );
+                let line = server.summary_line();
+                let served = read_summary(&line, "tperf_server_summary", &server_saturate_keys());
+                assert_eq!(
+                    [served.int("conns"), served.int("workers")],
+                    [32, 2],
+                    "{case}: {line}"
+                );
+                // Each connection comes from a port of its own, so the reuseport hash puts all 32
+                // on one worker with probability 2^-31.
+                let per_worker = served.ints("worker_conns");
+                assert_eq!(per_worker.len(), 2, "{case}: {line}");
+                assert!(
+                    per_worker.iter().all(|&conns| conns > 0),
+                    "{case}: both workers accept connections: {line}"
+                );
+                assert_eq!(per_worker.iter().sum::<u64>(), 32, "{case}: {line}");
+                let slots = server.summary.counters.worker_tallies();
+                assert_eq!(slots.len(), 2, "{case}: {slots:?}");
+                assert!(
+                    slots.iter().all(|slot| slot.turns > 0),
+                    "{case}: each worker copies its own driver's counters: {slots:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_worker_that_cannot_bind_fails_the_server_once_the_workers_before_it_have_stopped() {
+        for host_loop in [HostLoop::Tokio, HostLoop::Manual] {
+            let port = UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let flags = Flags {
+                num_server_worker: 2,
+                host_loop,
+                ..loopback(Mode::Server, port)
+            };
+            // Without SO_REUSEPORT the second worker cannot bind the first one's address.
+            let mut options = backend_options(&flags);
+            options.socket.reuse_port = false;
+            let error = start_server_with(&flags, options, None, 2, None)
+                .expect_err("the second worker cannot bind");
+            let in_use = matches!(&error, RunError::Start(error) if error.contains("in use"));
+            assert!(in_use, "{host_loop:?}: {error:?}");
+            UdpSocket::bind(("127.0.0.1", port)).unwrap_or_else(|error| {
+                panic!("{host_loop:?}: the first worker still holds its socket: {error}")
+            });
+        }
+    }
+
+    #[test]
+    fn paced_objects_reach_thirty_two_connections_on_two_workers_at_the_rate_with_low_latency() {
+        // Under `sanitized`, 32 connections at 50 objects a second outrun a small host's cores.
+        let object_rate = if cfg!(sanitized) { 10 } else { 50 };
+        let paced = |mode| Flags {
+            object_rate,
+            object_size: 1200,
+            ..loopback(mode, 0)
+        };
+        let server = start_workers(
+            &Flags {
+                num_server_worker: 2,
+                forward_group: 2,
+                ..paced(Mode::Server)
+            },
+            2,
+        );
+        let output = client_output(
+            &server,
+            Flags {
+                duration_secs: 2,
+                num_conns: 32,
+                ..paced(Mode::Client)
+            },
+        );
+        let summary = read_summary(&output, "tperf_summary", &paced_keys());
+        assert_eq!(summary.get("mode"), "paced", "{output}");
+        // 32 connections × 1 stream × rate × 2 s, within 10 %: 2880..=3520 at 50, 576..=704 at 10.
+        let objects = summary.int("objects");
+        let expected = 32 * u64::from(object_rate) * 2;
+        assert!(
+            (expected * 9 / 10..=expected * 11 / 10).contains(&objects),
+            "{output}"
+        );
+        assert_eq!(summary.int("bad_objects"), 0, "{output}");
+        // Under `sanitized` the latency tail depends on how busy the host is.
+        if !cfg!(sanitized) {
+            assert!(
+                summary.int("lat_us_p99") < 50_000,
+                "p99 under 50 ms on idle loopback: {output}"
+            );
+        }
+        let line = server.summary_line();
+        let served = read_summary(&line, "tperf_server_summary", &server_paced_keys());
+        assert_eq!(
+            [served.int("conns"), served.int("workers")],
+            [32, 2],
+            "{line}"
+        );
+        assert!(
+            served.int("objects_sent") >= objects,
+            "the server sent at least what the client received: {line}"
+        );
+    }
+
+    #[test]
+    fn every_worker_of_a_server_joins_one_forward_only_group_of_the_worker_count() {
+        let server = start_workers(
+            &Flags {
+                num_server_worker: 2,
+                forward_group: 2,
+                ..loopback(Mode::Server, 0)
+            },
+            2,
+        );
+        let groups = server.summary.counters.groups();
+        assert_eq!(groups.len(), 2, "a group for each worker's driver");
+        assert!(
+            groups.iter().all(|group| Arc::ptr_eq(group, &groups[0])),
+            "one group per server"
+        );
+        assert_eq!(groups[0].workers(), 2);
+        let without = start_workers(
+            &Flags {
+                num_server_worker: 2,
+                ..loopback(Mode::Server, 0)
+            },
+            2,
+        );
+        assert!(
+            without.summary.counters.groups().is_empty(),
+            "--forward_group=0 builds none"
+        );
+    }
+
+    #[test]
+    fn each_worker_pins_its_own_thread_to_its_cpu_on_either_loop() {
+        let allowed = crate::pin::allowed_cpus().unwrap();
+        let cpus = vec![allowed[0], *allowed.last().unwrap()];
+        for host_loop in [HostLoop::Tokio, HostLoop::Manual] {
+            let flags = Flags {
+                num_server_worker: 2,
+                host_loop,
+                ..loopback(Mode::Server, 0)
+            };
+            let server =
+                start_server_with(&flags, backend_options(&flags), None, 2, Some(cpus.clone()))
+                    .unwrap();
+            assert_eq!(
+                server.worker_cpus().unwrap(),
+                [vec![cpus[0]], vec![cpus[1]]],
+                "{host_loop:?}"
+            );
+            assert_eq!(
+                crate::pin::allowed_cpus().unwrap(),
+                allowed,
+                "{host_loop:?}: the caller's thread stays as it was"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hosted_server_refuses_a_worker_count_other_than_one_naming_the_flag() {
+        let worker = ManagedWorker::new(WORKER_COMMANDS).unwrap();
+        let (started_tx, started) = mpsc::channel();
+        worker
+            .handle()
+            .submit(move |context| {
+                let open = |addr, options: &MmsgOptions| {
+                    Ok((MmsgBackend::bind(addr, options)?, HostTimers::tokio()))
+                };
+                let refused = [2, 0].map(|num_server_worker| {
+                    let flags = Flags {
+                        num_server_worker,
+                        ..loopback(Mode::Server, 0)
+                    };
+                    match start_hosted_server(context, &flags, open) {
+                        Err(RunError::Start(error)) => Ok(error),
+                        Err(error) => Err(format!("refused as {error:?}")),
+                        Ok(_) => Err("started".to_owned()),
+                    }
+                });
+                let _ = started_tx.send(refused);
+            })
+            .unwrap();
+        for (workers, refused) in [2, 0].into_iter().zip(started.recv().unwrap()) {
+            let error = refused.unwrap_or_else(|error| {
+                panic!("--num_server_worker={workers}: {error}, not a start error")
+            });
+            assert!(
+                error.contains("num_server_worker"),
+                "--num_server_worker={workers}: {error}"
+            );
         }
     }
 

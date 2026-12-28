@@ -17,8 +17,9 @@
 //! infers from the streams. Under `--object_rate` it reports each object's latency, which holds
 //! only when both run on one host, and counts the objects that do not match its flags as bad. The
 //! server prints a `tperf_server_summary` line when SIGINT or SIGTERM ends it. Under
-//! `--phase_meter` its driver calls a meter around sampled receive and transmit phases, and the
-//! line ends with the meter's counts.
+//! `--num_server_worker` the server runs several workers, each with its own socket on the server's
+//! port, and that line adds up what they counted. Under `--phase_meter` its driver calls a meter
+//! around sampled receive and transmit phases, and the line ends with the meter's counts.
 //!
 //! Under `--handshakes` the client measures handshakes instead: it makes that many connections one
 //! after another, each with a request and an answer of 64 bytes, as full, resumed or 0-RTT
@@ -103,15 +104,17 @@ pub fn run_cli_with(
 
 /// Runs tperf with `flags`, a server's handshakes on the host `make_host` makes, if given.
 fn run(flags: &Flags, make_host: Option<MakeHost>) -> ExitCode {
-    if flags.pin {
-        match pin::pin(flags.mode) {
-            Ok(cpu) => eprintln!("Pinned to CPU {cpu}"),
-            Err(error) => eprintln!("Not pinned: {error}"),
-        }
-    }
     let result = match flags.mode {
         Mode::Server => serve(flags, make_host),
-        Mode::Client => run::run_client(flags, &mut io::stdout().lock()),
+        Mode::Client => {
+            if flags.pin {
+                match pin::pin(Mode::Client) {
+                    Ok(cpu) => eprintln!("Pinned to CPU {cpu}"),
+                    Err(error) => eprintln!("Not pinned: {error}"),
+                }
+            }
+            run::run_client(flags, &mut io::stdout().lock())
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -127,10 +130,25 @@ fn run(flags: &Flags, make_host: Option<MakeHost>) -> ExitCode {
 /// finished with that many connections, and prints its handshake summary line instead; a signal
 /// that comes first stops it too, after the line, as a failure.
 fn serve(flags: &Flags, make_host: Option<MakeHost>) -> Result<(), RunError> {
+    // Resolved before the main thread pins, so that the count and the CPUs come from the CPUs the
+    // process may run on.
+    let workers = run::ServerWorkers::resolve(flags)?;
+    if let Some(cpus) = workers.cpus()
+        && let Some(&first) = cpus.first()
+    {
+        match pin::pin_to(first) {
+            Ok(()) if cpus.len() == 1 => eprintln!("Pinned to CPU {first}"),
+            Ok(()) => {
+                let cpus: Vec<String> = cpus.iter().map(usize::to_string).collect();
+                eprintln!("Pinned workers to CPUs {}", cpus.join(","));
+            }
+            Err(error) => eprintln!("Not pinned: {error}"),
+        }
+    }
     // Blocked before the server's threads start, so that they inherit the mask and only the wait
     // below takes the signals.
     let signals = SignalSet::block(&[libc::SIGINT, libc::SIGTERM]).map_err(RunError::Signals)?;
-    let server = run::start_server_supplied(flags, make_host)?;
+    let server = run::start_server_supplied(flags, make_host, workers)?;
     eprintln!("tperf server started at: {}", server.addr());
     eprintln!("{}", server.startup_line());
     if let Some(conns) = flags.handshakes {

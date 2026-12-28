@@ -55,6 +55,7 @@ use mvfstr_driver::RxProbe;
 use mvfstr_driver::SendSink;
 use mvfstr_driver::StatsBlock;
 use mvfstr_driver::StatsDelta;
+use mvfstr_driver::Steering;
 use mvfstr_io::Backend;
 use mvfstr_proto::BurstProgram;
 use mvfstr_proto::Bytes;
@@ -226,9 +227,11 @@ pub(crate) struct Settings {
     pub(crate) server_rx_calls: NonZeroU16,
     /// The driver's probe of its socket, from `--rx_probe_datagrams` and `--rx_probe_us`.
     pub(crate) rx_probe: Option<RxProbe>,
-    /// The workers of the driver's forward-only group, from `--forward_group`; `None` for no
-    /// group.
-    pub(crate) forward_group: Option<u16>,
+    /// The forward-only group that every worker's driver joins, built once per server from
+    /// `--forward_group`; `None` for no group.
+    pub(crate) forward_group: Option<Arc<Steering>>,
+    /// The worker whose driver runs the connections, and the server's worker count.
+    pub(crate) worker: (u16, u16),
     /// Under `--handshakes`, whether the connections answer the client's requests and open no
     /// streams.
     answer: bool,
@@ -281,7 +284,9 @@ impl Settings {
             // Parsing rejects 0.
             server_rx_calls: NonZeroU16::new(flags.server_rx_calls).unwrap_or(NonZeroU16::MIN),
             rx_probe: flags.rx_probe(),
-            forward_group: (flags.forward_group > 0).then_some(flags.forward_group),
+            forward_group: (flags.forward_group > 0)
+                .then(|| Steering::forward_only(flags.forward_group)),
+            worker: (0, 1),
             answer: flags.handshakes.is_some(),
             finished,
             phase_meter: flags.phase_meter.map(|one_in| MeterSampling {
@@ -289,9 +294,8 @@ impl Settings {
                 seed: flags.phase_meter_seed,
             }),
             counters: Arc::new(ServerCounters {
-                tap: (flags.tap != Tap::Off).then(TapCounters::default),
                 meter: flags.phase_meter.is_some().then(MeterCounts::default),
-                ..ServerCounters::default()
+                ..ServerCounters::new(1).with_tap(flags.tap)
             }),
             object_rate: flags.object_rate,
             object_size: flags.object_size,
@@ -310,6 +314,30 @@ impl Settings {
             burst_program: flags.burst_program,
             signal_bucket: flags.signal_bucket,
         }
+    }
+
+    /// Returns these settings for a server of `workers` workers, whose counters keep what each
+    /// worker counts on its own.
+    pub(crate) fn with_workers(mut self, workers: u16) -> Self {
+        self.counters = Arc::new(ServerCounters {
+            meter: self.phase_meter.is_some().then(MeterCounts::default),
+            ..ServerCounters::new(usize::from(workers)).with_tap(self.tap)
+        });
+        self.worker = (0, workers);
+        self
+    }
+
+    /// Returns these settings for the connections of worker `index`.
+    pub(crate) fn of_worker(&self, index: u16) -> Self {
+        Self {
+            worker: (index, self.worker.1),
+            ..self.clone()
+        }
+    }
+
+    /// Returns the worker index under which the connections count.
+    fn worker_index(&self) -> usize {
+        usize::from(self.worker.0)
     }
 
     /// Returns what the server's connections count, for its summary line.
@@ -348,7 +376,7 @@ pub(crate) type Driver<B> = Rc<OnceCell<EndpointHandle<ServerApp<B>, B>>>;
 pub(crate) struct ServerApp<B: Backend> {
     settings: Settings,
     driver: Driver<B>,
-    /// Under `--object_rate`, what the connections share, with ticks from the server's start.
+    /// Under `--object_rate`, what the connections share, with ticks from the worker's start.
     pace: Option<Rc<Pace>>,
 }
 
@@ -375,9 +403,10 @@ impl<B: Backend> QuicApplication for ServerApp<B> {
         _info: &ConnInfo,
         _options: &mut ConnOptions,
     ) -> Result<ServerSession<B>, Refusal> {
-        self.settings.counters.conns.fetch_add(1, Ordering::Relaxed);
+        let worker = self.settings.worker_index();
+        self.settings.counters.accepted(worker);
         if let Some(driver) = self.driver.get() {
-            self.settings.counters.copy_driver(&driver.stats());
+            self.settings.counters.copy_driver(worker, &driver.stats());
         }
         Ok(ServerSession {
             settings: self.settings.clone(),
@@ -493,7 +522,9 @@ impl<B: Backend> QuicSession for ServerSession<B> {
                 }
                 let endpoint = self.driver.get().map(|driver| driver.stats());
                 if let Some(stats) = &endpoint {
-                    self.settings.counters.copy_driver(stats);
+                    self.settings
+                        .counters
+                        .copy_driver(self.settings.worker_index(), stats);
                 }
                 if self.settings.takes_counts
                     && let Some(driver) = self.driver.get()
@@ -962,11 +993,10 @@ impl Ticks {
     }
 }
 
-/// What a server has done, which its paced connections count on its worker and its summary line
-/// reads from another thread.
+/// What a server has done, which its connections count on its workers and its summary line reads
+/// from another thread.
 #[derive(Debug, Default)]
 pub(crate) struct ServerCounters {
-    conns: AtomicU64,
     objects_sent: AtomicU64,
     objects_dropped: AtomicU64,
     late_ticks: AtomicU64,
@@ -975,10 +1005,13 @@ pub(crate) struct ServerCounters {
     /// The calls the server's driver made to its TLS host, in tests.
     #[cfg(test)]
     pub(crate) driver_host_calls: AtomicU64,
-    /// The driver's counters in the summary's fields of the same names, copied whole on each
-    /// accept and close; the server's own fields stay 0 there.
-    driver: Mutex<ServerTally>,
-    /// What the null drain took under `--tap`.
+    /// The forward-only group given to each worker's driver, in the order the drivers started, in
+    /// tests.
+    #[cfg(test)]
+    groups: Mutex<Vec<Arc<Steering>>>,
+    /// What each worker counts on its own, in worker order.
+    workers: Box<[WorkerCounters]>,
+    /// What the null drain took under `--tap`, on every worker.
     tap: Option<TapCounters>,
     /// What the driver's phase meter counts, if the server installs one.
     meter: Option<MeterCounts>,
@@ -993,9 +1026,85 @@ fn add_each<const N: usize>(totals: &mut [u64; N], counts: &[u64; N]) {
     }
 }
 
+/// What one worker of a server counts on its own.
+#[derive(Debug, Default)]
+struct WorkerCounters {
+    /// Connections the worker accepted.
+    conns: AtomicU64,
+    /// The worker's driver's counters in the summary's fields of the same names, copied whole each
+    /// time the worker accepts or closes a connection; the server's own fields stay 0 there.
+    driver: Mutex<ServerTally>,
+}
+
 impl ServerCounters {
-    /// Copies the driver's counters that the summary line reports.
-    fn copy_driver(&self, stats: &EndpointStats) {
+    /// Creates the counters of a server of `workers` workers.
+    pub(crate) fn new(workers: usize) -> Self {
+        Self {
+            workers: (0..workers).map(|_| WorkerCounters::default()).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Returns these counters with those of the null drain under a `tap` other than off.
+    pub(crate) fn with_tap(self, tap: Tap) -> Self {
+        Self {
+            tap: (tap != Tap::Off).then(TapCounters::default),
+            ..self
+        }
+    }
+
+    /// Counts a connection that worker `worker` accepted.
+    pub(crate) fn accepted(&self, worker: usize) {
+        if let Some(counters) = self.workers.get(worker) {
+            counters.conns.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the connections each worker has accepted, in worker order.
+    pub(crate) fn worker_conns(&self) -> Vec<u64> {
+        self.workers
+            .iter()
+            .map(|counters| counters.conns.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    /// Returns the driver counters as each worker copied them last, in worker order, in tests.
+    #[cfg(test)]
+    pub(crate) fn worker_tallies(&self) -> Vec<ServerTally> {
+        self.workers
+            .iter()
+            .map(|counters| {
+                *counters
+                    .driver
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            })
+            .collect()
+    }
+
+    /// Records `group`, the forward-only group given to a worker's driver, in tests.
+    #[cfg(test)]
+    pub(crate) fn gave_group(&self, group: &Arc<Steering>) {
+        self.groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(group));
+    }
+
+    /// Returns the forward-only group given to each worker's driver, in tests.
+    #[cfg(test)]
+    pub(crate) fn groups(&self) -> Vec<Arc<Steering>> {
+        self.groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Copies the counters of worker `worker`'s driver that the summary line reports.
+    fn copy_driver(&self, worker: usize, stats: &EndpointStats) {
+        let Some(counters) = self.workers.get(worker) else {
+            return;
+        };
         let copy = ServerTally {
             dropped_initials: stats.dropped_initials,
             turns: stats.turns,
@@ -1021,20 +1130,31 @@ impl ServerCounters {
             empty_app_visits: stats.empty_app_visits,
             ..ServerTally::default()
         };
-        *self.driver.lock().unwrap_or_else(PoisonError::into_inner) = copy;
+        *counters
+            .driver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = copy;
     }
 
-    /// Returns the counts so far.
+    /// Returns the counts so far, those of the workers added.
     pub(crate) fn tally(&self) -> ServerTally {
-        ServerTally {
-            conns: self.conns.load(Ordering::Relaxed),
+        let mut tally = ServerTally {
             objects_sent: self.objects_sent.load(Ordering::Relaxed),
             objects_dropped: self.objects_dropped.load(Ordering::Relaxed),
             late_ticks: self.late_ticks.load(Ordering::Relaxed),
             tap: self.tap.as_ref().map(TapCounters::tally),
             meter: self.meter.as_ref().map(MeterCounts::tally),
-            ..*self.driver.lock().unwrap_or_else(PoisonError::into_inner)
+            ..ServerTally::default()
+        };
+        for counters in &self.workers {
+            tally.conns += counters.conns.load(Ordering::Relaxed);
+            let driver = counters
+                .driver
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tally += &*driver;
         }
+        tally
     }
 
     /// Adds the counters the driver's connections counted since its stats were last taken, and
@@ -1259,7 +1379,9 @@ impl PhaseMeter for CountingMeter {
 /// ticks of one driver turn, far fewer.
 const LATE_TICKS_KEPT: usize = 4096;
 
-/// What the paced connections of one server share: the tick clock, and the ticks counted late.
+/// What the paced connections of one worker share: the tick clock, and the ticks counted late.
+/// Each worker keeps its own, as mvfst keeps a ticker per worker, and the server's counters add
+/// the late ticks of every worker.
 #[derive(Debug)]
 pub(crate) struct Pace {
     ticks: Ticks,
@@ -1269,7 +1391,7 @@ pub(crate) struct Pace {
 }
 
 impl Pace {
-    /// Creates the shared state of a server whose ticks follow `ticks` and whose counts go to
+    /// Creates the shared state of a worker whose ticks follow `ticks` and whose counts go to
     /// `counters`.
     pub(crate) fn new(ticks: Ticks, counters: Arc<ServerCounters>) -> Self {
         Self {
@@ -1281,8 +1403,8 @@ impl Pace {
 
     /// Starts `tick` on a connection whose streams still hold `backlog` objects of earlier ticks
     /// not wholly written. A tick is late if any connection starts it with a backlog, and counts
-    /// once. Each connection runs its own ticks, so one may start a tick after another has
-    /// started later ones.
+    /// once for the worker. Each connection runs its own ticks, so one may start a tick after
+    /// another has started later ones.
     pub(crate) fn begin(&self, tick: u64, backlog: u64) {
         if backlog == 0 {
             return;
@@ -1697,7 +1819,7 @@ mod tests {
 
     #[test]
     fn a_tick_is_late_once_if_any_connection_starts_it_with_objects_still_queued() {
-        let counters = Arc::new(ServerCounters::default());
+        let counters = Arc::new(ServerCounters::new(1));
         let pace = Pace::new(Ticks::new(Instant::now(), 0, 50), Arc::clone(&counters));
         let late = || counters.tally().late_ticks;
         pace.begin(0, 0);
@@ -1741,14 +1863,14 @@ mod tests {
 
     #[test]
     fn the_summary_reads_the_drivers_dropped_initials_and_turns_as_last_copied() {
-        let counters = ServerCounters::default();
+        let counters = ServerCounters::new(1);
         let mut stats = EndpointStats::default();
         stats.dropped_initials = 389;
         stats.turns = 52_377;
-        counters.copy_driver(&stats);
+        counters.copy_driver(0, &stats);
         stats.dropped_initials = 811;
         stats.turns = 60_001;
-        counters.copy_driver(&stats);
+        counters.copy_driver(0, &stats);
         assert_eq!(
             counters.tally(),
             ServerTally {
@@ -1780,9 +1902,9 @@ mod tests {
             stats.pacing_wake_lateness = std::array::from_fn(|bucket| base + 40 + bucket as u64);
             stats
         };
-        let counters = ServerCounters::default();
-        counters.copy_driver(&stats(1000));
-        counters.copy_driver(&stats(2000));
+        let counters = ServerCounters::new(1);
+        counters.copy_driver(0, &stats(1000));
+        counters.copy_driver(0, &stats(2000));
         assert_eq!(
             counters.tally(),
             ServerTally {
@@ -1817,9 +1939,9 @@ mod tests {
             stats.server_rx_bound_hits = base + 5;
             stats
         };
-        let counters = ServerCounters::default();
-        counters.copy_driver(&stats(1000));
-        counters.copy_driver(&stats(2000));
+        let counters = ServerCounters::new(1);
+        counters.copy_driver(0, &stats(1000));
+        counters.copy_driver(0, &stats(2000));
         assert_eq!(
             counters.tally(),
             ServerTally {
@@ -1835,12 +1957,12 @@ mod tests {
 
     #[test]
     fn the_summary_reads_the_drivers_empty_app_visits_as_last_copied() {
-        let counters = ServerCounters::default();
+        let counters = ServerCounters::new(1);
         let mut stats = EndpointStats::default();
         stats.empty_app_visits = 4_096;
-        counters.copy_driver(&stats);
+        counters.copy_driver(0, &stats);
         stats.empty_app_visits = 7_919;
-        counters.copy_driver(&stats);
+        counters.copy_driver(0, &stats);
         assert_eq!(
             counters.tally(),
             ServerTally {
@@ -1848,6 +1970,220 @@ mod tests {
                 ..ServerTally::default()
             },
             "the empty visits land in their own field, as of the last copy"
+        );
+    }
+
+    /// Returns a driver's counters in which each counter that the summary line reports is `base`
+    /// plus an offset of its own, so that a counter added into another's place shows.
+    fn driver_stats(base: u64) -> EndpointStats {
+        let mut stats = EndpointStats::default();
+        stats.dropped_initials = base + 1;
+        stats.turns = base + 2;
+        stats.sendmmsg_calls = base + 3;
+        stats.sendmmsg_messages = base + 4;
+        stats.multi_connection_calls = base + 5;
+        stats.sent_datagrams = base + 6;
+        stats.release_attempts = std::array::from_fn(|bucket| base + 10 + bucket as u64);
+        stats.release_lateness = std::array::from_fn(|bucket| base + 20 + bucket as u64);
+        stats.messages_per_call = std::array::from_fn(|bucket| base + 30 + bucket as u64);
+        stats.hold_flushes_age = base + 40;
+        stats.hold_flushes_stamp = base + 41;
+        stats.hold_stop_flushes = base + 42;
+        stats.hold_late = base + 43;
+        stats.hold_blocked = base + 44;
+        stats.hold_carried_flushes = base + 45;
+        stats.pacing_wake_lateness = std::array::from_fn(|bucket| base + 50 + bucket as u64);
+        stats.server_rx_batches = base + 60;
+        stats.server_rx_datagrams = base + 61;
+        stats.server_rx_probes = base + 62;
+        stats.server_rx_probes_empty = base + 63;
+        stats.server_rx_bound_hits = base + 64;
+        stats.empty_app_visits = base + 65;
+        stats
+    }
+
+    /// Returns the tally whose driver counters add those of `driver_stats(base)` over `bases`,
+    /// each histogram bucket by bucket, and whose other counts are 0.
+    fn driver_tally(bases: &[u64]) -> ServerTally {
+        let workers = bases.len() as u64;
+        let sum: u64 = bases.iter().sum();
+        let at = |offset: u64| sum + workers * offset;
+        ServerTally {
+            dropped_initials: at(1),
+            turns: at(2),
+            sendmmsg_calls: at(3),
+            sendmmsg_messages: at(4),
+            multi_connection_calls: at(5),
+            sent_datagrams: at(6),
+            release_attempts: std::array::from_fn(|bucket| at(10 + bucket as u64)),
+            release_lateness: std::array::from_fn(|bucket| at(20 + bucket as u64)),
+            messages_per_call: std::array::from_fn(|bucket| at(30 + bucket as u64)),
+            hold_flushes_age: at(40),
+            hold_flushes_stamp: at(41),
+            hold_stop_flushes: at(42),
+            hold_late: at(43),
+            hold_blocked: at(44),
+            hold_carried_flushes: at(45),
+            pacing_wake_lateness: std::array::from_fn(|bucket| at(50 + bucket as u64)),
+            server_rx_batches: at(60),
+            server_rx_datagrams: at(61),
+            server_rx_probes: at(62),
+            server_rx_probes_empty: at(63),
+            server_rx_bound_hits: at(64),
+            empty_app_visits: at(65),
+            ..ServerTally::default()
+        }
+    }
+
+    #[test]
+    fn the_summary_adds_the_driver_counters_each_worker_copied_last_into_its_own_slot() {
+        let counters = ServerCounters::new(2);
+        counters.copy_driver(0, &driver_stats(1000));
+        counters.copy_driver(1, &driver_stats(2000));
+        assert_eq!(
+            counters.tally(),
+            driver_tally(&[1000, 2000]),
+            "every field added, each histogram bucket by bucket"
+        );
+        assert_eq!(
+            driver_tally(&[1000, 2000]).release_attempts,
+            [3020, 3022, 3024, 3026]
+        );
+        counters.copy_driver(0, &driver_stats(5000));
+        assert_eq!(
+            counters.tally(),
+            driver_tally(&[5000, 2000]),
+            "a worker's copy replaces only its own"
+        );
+        assert_eq!(
+            counters.worker_tallies(),
+            [driver_tally(&[5000]), driver_tally(&[2000])]
+        );
+    }
+
+    #[test]
+    fn connections_count_in_the_total_and_for_the_worker_that_accepted_them() {
+        let counters = ServerCounters::new(3);
+        counters.accepted(0);
+        counters.accepted(2);
+        counters.accepted(2);
+        assert_eq!(counters.tally().conns, 3);
+        assert_eq!(
+            counters.worker_conns(),
+            [1, 0, 2],
+            "in worker order, with a worker that accepted none"
+        );
+        assert_eq!(ServerCounters::new(1).worker_conns(), [0]);
+    }
+
+    #[test]
+    fn the_workers_of_a_server_under_the_tap_share_its_one_null_drain_tally() {
+        for (tap, tally) in [(Tap::Recovery, Some(TapTally::default())), (Tap::Off, None)] {
+            let flags = Flags {
+                tap,
+                ..Flags::default()
+            };
+            let (closed, _) = mpsc::channel();
+            let settings = Settings::new(&flags, closed, mpsc::channel().0).with_workers(2);
+            let counters = settings.counters();
+            assert_eq!(counters.tally().tap, tally, "{tap:?}");
+            assert_eq!(counters.worker_conns(), [0, 0], "{tap:?}");
+            for worker in 0..2 {
+                assert!(
+                    Arc::ptr_eq(&settings.of_worker(worker).counters(), &counters),
+                    "{tap:?}: worker {worker} counts into the server's counters"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_workers_of_a_metered_server_count_into_its_one_meter_as_a_single_worker_does() {
+        let (closed, _) = mpsc::channel();
+        let flags = Flags::parse(["--phase_meter=1".to_owned()]).unwrap();
+        let metered = || Settings::new(&flags, closed.clone(), mpsc::channel().0);
+        // Each meter call with the worker that makes it, on a server of two workers.
+        let calls = [
+            (0, MeteredPhase::Receive, 2_400, 2),
+            (1, MeteredPhase::Receive, 1_200, 1),
+            (1, MeteredPhase::Transmit, 6_000, 5),
+        ];
+        // Makes every call on its worker's meter, all on the one worker of a single-worker server,
+        // and returns the server's meter tally and its summary line as the server prints it.
+        let run = |settings: Settings| {
+            let workers = settings.worker.1;
+            for (worker, phase, bytes, packets) in calls {
+                let mut meter = CountingMeter::new(settings.of_worker(worker % workers).counters());
+                meter.start(phase);
+                meter.stop(phase, PhaseTotals { bytes, packets });
+            }
+            let counters = settings.counters();
+            let line = report::server_summary_line(
+                report::WriteMode::Saturate,
+                &counters.tally(),
+                &counters.worker_conns(),
+            );
+            (counters.tally().meter, line)
+        };
+        let meter = MeterTally {
+            receive: PhaseTally {
+                starts: 2,
+                stops: 2,
+                packets: 3,
+                bytes: 3_600,
+            },
+            transmit: PhaseTally {
+                starts: 1,
+                stops: 1,
+                packets: 5,
+                bytes: 6_000,
+            },
+        };
+        let meter_fields = " meter_rx_starts=2 meter_rx_stops=2 meter_rx_packets=3 \
+            meter_rx_bytes=3600 meter_tx_starts=1 meter_tx_stops=1 meter_tx_packets=5 \
+            meter_tx_bytes=6000";
+        // `Settings::new` alone is the single-worker server of the other phase meter tests.
+        for (settings, workers) in [
+            (metered(), "workers=1 worker_conns=0"),
+            (metered().with_workers(1), "workers=1 worker_conns=0"),
+            (metered().with_workers(2), "workers=2 worker_conns=0,0"),
+        ] {
+            let (tally, line) = run(settings);
+            assert_eq!(
+                tally,
+                Some(meter),
+                "{workers}: every worker's calls in the one meter"
+            );
+            assert!(
+                line.ends_with(&format!(" {workers}{meter_fields}")),
+                "{line}"
+            );
+        }
+
+        let unmetered = Settings::new(&Flags::default(), closed, mpsc::channel().0).with_workers(2);
+        let (tally, line) = run(unmetered);
+        assert_eq!(tally, None);
+        assert!(line.ends_with(" workers=2 worker_conns=0,0"), "{line}");
+    }
+
+    #[test]
+    fn each_workers_pace_counts_a_late_tick_once_and_the_summary_adds_the_workers_counts() {
+        let counters = Arc::new(ServerCounters::new(2));
+        let ticks = Ticks::new(Instant::now(), 0, 50);
+        let first = Pace::new(ticks, Arc::clone(&counters));
+        let second = Pace::new(ticks, Arc::clone(&counters));
+        first.begin(5, 1);
+        first.begin(5, 3);
+        assert_eq!(
+            counters.tally().late_ticks,
+            1,
+            "one worker counts tick 5 once"
+        );
+        second.begin(5, 2);
+        assert_eq!(
+            counters.tally().late_ticks,
+            2,
+            "the other worker counts tick 5 too, as mvfst adds the counts of its tickers"
         );
     }
 
