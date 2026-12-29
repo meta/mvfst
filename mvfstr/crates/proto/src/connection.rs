@@ -127,6 +127,7 @@ use rustls_pki_types::ServerName;
 use crate::AlpnPolicy;
 use crate::AmplificationCredit;
 use crate::AppCode;
+use crate::BufQueue;
 use crate::ClientTls;
 use crate::CloseReason;
 use crate::CongestionControl;
@@ -1397,6 +1398,20 @@ impl<P: Prioritizer> Connection<P> {
             return Err(StreamError::Closed);
         }
         Ok(StreamMut::new(self, id))
+    }
+
+    /// Returns the in-order received bytes of stream `id` not yet consumed, as
+    /// [`StreamMut::readable`] does, through a shared borrow; none for a stream without a receive
+    /// half here.
+    pub fn readable(&self, id: StreamId) -> &BufQueue {
+        self.stream_readable(id)
+    }
+
+    /// Returns the final size of stream `id`'s receive half once the stream's `Closed` edge has
+    /// reaped it, while the connection keeps it: for the latest reaped streams that had a receive
+    /// half.
+    pub fn reaped_final_size(&self, id: StreamId) -> Option<u64> {
+        self.sources.streams.reaped_final_size(id)
     }
 
     /// Drains the streams whose readiness changed since the last call, each with its edge.

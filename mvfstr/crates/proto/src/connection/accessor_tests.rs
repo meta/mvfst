@@ -15,6 +15,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use mvfstr_wire::ConnectionId;
 use mvfstr_wire::Dir;
+use mvfstr_wire::Side;
+use mvfstr_wire::StreamId;
 use mvfstr_wire::VarInt;
 use rustls::pki_types::ServerName;
 
@@ -22,6 +24,7 @@ use super::ConnSetup;
 use super::Connection;
 use super::DatagramPool;
 use super::stream_tests::ORDER;
+use super::stream_tests::RTT;
 use super::tests::LIMIT;
 use super::tests::handshake;
 use super::tests::packet_types;
@@ -30,6 +33,7 @@ use crate::AckPolicy;
 use crate::AppCode;
 use crate::ConnEvent;
 use crate::OpenError;
+use crate::StreamReady;
 use crate::TransportConfig;
 use crate::streams::recv_buf::PagePool;
 use crate::testing::Link;
@@ -426,4 +430,53 @@ fn the_received_bytes_bytes_in_flight_and_smoothed_rtt_are_the_stats_values_at_e
         "bytes in flight: {seen:?}"
     );
     assert!(steps().any(|w| w[0].2 != w[1].2), "smoothed RTT: {seen:?}");
+}
+
+#[test]
+fn a_streams_readable_bytes_are_read_through_a_shared_borrow() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let client = pair.client.conn_mut();
+    let id = client.open_stream(Dir::Bi, ORDER).unwrap();
+    let mut stream = client.stream(id).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    pair.run(pair.now + RTT);
+    let server = pair.server.conn_mut();
+    let bytes: Vec<u8> = server
+        .readable(id)
+        .segments()
+        .flat_map(|segment| segment.to_vec())
+        .collect();
+    assert_eq!(bytes, b"hello");
+    // A stream that is not open here has no readable bytes.
+    let unknown = StreamId::new(Side::Client, Dir::Bi, 40).unwrap();
+    assert!(server.readable(unknown).is_empty());
+    // The client's own stream has received nothing.
+    assert!(pair.client.conn().readable(id).is_empty());
+}
+
+#[test]
+fn a_reaped_streams_receive_final_size_is_kept_after_its_closed_edge() {
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let client = pair.client.conn_mut();
+    let id = client.open_stream(Dir::Uni, ORDER).unwrap();
+    let mut stream = client.stream(id).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    assert_eq!(stream.finish(), Ok(()));
+    pair.run(pair.now + RTT);
+    let server = pair.server.conn_mut();
+    let edges: Vec<_> = server.readiness().collect();
+    // The stream is open while its bytes are unread, and has no reaped size yet.
+    assert!(!edges.contains(&(id, StreamReady::Closed)));
+    assert_eq!(server.reaped_final_size(id), None);
+    server.stream(id).unwrap().consume(5).unwrap();
+    let edges: Vec<_> = server.readiness().collect();
+    assert!(edges.contains(&(id, StreamReady::Closed)));
+    assert!(
+        server.stream(id).is_err(),
+        "the Closed edge reaped the stream"
+    );
+    assert_eq!(server.reaped_final_size(id), Some(5));
+    // A stream that never opened has none.
+    let unknown = StreamId::new(Side::Client, Dir::Uni, 40).unwrap();
+    assert_eq!(server.reaped_final_size(unknown), None);
 }

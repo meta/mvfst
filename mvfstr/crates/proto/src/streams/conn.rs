@@ -1475,16 +1475,19 @@ impl<P: Prioritizer> StreamState<P> {
         }
     }
 
+    /// Returns the final size of reaped stream `id`'s receive half while it is recorded.
+    pub(crate) fn reaped_final_size(&self, id: StreamId) -> Option<u64> {
+        self.reaped_sizes
+            .iter()
+            .rev()
+            .find_map(|&(of, size)| (of == id).then_some(size))
+    }
+
     /// Checks a frame for reaped stream `id` whose data ends at `end` against the stream's final
     /// size while it is recorded: the end may not pass it, and must equal it for a FIN or a
     /// RESET_STREAM (`exact`), as RFC 9000 recommends for a closed stream.
     fn check_reaped(&self, id: StreamId, end: u64, exact: bool) -> Result<(), ConnError> {
-        let size = self
-            .reaped_sizes
-            .iter()
-            .rev()
-            .find_map(|&(of, size)| (of == id).then_some(size));
-        match size {
+        match self.reaped_final_size(id) {
             Some(size) if end > size || (exact && end != size) => Err(ConnError::new(
                 TransportErrorCode::FINAL_SIZE_ERROR,
                 "a frame for a closed stream against its final size",
