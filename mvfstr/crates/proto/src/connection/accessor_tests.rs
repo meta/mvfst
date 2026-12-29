@@ -480,3 +480,54 @@ fn a_reaped_streams_receive_final_size_is_kept_after_its_closed_edge() {
     let unknown = StreamId::new(Side::Client, Dir::Uni, 40).unwrap();
     assert_eq!(server.reaped_final_size(unknown), None);
 }
+
+#[test]
+fn a_streams_send_progress_and_peer_fin_read_through_a_shared_borrow() {
+    // At each step, the shared-borrow reads agree with the stream's own.
+    let (_, mut pair) = handshake(Setup::default().pair());
+    let client = pair.client.conn_mut();
+    let id = client.open_stream(Dir::Uni, ORDER).unwrap();
+    let mut stream = client.stream(id).unwrap();
+    assert_eq!(stream.send(&mut Bytes::from_static(b"hello")), Ok(5));
+    assert_eq!(stream.finish(), Ok(()));
+    let progress = |conn: &mut Connection| {
+        let shared = (conn.acked_end(id), conn.sent_end(id), conn.buffered(id));
+        let stream = conn.stream(id).unwrap();
+        let own = (stream.acked_end(), stream.sent_end(), stream.buffered());
+        assert_eq!(shared, own);
+        shared
+    };
+    assert_eq!(progress(pair.client.conn_mut()), (0, 0, 5), "staged");
+    pair.step();
+    assert_eq!(progress(pair.client.conn_mut()), (0, 5, 5), "sent");
+    pair.run(pair.now + RTT);
+    assert_eq!(progress(pair.client.conn_mut()), (5, 5, 0), "acknowledged");
+    let server = pair.server.conn_mut();
+    assert!(server.peer_finished(id));
+    assert!(server.stream(id).unwrap().peer_finished());
+    assert!(
+        !pair.client.conn().peer_finished(id),
+        "the client's own stream"
+    );
+    // A stream that is not open here reads as one without a send half or a FIN.
+    let unknown = StreamId::new(Side::Client, Dir::Uni, 40).unwrap();
+    let client = pair.client.conn();
+    assert_eq!(client.acked_end(unknown), 0);
+    assert_eq!(client.sent_end(unknown), 0);
+    assert_eq!(client.buffered(unknown), 0);
+    assert!(!pair.server.conn().peer_finished(unknown));
+}
+
+#[test]
+fn the_local_stream_limits_are_those_the_peer_is_held_to() {
+    let (_, pair) = handshake(Setup::default().pair());
+    let (server, client) = (pair.server.conn(), pair.client.conn());
+    for dir in [Dir::Bi, Dir::Uni] {
+        assert!(server.local_max_streams(dir) > 0, "{dir:?}");
+        assert_eq!(
+            server.local_max_streams(dir),
+            client.peer_max_streams(dir),
+            "{dir:?}"
+        );
+    }
+}

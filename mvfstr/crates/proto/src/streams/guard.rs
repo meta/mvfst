@@ -870,6 +870,12 @@ impl<D: StreamData, P: Prioritizer> Streams<D, P> {
         self.table.max_streams(dir)
     }
 
+    /// Returns the highest limit for peer streams in direction `dir` sent (see
+    /// [`StreamTable::sent_max_streams`]).
+    pub(crate) fn sent_max_streams(&self, dir: Dir) -> u64 {
+        self.table.sent_max_streams(dir)
+    }
+
     /// Records that a MAX_STREAMS carrying `max` for direction `dir` was sealed (see
     /// [`StreamTable::on_max_streams_sent`]).
     pub(crate) fn on_max_streams_sent(&mut self, dir: Dir, max: u64) {

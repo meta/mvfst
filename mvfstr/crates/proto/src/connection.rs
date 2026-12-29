@@ -193,6 +193,7 @@ use crate::streams::conn::StreamState;
 use crate::streams::guard::StreamCounters;
 use crate::streams::recv_buf::PagePool;
 use crate::streams::recv_buf::RecvBuffer;
+use crate::streams::send_buf::SendBuffer;
 use crate::tap::CcFacts;
 use crate::tap::Cx;
 use crate::tap::LossTap;
@@ -1407,6 +1408,31 @@ impl<P: Prioritizer> Connection<P> {
         self.stream_readable(id)
     }
 
+    /// Returns whether the peer's FIN arrived on stream `id` with every byte before it, as
+    /// [`StreamMut::peer_finished`] does, through a shared borrow; false for a stream that is not
+    /// open here.
+    pub fn peer_finished(&self, id: StreamId) -> bool {
+        self.stream_peer_finished(id)
+    }
+
+    /// Returns the offset below which the peer has acknowledged every byte of stream `id`, as
+    /// [`StreamMut::acked_end`] does, through a shared borrow; zero without a send half here.
+    pub fn acked_end(&self, id: StreamId) -> u64 {
+        self.stream_send_buf(id).map_or(0, SendBuffer::acked_end)
+    }
+
+    /// Returns the offset after the highest byte sent on stream `id`, as [`StreamMut::sent_end`]
+    /// does, through a shared borrow; zero without a send half here.
+    pub fn sent_end(&self, id: StreamId) -> u64 {
+        self.stream_send_buf(id).map_or(0, SendBuffer::sent_end)
+    }
+
+    /// Returns the bytes stream `id`'s send buffer pins, as [`StreamMut::buffered`] does, through
+    /// a shared borrow; zero without a send half here.
+    pub fn buffered(&self, id: StreamId) -> usize {
+        self.stream_send_buf(id).map_or(0, SendBuffer::buffered)
+    }
+
     /// Returns the final size of stream `id`'s receive half once the stream's `Closed` edge has
     /// reaped it, while the connection keeps it: for the latest reaped streams that had a receive
     /// half.
@@ -1537,6 +1563,13 @@ impl<P: Prioritizer> Connection<P> {
     /// before its transport parameters arrive, or the remembered limit while sending 0-RTT.
     pub fn peer_max_streams(&self, dir: Dir) -> u64 {
         self.sources.streams.streams.local_limit(dir).0
+    }
+
+    /// Returns this endpoint's limit on streams the peer opens in direction `dir`, as a count: the
+    /// highest it has sent, in its transport parameters or a MAX_STREAMS frame. A peer stream at
+    /// or past it is a STREAM_LIMIT_ERROR.
+    pub fn local_max_streams(&self, dir: Dir) -> u64 {
+        self.sources.streams.streams.sent_max_streams(dir)
     }
 
     /// Takes the next fact for the endpoint's routing table, if any.

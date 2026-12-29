@@ -512,6 +512,12 @@ impl<T> StreamTable<T> {
         self.peer[dir_index(dir)].max
     }
 
+    /// Returns the highest limit for peer streams in direction `dir` sent, in the transport
+    /// parameters or a MAX_STREAMS frame: the peer may open the indices below it.
+    pub fn sent_max_streams(&self, dir: Dir) -> u64 {
+        self.peer[dir_index(dir)].sent
+    }
+
     /// Returns whether any stream is open: in the map, or opened implicitly by the peer and not
     /// yet materialized.
     pub fn has_open(&self) -> bool {
@@ -1061,6 +1067,28 @@ mod tests {
             table.peer_frame(c(6), Half::Recv, |_| ()),
             Err(TransportErrorCode::STREAM_LIMIT_ERROR)
         );
+    }
+
+    #[test]
+    fn the_sent_limit_on_peer_streams_is_the_highest_one_sent() {
+        // The peer is held to the initial limits, then to each MAX_STREAMS reported sent, never
+        // past what reaping earned.
+        let mut table = StreamTable::new(Side::Server, 3, 4);
+        let c = |index| id(Side::Client, Dir::Uni, index);
+        assert_eq!(table.sent_max_streams(Dir::Bi), 3);
+        assert_eq!(table.sent_max_streams(Dir::Uni), 4);
+        peer_opens(&mut table, 0..4);
+        table.reap(c(0)).unwrap();
+        table.reap(c(1)).unwrap();
+        assert_eq!(table.max_streams(Dir::Uni), 6);
+        assert_eq!(table.sent_max_streams(Dir::Uni), 4, "earned but not sent");
+        table.on_max_streams_sent(Dir::Uni, 100);
+        assert_eq!(
+            table.sent_max_streams(Dir::Uni),
+            6,
+            "sent, as far as earned"
+        );
+        assert_eq!(table.sent_max_streams(Dir::Bi), 3);
     }
 
     #[test]
