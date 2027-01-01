@@ -640,6 +640,10 @@ quic::Expected<ReadCryptoFrame, QuicError> decodeCryptoFrame(
 quic::Expected<ReadNewTokenFrame, QuicError> decodeNewTokenFrame(
     ContiguousReadCursor& cursor) {
   QUIC_TRY_DECODE_INT(tokenLength, cursor, "token length");
+  if (tokenLength == 0) {
+    return quic::make_unexpected(QuicError(
+        quic::TransportErrorCode::FRAME_ENCODING_ERROR, "Empty token"));
+  }
   if (cursor.remaining() < tokenLength) {
     return quic::make_unexpected(QuicError(
         quic::TransportErrorCode::FRAME_ENCODING_ERROR,
